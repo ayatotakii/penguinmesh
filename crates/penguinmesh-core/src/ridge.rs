@@ -413,39 +413,74 @@ impl EdgeNet {
     /// Shortest path from one point to another along mesh edges, including
     /// both ends. `None` when the points are not connected.
     pub fn shortest_path(&self, mesh: &TriMesh, from: u32, to: u32) -> Option<Vec<u32>> {
-        let mut distance = vec![f64::INFINITY; mesh.points.len()];
-        let mut previous = vec![u32::MAX; mesh.points.len()];
-        let mut queue = BinaryHeap::new();
-        distance[from as usize] = 0.0;
-        queue.push(Reached {
+        PathSearch::new(mesh, from).path_to(self, mesh, to)
+    }
+}
+
+/// Shortest paths along mesh edges from one point to any other (Dijkstra).
+///
+/// The search only goes as far as the targets asked for and continues from
+/// where it stopped, so asking for many targets from the same start, as
+/// when a path follows the pointer, costs one search in total. The paths
+/// are the same whatever the order of the questions.
+pub struct PathSearch {
+    from: u32,
+    distance: Vec<f64>,
+    previous: Vec<u32>,
+    /// Points whose shortest path is final.
+    settled: Vec<bool>,
+    queue: BinaryHeap<Reached>,
+}
+
+impl PathSearch {
+    pub fn new(mesh: &TriMesh, from: u32) -> Self {
+        let mut search = PathSearch {
+            from,
+            distance: vec![f64::INFINITY; mesh.points.len()],
+            previous: vec![u32::MAX; mesh.points.len()],
+            settled: vec![false; mesh.points.len()],
+            queue: BinaryHeap::new(),
+        };
+        search.distance[from as usize] = 0.0;
+        search.queue.push(Reached {
             distance: 0.0,
             point: from,
         });
-        while let Some(Reached { distance: d, point }) = queue.pop() {
-            if point == to {
-                let mut path = vec![to];
-                while *path.last().unwrap() != from {
-                    path.push(previous[*path.last().unwrap() as usize]);
-                }
-                path.reverse();
-                return Some(path);
-            }
-            if d > distance[point as usize] {
+        search
+    }
+
+    /// The point all paths start from.
+    pub fn from(&self) -> u32 {
+        self.from
+    }
+
+    /// Shortest path to `to`, including both ends. `None` when `to` cannot
+    /// be reached. `net` and `mesh` must be those the search was made for.
+    pub fn path_to(&mut self, net: &EdgeNet, mesh: &TriMesh, to: u32) -> Option<Vec<u32>> {
+        while !self.settled[to as usize] {
+            let Reached { distance: d, point } = self.queue.pop()?;
+            if self.settled[point as usize] {
                 continue; // an outdated queue entry
             }
-            for next in self.neighbors(point) {
+            self.settled[point as usize] = true;
+            for next in net.neighbors(point) {
                 let step = norm(sub(mesh.points[next as usize], mesh.points[point as usize]));
-                if d + step < distance[next as usize] {
-                    distance[next as usize] = d + step;
-                    previous[next as usize] = point;
-                    queue.push(Reached {
+                if d + step < self.distance[next as usize] {
+                    self.distance[next as usize] = d + step;
+                    self.previous[next as usize] = point;
+                    self.queue.push(Reached {
                         distance: d + step,
                         point: next,
                     });
                 }
             }
         }
-        None
+        let mut path = vec![to];
+        while *path.last().unwrap() != self.from {
+            path.push(self.previous[*path.last().unwrap() as usize]);
+        }
+        path.reverse();
+        Some(path)
     }
 }
 
@@ -774,6 +809,20 @@ mod tests {
         assert_eq!((path[0], *path.last().unwrap()), (2, 6));
         // No diagonal joins 2 and 6, so the path has four unit steps.
         assert_eq!(path.len(), 5);
+    }
+
+    #[test]
+    fn path_search_answers_many_targets_like_separate_searches() {
+        let mesh = grid();
+        let net = EdgeNet::new(&mesh);
+        let mut search = PathSearch::new(&mesh, 0);
+        // Far target first, then nearer ones that are already settled.
+        for to in [8, 4, 0, 6, 2, 8] {
+            assert_eq!(
+                search.path_to(&net, &mesh, to),
+                net.shortest_path(&mesh, 0, to)
+            );
+        }
     }
 
     #[test]

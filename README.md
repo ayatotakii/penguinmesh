@@ -42,7 +42,7 @@ In the window:
 
 - **Detect** finds ridges from the feature angle; **Clear** removes them all.
 - **Select** tool: click a ridge, then press Delete to remove it.
-- **Draw** tool: click mesh points one after another to draw a ridge through them. Right-click or Esc ends the line.
+- **Draw** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be rotated while drawing.
 - **Save recipe** writes the ridges to `<name>.recipe.json` next to the STL file.
 
 The saved ridges can be used from the command line:

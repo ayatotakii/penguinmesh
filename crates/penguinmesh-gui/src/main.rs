@@ -7,6 +7,7 @@ mod headless;
 mod pick;
 mod renderer;
 mod scene;
+mod stroke;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

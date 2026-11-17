@@ -8,7 +8,7 @@ use penguinmesh_core::io::stl::read_stl;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
-    EdgeNet, RidgeEdges, RidgeGraph, RidgeOptions, RidgeReport, describe_ridges,
+    EdgeNet, PathSearch, RidgeEdges, RidgeGraph, RidgeOptions, RidgeReport, describe_ridges,
 };
 
 use crate::scene::Scene;
@@ -28,6 +28,8 @@ pub struct Document {
     /// Increases whenever `scene` changes, so the view knows when to upload it.
     pub scene_version: u64,
     net: EdgeNet,
+    /// Shortest paths from the point the pointer's path last started at.
+    search: Option<PathSearch>,
     undo: Vec<RidgeEdges>,
     redo: Vec<RidgeEdges>,
 }
@@ -54,6 +56,7 @@ impl Document {
             scene: Scene::new(&mesh, &graph),
             scene_version: 0,
             net: EdgeNet::new(&mesh),
+            search: None,
             graph,
             edges,
             mesh,
@@ -107,8 +110,13 @@ impl Document {
     }
 
     /// The path along mesh edges that drawing from one point to another adds.
-    pub fn path(&self, from: u32, to: u32) -> Option<Vec<u32>> {
-        self.net.shortest_path(&self.mesh, from, to)
+    /// Asking again from the same point is cheap: the search is kept.
+    pub fn path(&mut self, from: u32, to: u32) -> Option<Vec<u32>> {
+        let search = match &mut self.search {
+            Some(search) if search.from() == from => search,
+            slot => slot.insert(PathSearch::new(&self.mesh, from)),
+        };
+        search.path_to(&self.net, &self.mesh, to)
     }
 
     /// Make a path of mesh points a ridge.
