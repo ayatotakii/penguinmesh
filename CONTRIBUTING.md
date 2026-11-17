@@ -6,9 +6,9 @@
 - Work on a short-lived branch cut from `main`, merge it back when done, then delete it. Name it after the kind of change and its subject, for example `feat/ridge-detection`.
 - Stable versions are marked by tags (`v0.2.0`), not by a branch. There is no `develop` branch.
 
-## Algorithms: the theory guide comes first
+## Theory guide comes first
 
-The meshing algorithms are specified in the theory guide under `docs/theory/` (in Japanese). The guide is the source that people read and change; the code implements it (ADR 0005).
+The theory and the computational methods of this tool — algorithms, the theory and formulas behind them, geometric tests — are specified in the theory guide under `docs/theory/` (in Japanese). Meshing algorithms are the main part, but the rule is not limited to them. The guide is the source that people read and change; the code implements it (ADR 0005).
 
 - To change an algorithm, change the theory guide first, then the code.
 - A function that implements an algorithm names the section it follows in its comment.

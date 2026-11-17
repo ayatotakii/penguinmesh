@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 335" width="700" height="335" role="img" aria-label="空円の性質と辺の入れ替え" font-family="sans-serif" font-size="13">
+<rect width="700" height="335" fill="#ffffff"/>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker></defs>
+<polygon points="50.0,190.0 165.0,275.0 280.0,190.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="50.0,190.0 280.0,190.0 165.0,105.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="165.0" cy="154.7" r="120.3" fill="none" stroke="#d6336c" stroke-width="1.5" stroke-dasharray="5 4"/>
+<circle cx="50.0" cy="190.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="165.0" cy="275.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="280.0" cy="190.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="165.0" cy="105.0" r="5" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="165.0" y="318.0" text-anchor="middle" fill="#d6336c" font-size="13" font-weight="normal">下の三角形の外接円の中に、上の点が入っている</text>
+<text x="165.0" y="20.0" text-anchor="middle" fill="#1f2933" font-size="13" font-weight="bold">入れ替える前(ドロネーでない)</text>
+<polygon points="400.0,190.0 515.0,275.0 515.0,105.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="515.0,275.0 630.0,190.0 515.0,105.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="488.9" cy="190.0" r="88.9" fill="none" stroke="#1463d8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<circle cx="541.1" cy="190.0" r="88.9" fill="none" stroke="#1463d8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<circle cx="400.0" cy="190.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="515.0" cy="275.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="630.0" cy="190.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="515.0" cy="105.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="515.0" y="318.0" text-anchor="middle" fill="#1463d8" font-size="13" font-weight="normal">どの外接円の中にも、ほかの点がない</text>
+<text x="515.0" y="20.0" text-anchor="middle" fill="#1f2933" font-size="13" font-weight="bold">対角線を入れ替えた後(ドロネー)</text>
+<line x1="312.0" y1="190.0" x2="362.0" y2="190.0" stroke="#1f2933" stroke-width="1.5" marker-end="url(#arrow)"/>
+</svg>
