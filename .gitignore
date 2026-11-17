@@ -16,3 +16,6 @@
 
 # Personal Claude Code settings (shared ones in .claude/settings.json are tracked)
 .claude/settings.local.json
+
+# Recipes saved while trying the sample
+/samples/*.recipe.json

@@ -9,9 +9,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::stl::{read_stl, write_stl_binary};
-use penguinmesh_core::io::vtk::{CellData, write_vtk};
+use penguinmesh_core::io::vtk::{CellData, write_vtk, write_vtk_lines};
 use penguinmesh_core::quality::{Summary, triangle_quality};
+use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
+use penguinmesh_core::ridge::{
+    RidgeGraph, RidgeOptions, RidgeReport, describe_ridges, extract_ridges,
+};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -33,6 +37,29 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Extract ridges: the feature lines of a surface, the corners where they
+    /// end and the patches they enclose.
+    Ridges {
+        /// Surface file (.stl).
+        file: PathBuf,
+        /// An edge is a feature edge when the normals of its two triangles
+        /// differ by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
+        feature_angle: f64,
+        /// A ridge is split where its direction turns by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
+        corner_angle: f64,
+        /// Take the ridges from this recipe file, as saved by the GUI,
+        /// instead of detecting them.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["feature_angle", "corner_angle"])]
+        recipe: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also write the ridges as lines to this .vtk file, for ParaView.
+        #[arg(long, value_name = "FILE")]
+        vtk: Option<PathBuf>,
     },
     /// Convert a surface. The output format follows the extension:
     /// .vtk (with triangle quality as cell data) or .stl (binary).
@@ -69,6 +96,39 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_report(&file, &report);
+            }
+        }
+        Command::Ridges {
+            file,
+            feature_angle,
+            corner_angle,
+            recipe,
+            json,
+            vtk,
+        } => {
+            let mesh = read_surface(&file)?;
+            let graph = match &recipe {
+                Some(path) => {
+                    let context = |e| format!("{}: {e}", path.display());
+                    let recipe = Recipe::read(path).map_err(context)?;
+                    recipe.ridge_graph(&mesh).map_err(context)?
+                }
+                None => extract_ridges(
+                    &mesh,
+                    &RidgeOptions {
+                        feature_angle_deg: feature_angle,
+                        corner_angle_deg: corner_angle,
+                    },
+                ),
+            };
+            if let Some(path) = &vtk {
+                write_ridge_lines(path, &mesh, &graph)?;
+            }
+            let report = describe_ridges(&mesh, &graph);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_ridges(&file, &report);
             }
         }
         Command::Convert { input, output } => {
@@ -131,6 +191,64 @@ fn write_surface(path: &Path, mesh: &TriMesh) -> Result<()> {
     }
     w.flush().map_err(|e| context(&e))?;
     Ok(())
+}
+
+fn write_ridge_lines(path: &Path, mesh: &TriMesh, graph: &RidgeGraph) -> Result<()> {
+    let context = |e: &dyn Error| format!("{}: {e}", path.display());
+    let lines: Vec<&[u32]> = graph.ridges.iter().map(|r| r.points.as_slice()).collect();
+    let ids: Vec<f64> = (0..lines.len()).map(|i| i as f64).collect();
+    let cell_data = [CellData {
+        name: "ridge",
+        values: &ids,
+    }];
+    let mut w = BufWriter::new(File::create(path).map_err(|e| context(&e))?);
+    write_vtk_lines(&mut w, &mesh.points, &lines, &cell_data).map_err(|e| context(&e))?;
+    w.flush().map_err(|e| context(&e))?;
+    Ok(())
+}
+
+fn join(ids: &[u32]) -> String {
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    ids.join(" ")
+}
+
+fn print_ridges(file: &Path, r: &RidgeReport) {
+    let closed = r.ridges.iter().filter(|ridge| ridge.closed).count();
+    println!("file     {}", file.display());
+    println!("corners  {}", r.corners.len());
+    println!("ridges   {}  ({closed} closed)", r.ridges.len());
+    println!("patches  {}", r.patches.len());
+
+    if !r.ridges.is_empty() {
+        println!();
+        println!("ridge  segments      length  corners    patches");
+        for ridge in &r.ridges {
+            let corners = match ridge.corners {
+                Some([start, end]) => format!("{start} - {end}"),
+                None => "closed".to_string(),
+            };
+            println!(
+                "{:>5}  {:>8}  {:>10.4}  {:<9}  {}",
+                ridge.id,
+                ridge.segments,
+                ridge.length,
+                corners,
+                join(&ridge.patches)
+            );
+        }
+    }
+
+    println!();
+    println!("patch  triangles        area  ridges");
+    for patch in &r.patches {
+        println!(
+            "{:>5}  {:>9}  {:>10.4}  {}",
+            patch.id,
+            patch.triangles,
+            patch.area,
+            join(&patch.ridges)
+        );
+    }
 }
 
 fn print_report(file: &Path, r: &SurfaceReport) {

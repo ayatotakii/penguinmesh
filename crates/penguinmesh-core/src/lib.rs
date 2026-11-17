@@ -7,7 +7,9 @@ pub mod io;
 pub mod math;
 pub mod mesh;
 pub mod quality;
+pub mod recipe;
 pub mod report;
+pub mod ridge;
 pub mod topology;
 
 pub use mesh::{BoundingBox, TriMesh};

@@ -1,0 +1,392 @@
+//! Draws a scene into an off-screen texture with wgpu.
+//!
+//! The renderer knows nothing about windows or egui: the GUI shows the
+//! texture as an image, and the screenshot mode writes it to a PNG.
+
+use bytemuck::{Pod, Zeroable};
+use eframe::wgpu;
+use glam::Vec2;
+use wgpu::util::DeviceExt;
+
+use crate::camera::Camera;
+use crate::scene::{LineInstance, PointInstance, Scene, SurfaceVertex, color};
+
+/// The shaders write sRGB-encoded colours themselves; see shader.wgsl.
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Samples per pixel, for smooth edges.
+const SAMPLES: u32 = 4;
+
+/// What to draw and how, besides the scene itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewStyle {
+    pub dark: bool,
+    pub triangle_edges: bool,
+    pub patch_colors: bool,
+    pub ridges: bool,
+    pub corners: bool,
+    pub mesh_points: bool,
+    pub selected: Option<usize>,
+    pub hovered: Option<usize>,
+    /// Size of one logical pixel in physical pixels, to keep line widths
+    /// the same on high-resolution screens.
+    pub pixels_per_point: f32,
+}
+
+impl Default for ViewStyle {
+    fn default() -> Self {
+        ViewStyle {
+            dark: true,
+            triangle_edges: true,
+            patch_colors: true,
+            ridges: true,
+            corners: true,
+            mesh_points: false,
+            selected: None,
+            hovered: None,
+            pixels_per_point: 1.0,
+        }
+    }
+}
+
+/// Uniform block shared by all shaders; mirrors `Globals` in shader.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    viewport: [f32; 4],
+    style: [f32; 4],
+    sizes: [f32; 4],
+    surface_color: [f32; 4],
+    back_color: [f32; 4],
+    edge_color: [f32; 4],
+    ridge_color: [f32; 4],
+    selected_color: [f32; 4],
+    hovered_color: [f32; 4],
+    corner_color: [f32; 4],
+    vertex_color: [f32; 4],
+}
+
+/// Colour, depth and resolved textures of one size.
+pub struct Target {
+    pub width: u32,
+    pub height: u32,
+    multisampled: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    /// The finished image, one sample per pixel.
+    pub resolved: wgpu::Texture,
+    pub resolved_view: wgpu::TextureView,
+}
+
+impl Target {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let texture = |label, format, sample_count, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let multisampled = texture("view colour", COLOR_FORMAT, SAMPLES, attachment);
+        let depth = texture("view depth", DEPTH_FORMAT, SAMPLES, attachment);
+        let resolved = texture(
+            "view image",
+            COLOR_FORMAT,
+            1,
+            attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        Target {
+            width,
+            height,
+            multisampled: view(&multisampled),
+            depth: view(&depth),
+            resolved_view: view(&resolved),
+            resolved,
+        }
+    }
+}
+
+/// A vertex buffer and the number of vertices or instances in it.
+struct Batch {
+    buffer: wgpu::Buffer,
+    count: u32,
+}
+
+impl Batch {
+    /// `None` for empty data: wgpu has no empty buffers, and there is nothing to draw.
+    fn new<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> Option<Self> {
+        if data.is_empty() {
+            return None;
+        }
+        Some(Batch {
+            buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            count: data.len() as u32,
+        })
+    }
+}
+
+pub struct Renderer {
+    surface_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    point_pipeline: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    surface: Option<Batch>,
+    ridges: Option<Batch>,
+    corners: Option<Batch>,
+    mesh_points: Option<Batch>,
+    overlay_lines: Option<Batch>,
+    overlay_points: Option<Batch>,
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("view shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view globals"),
+            layout: &bind_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("view"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = |label, vertex, fragment, buffer: wgpu::VertexBufferLayout| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vertex),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(buffer)],
+                },
+                // Both sides of every triangle are drawn: the inside of an
+                // open or inside-out surface must stay visible.
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(COLOR_FORMAT.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let surface_attributes = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3
+        ];
+        let line_attributes =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
+        let point_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32];
+        let surface_pipeline = pipeline(
+            "surface",
+            "surface_vs",
+            "surface_fs",
+            wgpu::VertexBufferLayout {
+                array_stride: size_of::<SurfaceVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &surface_attributes,
+            },
+        );
+        let line_pipeline = pipeline(
+            "lines",
+            "line_vs",
+            "line_fs",
+            wgpu::VertexBufferLayout {
+                array_stride: size_of::<LineInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &line_attributes,
+            },
+        );
+        let point_pipeline = pipeline(
+            "points",
+            "point_vs",
+            "point_fs",
+            wgpu::VertexBufferLayout {
+                array_stride: size_of::<PointInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &point_attributes,
+            },
+        );
+
+        Renderer {
+            surface_pipeline,
+            line_pipeline,
+            point_pipeline,
+            globals,
+            bind_group,
+            surface: None,
+            ridges: None,
+            corners: None,
+            mesh_points: None,
+            overlay_lines: None,
+            overlay_points: None,
+        }
+    }
+
+    /// Upload a scene, replacing the previous one.
+    pub fn set_scene(&mut self, device: &wgpu::Device, scene: &Scene) {
+        self.surface = Batch::new(device, "surface", &scene.surface);
+        self.ridges = Batch::new(device, "ridges", &scene.lines);
+        self.corners = Batch::new(device, "corners", &scene.corners);
+        self.mesh_points = Batch::new(device, "mesh points", &scene.mesh_points);
+    }
+
+    /// Upload the temporary marks of the tool in use, replacing the previous ones.
+    pub fn set_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        lines: &[LineInstance],
+        points: &[PointInstance],
+    ) {
+        self.overlay_lines = Batch::new(device, "overlay lines", lines);
+        self.overlay_points = Batch::new(device, "overlay points", points);
+    }
+
+    /// Draw the scene into `target`.
+    pub fn render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &Target,
+        camera: &Camera,
+        style: &ViewStyle,
+    ) {
+        let size = Vec2::new(target.width as f32, target.height as f32);
+        let background: u32 = if style.dark { 0x1c2128 } else { 0xeef1f4 };
+        let index = |ridge: Option<usize>| ridge.map_or(-1.0, |i| i as f32);
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let scale = style.pixels_per_point;
+        let globals = Globals {
+            view_proj: camera.view_proj(size).to_cols_array_2d(),
+            eye: camera.eye().extend(1.0).to_array(),
+            viewport: [size.x, size.y, camera.near(), 0.0],
+            style: [
+                flag(style.triangle_edges),
+                flag(style.patch_colors),
+                index(style.selected),
+                index(style.hovered),
+            ],
+            sizes: [2.5 * scale, 5.0 * scale, 9.0 * scale, 5.0 * scale],
+            surface_color: color(0xc3ccd6, 1.0),
+            back_color: color(0xb5475f, 1.0),
+            edge_color: color(0x27323d, 0.45),
+            ridge_color: color(0x1463d8, 1.0),
+            selected_color: color(0xff2d6f, 1.0),
+            hovered_color: color(0xffb000, 1.0),
+            corner_color: color(0xffffff, 1.0),
+            vertex_color: color(0x27323d, 1.0),
+        };
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+
+        // The clear colour bypasses the shaders, so it is given sRGB-encoded.
+        let channel = |shift: u32| f64::from((background >> shift) & 0xff) / 255.0;
+        let (r, g, b, a) = (channel(16), channel(8), channel(0), 1.0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("view"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("view"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.multisampled,
+                    depth_slice: None,
+                    resolve_target: Some(&target.resolved_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+
+            if let Some(batch) = &self.surface {
+                pass.set_pipeline(&self.surface_pipeline);
+                pass.set_vertex_buffer(0, batch.buffer.slice(..));
+                pass.draw(0..batch.count, 0..1);
+            }
+            // Lines and points are rectangles of six vertices per instance.
+            let mut instanced = |pipeline, batch: &Option<Batch>, visible: bool| {
+                if let (Some(batch), true) = (batch, visible) {
+                    pass.set_pipeline(pipeline);
+                    pass.set_vertex_buffer(0, batch.buffer.slice(..));
+                    pass.draw(0..6, 0..batch.count);
+                }
+            };
+            instanced(&self.point_pipeline, &self.mesh_points, style.mesh_points);
+            instanced(&self.line_pipeline, &self.ridges, style.ridges);
+            instanced(&self.point_pipeline, &self.corners, style.corners);
+            instanced(&self.line_pipeline, &self.overlay_lines, true);
+            instanced(&self.point_pipeline, &self.overlay_points, true);
+        }
+        queue.submit([encoder.finish()]);
+    }
+}

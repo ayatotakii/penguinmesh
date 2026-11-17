@@ -125,3 +125,93 @@ fn errors_go_to_stderr_with_a_failing_exit_code() {
     assert!(!dir.join("out.obj").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn sample() -> String {
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../samples/box_cylinder.stl"
+    )
+    .to_string()
+}
+
+#[test]
+fn ridges_of_the_sample_are_box_edges_and_two_circles() {
+    let dir = workdir("ridges");
+    let out = pmesh(
+        &["ridges", &sample(), "--json", "--vtk", "ridges.vtk"],
+        &dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ridges = report["ridges"].as_array().unwrap();
+    assert_eq!(report["corners"].as_array().unwrap().len(), 8);
+    assert_eq!(ridges.len(), 14);
+    // Box faces: bottom, four sides, top around the cylinder. Cylinder: side and cap.
+    assert_eq!(report["patches"].as_array().unwrap().len(), 8);
+
+    let closed: Vec<_> = ridges.iter().filter(|r| r["closed"] == true).collect();
+    assert_eq!(closed.len(), 2);
+    for circle in closed {
+        assert_eq!(circle["segments"], 32);
+        assert_eq!(circle["patches"].as_array().unwrap().len(), 2);
+        // A 32-gon inscribed in a circle of radius 0.3.
+        let expected = 64.0 * 0.3 * (std::f64::consts::PI / 32.0).sin();
+        assert!((circle["length"].as_f64().unwrap() - expected).abs() < 1e-6);
+    }
+
+    let vtk = std::fs::read_to_string(dir.join("ridges.vtk")).unwrap();
+    assert!(vtk.contains("DATASET POLYDATA"));
+    assert!(vtk.contains("LINES 14 "));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ridges_text_lists_every_ridge_and_patch() {
+    let dir = workdir("ridges-text");
+    let out = pmesh(&["ridges", "tetra.stl"], &dir);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("corners  4"));
+    assert!(text.contains("ridges   6  (0 closed)"));
+    assert!(text.contains("patches  4"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ridges_follow_the_edits_of_a_recipe() {
+    let dir = workdir("recipe");
+    // All tetrahedron edges except the one between points 0 and 1: two faces merge.
+    let recipe = r#"{"version": 1, "geometry": {"points": 4, "triangles": 4},
+        "ridges": {"corner_angle_deg": 45.0,
+                   "edges": [[0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]}}"#;
+    std::fs::write(dir.join("tetra.recipe.json"), recipe).unwrap();
+    let out = pmesh(
+        &[
+            "ridges",
+            "tetra.stl",
+            "--recipe",
+            "tetra.recipe.json",
+            "--json",
+        ],
+        &dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["patches"].as_array().unwrap().len(), 3);
+
+    let wrong = pmesh(
+        &["ridges", &sample(), "--recipe", "tetra.recipe.json"],
+        &dir,
+    );
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("was made for a geometry"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

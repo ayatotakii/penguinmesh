@@ -1,0 +1,91 @@
+//! `pmesh-gui`: the PenguinMesh window.
+
+mod app;
+mod camera;
+mod document;
+mod headless;
+mod pick;
+mod renderer;
+mod scene;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use eframe::egui;
+
+use crate::app::App;
+use crate::camera::Camera;
+use crate::document::Document;
+use crate::renderer::ViewStyle;
+
+#[derive(Parser)]
+#[command(name = "pmesh-gui", version, about = "PenguinMesh graphical interface")]
+struct Args {
+    /// Surface file to open (.stl).
+    file: Option<PathBuf>,
+    /// Recipe with the ridges to load for the surface.
+    #[arg(long, value_name = "FILE", requires = "file")]
+    recipe: Option<PathBuf>,
+    /// Write a picture of the surface and its ridges to this PNG file
+    /// instead of opening a window.
+    #[arg(long, value_name = "PNG", requires = "file")]
+    screenshot: Option<PathBuf>,
+    /// Size of the picture in pixels.
+    #[arg(long, value_name = "WIDTHxHEIGHT", default_value = "1280x800", value_parser = parse_size)]
+    size: (u32, u32),
+    /// Write a picture of the whole window to this PNG file once it is up, then quit.
+    #[arg(long, value_name = "PNG", hide = true)]
+    capture_window: Option<PathBuf>,
+}
+
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let parsed = text
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+    match parsed {
+        Some((w, h)) if (1..=8192).contains(&w) && (1..=8192).contains(&h) => Ok((w, h)),
+        _ => Err("expected WIDTHxHEIGHT with both between 1 and 8192, like 1280x800".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if let (Some(picture), Some(file)) = (&args.screenshot, &args.file) {
+        let mut document = Document::open(file)?;
+        if let Some(recipe) = &args.recipe {
+            document.load_recipe(recipe)?;
+        }
+        let camera = Camera::fit(document.scene.radius);
+        let style = ViewStyle::default();
+        return headless::render_png(picture, &document.scene, &camera, &style, args.size);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("PenguinMesh")
+            .with_inner_size([1280.0, 800.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PenguinMesh",
+        options,
+        Box::new(move |_| {
+            Ok(Box::new(App::new(
+                args.file,
+                args.recipe,
+                args.capture_window,
+            )))
+        }),
+    )?;
+    Ok(())
+}

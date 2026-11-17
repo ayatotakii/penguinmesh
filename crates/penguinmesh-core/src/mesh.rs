@@ -43,12 +43,19 @@ impl TriMesh {
             max: *first,
         };
         for p in rest {
-            for k in 0..3 {
-                bb.min[k] = bb.min[k].min(p[k]);
-                bb.max[k] = bb.max[k].max(p[k]);
-            }
+            bb.include(*p);
         }
         Some(bb)
+    }
+}
+
+impl BoundingBox {
+    /// Grow the box so that it contains `p`.
+    pub fn include(&mut self, p: Vec3) {
+        for k in 0..3 {
+            self.min[k] = self.min[k].min(p[k]);
+            self.max[k] = self.max[k].max(p[k]);
+        }
     }
 }
 

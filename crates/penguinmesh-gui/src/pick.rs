@@ -1,0 +1,223 @@
+//! Finding what is under the pointer.
+//!
+//! Everything here is a plain loop over the mesh. That is fast enough for
+//! CAD-sized surfaces; large meshes will need a spatial index.
+
+use glam::{DVec3, Vec2};
+use penguinmesh_core::TriMesh;
+use penguinmesh_core::ridge::RidgeGraph;
+
+use crate::camera::Camera;
+use crate::scene::Scene;
+
+/// How close, in pixels, the pointer must be to a ridge or a point.
+pub const REACH: f32 = 9.0;
+/// Candidates checked for visibility before giving up.
+const MAX_CANDIDATES: usize = 8;
+
+/// The pointer and the view it is in, in the same units.
+pub struct Pointer<'a> {
+    pub camera: &'a Camera,
+    pub scene: &'a Scene,
+    pub position: Vec2,
+    pub view_size: Vec2,
+}
+
+impl Pointer<'_> {
+    fn project(&self, point: [f64; 3]) -> Option<Vec2> {
+        self.camera
+            .project(self.scene.to_local(point), self.view_size)
+            .map(|(pixel, _)| pixel)
+    }
+
+    /// Whether nothing of the surface lies between the camera and `point`.
+    fn sees(&self, mesh: &TriMesh, point: DVec3) -> bool {
+        let eye = self.scene.origin + self.camera.eye().as_dvec3();
+        let distance = eye.distance(point);
+        let direction = (point - eye) / distance;
+        // The point lies on the surface, so the ray reaches the surface there
+        // at the latest; anything clearly nearer hides it.
+        nearest_hit(mesh, eye, direction).is_none_or(|hit| hit > distance * (1.0 - 2e-3))
+    }
+}
+
+/// The visible ridge nearest to the pointer, within reach.
+pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Option<usize> {
+    let mut candidates = Vec::new();
+    for (id, ridge) in graph.ridges.iter().enumerate() {
+        for segment in ridge.points.windows(2) {
+            let (a, b) = (
+                mesh.points[segment[0] as usize],
+                mesh.points[segment[1] as usize],
+            );
+            let (Some(pa), Some(pb)) = (pointer.project(a), pointer.project(b)) else {
+                continue;
+            };
+            let along = pb - pa;
+            let t = if along.length_squared() > 0.0 {
+                ((pointer.position - pa).dot(along) / along.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let distance = pointer.position.distance(pa + t * along);
+            if distance <= REACH {
+                let nearest = DVec3::from(a).lerp(DVec3::from(b), f64::from(t));
+                candidates.push((distance, id, nearest));
+            }
+        }
+    }
+    first_visible(mesh, pointer, candidates)
+}
+
+/// The visible mesh point nearest to the pointer, within reach.
+pub fn pick_point(mesh: &TriMesh, pointer: &Pointer) -> Option<u32> {
+    let mut candidates = Vec::new();
+    for (id, &point) in mesh.points.iter().enumerate() {
+        if let Some(pixel) = pointer.project(point) {
+            let distance = pointer.position.distance(pixel);
+            if distance <= REACH {
+                candidates.push((distance, id, DVec3::from(point)));
+            }
+        }
+    }
+    first_visible(mesh, pointer, candidates).map(|id| id as u32)
+}
+
+fn first_visible(
+    mesh: &TriMesh,
+    pointer: &Pointer,
+    mut candidates: Vec<(f32, usize, DVec3)>,
+) -> Option<usize> {
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    candidates
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .find(|&(_, _, point)| pointer.sees(mesh, point))
+        .map(|(_, id, _)| id)
+}
+
+/// Distance along a ray to the nearest triangle it hits (Möller–Trumbore).
+fn nearest_hit(mesh: &TriMesh, origin: DVec3, direction: DVec3) -> Option<f64> {
+    let mut nearest: Option<f64> = None;
+    for t in 0..mesh.triangles.len() {
+        let [a, b, c] = mesh.corners(t).map(DVec3::from);
+        let (edge1, edge2) = (b - a, c - a);
+        let p = direction.cross(edge2);
+        let determinant = edge1.dot(p);
+        if determinant == 0.0 {
+            continue; // the ray is parallel to the triangle, or the triangle has no area
+        }
+        let s = origin - a;
+        let u = s.dot(p) / determinant;
+        let q = s.cross(edge1);
+        let v = direction.dot(q) / determinant;
+        if u < 0.0 || v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let distance = edge2.dot(q) / determinant;
+        if distance > 0.0 && nearest.is_none_or(|n| distance < n) {
+            nearest = Some(distance);
+        }
+    }
+    nearest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penguinmesh_core::ridge::{RidgeOptions, extract_ridges};
+
+    /// Unit cube with outward-oriented triangles; point index is `x + 2y + 4z`.
+    fn cube() -> TriMesh {
+        let points = (0..8u32)
+            .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+            .collect();
+        let triangles = vec![
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 7, 3],
+            [2, 6, 7],
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+        ];
+        TriMesh { points, triangles }
+    }
+
+    const SIZE: Vec2 = Vec2::new(800.0, 600.0);
+
+    struct Fixture {
+        mesh: TriMesh,
+        graph: RidgeGraph,
+        scene: Scene,
+        camera: Camera,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mesh = cube();
+            let graph = extract_ridges(&mesh, &RidgeOptions::default());
+            let scene = Scene::new(&mesh, &graph);
+            let camera = Camera::fit(scene.radius);
+            Fixture {
+                mesh,
+                graph,
+                scene,
+                camera,
+            }
+        }
+
+        fn pointer_at(&self, point: [f64; 3]) -> Pointer<'_> {
+            let (position, _) = self
+                .camera
+                .project(self.scene.to_local(point), SIZE)
+                .unwrap();
+            Pointer {
+                camera: &self.camera,
+                scene: &self.scene,
+                position,
+                view_size: SIZE,
+            }
+        }
+    }
+
+    #[test]
+    fn ray_hits_the_near_face_of_the_cube() {
+        let hit = nearest_hit(&cube(), DVec3::new(0.3, 0.4, 5.0), -DVec3::Z);
+        assert_eq!(hit, Some(4.0));
+        assert_eq!(
+            nearest_hit(&cube(), DVec3::new(3.0, 0.4, 5.0), -DVec3::Z),
+            None
+        );
+    }
+
+    #[test]
+    fn visible_point_is_picked_and_hidden_point_is_not() {
+        let f = Fixture::new();
+        // The default view looks from +x, -y, +z: point 5 = (1, 0, 1) faces
+        // the camera and point 2 = (0, 1, 0) is behind the cube.
+        assert_eq!(pick_point(&f.mesh, &f.pointer_at([1.0, 0.0, 1.0])), Some(5));
+        assert_eq!(pick_point(&f.mesh, &f.pointer_at([0.0, 1.0, 0.0])), None);
+    }
+
+    #[test]
+    fn ridge_is_picked_at_its_middle() {
+        let f = Fixture::new();
+        // Middle of the edge from point 1 = (1, 0, 0) to point 5 = (1, 0, 1).
+        let picked = pick_ridge(&f.mesh, &f.graph, &f.pointer_at([1.0, 0.0, 0.5])).unwrap();
+        assert_eq!(f.graph.ridges[picked].points, [1, 5]);
+    }
+
+    #[test]
+    fn nothing_is_picked_on_a_flat_face_away_from_ridges() {
+        let f = Fixture::new();
+        let pointer = f.pointer_at([1.0, 0.5, 0.5]);
+        assert_eq!(pick_ridge(&f.mesh, &f.graph, &pointer), None);
+        assert_eq!(pick_point(&f.mesh, &pointer), None);
+    }
+}

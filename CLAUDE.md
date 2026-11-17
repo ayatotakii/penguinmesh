@@ -13,7 +13,7 @@ PenguinMesh: AI時代の次世代メッシャーを目指す、非構造メッ�
 ## コマンド
 
 ```
-cargo build                 # 実行ファイルは target/debug/pmesh
+cargo build                 # 実行ファイルは target/debug/pmesh と pmesh-gui
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
@@ -21,6 +21,13 @@ cargo fmt
 
 変更を終える前に `cargo fmt`、`cargo test`、`cargo clippy` を通すこと。
 `cargo` にパスが通っていないシェルでは `~/.cargo/bin/cargo` を使う。
+
+GUIの見た目を確認するとき:
+
+```
+pmesh-gui FILE.stl --screenshot out.png      # ウィンドウなしで3D表示だけをPNGにする
+pmesh-gui FILE.stl --capture-window out.png  # ウィンドウを開き、画面全体をPNGにして終了する
+```
 
 ## 守ること
 

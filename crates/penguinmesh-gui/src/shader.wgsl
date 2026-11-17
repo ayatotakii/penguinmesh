@@ -1,0 +1,229 @@
+// Shaders of the 3D view: shaded surface, ridge lines, corner points.
+// Colours are computed in linear RGB and written sRGB-encoded, which is what
+// both egui and PNG files expect of an 8-bit image.
+
+struct Globals {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,            // xyz: camera position
+    viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
+    style: vec4<f32>,          // x: draw triangle edges; y: colour by patch;
+                               // z: selected ridge (-1: none); w: hovered ridge
+    sizes: vec4<f32>,          // x: ridge width; y: highlighted ridge width;
+                               // z: corner size; w: mesh point size (pixels)
+    surface_color: vec4<f32>,
+    back_color: vec4<f32>,     // tint of triangles seen from the inside
+    edge_color: vec4<f32>,     // a: strength of the triangle edges
+    ridge_color: vec4<f32>,
+    selected_color: vec4<f32>,
+    hovered_color: vec4<f32>,
+    corner_color: vec4<f32>,
+    vertex_color: vec4<f32>,   // mesh points shown while drawing
+}
+
+@group(0) @binding(0) var<uniform> g: Globals;
+
+// Lines and points lie exactly on the surface. Pulling them slightly towards
+// the camera keeps them from flickering against it.
+fn towards_eye(p: vec3<f32>, amount: f32) -> vec3<f32> {
+    return p + (g.eye.xyz - p) * amount;
+}
+
+fn encode(linear: vec3<f32>) -> vec4<f32> {
+    let low = linear * 12.92;
+    let high = 1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return vec4<f32>(select(high, low, linear <= vec3<f32>(0.0031308)), 1.0);
+}
+
+// ---------------------------------------------------------------- surface
+
+struct SurfaceIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) bary: vec3<f32>,
+}
+
+struct SurfaceOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) bary: vec3<f32>,
+}
+
+@vertex
+fn surface_vs(in: SurfaceIn) -> SurfaceOut {
+    var out: SurfaceOut;
+    out.clip = g.view_proj * vec4<f32>(in.position, 1.0);
+    out.world = in.position;
+    out.normal = in.normal;
+    out.color = in.color;
+    out.bary = in.bary;
+    return out;
+}
+
+@fragment
+fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Headlight: the light sits at the camera, so nothing visible is unlit.
+    let n = normalize(in.normal);
+    let v = normalize(g.eye.xyz - in.world);
+    let diffuse = abs(dot(n, v));
+
+    var base = mix(g.surface_color.rgb, in.color, g.style.y);
+    if (!front) {
+        base = mix(base, g.back_color.rgb, 0.65);
+    }
+    var color = base * (0.32 + 0.68 * diffuse);
+
+    // Triangle edges from barycentric coordinates: each coordinate is zero
+    // on one edge, and fwidth gives its change per pixel, so the line stays
+    // about one pixel wide at any zoom.
+    if (g.style.x > 0.5) {
+        let width = fwidth(in.bary) * 1.2;
+        let a = smoothstep(vec3<f32>(0.0), width, in.bary);
+        let edge = 1.0 - min(a.x, min(a.y, a.z));
+        color = mix(color, g.edge_color.rgb, edge * g.edge_color.a);
+    }
+    return encode(color);
+}
+
+// ------------------------------------------------------------------ lines
+// One instance per ridge segment, drawn as a rectangle of constant width in
+// pixels, because the GPU has no wide lines.
+
+struct LineIn {
+    @location(0) a: vec3<f32>,
+    @location(1) b: vec3<f32>,
+    @location(2) ridge: f32,   // ridge index, or -2 for a path being drawn
+}
+
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+}
+
+@vertex
+fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
+    // Two triangles: along is 0 at a and 1 at b, side is -1 or +1.
+    var along_of = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    var side_of = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
+    let along = along_of[index];
+    let side = side_of[index];
+
+    var color = g.ridge_color.rgb;
+    var width = g.sizes.x;
+    if (abs(in.ridge - g.style.w) < 0.5) {
+        color = g.hovered_color.rgb;
+        width = g.sizes.y;
+    }
+    if (abs(in.ridge - g.style.z) < 0.5) {
+        color = g.selected_color.rgb;
+        width = g.sizes.y;
+    }
+    var lift = 0.003;
+    if (in.ridge < -1.5) {
+        color = g.hovered_color.rgb;
+        width = g.sizes.y;
+        lift = 0.005; // a path being drawn stays above existing ridges
+    }
+
+    var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);
+    var cb = g.view_proj * vec4<f32>(towards_eye(in.b, lift), 1.0);
+
+    var out: LineOut;
+    out.color = color;
+
+    // Clip against the near plane; w is the distance in front of the camera.
+    let near = g.viewport.z;
+    if (ca.w < near && cb.w < near) {
+        out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0); // outside the view: discarded
+        return out;
+    }
+    if (ca.w < near) {
+        ca = mix(ca, cb, (near - ca.w) / (cb.w - ca.w));
+    } else if (cb.w < near) {
+        cb = mix(cb, ca, (near - cb.w) / (ca.w - cb.w));
+    }
+
+    let half_viewport = 0.5 * g.viewport.xy;
+    let pa = ca.xy / ca.w * half_viewport;
+    let pb = cb.xy / cb.w * half_viewport;
+    var dir = pb - pa;
+    let len = length(dir);
+    if (len > 1e-6) {
+        dir = dir / len;
+    } else {
+        dir = vec2<f32>(1.0, 0.0);
+    }
+    let normal = vec2<f32>(-dir.y, dir.x);
+
+    // Extend both ends by half the width so that consecutive segments overlap.
+    let c = mix(ca, cb, along);
+    let pixel = mix(pa, pb, along)
+        + normal * side * 0.5 * width
+        + dir * (along * 2.0 - 1.0) * 0.5 * width;
+    out.clip = vec4<f32>(pixel / half_viewport * c.w, c.z, c.w);
+    return out;
+}
+
+@fragment
+fn line_fs(in: LineOut) -> @location(0) vec4<f32> {
+    return encode(in.color);
+}
+
+// ----------------------------------------------------------------- points
+// One instance per point, drawn as a disc of constant size in pixels.
+// kind 0: corner of the ridge graph; 1: mesh point; 2: marker of the draw tool.
+
+struct PointOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) kind: f32,
+}
+
+@vertex
+fn point_vs(
+    @builtin(vertex_index) index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) kind: f32,
+) -> PointOut {
+    var corner_of = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let uv = corner_of[index];
+    var size = g.sizes.z;
+    var lift = 0.006;
+    if (kind > 0.5) {
+        size = g.sizes.w;
+        lift = 0.002;
+    }
+    if (kind > 1.5) {
+        size = g.sizes.z * 1.5;
+        lift = 0.008;
+    }
+    let c = g.view_proj * vec4<f32>(towards_eye(position, lift), 1.0);
+    var out: PointOut;
+    out.uv = uv;
+    out.kind = kind;
+    out.clip = vec4<f32>(c.xy + uv * size / g.viewport.xy * c.w, c.z, c.w);
+    return out;
+}
+
+@fragment
+fn point_fs(in: PointOut) -> @location(0) vec4<f32> {
+    let r = length(in.uv);
+    if (r > 1.0) {
+        discard;
+    }
+    if (in.kind > 0.5 && in.kind < 1.5) {
+        return encode(g.vertex_color.rgb);
+    }
+    // Dark rim around a light disc, readable on any surface colour.
+    var fill = g.corner_color.rgb;
+    if (in.kind > 1.5) {
+        fill = g.hovered_color.rgb;
+    }
+    let rim = smoothstep(0.55, 0.75, r);
+    return encode(mix(fill, g.ridge_color.rgb * 0.35, rim));
+}

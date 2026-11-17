@@ -1,0 +1,20 @@
+[package]
+name = "penguinmesh-gui"
+description = "PenguinMesh graphical interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pmesh-gui"
+path = "src/main.rs"
+
+[dependencies]
+penguinmesh-core.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+clap.workspace = true
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+png = "0.18"
+pollster = "1"
+rfd = "0.18"

@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::TriMesh;
-use crate::math::dot;
+use crate::math::{Vec3, dot};
 
 /// Edge-based health report of a triangle surface.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -27,15 +27,13 @@ pub struct TopologyReport {
     pub feature_angle_deg: f64,
 }
 
-/// Analyse the edges of a surface mesh.
-pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyReport {
-    let normals: Vec<_> = (0..mesh.triangles.len())
-        .map(|t| mesh.unit_normal(t))
-        .collect();
+/// One side of a triangle: the edge `(a, b)` with `a < b`, the triangle, and
+/// whether the triangle runs from `a` to `b`.
+pub(crate) type Side = (u32, u32, usize, bool);
 
-    // One entry per triangle side: (smaller point, larger point, triangle,
-    // whether the triangle runs from the smaller to the larger point).
-    // Sorting brings the sides of each edge together without a hash map.
+/// All triangle sides, sorted so that the sides of each edge are adjacent.
+/// Sorting groups them without a hash map and keeps the order reproducible.
+pub(crate) fn sorted_sides(mesh: &TriMesh) -> Vec<Side> {
     let mut sides = Vec::with_capacity(mesh.triangles.len() * 3);
     for (t, tri) in mesh.triangles.iter().enumerate() {
         for k in 0..3 {
@@ -46,7 +44,42 @@ pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyRepor
         }
     }
     sides.sort_unstable();
+    sides
+}
 
+pub(crate) fn same_edge(x: &Side, y: &Side) -> bool {
+    (x.0, x.1) == (y.0, y.1)
+}
+
+pub(crate) fn unit_normals(mesh: &TriMesh) -> Vec<Option<Vec3>> {
+    (0..mesh.triangles.len())
+        .map(|t| mesh.unit_normal(t))
+        .collect()
+}
+
+/// Consistently oriented neighbours traverse their shared edge in opposite directions.
+fn misoriented(s: &Side, t: &Side) -> bool {
+    s.3 == t.3
+}
+
+/// Whether the normals of the two triangles at an edge differ by more than
+/// the angle whose cosine is `cos_feature`. Degenerate triangles never do.
+pub(crate) fn is_sharp(s: &Side, t: &Side, normals: &[Option<Vec3>], cos_feature: f64) -> bool {
+    let (Some(n), Some(m)) = (normals[s.2], normals[t.2]) else {
+        return false;
+    };
+    let cos = if misoriented(s, t) {
+        -dot(n, m)
+    } else {
+        dot(n, m)
+    };
+    cos < cos_feature
+}
+
+/// Analyse the edges of a surface mesh.
+pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyReport {
+    let normals = unit_normals(mesh);
+    let sides = sorted_sides(mesh);
     let cos_feature = feature_angle_deg.to_radians().cos();
     let mut report = TopologyReport {
         edges: 0,
@@ -58,21 +91,16 @@ pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyRepor
         feature_edges: 0,
         feature_angle_deg,
     };
-    for edge in sides.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
+    for edge in sides.chunk_by(same_edge) {
         report.edges += 1;
         match edge {
             [_] => report.boundary_edges += 1,
             [s, t] => {
-                // Consistently oriented neighbours traverse the edge in opposite directions.
-                let misoriented = s.3 == t.3;
-                if misoriented {
+                if misoriented(s, t) {
                     report.misoriented_edges += 1;
                 }
-                if let (Some(n), Some(m)) = (normals[s.2], normals[t.2]) {
-                    let cos = if misoriented { -dot(n, m) } else { dot(n, m) };
-                    if cos < cos_feature {
-                        report.feature_edges += 1;
-                    }
+                if is_sharp(s, t, &normals, cos_feature) {
+                    report.feature_edges += 1;
                 }
             }
             _ => report.nonmanifold_edges += 1,
