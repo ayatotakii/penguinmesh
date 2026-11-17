@@ -1,0 +1,9 @@
+[package]
+name = "penguinmesh-core"
+description = "PenguinMesh core: mesh data structures, algorithms, I/O and quality metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true

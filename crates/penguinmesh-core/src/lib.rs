@@ -1,0 +1,78 @@
+//! PenguinMesh core library.
+//!
+//! Everything the mesher can do lives here and is independent of any user
+//! interface. The CLI, the GUI and (later) the MCP server are thin callers.
+
+pub mod io;
+pub mod math;
+pub mod mesh;
+pub mod quality;
+pub mod report;
+pub mod topology;
+
+pub use mesh::{BoundingBox, TriMesh};
+
+use std::fmt;
+
+/// Errors reported by the core library.
+#[derive(Debug)]
+pub enum Error {
+    /// Reading or writing a file failed.
+    Io(std::io::Error),
+    /// A file's contents could not be interpreted.
+    Format(String),
+    /// Arguments passed to a core function are inconsistent.
+    InvalidInput(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Format(msg) | Error::InvalidInput(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::Format(_) | Error::InvalidInput(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use crate::TriMesh;
+
+    /// Unit cube, 8 points and 12 outward-oriented triangles.
+    /// Point index is `x + 2y + 4z`.
+    pub fn cube() -> TriMesh {
+        let points = (0..8u32)
+            .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+            .collect();
+        let triangles = vec![
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 7, 3],
+            [2, 6, 7],
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+        ];
+        TriMesh { points, triangles }
+    }
+}

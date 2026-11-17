@@ -1,0 +1,15 @@
+[package]
+name = "penguinmesh-cli"
+description = "PenguinMesh command-line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pmesh"
+path = "src/main.rs"
+
+[dependencies]
+penguinmesh-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
