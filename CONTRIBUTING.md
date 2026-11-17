@@ -6,6 +6,15 @@
 - Work on a short-lived branch cut from `main`, merge it back when done, then delete it. Name it after the kind of change and its subject, for example `feat/ridge-detection`.
 - Stable versions are marked by tags (`v0.2.0`), not by a branch. There is no `develop` branch.
 
+## Algorithms: the theory guide comes first
+
+The meshing algorithms are specified in the theory guide under `docs/theory/` (in Japanese). The guide is the source that people read and change; the code implements it (ADR 0005).
+
+- To change an algorithm, change the theory guide first, then the code.
+- A function that implements an algorithm names the section it follows in its comment.
+- Every check the guide marks as required has a test.
+- If the code needs a decision the guide does not make, add it to the guide before writing the code.
+
 ## Commit messages: Conventional Commits
 
 Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/).
