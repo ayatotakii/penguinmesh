@@ -1,0 +1,415 @@
+//! Grid points on ridges: where the points of the future mesh lie along
+//! each feature line.
+//!
+//! Every ridge is divided into segments. The number of segments follows
+//! from one target size for the whole model unless it is set for the ridge,
+//! and the segments can grow from one end to the other.
+//!
+//! The grid points lie on the ridge's line through the mesh points for now.
+
+use serde::{Deserialize, Serialize};
+
+use crate::math::{Vec3, dot, norm, sub};
+use crate::ridge::{RidgeLine, RidgeSet};
+use crate::{Error, TriMesh};
+
+/// How one ridge is divided, in the direction of its points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RidgeRule {
+    /// Number of segments, if it is set for this ridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u32>,
+    /// Target length of a segment of this ridge, if it is set; the number
+    /// of segments is the ridge's length divided by it, rounded. Used when
+    /// `segments` is not set. With neither, the ridge follows the target
+    /// size of the whole model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+    /// Length of the last segment divided by the length of the first.
+    /// 1 gives equal segments; otherwise each segment is longer than the
+    /// one before by a constant factor.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub ratio: f64,
+    /// A locked ridge keeps its division: changing the target size or the
+    /// settings of several ridges at once leaves it alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+
+impl Default for RidgeRule {
+    fn default() -> Self {
+        RidgeRule {
+            segments: None,
+            size: None,
+            ratio: 1.0,
+            locked: false,
+        }
+    }
+}
+
+/// The grid points of one ridge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RidgePoints {
+    /// From the start of the ridge to its end, both included. A closed
+    /// ridge repeats its first point at the end.
+    pub points: Vec<Vec3>,
+}
+
+/// Fewest segments that keep a closed ridge from collapsing to a line.
+const MIN_CLOSED_SEGMENTS: u32 = 3;
+
+fn length(mesh: &TriMesh, line: &RidgeLine) -> f64 {
+    line.points
+        .windows(2)
+        .map(|w| norm(sub(mesh.points[w[1] as usize], mesh.points[w[0] as usize])))
+        .sum()
+}
+
+/// Place grid points on every ridge. Ridges without a segment count of
+/// their own get segments of about `size`. The result has one entry per
+/// ridge. The ridges must be valid for the mesh (`RidgeSet::check`).
+pub fn distribute_points(
+    mesh: &TriMesh,
+    ridges: &RidgeSet,
+    size: f64,
+) -> Result<Vec<RidgePoints>, Error> {
+    if !(size.is_finite() && size > 0.0) {
+        return Err(Error::InvalidInput(format!(
+            "the segment size must be positive, not {size}"
+        )));
+    }
+    Ok(ridges
+        .lines()
+        .iter()
+        .map(|line| {
+            let points: Vec<Vec3> = line
+                .points
+                .iter()
+                .map(|&i| mesh.points[i as usize])
+                .collect();
+            let segments = line.rule.segments.unwrap_or_else(|| {
+                let size = line.rule.size.unwrap_or(size);
+                (length(mesh, line) / size).round().clamp(1.0, 1e9) as u32
+            });
+            let segments = if line.is_closed() {
+                segments.max(MIN_CLOSED_SEGMENTS)
+            } else {
+                segments.max(1)
+            };
+            RidgePoints {
+                points: place(&points, &fractions(segments, line.rule.ratio)),
+            }
+        })
+        .collect())
+}
+
+/// Positions of the grid points along a line, as fractions of its length
+/// from 0 to 1, for `segments` segments whose lengths grow by a constant
+/// factor so that the last is `ratio` times the first.
+fn fractions(segments: u32, ratio: f64) -> Vec<f64> {
+    let n = segments as usize;
+    let growth = if n > 1 {
+        ratio.powf(1.0 / (n - 1) as f64)
+    } else {
+        1.0
+    };
+    let mut ends = Vec::with_capacity(n + 1);
+    let (mut end, mut step) = (0.0, 1.0);
+    ends.push(0.0);
+    for _ in 0..n {
+        end += step;
+        step *= growth;
+        ends.push(end);
+    }
+    ends.iter().map(|e| e / end).collect()
+}
+
+/// Points on a polyline at the given fractions of its length, which must
+/// increase from 0 to 1.
+fn place(line: &[Vec3], fractions: &[f64]) -> Vec<Vec3> {
+    let lengths: Vec<f64> = line.windows(2).map(|w| norm(sub(w[1], w[0]))).collect();
+    let total: f64 = lengths.iter().sum();
+    let last = fractions.len() - 1;
+    let (mut piece, mut before) = (0, 0.0);
+    fractions
+        .iter()
+        .enumerate()
+        .map(|(i, fraction)| {
+            // The ends are the ridge's own end points, free of rounding.
+            if i == 0 {
+                return line[0];
+            }
+            if i == last {
+                return line[line.len() - 1];
+            }
+            let target = fraction * total;
+            while piece + 1 < lengths.len() && before + lengths[piece] < target {
+                before += lengths[piece];
+                piece += 1;
+            }
+            let t = if lengths[piece] > 0.0 {
+                ((target - before) / lengths[piece]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (a, b) = (line[piece], line[piece + 1]);
+            [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]))
+        })
+        .collect()
+}
+
+/// Distance from a point to a segment.
+fn distance_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = sub(b, a);
+    let length2 = dot(ab, ab);
+    let t = if length2 > 0.0 {
+        (dot(sub(p, a), ab) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    norm(sub(p, [0, 1, 2].map(|k| a[k] + t * ab[k])))
+}
+
+/// Measurements of the grid points on the ridges.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PointsReport {
+    /// Target segment size the points were made with.
+    pub size: f64,
+    /// Number of distinct grid points: ridges share the points at corners.
+    pub points: usize,
+    pub segments: usize,
+    /// Largest distance of any ridge from its grid segments.
+    pub max_deviation: f64,
+    pub ridges: Vec<RidgePointsInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RidgePointsInfo {
+    /// Number of the ridge.
+    pub id: u32,
+    pub segments: usize,
+    /// Whether the ridge has a rule of its own.
+    pub own_rule: bool,
+    /// Shortest and longest distance between neighbouring grid points.
+    pub min_spacing: f64,
+    pub max_spacing: f64,
+    /// Largest distance of the ridge from the straight segments between its
+    /// grid points: how much of the shape the points miss.
+    pub deviation: f64,
+}
+
+/// Measure the grid points made by [`distribute_points`] for the same
+/// mesh, ridges and size.
+pub fn describe_points(
+    mesh: &TriMesh,
+    ridges: &RidgeSet,
+    size: f64,
+    points: &[RidgePoints],
+) -> PointsReport {
+    let infos: Vec<RidgePointsInfo> = ridges
+        .lines()
+        .iter()
+        .zip(points)
+        .map(|(line, grid)| {
+            let spacings = grid.points.windows(2).map(|w| norm(sub(w[1], w[0])));
+            RidgePointsInfo {
+                id: line.id,
+                segments: grid.points.len() - 1,
+                own_rule: line.rule != RidgeRule::default(),
+                min_spacing: spacings.clone().fold(f64::INFINITY, f64::min),
+                max_spacing: spacings.fold(0.0, f64::max),
+                deviation: deviation(mesh, line, &grid.points),
+            }
+        })
+        .collect();
+    let segments: usize = infos.iter().map(|r| r.segments).sum();
+    // A ridge has one point more than segments unless it is a loop, and
+    // ridges that meet share the point where they meet.
+    let mut ends: Vec<u32> = Vec::new();
+    let mut inner = segments;
+    for line in ridges.lines() {
+        ends.push(line.points[0]);
+        if !line.is_closed() {
+            ends.push(*line.points.last().unwrap());
+            inner += 1;
+        }
+    }
+    let shared = ends.len();
+    ends.sort_unstable();
+    ends.dedup();
+    PointsReport {
+        size,
+        points: inner - shared + ends.len(),
+        segments,
+        max_deviation: infos.iter().map(|r| r.deviation).fold(0.0, f64::max),
+        ridges: infos,
+    }
+}
+
+/// Largest distance of a ridge from the segments between its grid points.
+/// The distance is largest at a point of the ridge, so only those are
+/// measured, each against its nearest grid segment.
+fn deviation(mesh: &TriMesh, line: &RidgeLine, grid: &[Vec3]) -> f64 {
+    let mut worst: f64 = 0.0;
+    for &i in &line.points {
+        let p = mesh.points[i as usize];
+        let nearest = grid
+            .windows(2)
+            .map(|w| distance_to_segment(p, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min);
+        worst = worst.max(nearest);
+    }
+    worst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ridge::RidgeOptions;
+    use crate::testutil::cube;
+
+    #[test]
+    fn equal_segments() {
+        assert_eq!(fractions(4, 1.0), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(fractions(1, 3.0), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn growing_segments_reach_the_ratio() {
+        let f = fractions(5, 4.0);
+        let sizes: Vec<f64> = f.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!((sizes[4] / sizes[0] - 4.0).abs() < 1e-12);
+        for pair in sizes.windows(2) {
+            assert!((pair[1] / pair[0] - 4f64.powf(0.25)).abs() < 1e-12);
+        }
+        assert_eq!((f[0], f[5]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn points_follow_the_line_around_a_bend() {
+        let line = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 3.0, 0.0]];
+        let points = place(&line, &fractions(4, 1.0));
+        assert_eq!(
+            points,
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [1.0, 3.0, 0.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn cube_edges_are_divided_by_the_target_size() {
+        let mesh = cube();
+        let mut ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let points = distribute_points(&mesh, &ridges, 0.25).unwrap();
+        assert_eq!(points.len(), 12);
+        for (line, grid) in ridges.lines().iter().zip(&points) {
+            assert_eq!(grid.points.len(), 5);
+            assert_eq!(grid.points[0], mesh.points[line.points[0] as usize]);
+            assert_eq!(grid.points[4], mesh.points[line.points[1] as usize]);
+        }
+        let report = describe_points(&mesh, &ridges, 0.25, &points);
+        assert_eq!(report.segments, 48);
+        assert_eq!(report.points, 8 + 12 * 3);
+        assert_eq!(report.max_deviation, 0.0);
+        assert_eq!(report.ridges[0].min_spacing, 0.25);
+        assert_eq!(report.ridges[0].max_spacing, 0.25);
+
+        // A ridge's own rule replaces the target size.
+        ridges.set_rule(
+            2,
+            RidgeRule {
+                segments: Some(7),
+                size: None,
+                ratio: 2.0,
+                locked: false,
+            },
+        );
+        let points = distribute_points(&mesh, &ridges, 0.25).unwrap();
+        let report = describe_points(&mesh, &ridges, 0.25, &points);
+        assert_eq!(report.segments, 44 + 7);
+        let own = &report.ridges[2];
+        assert!(own.own_rule && !report.ridges[1].own_rule);
+        assert!((own.max_spacing / own.min_spacing - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_ridge_can_have_a_size_of_its_own() {
+        let mesh = cube();
+        let mut ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let sized = |size, segments| RidgeRule {
+            segments,
+            size: Some(size),
+            ..RidgeRule::default()
+        };
+        ridges.set_rule(0, sized(0.3, None));
+        ridges.set_rule(1, sized(0.3, Some(9))); // a count wins over a size
+        let points = distribute_points(&mesh, &ridges, 0.5).unwrap();
+        // Length 1 at size 0.3 gives 3 segments of 0.333: the nearest fit.
+        assert_eq!(points[0].points.len() - 1, 3);
+        assert_eq!(points[1].points.len() - 1, 9);
+        assert_eq!(points[2].points.len() - 1, 2);
+    }
+
+    #[test]
+    fn a_loop_counts_each_point_once() {
+        let mesh = cube();
+        let mut ridges = RidgeSet::default();
+        ridges.add(&[0, 1, 3, 2, 0]);
+        let points = distribute_points(&mesh, &ridges, 0.5).unwrap();
+        let report = describe_points(&mesh, &ridges, 0.5, &points);
+        assert_eq!((report.segments, report.points), (8, 8));
+        // A loop keeps at least three segments however large the size.
+        let points = distribute_points(&mesh, &ridges, 100.0).unwrap();
+        assert_eq!(points[0].points.len(), 4);
+    }
+
+    #[test]
+    fn rules_are_stored_only_when_set() {
+        let rule = RidgeRule {
+            segments: Some(3),
+            size: None,
+            ratio: 1.0,
+            locked: false,
+        };
+        assert_eq!(serde_json::to_string(&rule).unwrap(), r#"{"segments":3}"#);
+        assert_eq!(
+            serde_json::from_str::<RidgeRule>("{}").unwrap(),
+            RidgeRule::default()
+        );
+    }
+
+    #[test]
+    fn bad_sizes_are_rejected() {
+        let mesh = cube();
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(distribute_points(&mesh, &ridges, size).is_err());
+        }
+    }
+
+    #[test]
+    fn coarse_points_on_a_bend_report_their_deviation() {
+        // A right-angled ridge of two unit edges, cut by one segment.
+        let mesh = TriMesh {
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let mut ridges = RidgeSet::default();
+        ridges.add(&[0, 1, 2]);
+        let grid = [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        assert!((deviation(&mesh, &ridges.lines()[0], &grid) - 0.5f64.sqrt()).abs() < 1e-12);
+    }
+}

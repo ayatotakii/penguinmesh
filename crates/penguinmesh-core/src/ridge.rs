@@ -5,13 +5,14 @@
 //! end at corners and divide the surface into smooth patches.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
 use crate::math::{Vec3, cross, dot, norm, sub};
+use crate::spacing::RidgeRule;
 use crate::topology::{Side, is_sharp, same_edge, sorted_sides, unit_normals};
-use crate::{BoundingBox, TriMesh};
+use crate::{BoundingBox, Error, TriMesh};
 
 /// Thresholds for ridge extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -44,10 +45,15 @@ pub struct Corner {
 /// A chain of feature edges.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ridge {
+    /// Number of the ridge, which it keeps while other ridges come and go.
+    pub id: u32,
+    /// Name given by the user, if any.
+    pub name: Option<String>,
     /// Mesh points along the ridge. Consecutive points are joined by a feature
     /// edge. A closed ridge repeats its first point at the end.
     pub points: Vec<u32>,
-    /// Corners at the start and the end, or `None` for a closed loop without corners.
+    /// Corners at the start and the end, or `None` for a loop that no
+    /// other ridge touches.
     pub corners: Option<[u32; 2]>,
     /// Patches that touch this ridge: one at a border, two at a fold.
     pub patches: Vec<u32>,
@@ -71,8 +77,9 @@ pub struct RidgeGraph {
 }
 
 impl Ridge {
+    /// Whether the ridge is a loop: it ends where it starts.
     pub fn is_closed(&self) -> bool {
-        self.corners.is_none()
+        self.points.first() == self.points.last()
     }
 
     pub fn length(&self, mesh: &TriMesh) -> f64 {
@@ -117,34 +124,111 @@ pub fn detect_feature_edges(mesh: &TriMesh, feature_angle_deg: f64) -> Vec<Edge>
         .collect()
 }
 
-/// The ridge edges of a surface: which mesh edges are ridges.
-///
-/// This is the state a user works on. It does not record how an edge got
-/// here; detection and drawing by hand both simply add edges.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RidgeEdges(BTreeSet<Edge>);
+/// A ridge as the user keeps it: a line through mesh points, with how it
+/// is divided into grid segments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RidgeLine {
+    /// Number of the ridge. It is given when the ridge is made and stays
+    /// the same when other ridges are added or removed.
+    #[serde(default)]
+    pub id: u32,
+    /// Name given by the user, as another way to refer to the ridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Mesh points along the ridge; consecutive points are joined by a mesh
+    /// edge. A closed ridge repeats its first point at the end.
+    pub points: Vec<u32>,
+    #[serde(flatten)]
+    pub rule: RidgeRule,
+}
 
-impl RidgeEdges {
-    /// The edges found by automatic detection.
-    pub fn detect(mesh: &TriMesh, feature_angle_deg: f64) -> Self {
-        RidgeEdges(
-            detect_feature_edges(mesh, feature_angle_deg)
-                .into_iter()
-                .collect(),
-        )
-    }
-
-    /// Make the edges between consecutive points ridge edges.
-    pub fn add_path(&mut self, points: &[u32]) {
-        self.0.extend(points.windows(2).map(|w| edge(w[0], w[1])));
-    }
-
-    /// Stop the edges between consecutive points from being ridge edges.
-    pub fn remove_path(&mut self, points: &[u32]) {
-        for w in points.windows(2) {
-            self.0.remove(&edge(w[0], w[1]));
+impl RidgeLine {
+    fn new(id: u32, points: Vec<u32>) -> Self {
+        RidgeLine {
+            id,
+            name: None,
+            points,
+            rule: RidgeRule::default(),
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.points.first() == self.points.last()
+    }
+
+    fn edges(&self) -> impl Iterator<Item = Edge> + '_ {
+        self.points.windows(2).map(|w| edge(w[0], w[1]))
+    }
+}
+
+/// The ridges of a surface. This is the state a user works on.
+///
+/// A ridge is kept as a whole line, however it was made: detection and
+/// drawing by hand both add lines. A line bends freely; it ends only where
+/// it was started and finished, or where another ridge meets it.
+///
+/// Two rules always hold, and every operation keeps them:
+/// - no mesh edge belongs to two ridges;
+/// - ridges meet only at their end points. Where a new ridge touches the
+///   middle of an old one, the old one is split there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RidgeSet(Vec<RidgeLine>);
+
+impl RidgeSet {
+    /// The ridges found by automatic detection: chains of feature edges,
+    /// split where three or more meet and where a chain turns by more than
+    /// the corner angle.
+    pub fn detect(mesh: &TriMesh, options: &RidgeOptions) -> Self {
+        let feature = detect_feature_edges(mesh, options.feature_angle_deg);
+        RidgeSet::from_chains(mesh, &feature, options.corner_angle_deg)
+    }
+
+    /// Ridges from a set of ridge edges, as recipes of version 1 stored
+    /// them. Edges that are not mesh edges are ignored; borders of holes
+    /// and non-manifold edges are always included.
+    pub fn from_edges(mesh: &TriMesh, ridge_edges: &[Edge], corner_angle_deg: f64) -> Self {
+        let mut wanted = ridge_edges.to_vec();
+        wanted.sort_unstable();
+        let feature: Vec<Edge> = sorted_sides(mesh)
+            .chunk_by(same_edge)
+            .filter(|sides| {
+                sides.len() != 2 || wanted.binary_search(&(sides[0].0, sides[0].1)).is_ok()
+            })
+            .map(|sides| (sides[0].0, sides[0].1))
+            .collect();
+        RidgeSet::from_chains(mesh, &feature, corner_angle_deg)
+    }
+
+    /// Chain sorted edges of the mesh into ridges: first the chains that
+    /// start at corners, then loops without corners.
+    fn from_chains(mesh: &TriMesh, feature: &[Edge], corner_angle_deg: f64) -> Self {
+        let mut tracer = Tracer::new(mesh, feature, corner_angle_deg);
+        let corners: Vec<u32> = tracer
+            .feature_points()
+            .filter(|&v| tracer.is_corner(v))
+            .collect();
+        let mut lines = Vec::new();
+        for &corner in &corners {
+            for next in tracer.neighbors(corner) {
+                if !tracer.is_used(corner, next) {
+                    lines.push(RidgeLine::new(
+                        lines.len() as u32,
+                        tracer.trace(corner, next),
+                    ));
+                }
+            }
+        }
+        for &(a, b) in feature {
+            if !tracer.is_used(a, b) {
+                lines.push(RidgeLine::new(lines.len() as u32, tracer.trace(a, b)));
+            }
+        }
+        RidgeSet(lines)
+    }
+
+    pub fn lines(&self) -> &[RidgeLine] {
+        &self.0
     }
 
     pub fn len(&self) -> usize {
@@ -155,132 +239,481 @@ impl RidgeEdges {
         self.0.is_empty()
     }
 
-    pub fn contains(&self, a: u32, b: u32) -> bool {
-        self.0.contains(&edge(a, b))
+    /// A number no ridge has: one more than the largest in use.
+    fn next_id(&self) -> u32 {
+        self.0.iter().map(|line| line.id + 1).max().unwrap_or(0)
     }
 
-    /// The ridge graph these edges form on `mesh`.
-    pub fn graph(&self, mesh: &TriMesh, corner_angle_deg: f64) -> RidgeGraph {
-        let sorted: Vec<Edge> = self.0.iter().copied().collect();
-        build_ridge_graph(mesh, &sorted, corner_angle_deg)
+    /// The position in `lines` of the ridge that `key` refers to: its
+    /// number, or its name.
+    pub fn find(&self, key: &str) -> Option<usize> {
+        match key.parse::<u32>() {
+            Ok(id) => self.0.iter().position(|line| line.id == id),
+            Err(_) => self
+                .0
+                .iter()
+                .position(|line| line.name.as_deref() == Some(key)),
+        }
     }
+
+    /// Name a ridge, or take its name away. A name must not be empty, not
+    /// a number (numbers refer to ridges already) and not in use.
+    pub fn set_name(&mut self, ridge: usize, name: Option<&str>) -> Result<(), Error> {
+        if let Some(name) = name {
+            check_name(name)?;
+            if self.find(name).is_some_and(|other| other != ridge) {
+                return Err(Error::InvalidInput(format!(
+                    "another ridge is already named '{name}'"
+                )));
+            }
+        }
+        self.0[ridge].name = name.map(str::to_string);
+        Ok(())
+    }
+
+    /// Give ridges numbers if a file did not have any.
+    pub(crate) fn number_if_unnumbered(&mut self) {
+        if self.0.len() > 1 && self.0.iter().all(|line| line.id == 0) {
+            for (i, line) in self.0.iter_mut().enumerate() {
+                line.id = i as u32;
+            }
+        }
+    }
+
+    /// Let the number of segments of every ridge follow the target size
+    /// again, forgetting counts and sizes set by hand. Locked ridges keep
+    /// theirs.
+    pub fn follow_size(&mut self) {
+        for line in &mut self.0 {
+            if !line.rule.locked {
+                line.rule.segments = None;
+                line.rule.size = None;
+            }
+        }
+    }
+
+    /// Set how a ridge is divided into grid segments.
+    pub fn set_rule(&mut self, ridge: usize, rule: RidgeRule) {
+        self.0[ridge].rule = rule;
+    }
+
+    /// Points where ridges end, in ascending order. A closed ridge that
+    /// nothing else touches has no end.
+    pub fn corner_points(&self) -> Vec<u32> {
+        let mut points: Vec<u32> = self
+            .0
+            .iter()
+            .filter(|line| !line.is_closed())
+            .flat_map(|line| [line.points[0], *line.points.last().unwrap()])
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+        points
+    }
+
+    /// Add a line through `path`, whose consecutive points must be joined
+    /// by mesh edges. The line becomes one ridge, whatever its bends.
+    ///
+    /// Only where it must is the line cut: where it touches an existing
+    /// ridge or itself, and where it runs along an edge that already is a
+    /// ridge (that part is left out). Existing ridges are split where the
+    /// new line touches them; their pieces get the default division.
+    /// Returns whether anything was added.
+    pub fn add(&mut self, path: &[u32]) -> bool {
+        let mut used: BTreeSet<Edge> = self.0.iter().flat_map(RidgeLine::edges).collect();
+        let on_ridge: BTreeSet<u32> = self
+            .0
+            .iter()
+            .flat_map(|l| l.points.iter().copied())
+            .collect();
+        let mut visits: BTreeMap<u32, usize> = BTreeMap::new();
+        for &p in path {
+            *visits.entry(p).or_default() += 1;
+        }
+        let closes = path.len() > 2 && path.first() == path.last();
+        if closes {
+            *visits.get_mut(&path[0]).unwrap() -= 1;
+        }
+        let breaks = |p: u32| on_ridge.contains(&p) || visits[&p] > 1;
+
+        let mut pieces: Vec<Vec<u32>> = Vec::new();
+        let mut piece: Vec<u32> = Vec::new();
+        let mut flush = |piece: &mut Vec<u32>| {
+            if piece.len() >= 2 {
+                pieces.push(std::mem::take(piece));
+            }
+            piece.clear();
+        };
+        for w in path.windows(2) {
+            if w[0] == w[1] || !used.insert(edge(w[0], w[1])) {
+                flush(&mut piece);
+                continue;
+            }
+            if piece.is_empty() {
+                piece.push(w[0]);
+            }
+            piece.push(w[1]);
+            if breaks(w[1]) {
+                flush(&mut piece);
+            }
+        }
+        flush(&mut piece);
+        // A loop that was cut elsewhere still passes its start in one piece.
+        if closes
+            && !breaks(path[0])
+            && pieces.len() >= 2
+            && pieces[0][0] == path[0]
+            && pieces.last().unwrap().last() == Some(&path[0])
+        {
+            let mut joined = pieces.pop().unwrap();
+            joined.extend_from_slice(&pieces[0][1..]);
+            pieces[0] = joined;
+        }
+        if pieces.is_empty() {
+            return false;
+        }
+
+        let touched: BTreeSet<u32> = pieces.iter().flatten().copied().collect();
+        self.split_at(&touched);
+        let first = self.next_id();
+        self.0.extend(
+            pieces
+                .into_iter()
+                .zip(first..)
+                .map(|(piece, id)| RidgeLine::new(id, piece)),
+        );
+        true
+    }
+
+    /// Split ridges at the given points wherever one lies in their middle.
+    fn split_at(&mut self, points: &BTreeSet<u32>) {
+        let mut next_id = self.next_id();
+        // The first piece keeps the number and the name of the ridge.
+        let mut piece = |line: &RidgeLine, first: bool, points: &[u32]| {
+            if first {
+                RidgeLine {
+                    name: line.name.clone(),
+                    ..RidgeLine::new(line.id, points.to_vec())
+                }
+            } else {
+                next_id += 1;
+                RidgeLine::new(next_id - 1, points.to_vec())
+            }
+        };
+        let mut lines = Vec::with_capacity(self.0.len());
+        for line in std::mem::take(&mut self.0) {
+            let last = line.points.len() - 1;
+            if line.is_closed() {
+                // Every point of a loop is in its middle; the start only
+                // by convention. Make the first cut the start.
+                let cuts: Vec<usize> = (0..last)
+                    .filter(|&i| points.contains(&line.points[i]))
+                    .collect();
+                let Some(&first) = cuts.first() else {
+                    lines.push(line);
+                    continue;
+                };
+                let mut turned = line.points[first..last].to_vec();
+                turned.extend_from_slice(&line.points[..=first]);
+                if cuts.len() == 1 {
+                    lines.push(RidgeLine {
+                        points: turned,
+                        ..line
+                    });
+                    continue;
+                }
+                let mut start = 0;
+                for cut in cuts[1..].iter().map(|c| c - first).chain([last]) {
+                    lines.push(piece(&line, start == 0, &turned[start..=cut]));
+                    start = cut;
+                }
+            } else {
+                let cuts: Vec<usize> = (1..last)
+                    .filter(|&i| points.contains(&line.points[i]))
+                    .collect();
+                if cuts.is_empty() {
+                    lines.push(line);
+                    continue;
+                }
+                let mut start = 0;
+                for cut in cuts.into_iter().chain([last]) {
+                    lines.push(piece(&line, start == 0, &line.points[start..=cut]));
+                    start = cut;
+                }
+            }
+        }
+        self.0 = lines;
+    }
+
+    /// Remove ridges by index.
+    ///
+    /// Where a removed ridge ended, two other ridges may be left meeting
+    /// end to end. They are joined into one if the line through the point
+    /// turns by no more than `join_angle_deg`: this undoes the split a
+    /// ridge got when the removed one was drawn across it, and keeps real
+    /// corners.
+    pub fn remove(&mut self, mesh: &TriMesh, ridges: &[usize], join_angle_deg: f64) {
+        let mut ends = Vec::new();
+        let mut index = 0;
+        self.0.retain(|line| {
+            let keep = !ridges.contains(&index);
+            index += 1;
+            if !keep {
+                ends.extend([line.points[0], *line.points.last().unwrap()]);
+            }
+            keep
+        });
+        ends.sort_unstable();
+        ends.dedup();
+        for point in ends {
+            self.join_at(mesh, point, join_angle_deg);
+        }
+    }
+
+    /// Join the two ridges that end at `point`, if there are exactly two
+    /// and the line through the point is straight enough.
+    fn join_at(&mut self, mesh: &TriMesh, point: u32, join_angle_deg: f64) {
+        // (ridge, whether it starts here)
+        let mut ends = Vec::new();
+        for (i, line) in self.0.iter().enumerate() {
+            if line.points[0] == point {
+                ends.push((i, true));
+            }
+            if *line.points.last().unwrap() == point {
+                ends.push((i, false));
+            }
+        }
+        let &[(first, first_starts), (second, second_starts)] = ends.as_slice() else {
+            return;
+        };
+        if first == second {
+            return; // one ridge whose two ends meet: already a loop
+        }
+        // Walk the first ridge towards the point and the second away from it.
+        let mut incoming = self.0[first].clone();
+        if first_starts {
+            incoming.points.reverse();
+            incoming.rule.ratio = 1.0 / incoming.rule.ratio;
+        }
+        let mut outgoing = self.0[second].points.clone();
+        if !second_starts {
+            outgoing.reverse();
+        }
+        let p = |i: u32| mesh.points[i as usize];
+        let before = incoming.points[incoming.points.len() - 2];
+        let (a, b) = (sub(p(point), p(before)), sub(p(outgoing[1]), p(point)));
+        let turn = norm(cross(a, b)).atan2(dot(a, b));
+        if turn > join_angle_deg.to_radians() {
+            return;
+        }
+        incoming.points.extend_from_slice(&outgoing[1..]);
+        if incoming.name.is_none() {
+            incoming.name = self.0[second].name.clone();
+        }
+        self.0[first] = incoming;
+        self.0.remove(second);
+    }
+
+    /// Fail unless these ridges are valid for `mesh`: they follow mesh
+    /// edges and keep the two rules of a ridge set.
+    pub fn check(&self, mesh: &TriMesh) -> Result<(), Error> {
+        let invalid =
+            |ridge: usize, what: String| Err(Error::InvalidInput(format!("ridge {ridge}: {what}")));
+        let sides = sorted_sides(mesh);
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for (i, line) in self.0.iter().enumerate() {
+            if !ids.insert(line.id) {
+                return invalid(i, format!("the number {} is used by two ridges", line.id));
+            }
+            if let Some(name) = &line.name {
+                check_name(name)?;
+                if !names.insert(name) {
+                    return invalid(i, format!("the name '{name}' is used by two ridges"));
+                }
+            }
+        }
+        let mut used = BTreeSet::new();
+        // Per point: how many ridges pass it, and whether any passes it in
+        // its middle.
+        let mut passes: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
+        for (i, line) in self.0.iter().enumerate() {
+            if line.points.len() < 2 {
+                return invalid(i, "a ridge needs at least two points".into());
+            }
+            if let Some(&p) = line
+                .points
+                .iter()
+                .find(|&&p| p as usize >= mesh.points.len())
+            {
+                return invalid(i, format!("there is no point {p}"));
+            }
+            if !(line.rule.ratio.is_finite() && line.rule.ratio > 0.0) {
+                return invalid(
+                    i,
+                    format!("the growth must be positive, not {}", line.rule.ratio),
+                );
+            }
+            if line
+                .rule
+                .size
+                .is_some_and(|size| !(size.is_finite() && size > 0.0))
+            {
+                return invalid(i, "the segment size must be positive".into());
+            }
+            if line.rule.segments == Some(0) {
+                return invalid(i, "a ridge needs at least one segment".into());
+            }
+            for w in line.points.windows(2) {
+                if edge_triangles(&sides, w[0], w[1]).next().is_none() {
+                    return invalid(
+                        i,
+                        format!("points {} and {} are not joined by a mesh edge", w[0], w[1]),
+                    );
+                }
+                if !used.insert(edge(w[0], w[1])) {
+                    return invalid(
+                        i,
+                        format!("the edge {}-{} is already part of a ridge", w[0], w[1]),
+                    );
+                }
+            }
+            let last = line.points.len() - 1;
+            let visited = if line.is_closed() { last } else { last + 1 };
+            for (k, &p) in line.points[..visited].iter().enumerate() {
+                let entry = passes.entry(p).or_default();
+                entry.0 += 1;
+                entry.1 |= k != 0 && k != last;
+            }
+        }
+        for (i, line) in self.0.iter().enumerate() {
+            if let Some(p) = line
+                .points
+                .iter()
+                .find(|p| matches!(passes[p], (2.., true)))
+            {
+                return invalid(
+                    i,
+                    format!(
+                        "ridges may only meet at their ends, but point {p} is in the middle of one"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The ridge graph of these ridges on `mesh`: their corners and the
+    /// patches they enclose. Ridges keep their numbers.
+    ///
+    /// Borders of holes and non-manifold edges bound patches whether or not
+    /// a ridge runs along them, because a patch cannot continue across them.
+    pub fn graph(&self, mesh: &TriMesh) -> RidgeGraph {
+        let sides = sorted_sides(mesh);
+        let mut ridge_edges: Vec<Edge> = self.0.iter().flat_map(RidgeLine::edges).collect();
+        ridge_edges.sort_unstable();
+
+        // Triangles joined by an edge that is not a ridge edge share a patch.
+        let mut sets = DisjointSets::new(mesh.triangles.len());
+        for group in sides.chunk_by(same_edge) {
+            if let [s, t] = group
+                && ridge_edges.binary_search(&(s.0, s.1)).is_err()
+            {
+                sets.union(s.2, t.2);
+            }
+        }
+
+        // Patches, numbered by their first triangle.
+        let mut patches: Vec<Patch> = Vec::new();
+        let mut patch_of_root = vec![u32::MAX; mesh.triangles.len()];
+        let mut triangle_patch = Vec::with_capacity(mesh.triangles.len());
+        for t in 0..mesh.triangles.len() {
+            let root = sets.find(t);
+            if patch_of_root[root] == u32::MAX {
+                patch_of_root[root] = patches.len() as u32;
+                patches.push(Patch::default());
+            }
+            let patch = patch_of_root[root];
+            triangle_patch.push(patch);
+            patches[patch as usize].triangles.push(t as u32);
+        }
+
+        let mut corners: Vec<Corner> = self
+            .corner_points()
+            .into_iter()
+            .map(|point| Corner {
+                point,
+                ridges: Vec::new(),
+            })
+            .collect();
+        let corner_index = |point: u32| {
+            corners
+                .binary_search_by_key(&point, |c| c.point)
+                .ok()
+                .map(|i| i as u32)
+        };
+        let mut ridges = Vec::with_capacity(self.0.len());
+        for line in &self.0 {
+            // A loop has a corner only if another ridge ends on its start.
+            let ends = corner_index(line.points[0])
+                .zip(corner_index(*line.points.last().unwrap()))
+                .map(|(start, end)| [start, end]);
+            let mut touching: Vec<u32> = line
+                .points
+                .windows(2)
+                .flat_map(|w| edge_triangles(&sides, w[0], w[1]))
+                .map(|t| triangle_patch[t])
+                .collect();
+            touching.sort_unstable();
+            touching.dedup();
+            ridges.push(Ridge {
+                id: line.id,
+                name: line.name.clone(),
+                points: line.points.clone(),
+                corners: ends,
+                patches: touching,
+            });
+        }
+
+        for (i, ridge) in ridges.iter().enumerate() {
+            for &patch in &ridge.patches {
+                patches[patch as usize].ridges.push(i as u32);
+            }
+            if let Some([start, end]) = ridge.corners {
+                corners[start as usize].ridges.push(i as u32);
+                if end != start {
+                    corners[end as usize].ridges.push(i as u32);
+                }
+            }
+        }
+
+        RidgeGraph {
+            corners,
+            ridges,
+            patches,
+            triangle_patch,
+        }
+    }
+}
+
+fn check_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.parse::<u32>().is_ok() || name.contains([',', '"']) {
+        return Err(Error::InvalidInput(format!(
+            "'{name}' cannot be a ridge name: a name is not empty, not a number, \
+             and has no comma or quote"
+        )));
+    }
+    if name.trim() != name {
+        return Err(Error::InvalidInput(format!(
+            "the ridge name '{name}' starts or ends with a space"
+        )));
+    }
+    Ok(())
 }
 
 /// Extract the ridge graph of a surface by automatic detection.
 pub fn extract_ridges(mesh: &TriMesh, options: &RidgeOptions) -> RidgeGraph {
-    RidgeEdges::detect(mesh, options.feature_angle_deg).graph(mesh, options.corner_angle_deg)
-}
-
-/// Chain ridge edges into ridges and split the surface into patches.
-///
-/// `ridge_edges` must be sorted. Entries that are not edges of the mesh are
-/// ignored. Borders of holes and non-manifold edges are always ridge edges,
-/// because a patch cannot continue across them.
-///
-/// The numbering of corners, ridges and patches depends only on the inputs,
-/// so the same input always gives the same graph.
-pub fn build_ridge_graph(
-    mesh: &TriMesh,
-    ridge_edges: &[Edge],
-    corner_angle_deg: f64,
-) -> RidgeGraph {
-    let sides = sorted_sides(mesh);
-
-    // Triangles joined by an edge that is not a ridge edge share a patch.
-    let mut feature = Vec::new();
-    let mut sets = DisjointSets::new(mesh.triangles.len());
-    for group in sides.chunk_by(same_edge) {
-        let key = (group[0].0, group[0].1);
-        match group {
-            [s, t] if ridge_edges.binary_search(&key).is_err() => sets.union(s.2, t.2),
-            _ => feature.push(key),
-        }
-    }
-
-    // Patches, numbered by their first triangle.
-    let mut patches: Vec<Patch> = Vec::new();
-    let mut patch_of_root = vec![u32::MAX; mesh.triangles.len()];
-    let mut triangle_patch = Vec::with_capacity(mesh.triangles.len());
-    for t in 0..mesh.triangles.len() {
-        let root = sets.find(t);
-        if patch_of_root[root] == u32::MAX {
-            patch_of_root[root] = patches.len() as u32;
-            patches.push(Patch::default());
-        }
-        let patch = patch_of_root[root];
-        triangle_patch.push(patch);
-        patches[patch as usize].triangles.push(t as u32);
-    }
-
-    // Ridges: first the chains that start at corners, then loops without corners.
-    let mut tracer = Tracer::new(mesh, &feature, corner_angle_deg);
-    let mut corners: Vec<Corner> = tracer
-        .feature_points()
-        .filter(|&v| tracer.is_corner(v))
-        .map(|point| Corner {
-            point,
-            ridges: Vec::new(),
-        })
-        .collect();
-    let mut chains = Vec::new();
-    for corner in &corners {
-        for next in tracer.neighbors(corner.point) {
-            if !tracer.is_used(corner.point, next) {
-                chains.push((tracer.trace(corner.point, next), false));
-            }
-        }
-    }
-    for &(a, b) in &feature {
-        if !tracer.is_used(a, b) {
-            chains.push((tracer.trace(a, b), true));
-        }
-    }
-
-    let corner_index = |point: u32| {
-        corners
-            .binary_search_by_key(&point, |c| c.point)
-            .expect("open ridges end at corners") as u32
-    };
-    let mut ridges = Vec::with_capacity(chains.len());
-    for (points, closed) in chains {
-        let ends = (!closed).then(|| {
-            [
-                corner_index(points[0]),
-                corner_index(*points.last().unwrap()),
-            ]
-        });
-        let mut touching: Vec<u32> = points
-            .windows(2)
-            .flat_map(|w| edge_triangles(&sides, w[0], w[1]))
-            .map(|t| triangle_patch[t])
-            .collect();
-        touching.sort_unstable();
-        touching.dedup();
-        ridges.push(Ridge {
-            points,
-            corners: ends,
-            patches: touching,
-        });
-    }
-
-    for (i, ridge) in ridges.iter().enumerate() {
-        for &patch in &ridge.patches {
-            patches[patch as usize].ridges.push(i as u32);
-        }
-        if let Some([start, end]) = ridge.corners {
-            corners[start as usize].ridges.push(i as u32);
-            if end != start {
-                corners[end as usize].ridges.push(i as u32);
-            }
-        }
-    }
-
-    RidgeGraph {
-        corners,
-        ridges,
-        patches,
-        triangle_patch,
-    }
+    RidgeSet::detect(mesh, options).graph(mesh)
 }
 
 /// Triangles that use the edge between two points.
@@ -553,7 +986,10 @@ pub struct CornerInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RidgeInfo {
-    pub id: usize,
+    /// Number of the ridge, which it keeps while other ridges come and go.
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub closed: bool,
     /// Number of feature edges in the ridge.
     pub segments: usize,
@@ -575,12 +1011,19 @@ pub struct PatchInfo {
 
 /// Describe a ridge graph of `mesh`.
 pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
+    // The graph refers to ridges by position; the report by their numbers.
+    let ids = |ridges: &[u32]| -> Vec<u32> {
+        ridges
+            .iter()
+            .map(|&i| graph.ridges[i as usize].id)
+            .collect()
+    };
     let corners = graph.corners.iter().enumerate().map(|(id, c)| CornerInfo {
         id,
         position: mesh.points[c.point as usize],
-        ridges: c.ridges.clone(),
+        ridges: ids(&c.ridges),
     });
-    let ridges = graph.ridges.iter().enumerate().map(|(id, r)| {
+    let ridges = graph.ridges.iter().map(|r| {
         let first = mesh.points[r.points[0] as usize];
         let mut bounds = BoundingBox {
             min: first,
@@ -590,7 +1033,8 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
             bounds.include(mesh.points[i as usize]);
         }
         RidgeInfo {
-            id,
+            id: r.id,
+            name: r.name.clone(),
             closed: r.is_closed(),
             segments: r.points.len() - 1,
             length: r.length(mesh),
@@ -603,7 +1047,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         id,
         triangles: p.triangles.len(),
         area: p.area(mesh),
-        ridges: p.ridges.clone(),
+        ridges: ids(&p.ridges),
     });
     RidgeReport {
         corners: corners.collect(),
@@ -742,61 +1186,197 @@ mod tests {
         TriMesh { points, triangles }
     }
 
+    fn ridge_with(set: &RidgeSet, points: &[u32]) -> usize {
+        let reversed: Vec<u32> = points.iter().rev().copied().collect();
+        set.lines()
+            .iter()
+            .position(|l| l.points == points || l.points == reversed)
+            .expect("the ridge exists")
+    }
+
     #[test]
     fn removing_a_cube_edge_merges_two_faces() {
         let mesh = cube();
-        let detected = RidgeEdges::detect(&mesh, 30.0);
-        assert_eq!(detected.len(), 12);
-        let mut edges = detected.clone();
-        edges.remove_path(&[0, 1]);
-        assert!(!edges.contains(1, 0));
-        let graph = edges.graph(&mesh, 45.0);
-        assert_eq!(graph.patches.len(), 5);
-        let total: usize = graph.ridges.iter().map(|r| r.points.len() - 1).sum();
-        assert_eq!(total, 11);
+        let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        assert_eq!(set.len(), 12);
+        set.remove(&mesh, &[ridge_with(&set, &[0, 1])], 45.0);
+        // The ridges left at both ends meet at right angles: they stay apart.
+        assert_eq!(set.len(), 11);
+        assert_eq!(set.graph(&mesh).patches.len(), 5);
+        set.check(&mesh).unwrap();
 
-        // Drawing the edge again gives back exactly the detected state.
-        edges.add_path(&[1, 0]);
-        assert_eq!(edges, detected);
+        assert!(set.add(&[1, 0]));
+        assert_eq!(set.len(), 12);
+        assert_eq!(set.graph(&mesh).patches.len(), 6);
+        // Drawing along existing ridges adds nothing.
+        assert!(!set.add(&[0, 1, 3]));
     }
 
     #[test]
-    fn added_path_splits_a_flat_patch() {
+    fn added_line_splits_a_flat_patch_and_the_ridges_it_touches() {
         let mesh = grid();
-        let mut edges = RidgeEdges::detect(&mesh, 30.0);
-        assert_eq!(edges.graph(&mesh, 45.0).patches.len(), 1);
+        let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let detected = set.clone();
+        assert_eq!(set.len(), 4); // the four sides of the border
+        assert_eq!(set.graph(&mesh).patches.len(), 1);
 
-        edges.add_path(&[1, 4, 7]);
-        let graph = edges.graph(&mesh, 45.0);
+        assert!(set.add(&[1, 4, 7]));
+        set.check(&mesh).unwrap();
+        // The two sides it ends on are split in two.
+        assert_eq!(set.len(), 7);
+        let graph = set.graph(&mesh);
         assert_eq!(graph.patches.len(), 2);
-        let middle = graph
-            .ridges
-            .iter()
-            .find(|r| r.points == [1, 4, 7])
-            .expect("the added path is one ridge");
-        assert_eq!(middle.patches, [0, 1]);
+        assert_eq!(graph.corners.len(), 6);
+        assert_eq!(graph.ridges[ridge_with(&set, &[1, 4, 7])].patches, [0, 1]);
+
+        // Removing it joins the split sides again, as they are straight.
+        set.remove(&mesh, &[ridge_with(&set, &[1, 4, 7])], 45.0);
+        assert_eq!(set.len(), 4);
+        assert_eq!(set.graph(&mesh).corners.len(), 4);
+        for line in detected.lines() {
+            ridge_with(&set, &line.points);
+        }
     }
 
     #[test]
-    fn ridges_drawn_by_hand_need_no_detection() {
+    fn a_drawn_line_is_one_ridge_whatever_its_bends() {
+        let mesh = grid();
+        let mut set = RidgeSet::default();
+        assert!(set.add(&[3, 4, 1])); // a right angle at point 4
+        assert_eq!(set.len(), 1);
+        let graph = set.graph(&mesh);
+        assert_eq!(graph.corners.len(), 2);
+        // It runs from point 3 to point 1; corners are numbered by point.
+        assert_eq!(graph.ridges[0].corners, Some([1, 0]));
+        set.check(&mesh).unwrap();
+    }
+
+    #[test]
+    fn a_drawn_loop_is_one_closed_ridge() {
         let mesh = cube();
-        let mut edges = RidgeEdges::default();
-        edges.add_path(&[0, 1, 3, 2, 0]); // around the bottom face
-        let graph = edges.graph(&mesh, 45.0);
+        let mut set = RidgeSet::default();
+        assert!(set.add(&[0, 1, 3, 2, 0])); // around the bottom face
+        assert_eq!(set.len(), 1);
+        let graph = set.graph(&mesh);
         assert_eq!(graph.patches.len(), 2);
-        assert_eq!(graph.ridges.len(), 4);
+        assert!(graph.corners.is_empty());
+        assert!(graph.ridges[0].is_closed());
+        assert_eq!(graph.ridges[0].corners, None);
+
+        // A ridge that ends on the loop gives the loop a corner there.
+        assert!(set.add(&[3, 7]));
+        set.check(&mesh).unwrap();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.lines()[0].points, [3, 2, 0, 1, 3]);
+        let graph = set.graph(&mesh);
+        assert_eq!(graph.corners.len(), 2);
+        assert_eq!(graph.ridges[0].corners, Some([0, 0]));
+        assert!(graph.ridges[0].is_closed());
     }
 
     #[test]
-    fn borders_stay_ridges_and_unknown_edges_are_ignored() {
+    fn a_line_crossing_a_ridge_is_cut_there() {
         let mesh = grid();
-        let mut edges = RidgeEdges::detect(&mesh, 30.0);
-        edges.remove_path(&[0, 1, 2]); // part of the border
-        edges.add_path(&[0, 8]); // not an edge of the mesh
+        let mut set = RidgeSet::default();
+        set.add(&[3, 4, 5]);
+        assert!(set.add(&[1, 4, 7]));
+        set.check(&mesh).unwrap();
+        assert_eq!(set.len(), 4);
+        assert_eq!(set.graph(&mesh).corners.len(), 5);
+    }
+
+    #[test]
+    fn border_ridges_can_be_removed_but_still_bound_the_patch() {
+        let mesh = grid();
+        let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        set.remove(&mesh, &[0, 1, 2, 3], 45.0);
+        assert!(set.is_empty());
+        let graph = set.graph(&mesh);
+        assert_eq!(graph.patches.len(), 1);
+        assert!(graph.ridges.is_empty());
+    }
+
+    #[test]
+    fn ridges_from_edges_match_detection() {
+        let mesh = cube();
+        let edges = detect_feature_edges(&mesh, 30.0);
         assert_eq!(
-            edges.graph(&mesh, 45.0),
-            extract_ridges(&mesh, &RidgeOptions::default())
+            RidgeSet::from_edges(&mesh, &edges, 45.0),
+            RidgeSet::detect(&mesh, &RidgeOptions::default())
         );
+        // Unknown edges are ignored and borders are always included.
+        let sheet = sheet();
+        assert_eq!(RidgeSet::from_edges(&sheet, &[(0, 9)], 45.0).len(), 4);
+    }
+
+    #[test]
+    fn ridges_keep_their_numbers_and_names() {
+        let mesh = grid();
+        let mut set = RidgeSet::default();
+        set.add(&[3, 4, 5]);
+        set.add(&[0, 1]);
+        set.set_name(0, Some("middle")).unwrap();
+        assert_eq!(set.find("middle"), Some(0));
+        assert_eq!(set.find("1"), Some(1));
+        assert!(set.set_name(1, Some("middle")).is_err());
+        assert!(set.set_name(1, Some("12")).is_err());
+        assert!(set.set_name(1, Some("")).is_err());
+
+        // A crossing line splits ridge 0: its first piece keeps number and name.
+        set.add(&[1, 4, 7]);
+        set.check(&mesh).unwrap();
+        let ids: Vec<u32> = set.lines().iter().map(|l| l.id).collect();
+        assert_eq!(ids, [0, 2, 1, 3, 4]);
+        assert_eq!(set.lines()[0].points, [3, 4]);
+        assert_eq!(set.find("middle"), Some(0));
+
+        // Removing a ridge does not renumber the others.
+        set.remove(&mesh, &[set.find("1").unwrap()], 45.0);
+        assert_eq!(set.find("1"), None);
+        assert_eq!(set.lines()[set.find("3").unwrap()].points, [1, 4]);
+        let graph = set.graph(&mesh);
+        assert_eq!(graph.ridges[0].name.as_deref(), Some("middle"));
+        set.set_name(0, None).unwrap();
+        assert_eq!(set.find("middle"), None);
+    }
+
+    #[test]
+    fn following_the_size_spares_locked_ridges() {
+        let mut set = RidgeSet::default();
+        set.add(&[0, 1]);
+        set.add(&[3, 4]);
+        let by_hand = |locked| RidgeRule {
+            segments: Some(9),
+            size: None,
+            ratio: 2.0,
+            locked,
+        };
+        set.set_rule(0, by_hand(false));
+        set.set_rule(1, by_hand(true));
+        set.follow_size();
+        assert_eq!(set.lines()[0].rule.segments, None);
+        assert_eq!(set.lines()[0].rule.ratio, 2.0);
+        assert_eq!(set.lines()[1].rule, by_hand(true));
+    }
+
+    #[test]
+    fn invalid_ridge_sets_are_rejected() {
+        let mesh = grid();
+        let set = |lines: &[&[u32]]| {
+            RidgeSet(
+                lines
+                    .iter()
+                    .zip(0..)
+                    .map(|(p, id)| RidgeLine::new(id, p.to_vec()))
+                    .collect(),
+            )
+        };
+        assert!(set(&[&[3, 4, 5], &[1, 4]]).check(&mesh).is_err()); // meets a middle
+        assert!(set(&[&[0, 8]]).check(&mesh).is_err()); // not a mesh edge
+        assert!(set(&[&[0, 1], &[1, 0]]).check(&mesh).is_err()); // edge used twice
+        assert!(set(&[&[0, 99]]).check(&mesh).is_err());
+        assert!(set(&[&[0]]).check(&mesh).is_err());
+        set(&[&[3, 4], &[4, 5], &[1, 4]]).check(&mesh).unwrap();
     }
 
     #[test]

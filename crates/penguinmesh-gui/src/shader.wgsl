@@ -7,7 +7,7 @@ struct Globals {
     eye: vec4<f32>,            // xyz: camera position
     viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
     style: vec4<f32>,          // x: draw triangle edges; y: colour by patch;
-                               // z: selected ridge (-1: none); w: hovered ridge
+                               // z: unused; w: hovered ridge (-1: none)
     sizes: vec4<f32>,          // x: ridge width; y: highlighted ridge width;
                                // z: corner size; w: mesh point size (pixels)
     surface_color: vec4<f32>,
@@ -94,7 +94,8 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
 struct LineIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
-    @location(2) ridge: f32,   // ridge index, or -2 for a path being drawn
+    @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
+                               // -3 for a selected ridge
 }
 
 struct LineOut {
@@ -116,15 +117,15 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         color = g.hovered_color.rgb;
         width = g.sizes.y;
     }
-    if (abs(in.ridge - g.style.z) < 0.5) {
-        color = g.selected_color.rgb;
-        width = g.sizes.y;
-    }
     var lift = 0.003;
     if (in.ridge < -1.5) {
         color = g.hovered_color.rgb;
         width = g.sizes.y;
         lift = 0.005; // a path being drawn stays above existing ridges
+    }
+    if (in.ridge < -2.5) {
+        color = g.selected_color.rgb;
+        lift = 0.004;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);
@@ -173,7 +174,8 @@ fn line_fs(in: LineOut) -> @location(0) vec4<f32> {
 
 // ----------------------------------------------------------------- points
 // One instance per point, drawn as a disc of constant size in pixels.
-// kind 0: corner of the ridge graph; 1: mesh point; 2: marker of the draw tool.
+// kind 0: corner of the ridge graph; 1: mesh point; 2: marker of the draw tool;
+// 3: grid point on a ridge.
 
 struct PointOut {
     @builtin(position) clip: vec4<f32>,
@@ -202,6 +204,10 @@ fn point_vs(
         size = g.sizes.z * 1.5;
         lift = 0.008;
     }
+    if (kind > 2.5) {
+        size = g.sizes.z * 0.7;
+        lift = 0.005;
+    }
     let c = g.view_proj * vec4<f32>(towards_eye(position, lift), 1.0);
     var out: PointOut;
     out.uv = uv;
@@ -223,6 +229,9 @@ fn point_fs(in: PointOut) -> @location(0) vec4<f32> {
     var fill = g.corner_color.rgb;
     if (in.kind > 1.5) {
         fill = g.hovered_color.rgb;
+    }
+    if (in.kind > 2.5) {
+        fill = vec3<f32>(0.10, 0.80, 0.45);
     }
     let rim = smoothstep(0.55, 0.75, r);
     return encode(mix(fill, g.ridge_color.rgb * 0.35, rim));

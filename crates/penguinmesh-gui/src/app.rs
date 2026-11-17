@@ -1,5 +1,6 @@
 //! The window: panels, the 3D view and the tools that act in it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +11,9 @@ use eframe::wgpu;
 use glam::Vec2;
 
 use crate::camera::Camera;
-use crate::document::Document;
+use crate::document::{Document, RATIO_RANGE};
 use crate::headless::write_png;
-use crate::pick::{Pointer, pick_point, pick_ridge};
+use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
 use crate::stroke::Stroke;
@@ -20,11 +21,11 @@ use crate::stroke::Stroke;
 /// What a click in the 3D view does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    /// Click a ridge to select it.
+    /// Click a ridge to select it, or drag a rectangle over several.
     Select,
     /// Click mesh points one after another to lay a line through them;
     /// finishing the line makes it a ridge.
-    Draw,
+    Add,
 }
 
 /// GPU resources of the 3D view.
@@ -35,8 +36,8 @@ struct View {
     texture: Option<egui::TextureId>,
     /// `Document::scene_version` of the uploaded scene.
     scene_version: Option<u64>,
-    /// `App::marks_version` of the uploaded draw tool marks.
-    marks_version: Option<u64>,
+    /// `App::marks_version` and the selection of the uploaded marks.
+    marks: Option<(u64, BTreeSet<usize>)>,
 }
 
 pub struct App {
@@ -47,13 +48,19 @@ pub struct App {
     camera: Camera,
     style: ViewStyle,
     tool: Tool,
-    selected: Option<usize>,
+    /// The selected ridges.
+    selected: BTreeSet<usize>,
+    /// The name being typed for the selected ridge, and which ridge
+    /// (by position and number) it was started for.
+    name_input: Option<((usize, u32), String)>,
+    /// Select tool: where a selection rectangle was started, in the window.
+    box_start: Option<egui::Pos2>,
     hovered: Option<usize>,
-    /// Draw tool: the line laid so far. It becomes a ridge when finished.
+    /// Add tool: the line laid so far. It becomes a ridge when finished.
     stroke: Stroke,
-    /// Draw tool: the mesh point under the pointer.
+    /// Add tool: the mesh point under the pointer.
     hovered_point: Option<u32>,
-    /// Draw tool: the path from the end of the line to the hovered point,
+    /// Add tool: the path from the end of the line to the hovered point,
     /// which a click would add.
     preview: Vec<u32>,
     /// Increases whenever the draw tool's marks change.
@@ -73,7 +80,9 @@ impl App {
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
             tool: Tool::Select,
-            selected: None,
+            selected: BTreeSet::new(),
+            name_input: None,
+            box_start: None,
             hovered: None,
             stroke: Stroke::default(),
             hovered_point: None,
@@ -121,7 +130,8 @@ impl App {
     /// Forget selection and tool state that refer to ridges by index:
     /// indices change whenever the ridges change.
     fn clear_interaction(&mut self) {
-        self.selected = None;
+        self.selected.clear();
+        self.box_start = None;
         self.hovered = None;
         self.cancel_stroke();
     }
@@ -159,13 +169,18 @@ impl App {
     }
 
     fn delete_selected(&mut self) {
-        let (Some(document), Some(ridge)) = (&mut self.document, self.selected) else {
+        let Some(document) = &mut self.document else {
             return;
         };
-        self.message = if document.delete_ridge(ridge) {
-            format!("Deleted ridge {ridge}")
-        } else {
-            "This ridge is the border of an open surface and cannot be deleted.".into()
+        if self.selected.is_empty() {
+            return;
+        }
+        let ridges: Vec<usize> = self.selected.iter().copied().collect();
+        let first = document.info.ridges[ridges[0]].id;
+        document.delete_ridges(&ridges);
+        self.message = match ridges.as_slice() {
+            [_] => format!("Deleted ridge {first}"),
+            _ => format!("Deleted {} ridges", ridges.len()),
         };
         self.clear_interaction();
     }
@@ -189,7 +204,7 @@ impl App {
         if ui.ctx().egui_wants_keyboard_input() {
             return; // typing in a text field
         }
-        let (delete, escape, undo, redo, enter) = ui.input(|i| {
+        let (delete, escape, undo, redo, enter, select_all) = ui.input(|i| {
             let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
             (
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
@@ -197,6 +212,7 @@ impl App {
                 z && !i.modifiers.shift,
                 (z && i.modifiers.shift) || (i.key_pressed(egui::Key::Y) && i.modifiers.command),
                 i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::A) && i.modifiers.command,
             )
         });
         // While a line is being drawn, the keys act on the line.
@@ -210,7 +226,13 @@ impl App {
         }
         if escape {
             self.cancel_stroke();
-            self.selected = None;
+            self.selected.clear();
+        }
+        if select_all
+            && self.tool == Tool::Select
+            && let Some(document) = &self.document
+        {
+            self.selected = (0..document.graph.ridges.len()).collect();
         }
         if enter && drawing {
             self.finish_stroke();
@@ -252,16 +274,25 @@ impl App {
 
             let has_document = self.document.is_some();
             ui.add_enabled_ui(has_document, |ui| {
+                // The tools belong to the mode: the stage of work they act on.
+                // Ridges are the only stage so far.
+                ui.strong("Ridge mode").on_hover_text(
+                    "Tools for working on ridges: selecting, adding and deleting them.",
+                );
                 if ui
                     .selectable_label(self.tool == Tool::Select, "Select")
-                    .on_hover_text("Click a ridge to select it. Delete removes it.")
+                    .on_hover_text(
+                        "Click a ridge to select it, or drag a rectangle to select every \
+                         ridge it touches, hidden ones too. Hold Shift to add to the selection. \
+                         Delete removes the selected ridges.",
+                    )
                     .clicked()
                 {
                     self.tool = Tool::Select;
                     self.cancel_stroke();
                 }
                 if ui
-                    .selectable_label(self.tool == Tool::Draw, "Draw")
+                    .selectable_label(self.tool == Tool::Add, "Add ridge")
                     .on_hover_text(
                         "Click mesh points one after another to lay a line along mesh edges. \
                          Double-click, Enter or right-click makes it a ridge. \
@@ -269,8 +300,8 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.tool = Tool::Draw;
-                    self.selected = None;
+                    self.tool = Tool::Add;
+                    self.selected.clear();
                 }
                 ui.separator();
 
@@ -335,6 +366,7 @@ impl App {
         };
         let mut changed = false;
         let mut delete = false;
+        let mut rename = None;
 
         ui.heading("Surface");
         egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
@@ -401,17 +433,51 @@ impl App {
                 self.message = "Removed all ridges".into();
             }
         });
-        let corner = ui
-            .add(
-                egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
-                    .text("corner angle")
-                    .suffix("°"),
-            )
-            .on_hover_text("A ridge is split where its direction turns by more than this angle.");
-        if corner.changed() {
-            document.rebuild();
-            changed = true;
+        ui.add(
+            egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
+                .text("corner angle")
+                .suffix("°"),
+        )
+        .on_hover_text(
+            "Detect ends a ridge where it turns by more than this angle. \
+             After deleting a ridge, two ridges left end to end are joined \
+             if they turn by less.",
+        );
+
+        ui.separator();
+        ui.heading("Grid points");
+        let mut size = document.segment_size();
+        let speed = size * 0.01;
+        let field = ui
+            .horizontal(|ui| {
+                ui.label("Size for all ridges");
+                ui.add(
+                    egui::DragValue::new(&mut size)
+                        .speed(speed)
+                        .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
+                        .max_decimals(6),
+                )
+            })
+            .inner
+            .on_hover_text(
+                "Every ridge is divided into segments of about this length. \
+                 Changing it replaces the segments and sizes set for single ridges, \
+                 except on locked ridges.",
+            );
+        if field.changed() {
+            document.set_segment_size(size);
         }
+        let mut settled = field.drag_stopped() || field.lost_focus();
+        ui.label(format!(
+            "{} points, {} segments, deviation {:.4}",
+            document.grid_info.points,
+            document.grid_info.segments,
+            document.grid_info.max_deviation
+        ))
+        .on_hover_text(
+            "Deviation: the largest distance of a ridge from the straight \
+             segments between its grid points.",
+        );
 
         ui.separator();
         ui.heading("Show");
@@ -419,6 +485,7 @@ impl App {
         ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
         ui.checkbox(&mut self.style.ridges, "Ridges");
         ui.checkbox(&mut self.style.corners, "Corners");
+        ui.checkbox(&mut self.style.grid_points, "Grid points");
 
         ui.separator();
         ui.heading(format!(
@@ -426,44 +493,192 @@ impl App {
             document.info.ridges.len(),
             document.info.patches.len()
         ));
-        if let Some(ridge) = self.selected.and_then(|i| document.info.ridges.get(i)) {
-            ui.label(format!(
-                "Ridge {}: length {:.4}, {} segments, {}",
-                ridge.id,
-                ridge.length,
-                ridge.segments,
-                match ridge.corners {
-                    Some([a, b]) => format!("corners {a} and {b}"),
-                    None => "closed".to_string(),
+        let chosen: Vec<usize> = self.selected.iter().copied().collect();
+        if let Some(&first) = chosen.first() {
+            if let [id] = chosen.as_slice() {
+                let ridge = &document.info.ridges[*id];
+                let grid = &document.grid_info.ridges[*id];
+                ui.label(format!(
+                    "Ridge {}: length {:.4}, {}",
+                    ridge.id,
+                    ridge.length,
+                    match ridge.corners {
+                        Some([a, b]) => format!("corners {a} and {b}"),
+                        None => "closed".to_string(),
+                    }
+                ));
+                ui.label(format!(
+                    "{} grid segments, spacing {:.4} to {:.4}",
+                    grid.segments, grid.min_spacing, grid.max_spacing
+                ));
+                // The name field keeps what is typed until Enter or leaving it.
+                let key = (*id, ridge.id);
+                let current = ridge.name.clone().unwrap_or_default();
+                if self.name_input.as_ref().is_none_or(|(k, _)| *k != key) {
+                    self.name_input = Some((key, current.clone()));
                 }
-            ));
-            delete = ui.button("Delete ridge").clicked();
+                let typed = &mut self.name_input.as_mut().expect("just set").1;
+                let field = ui
+                    .horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(
+                            egui::TextEdit::singleline(typed)
+                                .hint_text("none")
+                                .desired_width(150.0),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "A name to refer to this ridge by, besides its number. \
+                         Leave it empty for none.",
+                    );
+                if field.lost_focus() && typed.trim() != current {
+                    rename = Some((*id, typed.clone()));
+                }
+            } else {
+                let segments: usize = chosen
+                    .iter()
+                    .map(|&id| document.grid_info.ridges[id].segments)
+                    .sum();
+                ui.label(format!(
+                    "{} ridges selected, {segments} grid segments",
+                    chosen.len()
+                ));
+            }
+            // The settings show the first selected ridge; a change applies
+            // to all selected ridges that are not locked.
+            let before = document.ridge_rule(first);
+            let shown = document.grid_info.ridges[first].segments as u32;
+            // The size field shows what was asked for if a size is set, and
+            // otherwise the size the count gives. The exact spacing is in
+            // the line above: a size rarely divides a ridge evenly.
+            let shown_size = before
+                .size
+                .unwrap_or(document.info.ridges[first].length / f64::from(shown));
+            let (mut count, mut size) = (shown, shown_size);
+            let (mut ratio, mut locked) = (before.ratio, before.locked);
+            let mut reset = false;
+            let smallest = f64::from(document.scene.radius) * 1e-4;
+            ui.add_enabled_ui(!before.locked, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Segments");
+                    let field = ui
+                        .add(
+                            egui::DragValue::new(&mut count)
+                                .speed(0.1)
+                                .range(1..=100_000),
+                        )
+                        .on_hover_text("Number of grid segments of each selected ridge.");
+                    settled |= field.drag_stopped() || field.lost_focus();
+                    ui.label("Size");
+                    let field = ui
+                        .add(
+                            egui::DragValue::new(&mut size)
+                                .speed(shown_size * 0.01)
+                                .range(smallest..=f64::INFINITY)
+                                .max_decimals(6),
+                        )
+                        .on_hover_text(
+                            "Length of a grid segment. Each selected ridge gets the number \
+                             of segments that comes closest to it, so ridges of different \
+                             lengths get different numbers.",
+                        );
+                    settled |= field.drag_stopped() || field.lost_focus();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Growth");
+                    let field = ui
+                        .add(
+                            egui::DragValue::new(&mut ratio)
+                                .speed(0.01)
+                                .range(RATIO_RANGE)
+                                .max_decimals(3),
+                        )
+                        .on_hover_text(
+                            "Length of the last segment divided by the first. \
+                             1 gives equal segments.",
+                        );
+                    settled |= field.drag_stopped() || field.lost_focus();
+                    if ui
+                        .button("Flip")
+                        .on_hover_text("Grow the other way.")
+                        .clicked()
+                    {
+                        ratio = 1.0 / ratio;
+                    }
+                    reset = ui
+                        .button("Reset")
+                        .on_hover_text("Equal segments of the size set under Grid points.")
+                        .clicked();
+                });
+            });
+            ui.checkbox(&mut locked, "Locked").on_hover_text(
+                "A locked ridge keeps its segments and growth: changing the size under \
+                 Grid points or the settings of several ridges at once leaves it alone.",
+            );
+            if reset {
+                document.reset_ridge_rules(&chosen);
+            } else if count != shown {
+                document.set_ridge_segments(&chosen, count);
+            } else if size != shown_size {
+                document.set_ridge_size(&chosen, size);
+            } else if ratio != before.ratio {
+                document.set_ridge_growth(&chosen, ratio);
+            }
+            if locked != before.locked {
+                document.set_ridges_locked(&chosen, locked);
+            }
+            let label = if chosen.len() == 1 {
+                "Delete ridge".to_string()
+            } else {
+                format!("Delete {} ridges", chosen.len())
+            };
+            delete = ui.button(label).clicked();
         } else {
             ui.label("No ridge selected.");
         }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for ridge in &document.info.ridges {
+                for (at, ridge) in document.info.ridges.iter().enumerate() {
                     let kind = if ridge.closed { "closed" } else { "open" };
                     let text = format!(
-                        "{:>3}   {:<6}  {:>4} seg   {:.4}",
-                        ridge.id, kind, ridge.segments, ridge.length
+                        "{:>3}   {:<6}  {:>4} seg   {:.4}  {}",
+                        ridge.id,
+                        kind,
+                        ridge.segments,
+                        ridge.length,
+                        ridge.name.as_deref().unwrap_or("")
                     );
                     let label = ui.selectable_label(
-                        self.selected == Some(ridge.id),
+                        self.selected.contains(&at),
                         egui::RichText::new(text).monospace(),
                     );
                     if label.clicked() {
-                        self.selected = Some(ridge.id);
+                        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                        if !add {
+                            self.selected.clear();
+                            self.selected.insert(at);
+                        } else if !self.selected.remove(&at) {
+                            self.selected.insert(at);
+                        }
                         self.tool = Tool::Select;
                     }
                     if label.hovered() {
-                        self.hovered = Some(ridge.id);
+                        self.hovered = Some(at);
                     }
                 }
             });
 
+        if settled {
+            document.end_drag();
+        }
+        if let Some((ridge, name)) = rename {
+            if let Err(e) = document.set_ridge_name(ridge, &name) {
+                self.message = e;
+            }
+            self.name_input = None;
+        }
         if changed {
             self.clear_interaction();
         }
@@ -476,14 +691,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let hint = match self.tool {
-                    Tool::Select => "Click: select ridge · Delete: remove it",
-                    Tool::Draw => {
+                    Tool::Select => "Click / drag: select · Shift: add · Delete: remove",
+                    Tool::Add => {
                         "Click points: lay line · Double-click / Enter: add ridge · \
                          Backspace: back · Esc: cancel"
                     }
                 };
                 ui.weak(format!(
-                    "{hint} · Drag: rotate · Right-drag: pan · Scroll: zoom"
+                    "{hint} · Wheel-drag: rotate · Right-drag: pan · Scroll: zoom"
                 ));
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -512,12 +727,23 @@ impl App {
         // Camera.
         let drag = response.drag_delta();
         let drag = Vec2::new(drag.x, drag.y);
-        if response.dragged_by(egui::PointerButton::Primary) {
+        // Dragging with the wheel pressed turns the view, in every tool;
+        // so does dragging with the left button while Ctrl is held, for
+        // pointers without a wheel. A plain left drag in the select tool
+        // draws a selection rectangle.
+        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && self.tool == Tool::Select
+            && !ctrl
+        {
+            self.box_start = response.interact_pointer_pos();
+        }
+        let left_turns =
+            response.dragged_by(egui::PointerButton::Primary) && ctrl && self.box_start.is_none();
+        if response.dragged_by(egui::PointerButton::Middle) || left_turns {
             self.camera.orbit(drag);
         }
-        if response.dragged_by(egui::PointerButton::Secondary)
-            || response.dragged_by(egui::PointerButton::Middle)
-        {
+        if response.dragged_by(egui::PointerButton::Secondary) {
             self.camera.pan(drag, view_size.y);
         }
         if response.hovered() {
@@ -546,10 +772,50 @@ impl App {
                         self.hovered = pick_ridge(&document.mesh, &document.graph, pointer);
                     }
                     if response.clicked() {
-                        self.selected = self.hovered;
+                        match (self.hovered, shift) {
+                            (Some(ridge), true) => {
+                                if !self.selected.remove(&ridge) {
+                                    self.selected.insert(ridge);
+                                }
+                            }
+                            (Some(ridge), false) => {
+                                self.selected.clear();
+                                self.selected.insert(ridge);
+                            }
+                            (None, true) => {}
+                            (None, false) => self.selected.clear(),
+                        }
+                    }
+                    if let Some(start) = self.box_start
+                        && response.drag_stopped()
+                    {
+                        self.box_start = None;
+                        if let Some(end) = response.interact_pointer_pos() {
+                            let local =
+                                |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+                            let view = Pointer {
+                                camera: &self.camera,
+                                scene: &document.scene,
+                                position: local(end),
+                                view_size,
+                            };
+                            let picked = pick_ridges_in_rect(
+                                &document.mesh,
+                                &document.graph,
+                                &view,
+                                local(start),
+                                local(end),
+                            );
+                            // The rectangle replaces the selection unless Shift is held.
+                            if !shift {
+                                self.selected.clear();
+                            }
+                            self.message = format!("Selected {} ridges", picked.len());
+                            self.selected.extend(picked);
+                        }
                     }
                 }
-                Tool::Draw => {
+                Tool::Add => {
                     self.hovered = None;
                     // While the view is being dragged the pointer is not
                     // pointing at anything; keep what was hovered.
@@ -597,7 +863,7 @@ impl App {
             target: None,
             texture: None,
             scene_version: None,
-            marks_version: None,
+            marks: None,
         });
         let pixels_per_point = ui.ctx().pixels_per_point();
         let width = (view_size.x * pixels_per_point).round().max(1.0) as u32;
@@ -617,21 +883,28 @@ impl App {
                 view.renderer
                     .set_scene(&render_state.device, &document.scene);
                 view.scene_version = Some(document.scene_version);
-                view.marks_version = None;
+                view.marks = None;
             }
-            if view.marks_version != Some(self.marks_version) {
-                let (lines, points) =
-                    draw_marks(document, &self.stroke, &self.preview, self.hovered_point);
+            let shown = view.marks.as_ref().is_some_and(|(version, selected)| {
+                *version == self.marks_version && *selected == self.selected
+            });
+            if !shown {
+                let (lines, points) = draw_marks(
+                    document,
+                    &self.selected,
+                    &self.stroke,
+                    &self.preview,
+                    self.hovered_point,
+                );
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
-                view.marks_version = Some(self.marks_version);
+                view.marks = Some((self.marks_version, self.selected.clone()));
             }
         }
 
         let style = ViewStyle {
             dark: ui.visuals().dark_mode,
-            mesh_points: self.tool == Tool::Draw,
-            selected: self.selected,
+            mesh_points: self.tool == Tool::Add,
             hovered: self.hovered,
             pixels_per_point,
             ..self.style
@@ -649,6 +922,23 @@ impl App {
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter()
             .image(texture, rect, whole, egui::Color32::WHITE);
+
+        // The selection rectangle being dragged.
+        if let (Some(start), Some(now)) = (self.box_start, response.interact_pointer_pos()) {
+            let area = egui::Rect::from_two_pos(start, now).intersect(rect);
+            let color = ui.visuals().selection.bg_fill;
+            ui.painter()
+                .rect_filled(area, 0.0, color.gamma_multiply(0.25));
+            ui.painter().rect_stroke(
+                area,
+                0.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if !response.dragged() && !response.drag_stopped() {
+            self.box_start = None;
+        }
     }
 
     /// Debug: once the window has drawn a few frames, save it and quit.
@@ -735,10 +1025,12 @@ fn show_target(
     }
 }
 
-/// Marks of the draw tool: the line laid so far with its clicked points,
-/// the point under the pointer, and the path a click would add.
+/// Marks drawn over the scene: the selected ridges, and for the draw tool
+/// the line laid so far with its clicked points, the point under the
+/// pointer, and the path a click would add.
 fn draw_marks(
     document: &Document,
+    selected: &BTreeSet<usize>,
     stroke: &Stroke,
     preview: &[u32],
     hovered: Option<u32>,
@@ -757,15 +1049,23 @@ fn draw_marks(
             kind: PointInstance::MARKER,
         })
         .collect();
-    let lines = stroke
-        .points()
-        .windows(2)
-        .chain(preview.windows(2))
-        .map(|segment| LineInstance {
-            a: local(segment[0]),
-            b: local(segment[1]),
-            ridge: LineInstance::PREVIEW,
-        })
+    let line = |segment: &[u32], ridge: f32| LineInstance {
+        a: local(segment[0]),
+        b: local(segment[1]),
+        ridge,
+    };
+    let lines = selected
+        .iter()
+        .filter_map(|&id| document.graph.ridges.get(id))
+        .flat_map(|ridge| ridge.points.windows(2))
+        .map(|segment| line(segment, LineInstance::SELECTED))
+        .chain(
+            stroke
+                .points()
+                .windows(2)
+                .chain(preview.windows(2))
+                .map(|segment| line(segment, LineInstance::PREVIEW)),
+        )
         .collect();
     (lines, points)
 }

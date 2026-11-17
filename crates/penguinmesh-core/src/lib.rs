@@ -10,6 +10,7 @@ pub mod quality;
 pub mod recipe;
 pub mod report;
 pub mod ridge;
+pub mod spacing;
 pub mod topology;
 
 pub use mesh::{BoundingBox, TriMesh};

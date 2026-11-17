@@ -38,18 +38,45 @@ pmesh ridges samples/box_cylinder.stl --feature-angle 20 --json
 pmesh-gui samples/box_cylinder.stl
 ```
 
-In the window:
+In the window, the tools of the ridge mode are **Select** and **Add ridge**:
 
 - **Detect** finds ridges from the feature angle; **Clear** removes them all.
-- **Select** tool: click a ridge, then press Delete to remove it.
-- **Draw** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be rotated while drawing.
-- **Save recipe** writes the ridges to `<name>.recipe.json` next to the STL file.
+- **Select** tool: click a ridge to select it, or drag a rectangle to select every ridge it touches (also hidden ones). Hold Shift to add to the selection; Shift-click removes a selected ridge; Ctrl+A selects all. Delete removes the selected ridges.
+- **Add ridge** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be turned while adding.
+- **Size for all ridges** divides every ridge into grid points about that far apart.
+- With ridges selected, **Segments** gives each of them that number of segments, and **Size** gives each the number of segments that comes closest to that length, so ridges of different lengths get different numbers. **Growth** makes the segments grow from one end to the other.
+- Changing **Size for all ridges** replaces the segments and sizes set for single ridges. **Locked** protects a ridge from that, and from settings applied to several ridges at once.
+- **Save recipe** writes the ridges and their division to `<name>.recipe.json` next to the STL file.
 
 The saved ridges can be used from the command line:
 
 ```
 pmesh ridges samples/box_cylinder.stl --recipe samples/box_cylinder.recipe.json
 ```
+
+The recipe can also be made and changed from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
+
+```
+pmesh recipe detect samples/box_cylinder.stl work.recipe.json
+pmesh recipe remove samples/box_cylinder.stl work.recipe.json --ridge 0,3
+pmesh recipe add    samples/box_cylinder.stl work.recipe.json --through 12,40,7
+pmesh recipe set    samples/box_cylinder.stl work.recipe.json --size 0.2 --ridge 5 --segments 16 --growth 2
+pmesh recipe name   samples/box_cylinder.stl work.recipe.json --ridge 12 --name rim
+pmesh recipe set    samples/box_cylinder.stl work.recipe.json --ridge rim --segments 24
+```
+
+### Grid points on ridges
+
+```
+# Divide every ridge into segments of length 0.2 and report spacing and deviation
+pmesh points samples/box_cylinder.stl --size 0.2
+pmesh points samples/box_cylinder.stl --size 0.2 --vtk points.vtk
+
+# Use the ridges, segment size and per-ridge settings saved by the GUI
+pmesh points samples/box_cylinder.stl --recipe samples/box_cylinder.recipe.json
+```
+
+The report lists, per ridge, the number of segments, the shortest and longest spacing, and the deviation: the largest distance of the ridge from the straight segments between its grid points.
 
 `pmesh-gui FILE.stl --screenshot out.png` writes a picture of the surface without opening a window.
 

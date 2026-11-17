@@ -25,8 +25,8 @@ pub struct ViewStyle {
     pub patch_colors: bool,
     pub ridges: bool,
     pub corners: bool,
+    pub grid_points: bool,
     pub mesh_points: bool,
-    pub selected: Option<usize>,
     pub hovered: Option<usize>,
     /// Size of one logical pixel in physical pixels, to keep line widths
     /// the same on high-resolution screens.
@@ -41,8 +41,8 @@ impl Default for ViewStyle {
             patch_colors: true,
             ridges: true,
             corners: true,
+            grid_points: true,
             mesh_points: false,
-            selected: None,
             hovered: None,
             pixels_per_point: 1.0,
         }
@@ -150,6 +150,7 @@ pub struct Renderer {
     surface: Option<Batch>,
     ridges: Option<Batch>,
     corners: Option<Batch>,
+    grid_points: Option<Batch>,
     mesh_points: Option<Batch>,
     overlay_lines: Option<Batch>,
     overlay_points: Option<Batch>,
@@ -275,6 +276,7 @@ impl Renderer {
             surface: None,
             ridges: None,
             corners: None,
+            grid_points: None,
             mesh_points: None,
             overlay_lines: None,
             overlay_points: None,
@@ -286,6 +288,7 @@ impl Renderer {
         self.surface = Batch::new(device, "surface", &scene.surface);
         self.ridges = Batch::new(device, "ridges", &scene.lines);
         self.corners = Batch::new(device, "corners", &scene.corners);
+        self.grid_points = Batch::new(device, "grid points", &scene.grid_points);
         self.mesh_points = Batch::new(device, "mesh points", &scene.mesh_points);
     }
 
@@ -321,7 +324,7 @@ impl Renderer {
             style: [
                 flag(style.triangle_edges),
                 flag(style.patch_colors),
-                index(style.selected),
+                0.0,
                 index(style.hovered),
             ],
             sizes: [2.5 * scale, 5.0 * scale, 9.0 * scale, 5.0 * scale],
@@ -383,6 +386,7 @@ impl Renderer {
             };
             instanced(&self.point_pipeline, &self.mesh_points, style.mesh_points);
             instanced(&self.line_pipeline, &self.ridges, style.ridges);
+            instanced(&self.point_pipeline, &self.grid_points, style.grid_points);
             instanced(&self.point_pipeline, &self.corners, style.corners);
             instanced(&self.line_pipeline, &self.overlay_lines, true);
             instanced(&self.point_pipeline, &self.overlay_points, true);

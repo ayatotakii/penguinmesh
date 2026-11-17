@@ -7,6 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
+use penguinmesh_core::spacing::RidgePoints;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -42,11 +43,15 @@ impl PointInstance {
     pub const MESH_POINT: f32 = 1.0;
     /// A point the draw tool is using.
     pub const MARKER: f32 = 2.0;
+    /// A grid point on a ridge.
+    pub const GRID_POINT: f32 = 3.0;
 }
 
 impl LineInstance {
     /// `ridge` value of a segment that belongs to a path being drawn.
     pub const PREVIEW: f32 = -2.0;
+    /// `ridge` value of a segment of a selected ridge, drawn over the ridge.
+    pub const SELECTED: f32 = -3.0;
 }
 
 pub struct Scene {
@@ -60,6 +65,8 @@ pub struct Scene {
     pub corners: Vec<PointInstance>,
     /// Every point of the mesh.
     pub mesh_points: Vec<PointInstance>,
+    /// Grid points on the ridges, without those at corners.
+    pub grid_points: Vec<PointInstance>,
 }
 
 impl Scene {
@@ -125,6 +132,27 @@ impl Scene {
             lines,
             corners,
             mesh_points,
+            grid_points: Vec::new(),
+        }
+    }
+
+    /// Set the grid points on the ridges, one entry per ridge. The end
+    /// points of open ridges are corners, which are shown as such.
+    pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[RidgePoints]) {
+        self.grid_points.clear();
+        for (ridge, grid) in graph.ridges.iter().zip(ridges) {
+            let n = grid.points.len();
+            let inner = if ridge.is_closed() {
+                0..n - 1
+            } else {
+                1..n - 1
+            };
+            for &point in &grid.points[inner] {
+                self.grid_points.push(PointInstance {
+                    position: self.to_local(point).to_array(),
+                    kind: PointInstance::GRID_POINT,
+                });
+            }
         }
     }
 

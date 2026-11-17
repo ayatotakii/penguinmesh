@@ -83,6 +83,56 @@ pub fn pick_point(mesh: &TriMesh, pointer: &Pointer) -> Option<u32> {
     first_visible(mesh, pointer, candidates).map(|id| id as u32)
 }
 
+/// The ridges that have any part inside a rectangle of the view, given by
+/// two opposite corners in pixels. Ridges hidden behind the surface count
+/// too: the rectangle selects through the model.
+pub fn pick_ridges_in_rect(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    pointer: &Pointer,
+    corner: Vec2,
+    opposite: Vec2,
+) -> Vec<usize> {
+    let (min, max) = (corner.min(opposite), corner.max(opposite));
+    let inside = |ridge: &penguinmesh_core::ridge::Ridge| {
+        ridge.points.windows(2).any(|segment| {
+            let ends = (
+                pointer.project(mesh.points[segment[0] as usize]),
+                pointer.project(mesh.points[segment[1] as usize]),
+            );
+            matches!(ends, (Some(a), Some(b)) if segment_meets_rect(a, b, min, max))
+        })
+    };
+    (0..graph.ridges.len())
+        .filter(|&id| inside(&graph.ridges[id]))
+        .collect()
+}
+
+/// Whether the segment from `a` to `b` has a point in the rectangle
+/// (Liang–Barsky clipping).
+fn segment_meets_rect(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
+    let d = b - a;
+    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    // Each side: the segment is inside where p * t <= q.
+    for (p, q) in [
+        (-d.x, a.x - min.x),
+        (d.x, max.x - a.x),
+        (-d.y, a.y - min.y),
+        (d.y, max.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false; // parallel to this side and outside it
+            }
+        } else if p < 0.0 {
+            enter = enter.max(q / p);
+        } else {
+            leave = leave.min(q / p);
+        }
+    }
+    enter <= leave
+}
+
 fn first_visible(
     mesh: &TriMesh,
     pointer: &Pointer,
@@ -211,6 +261,39 @@ mod tests {
         // Middle of the edge from point 1 = (1, 0, 0) to point 5 = (1, 0, 1).
         let picked = pick_ridge(&f.mesh, &f.graph, &f.pointer_at([1.0, 0.0, 0.5])).unwrap();
         assert_eq!(f.graph.ridges[picked].points, [1, 5]);
+    }
+
+    #[test]
+    fn segments_and_rectangles() {
+        let (min, max) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0));
+        let meets = |a: (f32, f32), b: (f32, f32)| segment_meets_rect(a.into(), b.into(), min, max);
+        assert!(meets((2.0, 2.0), (3.0, 8.0))); // inside
+        assert!(meets((-5.0, 5.0), (15.0, 5.0))); // crosses, both ends outside
+        assert!(meets((-5.0, 5.0), (5.0, 5.0))); // one end inside
+        assert!(!meets((-5.0, -1.0), (15.0, -1.0))); // passes below
+        assert!(!meets((11.0, 0.0), (20.0, 9.0))); // beside
+        assert!(!meets((-1.0, 9.5), (1.0, 12.0))); // passes outside a corner
+        assert!(meets((5.0, 5.0), (5.0, 5.0))); // a point inside
+    }
+
+    #[test]
+    fn rectangle_picks_the_ridges_it_covers() {
+        let f = Fixture::new();
+        // A small rectangle around the middle of the edge from point 1 to point 5.
+        let pointer = f.pointer_at([1.0, 0.0, 0.5]);
+        let around = Vec2::splat(4.0);
+        let picked = pick_ridges_in_rect(
+            &f.mesh,
+            &f.graph,
+            &pointer,
+            pointer.position - around,
+            pointer.position + around,
+        );
+        assert_eq!(picked.len(), 1);
+        assert_eq!(f.graph.ridges[picked[0]].points, [1, 5]);
+        // The whole view covers every ridge, hidden ones included.
+        let all = pick_ridges_in_rect(&f.mesh, &f.graph, &pointer, Vec2::ZERO, SIZE);
+        assert_eq!(all.len(), 12);
     }
 
     #[test]

@@ -215,3 +215,204 @@ fn ridges_follow_the_edits_of_a_recipe() {
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("was made for a geometry"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn points_divide_the_ridges_of_the_sample() {
+    let dir = workdir("points");
+    let out = pmesh(
+        &[
+            "points",
+            &sample(),
+            "--size",
+            "0.2",
+            "--json",
+            "--vtk",
+            "points.vtk",
+        ],
+        &dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ridges = report["ridges"].as_array().unwrap();
+    assert_eq!(ridges.len(), 14);
+    let segments: u64 = ridges.iter().map(|r| r["segments"].as_u64().unwrap()).sum();
+    assert_eq!(report["segments"].as_u64().unwrap(), segments);
+    // 8 corners, 12 open ridges, 2 closed ones.
+    assert_eq!(report["points"].as_u64().unwrap(), segments - 12 + 8);
+    for ridge in ridges {
+        assert!(ridge["max_spacing"].as_f64().unwrap() <= 0.2 * 1.5);
+    }
+    let vtk = std::fs::read_to_string(dir.join("points.vtk")).unwrap();
+    assert!(vtk.contains("LINES 14 "));
+
+    let missing = pmesh(&["points", &sample()], &dir);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--size"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn points_follow_the_rules_of_a_recipe() {
+    let dir = workdir("points-recipe");
+    let recipe = r#"{"version": 2, "geometry": {"points": 4, "triangles": 4},
+        "segment_size": 100.0,
+        "ridges": [{"points": [0, 1], "segments": 5, "ratio": 2.0},
+                   {"points": [1, 2, 0]}]}"#;
+    std::fs::write(dir.join("tetra.recipe.json"), recipe).unwrap();
+    let out = pmesh(
+        &[
+            "points",
+            "tetra.stl",
+            "--recipe",
+            "tetra.recipe.json",
+            "--json",
+        ],
+        &dir,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ridges = report["ridges"].as_array().unwrap();
+    assert!(ridges[0]["own_rule"].as_bool().unwrap());
+    assert_eq!(ridges[0]["segments"].as_u64().unwrap(), 5);
+    let ratio =
+        ridges[0]["max_spacing"].as_f64().unwrap() / ridges[0]["min_spacing"].as_f64().unwrap();
+    assert!((ratio - 2.0).abs() < 1e-9);
+    // The other ridge is far shorter than the target size: one segment.
+    assert_eq!(report["segments"].as_u64().unwrap(), 5 + 1);
+    assert_eq!(report["points"].as_u64().unwrap(), 5 + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recipe_commands_edit_the_file_step_by_step() {
+    let dir = workdir("recipe-edit");
+    let run = |args: &[&str]| {
+        let out = pmesh(args, &dir);
+        assert!(
+            out.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let sample = sample();
+    let text = run(&["recipe", "detect", &sample, "r.json"]);
+    assert!(text.contains("detected 14 ridges"));
+    let text = run(&["recipe", "remove", &sample, "r.json", "--ridge", "0,3"]);
+    assert!(text.contains("12 ridges, was 14"));
+    run(&[
+        "recipe",
+        "set",
+        &sample,
+        "r.json",
+        "--size",
+        "0.2",
+        "--ridge",
+        "1",
+        "--segments",
+        "7",
+        "--growth",
+        "3",
+    ]);
+    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["size"].as_f64().unwrap(), 0.2);
+    assert_eq!(report["ridges"].as_array().unwrap().len(), 12);
+    assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 7);
+
+    // A line drawn on the tetrahedron, in a recipe that does not exist yet.
+    let text = run(&["recipe", "add", "tetra.stl", "t.json", "--through", "0,1,2"]);
+    assert!(text.contains("1 ridges, was 0"));
+
+    // Ridges keep their numbers: 0 and 3 are gone, 5 is still 5, and it
+    // can be named and then referred to by name.
+    let text = run(&[
+        "recipe", "name", &sample, "r.json", "--ridge", "5", "--name", "front",
+    ]);
+    assert!(text.contains("ridge 5 is now named 'front'"));
+    run(&[
+        "recipe",
+        "set",
+        &sample,
+        "r.json",
+        "--ridge",
+        "front",
+        "--segments",
+        "3",
+    ]);
+    let listed = run(&["ridges", &sample, "--recipe", "r.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let ids: Vec<u64> = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(listed["ridges"][3]["name"].as_str(), Some("front"));
+    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["ridges"][3]["segments"].as_u64().unwrap(), 3);
+    // Two ridges of length 2 and 1 share a size: 7 and 3 segments.
+    run(&[
+        "recipe",
+        "set",
+        &sample,
+        "r.json",
+        "--ridge",
+        "1,2",
+        "--ridge-size",
+        "0.3",
+    ]);
+    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 7);
+    assert_eq!(report["ridges"][1]["segments"].as_u64().unwrap(), 3);
+
+    // A new size replaces counts set by hand, except on locked ridges.
+    run(&[
+        "recipe", "set", &sample, "r.json", "--ridge", "front", "--lock",
+    ]);
+    run(&["recipe", "set", &sample, "r.json", "--size", "0.1"]);
+    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["ridges"][3]["segments"].as_u64().unwrap(), 3);
+    assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 20);
+    let locked = pmesh(
+        &[
+            "recipe",
+            "set",
+            &sample,
+            "r.json",
+            "--ridge",
+            "front",
+            "--segments",
+            "5",
+        ],
+        &dir,
+    );
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("is locked"));
+
+    let gone = pmesh(
+        &["recipe", "remove", &sample, "r.json", "--ridge", "0"],
+        &dir,
+    );
+    assert!(!gone.status.success());
+
+    let bad = pmesh(
+        &["recipe", "remove", &sample, "r.json", "--ridge", "99"],
+        &dir,
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no ridge '99'"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
