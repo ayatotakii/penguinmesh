@@ -1,0 +1,18 @@
+# Build output (Cargo recreates it)
+/target
+
+# Personal work area: your own geometry files and generated meshes
+/work/
+
+# Meshes generated in the repository root while trying things out
+/*.vtk
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Personal Claude Code settings (shared ones in .claude/settings.json are tracked)
+.claude/settings.local.json
