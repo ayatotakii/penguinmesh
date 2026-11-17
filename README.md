@@ -78,13 +78,26 @@ pmesh points samples/box_cylinder.stl --recipe samples/box_cylinder.recipe.json
 
 The report lists, per ridge, the number of segments, the shortest and longest spacing, and the deviation: the largest distance of the ridge from the straight segments between its grid points.
 
-`pmesh-gui FILE.stl --screenshot out.png` writes a picture of the surface without opening a window.
+### Surface mesh
+
+```
+# Fill the faces with triangles of about the given size; the grid points on the ridges are kept
+pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
+pmesh surface samples/box_cylinder.stl --recipe work.recipe.json --max-size 0.3 --json
+```
+
+The report lists the properties the mesh must have (ridge points kept, a valid surface without self-intersections) and its quality (smallest angle, shape, edge length against the target size).
+
+In the window, **Generate** under *Surface mesh* does the same in the background; **Show the surface mesh** switches between the result and the original surface, and **Export…** saves it as `.vtk` or `.stl`. Changing the ridges or their division discards the generated mesh.
+
+`pmesh-gui FILE.stl --screenshot out.png` writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
 
 ## Documentation
 
 The design documents are in Japanese for now.
 
 - [VISION](docs/VISION.md): goals and principles
+- [Theory guide: surface meshing](docs/theory/surface-meshing.md): the theory and algorithms the meshing code follows
 - [ARCHITECTURE](docs/ARCHITECTURE.md): design
 - [ROADMAP](docs/ROADMAP.md): milestones
 - [CONTRIBUTING](CONTRIBUTING.md): commit, versioning and branch rules

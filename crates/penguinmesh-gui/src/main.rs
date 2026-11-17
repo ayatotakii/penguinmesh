@@ -32,6 +32,9 @@ struct Args {
     /// instead of opening a window.
     #[arg(long, value_name = "PNG", requires = "file")]
     screenshot: Option<PathBuf>,
+    /// Generate the surface mesh right away and show it.
+    #[arg(long, requires = "file")]
+    surface: bool,
     /// Size of the picture in pixels.
     #[arg(long, value_name = "WIDTHxHEIGHT", default_value = "1280x800", value_parser = parse_size)]
     size: (u32, u32),
@@ -68,7 +71,21 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         let camera = Camera::fit(document.scene.radius);
         let style = ViewStyle::default();
-        return headless::render_png(picture, &document.scene, &camera, &style, args.size);
+        if args.surface {
+            document.start_surface();
+            let outcome = loop {
+                if let Some(outcome) = document.poll_surface() {
+                    break outcome;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            outcome?;
+        }
+        let scene = match &document.generated {
+            Some(generated) => &generated.scene,
+            None => &document.scene,
+        };
+        return headless::render_png(picture, scene, &camera, &style, args.size);
     }
 
     let options = eframe::NativeOptions {
@@ -84,6 +101,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(App::new(
                 args.file,
                 args.recipe,
+                args.surface,
                 args.capture_window,
             )))
         }),

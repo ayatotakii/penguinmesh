@@ -19,6 +19,7 @@ use penguinmesh_core::ridge::{
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
 };
+use penguinmesh_core::surface::{SurfaceCheck, SurfaceOptions, check_surface, generate_surface};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -91,6 +92,49 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         vtk: Option<PathBuf>,
     },
+    /// Generate a surface mesh: triangles of the target size that keep the
+    /// grid points on the ridges, and a report of its quality.
+    Surface {
+        /// Surface file (.stl or .obj).
+        file: PathBuf,
+        /// Target length of a grid segment on the ridges. Needed unless
+        /// the recipe has one; replaces the recipe's if both are given.
+        #[arg(long, value_name = "LENGTH")]
+        size: Option<f64>,
+        /// Largest edge length inside the faces. Default: the segment size.
+        #[arg(long, value_name = "LENGTH")]
+        max_size: Option<f64>,
+        /// How fast the edge length may grow away from the ridges: the
+        /// increase in length per unit of distance.
+        #[arg(long, default_value_t = SurfaceOptions::DEFAULT_GRADATION, value_name = "RATE")]
+        growth: f64,
+        /// Rounds of improvement that follow once the edge lengths have
+        /// settled.
+        #[arg(long, default_value_t = SurfaceOptions::DEFAULT_ITERATIONS, value_name = "COUNT")]
+        iterations: u32,
+        /// Threads to use; 0 uses every processor. The result is the same
+        /// whatever the number.
+        #[arg(long, default_value_t = 0, value_name = "COUNT")]
+        threads: usize,
+        /// An edge is a feature edge when the normals of its two triangles
+        /// differ by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
+        feature_angle: f64,
+        /// A ridge is split where its direction turns by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
+        corner_angle: f64,
+        /// Take the ridges and their division from this recipe file
+        /// instead of detecting the ridges.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["feature_angle", "corner_angle"])]
+        recipe: Option<PathBuf>,
+        /// Write the mesh to this file (.vtk with quality and patch as
+        /// cell data, or .stl).
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Change a recipe file: the saved ridges of a surface and how they
     /// are divided. The GUI reads and writes the same file.
     Recipe {
@@ -116,8 +160,11 @@ enum RecipeAction {
         file: PathBuf,
         /// Recipe file to write.
         recipe: PathBuf,
+        /// An edge is a feature edge when the normals of its two triangles
+        /// differ by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
         feature_angle: f64,
+        /// A ridge is split where its direction turns by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
     },
@@ -292,6 +339,55 @@ fn run(cli: Cli) -> Result<()> {
                 print_points(&file, &report);
             }
         }
+        Command::Surface {
+            file,
+            size,
+            max_size,
+            growth,
+            iterations,
+            threads,
+            feature_angle,
+            corner_angle,
+            recipe,
+            output,
+            json,
+        } => {
+            let mesh = read_surface(&file)?;
+            let options = RidgeOptions {
+                feature_angle_deg: feature_angle,
+                corner_angle_deg: corner_angle,
+            };
+            let (ridges, saved) = ridges_of(&mesh, recipe.as_deref(), &options)?;
+            let size = size
+                .or(saved)
+                .ok_or("give the target segment length with --size")?;
+            let grid = distribute_points(&mesh, &ridges, size)?;
+            let graph = ridges.graph(&mesh);
+            let options = SurfaceOptions {
+                max_size: max_size.unwrap_or(size),
+                gradation: growth,
+                iterations,
+                threads,
+            };
+            let result = generate_surface(&mesh, &graph, &grid, &options)?;
+            let check = check_surface(&mesh, &graph, &grid, &options, &result);
+            if let Some(path) = &output {
+                let patch: Vec<f64> = result
+                    .triangle_patch
+                    .iter()
+                    .map(|&p| f64::from(p))
+                    .collect();
+                write_surface_with(path, &result.mesh, Some(&patch))?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                print_surface_check(&file, &check);
+            }
+            if !check.required_hold() {
+                return Err("the generated mesh does not have the required properties".into());
+            }
+        }
         Command::Recipe { action } => edit_recipe(action)?,
         Command::Convert { input, output } => {
             let mesh = read_surface(&input)?;
@@ -318,6 +414,37 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
 }
 
 fn write_surface(path: &Path, mesh: &TriMesh) -> Result<()> {
+    write_surface_with(path, mesh, None)
+}
+
+fn print_surface_check(file: &Path, c: &SurfaceCheck) {
+    let yes = |ok: bool| if ok { "yes" } else { "NO" };
+    println!("file                {}", file.display());
+    println!("points              {}", c.points);
+    println!("triangles           {}", c.triangles);
+    println!();
+    println!("required");
+    println!("  ridge points kept   {}", yes(c.ridge_points_kept));
+    println!("  manifold            {}", yes(c.manifold));
+    println!("  oriented            {}", yes(c.oriented));
+    println!("  self-intersections  {}", c.self_intersections);
+    println!();
+    println!("quality");
+    println!(
+        "  min angle [deg]     {:.2}  (mean {:.2})",
+        c.min_angle_deg, c.mean_min_angle_deg
+    );
+    println!("  min shape [0-1]     {:.3}", c.min_shape);
+    println!("  six-edge points     {:.1}%", 100.0 * c.regular_points);
+    println!(
+        "  edge / target size  {:.2} to {:.2}",
+        c.min_size_ratio, c.max_size_ratio
+    );
+    println!("  deviation           {:.3e}", c.deviation);
+}
+
+/// Write a surface; `patch` adds the patch of every triangle to a .vtk file.
+fn write_surface_with(path: &Path, mesh: &TriMesh, patch: Option<&[f64]>) -> Result<()> {
     let format = extension(path);
     if !matches!(format.as_str(), "vtk" | "stl") {
         return Err(format!(
@@ -330,7 +457,7 @@ fn write_surface(path: &Path, mesh: &TriMesh) -> Result<()> {
     let mut w = BufWriter::new(File::create(path).map_err(|e| context(&e))?);
     if format == "vtk" {
         let quality = triangle_quality(mesh);
-        let cell_data = [
+        let mut cell_data = vec![
             CellData {
                 name: "min_angle_deg",
                 values: &quality.min_angle_deg,
@@ -340,6 +467,12 @@ fn write_surface(path: &Path, mesh: &TriMesh) -> Result<()> {
                 values: &quality.shape,
             },
         ];
+        if let Some(values) = patch {
+            cell_data.push(CellData {
+                name: "patch",
+                values,
+            });
+        }
         write_vtk(&mut w, mesh, &cell_data).map_err(|e| context(&e))?;
     } else {
         write_stl_binary(&mut w, mesh).map_err(|e| context(&e))?;

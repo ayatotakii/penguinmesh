@@ -3,6 +3,7 @@
 //! Everything the mesher can do lives here and is independent of any user
 //! interface. The CLI, the GUI and (later) the MCP server are thin callers.
 
+pub mod bvh;
 pub mod io;
 pub mod math;
 pub mod mesh;
@@ -11,6 +12,7 @@ pub mod recipe;
 pub mod report;
 pub mod ridge;
 pub mod spacing;
+pub mod surface;
 pub mod topology;
 
 pub use mesh::{BoundingBox, TriMesh};
@@ -26,6 +28,8 @@ pub enum Error {
     Format(String),
     /// Arguments passed to a core function are inconsistent.
     InvalidInput(String),
+    /// The caller asked a long computation to stop.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -33,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "{e}"),
             Error::Format(msg) | Error::InvalidInput(msg) => f.write_str(msg),
+            Error::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -41,7 +46,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
-            Error::Format(_) | Error::InvalidInput(_) => None,
+            Error::Format(_) | Error::InvalidInput(_) | Error::Cancelled => None,
         }
     }
 }

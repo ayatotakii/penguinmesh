@@ -61,6 +61,10 @@ pub struct RidgePoints {
     /// From the start of the ridge to its end, both included. A closed
     /// ridge repeats its first point at the end.
     pub points: Vec<Vec3>,
+    /// For every grid point, the segment of the ridge it lies on: the
+    /// index `k` of the segment from ridge point `k` to ridge point `k + 1`.
+    /// A grid point on a ridge point is exactly at that point's position.
+    pub segments: Vec<usize>,
 }
 
 /// Fewest segments that keep a closed ridge from collapsing to a line.
@@ -104,8 +108,10 @@ pub fn distribute_points(
             } else {
                 segments.max(1)
             };
+            let placed = place(&points, &fractions(segments, line.rule.ratio));
             RidgePoints {
-                points: place(&points, &fractions(segments, line.rule.ratio)),
+                points: placed.iter().map(|p| p.0).collect(),
+                segments: placed.iter().map(|p| p.1).collect(),
             }
         })
         .collect())
@@ -132,9 +138,14 @@ fn fractions(segments: u32, ratio: f64) -> Vec<f64> {
     ends.iter().map(|e| e / end).collect()
 }
 
+/// A grid point this close to a ridge point, as a fraction of the ridge
+/// segment it lies on, is put on the ridge point itself. Without this,
+/// rounding would leave grid points a hair away from ridge points.
+const SNAP: f64 = 1e-9;
+
 /// Points on a polyline at the given fractions of its length, which must
-/// increase from 0 to 1.
-fn place(line: &[Vec3], fractions: &[f64]) -> Vec<Vec3> {
+/// increase from 0 to 1, each with the index of the segment it lies on.
+fn place(line: &[Vec3], fractions: &[f64]) -> Vec<(Vec3, usize)> {
     let lengths: Vec<f64> = line.windows(2).map(|w| norm(sub(w[1], w[0]))).collect();
     let total: f64 = lengths.iter().sum();
     let last = fractions.len() - 1;
@@ -145,10 +156,10 @@ fn place(line: &[Vec3], fractions: &[f64]) -> Vec<Vec3> {
         .map(|(i, fraction)| {
             // The ends are the ridge's own end points, free of rounding.
             if i == 0 {
-                return line[0];
+                return (line[0], 0);
             }
             if i == last {
-                return line[line.len() - 1];
+                return (line[line.len() - 1], lengths.len() - 1);
             }
             let target = fraction * total;
             while piece + 1 < lengths.len() && before + lengths[piece] < target {
@@ -161,7 +172,14 @@ fn place(line: &[Vec3], fractions: &[f64]) -> Vec<Vec3> {
                 0.0
             };
             let (a, b) = (line[piece], line[piece + 1]);
-            [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]))
+            let point = if t <= SNAP {
+                a
+            } else if t >= 1.0 - SNAP {
+                b
+            } else {
+                [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]))
+            };
+            (point, piece)
         })
         .collect()
 }
@@ -296,7 +314,12 @@ mod tests {
     #[test]
     fn points_follow_the_line_around_a_bend() {
         let line = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 3.0, 0.0]];
-        let points = place(&line, &fractions(4, 1.0));
+        let placed = place(&line, &fractions(4, 1.0));
+        assert_eq!(
+            placed.iter().map(|p| p.1).collect::<Vec<_>>(),
+            [0, 0, 1, 1, 1]
+        );
+        let points: Vec<Vec3> = placed.iter().map(|p| p.0).collect();
         assert_eq!(
             points,
             [

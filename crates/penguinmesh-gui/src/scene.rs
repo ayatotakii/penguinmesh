@@ -8,6 +8,7 @@ use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::spacing::RidgePoints;
+use penguinmesh_core::surface::SurfaceMesh;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -133,6 +134,72 @@ impl Scene {
             corners,
             mesh_points,
             grid_points: Vec::new(),
+        }
+    }
+
+    /// The scene of a generated surface mesh, in the frame of the scene of
+    /// the surface it was made from, so that the view does not jump.
+    pub fn of_surface(&self, surface: &SurfaceMesh) -> Scene {
+        let mesh = &surface.mesh;
+        let local = |i: u32| self.to_local(mesh.points[i as usize]);
+        const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
+        for (tri, &patch) in mesh.triangles.iter().zip(&surface.triangle_patch) {
+            let corners = tri.map(local);
+            let normal = (corners[1] - corners[0])
+                .cross(corners[2] - corners[0])
+                .normalize_or_zero();
+            let color = patch_color(patch);
+            for (corner, bary) in corners.iter().zip(BARY) {
+                triangles.push(SurfaceVertex {
+                    position: corner.to_array(),
+                    normal: normal.to_array(),
+                    color,
+                    bary,
+                });
+            }
+        }
+        let mut lines = Vec::new();
+        let mut ends: Vec<u32> = Vec::new();
+        let mut grid_points = Vec::new();
+        for (id, ridge) in surface.ridge_points.iter().enumerate() {
+            for segment in ridge.windows(2) {
+                lines.push(LineInstance {
+                    a: local(segment[0]).to_array(),
+                    b: local(segment[1]).to_array(),
+                    ridge: id as f32,
+                });
+            }
+            let closed = ridge.first() == ridge.last();
+            if !closed {
+                ends.extend([ridge[0], ridge[ridge.len() - 1]]);
+            }
+            let inner = if closed {
+                0..ridge.len() - 1
+            } else {
+                1..ridge.len() - 1
+            };
+            grid_points.extend(ridge[inner].iter().map(|&v| PointInstance {
+                position: local(v).to_array(),
+                kind: PointInstance::GRID_POINT,
+            }));
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        Scene {
+            origin: self.origin,
+            radius: self.radius,
+            surface: triangles,
+            lines,
+            corners: ends
+                .into_iter()
+                .map(|v| PointInstance {
+                    position: local(v).to_array(),
+                    kind: PointInstance::CORNER,
+                })
+                .collect(),
+            mesh_points: Vec::new(),
+            grid_points,
         }
     }
 

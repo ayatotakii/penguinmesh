@@ -34,8 +34,9 @@ struct View {
     target: Option<Target>,
     /// The target's image as an egui texture.
     texture: Option<egui::TextureId>,
-    /// `Document::scene_version` of the uploaded scene.
-    scene_version: Option<u64>,
+    /// `Document::scene_version` of the uploaded scene, and whether it is
+    /// the generated surface mesh.
+    scene_version: Option<(u64, bool)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
 }
@@ -48,6 +49,8 @@ pub struct App {
     camera: Camera,
     style: ViewStyle,
     tool: Tool,
+    /// Show the generated surface mesh instead of the original surface.
+    show_surface: bool,
     /// The selected ridges.
     selected: BTreeSet<usize>,
     /// The name being typed for the selected ridge, and which ridge
@@ -72,7 +75,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(file: Option<PathBuf>, recipe: Option<PathBuf>, capture: Option<PathBuf>) -> Self {
+    pub fn new(
+        file: Option<PathBuf>,
+        recipe: Option<PathBuf>,
+        surface: bool,
+        capture: Option<PathBuf>,
+    ) -> Self {
         let mut app = App {
             document: None,
             message: "Open an STL or OBJ file with the Open button, or drop it on the window."
@@ -81,6 +89,7 @@ impl App {
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
             tool: Tool::Select,
+            show_surface: false,
             selected: BTreeSet::new(),
             name_input: None,
             box_start: None,
@@ -103,6 +112,9 @@ impl App {
                     Ok(()) => format!("Loaded ridges from {}", file_name(&recipe)),
                     Err(e) => e,
                 };
+            }
+            if let (true, Some(document)) = (surface, &mut app.document) {
+                document.start_surface();
             }
         }
         app
@@ -481,6 +493,114 @@ impl App {
         );
 
         ui.separator();
+        ui.heading("Surface mesh");
+        let smallest = f64::from(document.scene.radius) * 1e-4;
+        ui.horizontal(|ui| {
+            ui.label("Max size");
+            let speed = document.surface_max_size * 0.01;
+            ui.add(
+                egui::DragValue::new(&mut document.surface_max_size)
+                    .speed(speed)
+                    .range(smallest..=f64::INFINITY)
+                    .max_decimals(6),
+            )
+            .on_hover_text(
+                "Largest edge length inside the faces. Near the ridges the edges \
+                 follow the spacing of the grid points.",
+            );
+            ui.label("Growth");
+            ui.add(
+                egui::DragValue::new(&mut document.surface_growth)
+                    .speed(0.005)
+                    .range(0.0..=2.0)
+                    .max_decimals(3),
+            )
+            .on_hover_text(
+                "How fast the edge length may grow away from the ridges: \
+                 the increase in length per unit of distance.",
+            );
+        });
+        ui.horizontal(|ui| {
+            let generating = document.is_generating();
+            if ui
+                .add_enabled(!generating, egui::Button::new("Generate"))
+                .on_hover_text(
+                    "Fill the faces with triangles that keep the grid points on the ridges.",
+                )
+                .clicked()
+            {
+                document.start_surface();
+                self.message = "Generating the surface mesh…".into();
+            }
+            if generating {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Stop generating. Nothing is kept.")
+                    .clicked()
+                {
+                    document.cancel_surface();
+                    self.message = "Cancelled the surface mesh generation".into();
+                }
+                ui.spinner();
+            } else if document.generated.is_some()
+                && ui
+                    .button("Export…")
+                    .on_hover_text("Save the surface mesh as .stl or .vtk.")
+                    .clicked()
+            {
+                let chosen = rfd::FileDialog::new()
+                    .set_title("Export the surface mesh")
+                    .add_filter("VTK (with quality)", &["vtk"])
+                    .add_filter("STL", &["stl"])
+                    .set_file_name("surface.vtk")
+                    .save_file();
+                if let Some(path) = chosen {
+                    self.message = match document.export_surface(&path) {
+                        Ok(()) => format!("Exported {}", file_name(&path)),
+                        Err(e) => e,
+                    };
+                }
+            }
+        });
+        if let Some(progress) = document.surface_progress() {
+            let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
+            ui.add(egui::ProgressBar::new(done).text(format!(
+                "{} of {} faces done",
+                progress.patches_done, progress.patches
+            )));
+            ui.label(format!("{} triangles so far", progress.triangles));
+        }
+        if let Some(generated) = &document.generated {
+            let c = &generated.check;
+            ui.checkbox(&mut self.show_surface, "Show the surface mesh");
+            ui.label(format!("{} triangles, {} points", c.triangles, c.points));
+            ui.label(format!(
+                "min angle {:.1}° (mean {:.1}°), shape {:.2}",
+                c.min_angle_deg, c.mean_min_angle_deg, c.min_shape
+            ))
+            .on_hover_text("Smallest angle and shape measure of the worst triangle.");
+            ui.label(format!(
+                "six-edge points {:.0}%, edge/size {:.2}–{:.2}",
+                100.0 * c.regular_points,
+                c.min_size_ratio,
+                c.max_size_ratio
+            ));
+            if c.required_hold() {
+                ui.label("Ridge points kept, surface valid.");
+            } else {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!(
+                        "Problem: ridge points kept {}, manifold {}, oriented {}, self-intersections {}",
+                        c.ridge_points_kept, c.manifold, c.oriented, c.self_intersections
+                    ),
+                );
+            }
+        } else if !document.is_generating() {
+            ui.weak("Not generated yet.");
+        }
+
+        ui.separator();
         ui.heading("Show");
         ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
         ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
@@ -494,7 +614,13 @@ impl App {
             document.info.ridges.len(),
             document.info.patches.len()
         ));
-        let chosen: Vec<usize> = self.selected.iter().copied().collect();
+        // The ridges may just have been replaced by a button above (Detect,
+        // Clear): the selection then refers to ridges that no longer exist.
+        let chosen = if changed {
+            Vec::new()
+        } else {
+            existing(&self.selected, document.info.ridges.len())
+        };
         if let Some(&first) = chosen.first() {
             if let [id] = chosen.as_slice() {
                 let ridge = &document.info.ridges[*id];
@@ -880,10 +1006,14 @@ impl App {
         }
 
         if let Some(document) = &self.document {
-            if view.scene_version != Some(document.scene_version) {
-                view.renderer
-                    .set_scene(&render_state.device, &document.scene);
-                view.scene_version = Some(document.scene_version);
+            let shown = match &document.generated {
+                Some(generated) if self.show_surface => &generated.scene,
+                _ => &document.scene,
+            };
+            let scene_key = (document.scene_version, self.show_surface);
+            if view.scene_version != Some(scene_key) {
+                view.renderer.set_scene(&render_state.device, shown);
+                view.scene_version = Some(scene_key);
                 view.marks = None;
             }
             let shown = view.marks.as_ref().is_some_and(|(version, selected)| {
@@ -945,6 +1075,11 @@ impl App {
     /// Debug: once the window has drawn a few frames, save it and quit.
     fn capture_window(&mut self, ui: &egui::Ui) {
         let Some(capture) = &self.capture else { return };
+        // Wait for a surface mesh that is still being generated.
+        if self.document.as_ref().is_some_and(|d| d.is_generating()) {
+            ui.ctx().request_repaint();
+            return;
+        }
         self.frames += 1;
         if self.frames == 5 {
             let (path, done) = (capture.path.clone(), capture.done.clone());
@@ -972,6 +1107,27 @@ struct Capture {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // A surface mesh generated in the background arrives here.
+        if let Some(document) = &mut self.document {
+            if let Some(outcome) = document.poll_surface() {
+                match outcome {
+                    Ok(()) => {
+                        self.show_surface = true;
+                        let triangles =
+                            document.generated.as_ref().map_or(0, |g| g.check.triangles);
+                        self.message = format!("Generated a surface mesh of {triangles} triangles");
+                    }
+                    Err(e) => self.message = format!("Surface mesh: {e}"),
+                }
+            }
+            if document.is_generating() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if document.generated.is_none() {
+                self.show_surface = false;
+            }
+        }
         self.shortcuts(ui);
         // The ridge list sets this again while the pointer is over a row.
         if self.tool == Tool::Select {
@@ -991,6 +1147,15 @@ impl eframe::App for App {
             .show(ui, |ui| self.viewport(ui, frame));
         self.capture_window(ui);
     }
+}
+
+/// The selected ridges that exist among `count` ridges, ascending.
+fn existing(selected: &BTreeSet<usize>, count: usize) -> Vec<usize> {
+    selected
+        .iter()
+        .copied()
+        .filter(|&ridge| ridge < count)
+        .collect()
 }
 
 /// The last part of a path, for short messages.
@@ -1069,4 +1234,17 @@ fn draw_marks(
         )
         .collect();
     (lines, points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Pressing Clear with ridges selected used to index ridges that were gone.
+    #[test]
+    fn selection_of_ridges_that_are_gone_is_ignored() {
+        let selected: BTreeSet<usize> = [2, 7, 9].into_iter().collect();
+        assert_eq!(existing(&selected, 8), [2, 7]);
+        assert!(existing(&selected, 0).is_empty());
+    }
 }

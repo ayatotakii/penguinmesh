@@ -1,10 +1,18 @@
 //! The model being worked on: a surface, its ridges and what follows from
 //! them. All changes go through the core; nothing here depends on egui.
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::read_surface;
+use penguinmesh_core::io::stl::write_stl_binary;
+use penguinmesh_core::io::vtk::{CellData, write_vtk};
+use penguinmesh_core::quality::triangle_quality;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
@@ -14,7 +22,35 @@ use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
 };
 
+use penguinmesh_core::surface::{
+    Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched,
+};
+
 use crate::scene::Scene;
+
+/// A generated surface mesh with its measurements and its picture.
+pub struct Generated {
+    pub surface: SurfaceMesh,
+    pub check: SurfaceCheck,
+    pub scene: Scene,
+}
+
+type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
+
+/// A surface mesh being generated in the background.
+struct Job {
+    result: Receiver<SurfaceResult>,
+    progress: Arc<Mutex<Progress>>,
+    /// Set to ask the generation to stop.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Nobody waits for the result any more: do not let it run on.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 /// What the user edits, and what undo restores.
 #[derive(Clone, PartialEq)]
@@ -48,6 +84,15 @@ pub struct Document {
     net: EdgeNet,
     /// Shortest paths from the point the pointer's path last started at.
     search: Option<PathSearch>,
+    /// Largest edge length inside the faces of the surface mesh.
+    pub surface_max_size: f64,
+    /// How fast the edge length of the surface mesh may grow away from
+    /// the ridges.
+    pub surface_growth: f64,
+    /// The surface mesh generated from the current ridges, if any. It is
+    /// dropped when the ridges or their division change.
+    pub generated: Option<Generated>,
+    job: Option<Job>,
     undo: Vec<State>,
     redo: Vec<State>,
     /// What the last edit changed, if it was a setting that is dragged:
@@ -87,6 +132,10 @@ impl Document {
             graph,
             state: State { ridges, size },
             mesh,
+            surface_max_size: size,
+            surface_growth: SurfaceOptions::DEFAULT_GRADATION,
+            generated: None,
+            job: None,
             undo: Vec::new(),
             redo: Vec::new(),
             dragging: None,
@@ -104,6 +153,9 @@ impl Document {
         self.scene = Scene::new(&self.mesh, &self.graph);
         self.scene.set_grid(&self.graph, &self.grid);
         self.scene_version += 1;
+        // A surface mesh belongs to the ridges it was made from.
+        self.generated = None;
+        self.job = None;
     }
 
     /// Change the state. Returns whether anything changed; a change can be
@@ -121,6 +173,130 @@ impl Document {
         self.redo.clear();
         self.rebuild();
         true
+    }
+
+    /// Start generating a surface mesh from the current ridges, in the
+    /// background: large meshes take a while.
+    pub fn start_surface(&mut self) {
+        let options = SurfaceOptions {
+            max_size: self.surface_max_size,
+            gradation: self.surface_growth,
+            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
+            threads: 0,
+        };
+        let (mesh, graph, grid) = (self.mesh.clone(), self.graph.clone(), self.grid.clone());
+        let (sender, receiver) = channel();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (shown, stop) = (progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let mut watch = |now: Progress| {
+                if let Ok(mut slot) = shown.lock() {
+                    *slot = now;
+                }
+                !stop.load(Ordering::Relaxed)
+            };
+            let result = generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch)
+                .map(|surface| {
+                    let check = check_surface(&mesh, &graph, &grid, &options, &surface);
+                    (surface, check)
+                })
+                .map_err(|e| e.to_string());
+            // Nobody listens any more if the ridges changed meanwhile.
+            let _ = sender.send(result);
+        });
+        self.job = Some(Job {
+            result: receiver,
+            progress,
+            cancel,
+        });
+    }
+
+    /// How far the surface mesh being generated has come.
+    pub fn surface_progress(&self) -> Option<Progress> {
+        let job = self.job.as_ref()?;
+        job.progress.lock().ok().map(|progress| *progress)
+    }
+
+    /// Stop generating the surface mesh.
+    pub fn cancel_surface(&mut self) {
+        self.job = None; // dropping the job asks it to stop
+    }
+
+    pub fn is_generating(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Take over a surface mesh that has finished. Returns the outcome
+    /// once, when it arrives.
+    pub fn poll_surface(&mut self) -> Option<Result<(), String>> {
+        let outcome = match self.job.as_ref()?.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
+        };
+        self.job = None;
+        Some(outcome.map(|(surface, check)| {
+            let scene = self.scene.of_surface(&surface);
+            self.generated = Some(Generated {
+                surface,
+                check,
+                scene,
+            });
+            self.scene_version += 1;
+        }))
+    }
+
+    /// Write the generated surface mesh: .stl, or .vtk with the quality
+    /// and the patch of every triangle.
+    pub fn export_surface(&self, path: &Path) -> Result<(), String> {
+        let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let generated = self
+            .generated
+            .as_ref()
+            .ok_or("there is no surface mesh yet")?;
+        let mesh = &generated.surface.mesh;
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        // Refuse an unknown format before creating the file.
+        if !matches!(extension.as_str(), "stl" | "vtk") {
+            return Err(format!(
+                "{}: unsupported format '.{extension}' (use .stl or .vtk)",
+                path.display()
+            ));
+        }
+        let mut w = BufWriter::new(File::create(path).map_err(|e| context(&e))?);
+        match extension.as_str() {
+            "stl" => write_stl_binary(&mut w, mesh).map_err(|e| context(&e))?,
+            "vtk" => {
+                let quality = triangle_quality(mesh);
+                let patch: Vec<f64> = generated
+                    .surface
+                    .triangle_patch
+                    .iter()
+                    .map(|&p| f64::from(p))
+                    .collect();
+                let cell_data = [
+                    CellData {
+                        name: "min_angle_deg",
+                        values: &quality.min_angle_deg,
+                    },
+                    CellData {
+                        name: "shape",
+                        values: &quality.shape,
+                    },
+                    CellData {
+                        name: "patch",
+                        values: &patch,
+                    },
+                ];
+                write_vtk(&mut w, mesh, &cell_data).map_err(|e| context(&e))?;
+            }
+            _ => unreachable!("the format was checked above"),
+        }
+        w.flush().map_err(|e| context(&e))
     }
 
     /// Target length of a segment on ridges without a count of their own.
@@ -507,6 +683,65 @@ mod tests {
         assert_eq!(doc.info.ridges[1].name.as_deref(), Some("inlet"));
         doc.set_ridge_name(1, "").unwrap();
         assert_eq!(doc.info.ridges[1].name, None);
+    }
+
+    #[test]
+    fn surface_mesh_is_generated_and_dropped_when_ridges_change() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        doc.start_surface();
+        assert!(doc.is_generating());
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_surface() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        outcome.unwrap();
+        let generated = doc.generated.as_ref().unwrap();
+        assert!(generated.check.required_hold());
+        assert_eq!(
+            generated.scene.surface.len(),
+            generated.surface.mesh.triangles.len() * 3
+        );
+        assert_eq!(generated.scene.origin, doc.scene.origin);
+
+        let file = std::env::temp_dir().join(format!("pmesh-gui-{}.vtk", std::process::id()));
+        doc.export_surface(&file).unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("SCALARS patch")
+        );
+        std::fs::remove_file(file).unwrap();
+        assert!(doc.export_surface(Path::new("mesh.obj")).is_err());
+
+        doc.delete_ridges(&[0]);
+        assert!(doc.generated.is_none());
+    }
+
+    #[test]
+    fn surface_generation_reports_progress_and_can_be_cancelled() {
+        let mut doc = sample();
+        doc.set_segment_size(0.02);
+        doc.surface_max_size = 0.02;
+        doc.start_surface();
+        // A mesh this fine takes long enough to be caught in the middle.
+        let started = std::time::Instant::now();
+        let progress = loop {
+            let progress = doc.surface_progress().unwrap();
+            if progress.triangles > 0 || started.elapsed().as_secs() > 20 {
+                break progress;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(progress.patches, 8);
+        assert!(progress.triangles >= 140);
+        doc.cancel_surface();
+        assert!(!doc.is_generating());
+        assert!(doc.generated.is_none());
+        assert!(doc.poll_surface().is_none());
     }
 
     #[test]
