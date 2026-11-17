@@ -23,7 +23,7 @@ use crate::renderer::ViewStyle;
 #[derive(Parser)]
 #[command(name = "pmesh-gui", version, about = "PenguinMesh graphical interface")]
 struct Args {
-    /// Surface file to open (.stl).
+    /// Surface file to open (.stl or .obj).
     file: Option<PathBuf>,
     /// Recipe with the ridges to load for the surface.
     #[arg(long, value_name = "FILE", requires = "file")]

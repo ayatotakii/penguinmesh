@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use penguinmesh_core::TriMesh;
-use penguinmesh_core::io::stl::read_stl;
+use penguinmesh_core::io::read_surface;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
@@ -64,13 +64,7 @@ enum Setting {
 impl Document {
     /// Read a surface file and detect its ridges with the default angles.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let is_stl = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
-        if !is_stl {
-            return Err(format!("{}: only .stl files can be opened", path.display()));
-        }
-        let mesh = read_stl(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mesh = read_surface(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let options = RidgeOptions::default();
         let ridges = RidgeSet::detect(&mesh, &options);
         let graph = ridges.graph(&mesh);

@@ -95,7 +95,7 @@ fn parse_ascii(bytes: &[u8]) -> Result<Vec<Vec3>, Error> {
 
 /// Merge corners with identical coordinates. Points are numbered in order of
 /// first appearance, so the result does not depend on hash iteration order.
-fn weld(corners: &[Vec3]) -> Result<TriMesh, Error> {
+pub(crate) fn weld(corners: &[Vec3]) -> Result<TriMesh, Error> {
     let mut index: HashMap<[u64; 3], u32> = HashMap::new();
     let mut points = Vec::new();
     let mut triangles = Vec::with_capacity(corners.len() / 3);

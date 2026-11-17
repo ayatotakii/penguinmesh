@@ -75,7 +75,8 @@ impl App {
     pub fn new(file: Option<PathBuf>, recipe: Option<PathBuf>, capture: Option<PathBuf>) -> Self {
         let mut app = App {
             document: None,
-            message: "Open an STL file with the Open button, or drop it on the window.".into(),
+            message: "Open an STL or OBJ file with the Open button, or drop it on the window."
+                .into(),
             path_input: String::new(),
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
@@ -249,12 +250,12 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .button("Open…")
-                .on_hover_text("Choose an STL file. You can also drop one on the window.")
+                .on_hover_text("Choose an STL or OBJ file. You can also drop one on the window.")
                 .clicked()
             {
                 let chosen = rfd::FileDialog::new()
                     .set_title("Open a surface")
-                    .add_filter("STL surface", &["stl", "STL"])
+                    .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
                     .pick_file();
                 if let Some(path) = chosen {
                     self.open(&path);
@@ -263,7 +264,7 @@ impl App {
             // The path can also be typed or pasted; Enter opens it.
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.path_input)
-                    .hint_text("path to an .stl file")
+                    .hint_text("path to an .stl or .obj file")
                     .desired_width(320.0),
             );
             if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

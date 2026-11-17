@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
-use penguinmesh_core::io::stl::{read_stl, write_stl_binary};
+use penguinmesh_core::io::stl::write_stl_binary;
 use penguinmesh_core::io::vtk::{CellData, write_vtk, write_vtk_lines};
 use penguinmesh_core::quality::{Summary, triangle_quality};
 use penguinmesh_core::recipe::Recipe;
@@ -31,7 +31,7 @@ struct Cli {
 enum Command {
     /// Inspect a surface: size, connectivity defects and triangle quality.
     Info {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Edges whose neighbouring normals differ by more than this many
         /// degrees are counted as feature edges.
@@ -44,7 +44,7 @@ enum Command {
     /// Extract ridges: the feature lines of a surface, the corners where they
     /// end and the patches they enclose.
     Ridges {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// An edge is a feature edge when the normals of its two triangles
         /// differ by more than this many degrees.
@@ -67,7 +67,7 @@ enum Command {
     /// Place grid points on the ridges: divide every ridge into segments of
     /// a target size, or as the recipe says for single ridges.
     Points {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Target length of a segment. Needed unless the recipe has one;
         /// replaces the recipe's if both are given.
@@ -100,7 +100,7 @@ enum Command {
     /// Convert a surface. The output format follows the extension:
     /// .vtk (with triangle quality as cell data) or .stl (binary).
     Convert {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         input: PathBuf,
         /// Output file (.vtk or .stl).
         output: PathBuf,
@@ -112,7 +112,7 @@ enum RecipeAction {
     /// Write a recipe with the ridges found by automatic detection,
     /// replacing the file if it exists.
     Detect {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Recipe file to write.
         recipe: PathBuf,
@@ -124,7 +124,7 @@ enum RecipeAction {
     /// Add a ridge through mesh points. Points that are not neighbours are
     /// joined by the shortest path along mesh edges.
     Add {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Recipe file to change; it is created if it does not exist.
         recipe: PathBuf,
@@ -134,7 +134,7 @@ enum RecipeAction {
     },
     /// Remove ridges, given by number or name as listed by `pmesh ridges`.
     Remove {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Recipe file to change.
         recipe: PathBuf,
@@ -149,7 +149,7 @@ enum RecipeAction {
     /// Give a ridge a name to refer to it by, or take the name away.
     /// A ridge keeps its number either way.
     Name {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Recipe file to change.
         recipe: PathBuf,
@@ -165,7 +165,7 @@ enum RecipeAction {
     },
     /// Set how ridges are divided into grid segments.
     Set {
-        /// Surface file (.stl).
+        /// Surface file (.stl or .obj).
         file: PathBuf,
         /// Recipe file to change.
         recipe: PathBuf,
@@ -314,14 +314,7 @@ fn extension(path: &Path) -> String {
 }
 
 fn read_surface(path: &Path) -> Result<TriMesh> {
-    match extension(path).as_str() {
-        "stl" => read_stl(path).map_err(|e| format!("{}: {e}", path.display()).into()),
-        other => Err(format!(
-            "{}: unsupported input format '.{other}' (supported: .stl)",
-            path.display()
-        )
-        .into()),
-    }
+    penguinmesh_core::io::read_surface(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 fn write_surface(path: &Path, mesh: &TriMesh) -> Result<()> {

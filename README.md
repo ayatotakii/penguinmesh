@@ -4,7 +4,7 @@ A next-generation mesh generator for the AI era: unstructured meshes for CFD, wr
 
 PenguinMesh aims to be easy to use, high in quality and rich in features. Everything it does is available from the command line with machine-readable output, so people and AI agents can drive it alike. The meshing methods are not fixed in advance; they follow what measurably works best.
 
-Today PenguinMesh can inspect an STL surface, extract its ridges (feature lines), and edit them in a 3D window.
+Today PenguinMesh can inspect an STL or OBJ surface, extract its ridges (feature lines), and edit them in a 3D window.
 
 ## Build
 
@@ -46,7 +46,7 @@ In the window, the tools of the ridge mode are **Select** and **Add ridge**:
 - **Size for all ridges** divides every ridge into grid points about that far apart.
 - With ridges selected, **Segments** gives each of them that number of segments, and **Size** gives each the number of segments that comes closest to that length, so ridges of different lengths get different numbers. **Growth** makes the segments grow from one end to the other.
 - Changing **Size for all ridges** replaces the segments and sizes set for single ridges. **Locked** protects a ridge from that, and from settings applied to several ridges at once.
-- **Save recipe** writes the ridges and their division to `<name>.recipe.json` next to the STL file.
+- **Save recipe** writes the ridges and their division to `<name>.recipe.json` next to the surface file.
 
 The saved ridges can be used from the command line:
 
