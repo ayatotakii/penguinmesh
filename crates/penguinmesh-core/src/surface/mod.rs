@@ -255,10 +255,15 @@ pub fn generate_surface_watched(
         .into_iter()
         .map(|job| job.into_inner().unwrap().expect("every patch finished"))
         .collect();
+    // A point that is not fixed is in one patch only and may have moved
+    // there; fixed points are the same in every patch.
     let mut used = vec![false; work.points.len()];
     for patch in &patches {
         for (local, &global) in patch.global.iter().enumerate() {
-            used[global as usize] |= !patch.work.around[local].is_empty();
+            if !patch.work.around[local].is_empty() {
+                used[global as usize] = true;
+                work.points[global as usize] = patch.work.points[local];
+            }
         }
     }
     let mut new_index = vec![u32::MAX; work.points.len()];
