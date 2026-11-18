@@ -91,7 +91,7 @@ fn info_text_is_readable() {
 fn convert_writes_vtk_and_stl_that_reads_back() {
     let dir = workdir("convert");
     assert!(
-        pmesh(&["convert", "tetra.stl", "out.vtk"], &dir)
+        pmesh(&["convert", "tetra.stl", "out.vtk", "--ascii"], &dir)
             .status
             .success()
     );
@@ -99,6 +99,14 @@ fn convert_writes_vtk_and_stl_that_reads_back() {
     assert!(vtk.contains("POINTS 4 double"));
     assert!(vtk.contains("SCALARS min_angle_deg double 1"));
     assert!(vtk.contains("SCALARS shape double 1"));
+    // Binary by default: the same header, smaller numbers.
+    assert!(
+        pmesh(&["convert", "tetra.stl", "bin.vtk"], &dir)
+            .status
+            .success()
+    );
+    let binary = std::fs::read(dir.join("bin.vtk")).unwrap();
+    assert!(binary.starts_with(b"# vtk DataFile Version 3.0\nPenguinMesh surface\nBINARY\n"));
 
     assert!(
         pmesh(&["convert", "tetra.stl", "copy.stl"], &dir)
@@ -119,10 +127,10 @@ fn errors_go_to_stderr_with_a_failing_exit_code() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).starts_with("error: missing.stl:"));
 
-    let format = pmesh(&["convert", "tetra.stl", "out.obj"], &dir);
+    let format = pmesh(&["convert", "tetra.stl", "out.ply"], &dir);
     assert!(!format.status.success());
     assert!(String::from_utf8_lossy(&format.stderr).contains("unsupported output format"));
-    assert!(!dir.join("out.obj").exists());
+    assert!(!dir.join("out.ply").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -570,10 +578,67 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
         &["project", "set", "p.pmesh.json", "--part", "farfield"],
         &dir,
     );
-    let report = run(&["surface", "p.pmesh.json", "--size", "0.5", "--json"]);
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--surface-max-size",
+        "0.6",
+        "--surface-growth",
+        "0.3",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"surface_max_size\": 0.6"), "{text}");
+    // Made with settings that are not the project's, a mesh is not kept.
+    let text = run(&["surface", "p.pmesh.json", "--size", "0.5"]);
+    assert!(text.contains("not kept"), "{text}");
+    assert!(!dir.join("p.meshes").exists());
+    run(&["project", "set", "p.pmesh.json", "--size", "0.5"]);
+    let report = run(&["surface", "p.pmesh.json", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["manifold"], true);
     assert_eq!(report["self_intersections"], 0);
+    // The mesh of a project is kept next to it, and can be written out.
+    assert!(dir.join("p.meshes/surface.vtk").exists());
+    assert!(dir.join("p.meshes/surface.json").exists());
+    let text = run(&[
+        "project",
+        "export",
+        "p.pmesh.json",
+        "mesh.obj",
+        "--surface-mesh",
+    ]);
+    assert!(text.contains("the surface mesh"), "{text}");
+    assert!(
+        std::fs::read_to_string(dir.join("mesh.obj"))
+            .unwrap()
+            .contains("\nf ")
+    );
+    let text = run(&[
+        "project",
+        "export",
+        "p.pmesh.json",
+        "far.stl",
+        "--part",
+        "farfield",
+    ]);
+    assert!(text.contains("part 'farfield' (12 triangles)"), "{text}");
+    let back = run(&["info", "far.stl", "--json"]);
+    let back: serde_json::Value = serde_json::from_str(&back).unwrap();
+    assert_eq!(back["triangles"], 12);
+    // Once the ridges change, the kept mesh no longer belongs to the project.
+    run(&["project", "remove-ridge", "p.pmesh.json", "--ridge", "6"]);
+    let error = fails(
+        &[
+            "project",
+            "export",
+            "p.pmesh.json",
+            "m.vtk",
+            "--surface-mesh",
+        ],
+        &dir,
+    );
+    assert!(error.contains("no surface mesh is kept"), "{error}");
 
     let error = fails(
         &["project", "rename", "p.pmesh.json", "body", "farfield"],

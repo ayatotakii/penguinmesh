@@ -2,8 +2,6 @@
 //! follows from them. All changes go through the core; nothing here
 //! depends on egui.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -11,10 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::read_surface;
-use penguinmesh_core::io::stl::write_stl_binary;
-use penguinmesh_core::io::vtk::{CellData, write_vtk};
+use penguinmesh_core::io::vtk::VtkEncoding;
+use penguinmesh_core::io::write_surface;
+use penguinmesh_core::kept::{
+    forget_surface, keep_surface, kept_surface, meshes_folder, surface_fingerprint,
+};
 use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
-use penguinmesh_core::quality::triangle_quality;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
@@ -34,6 +34,8 @@ pub struct Generated {
     pub surface: SurfaceMesh,
     pub check: SurfaceCheck,
     pub scene: Scene,
+    /// Fingerprint of what it was made from, to keep it with the project.
+    fingerprint: String,
 }
 
 type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
@@ -41,6 +43,7 @@ type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
 /// A surface mesh being generated in the background.
 struct Job {
     result: Receiver<SurfaceResult>,
+    fingerprint: String,
     progress: Arc<Mutex<Progress>>,
     /// Set to ask the generation to stop.
     cancel: Arc<AtomicBool>,
@@ -162,6 +165,10 @@ impl Document {
             None => default_size(radius(&assembly.mesh)),
         };
         project.segment_size = Some(size);
+        let document_max_size = project.surface_max_size.unwrap_or(size);
+        let document_growth = project
+            .surface_growth
+            .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
         let options = RidgeOptions::default();
         let mut document = Document {
             path,
@@ -180,8 +187,8 @@ impl Document {
             built: surfaces.clone(),
             assembly,
             state: State { project, surfaces },
-            surface_max_size: size,
-            surface_growth: SurfaceOptions::DEFAULT_GRADATION,
+            surface_max_size: document_max_size,
+            surface_growth: document_growth,
             generated: None,
             job: None,
             undo: Vec::new(),
@@ -192,6 +199,7 @@ impl Document {
         distribute_points(&document.assembly.mesh, &document.assembly.ridges, size)
             .map_err(|e| e.to_string())?;
         document.rebuild();
+        document.take_kept_surface();
         Ok(document)
     }
 
@@ -296,15 +304,8 @@ impl Document {
     /// Start generating a surface mesh from the current ridges, in the
     /// background: large meshes take a while.
     pub fn start_surface(&mut self) {
-        let options = SurfaceOptions {
-            max_size: self.surface_max_size,
-            patch_max_size: self
-                .assembly
-                .patch_max_sizes(&self.graph, self.surface_max_size),
-            gradation: self.surface_growth,
-            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
-            threads: 0,
-        };
+        let options = self.surface_options();
+        let fingerprint = surface_fingerprint(self.mesh(), &self.graph, &self.grid, &options);
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(Progress::default()));
@@ -328,9 +329,48 @@ impl Document {
         });
         self.job = Some(Job {
             result: receiver,
+            fingerprint,
             progress,
             cancel,
         });
+    }
+
+    /// The settings of the surface mesh generation as they are now.
+    fn surface_options(&self) -> SurfaceOptions {
+        SurfaceOptions {
+            max_size: self.surface_max_size,
+            patch_max_size: self
+                .assembly
+                .patch_max_sizes(&self.graph, self.surface_max_size),
+            gradation: self.surface_growth,
+            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
+            threads: 0,
+        }
+    }
+
+    /// Show the surface mesh kept with the project, if it was made from
+    /// the parts, ridges and settings as they are now. Returns whether
+    /// there was one.
+    fn take_kept_surface(&mut self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let options = self.surface_options();
+        let fingerprint = surface_fingerprint(self.mesh(), &self.graph, &self.grid, &options);
+        // A kept mesh that cannot be read is made again on request.
+        let Ok(Some(surface)) = kept_surface(&meshes_folder(path), &fingerprint) else {
+            return false;
+        };
+        let check = check_surface(self.mesh(), &self.graph, &self.grid, &options, &surface);
+        let scene = self.scene.of_surface(&surface, &self.patch_opacity);
+        self.generated = Some(Generated {
+            surface,
+            check,
+            scene,
+            fingerprint,
+        });
+        self.scene_version += 1;
+        true
     }
 
     /// How far the surface mesh being generated has come.
@@ -356,68 +396,41 @@ impl Document {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
-        self.job = None;
+        let fingerprint = self.job.take().expect("a job").fingerprint.clone();
         Some(outcome.map(|(surface, check)| {
             let scene = self.scene.of_surface(&surface, &self.patch_opacity);
             self.generated = Some(Generated {
                 surface,
                 check,
                 scene,
+                fingerprint,
             });
             self.scene_version += 1;
         }))
     }
 
-    /// Write the generated surface mesh: .stl, or .vtk with the quality
-    /// and the patch of every triangle.
-    pub fn export_surface(&self, path: &Path) -> Result<(), String> {
-        let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    /// Write the generated surface mesh: .vtk with the quality and the
+    /// patch of every triangle, .obj or .stl.
+    pub fn export_surface(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
         let generated = self
             .generated
             .as_ref()
             .ok_or("there is no surface mesh yet")?;
-        let mesh = &generated.surface.mesh;
-        let extension = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        // Refuse an unknown format before creating the file.
-        if !matches!(extension.as_str(), "stl" | "vtk") {
-            return Err(format!(
-                "{}: unsupported format '.{extension}' (use .stl or .vtk)",
-                path.display()
-            ));
-        }
-        let mut w = BufWriter::new(File::create(path).map_err(|e| context(&e))?);
-        match extension.as_str() {
-            "stl" => write_stl_binary(&mut w, mesh).map_err(|e| context(&e))?,
-            "vtk" => {
-                let quality = triangle_quality(mesh);
-                let patch: Vec<f64> = generated
-                    .surface
-                    .triangle_patch
-                    .iter()
-                    .map(|&p| f64::from(p))
-                    .collect();
-                let cell_data = [
-                    CellData {
-                        name: "min_angle_deg",
-                        values: &quality.min_angle_deg,
-                    },
-                    CellData {
-                        name: "shape",
-                        values: &quality.shape,
-                    },
-                    CellData {
-                        name: "patch",
-                        values: &patch,
-                    },
-                ];
-                write_vtk(&mut w, mesh, &cell_data).map_err(|e| context(&e))?;
-            }
-            _ => unreachable!("the format was checked above"),
-        }
-        w.flush().map_err(|e| context(&e))
+        let surface = &generated.surface;
+        write_surface(path, &surface.mesh, Some(&surface.triangle_patch), encoding)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Write the surface of a part as it was read or made: .vtk with the
+    /// quality of every triangle, .obj or .stl.
+    pub fn export_part(
+        &self,
+        part: usize,
+        path: &Path,
+        encoding: VtkEncoding,
+    ) -> Result<(), String> {
+        write_surface(path, &self.state.surfaces[part], None, encoding)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Target length of a segment on ridges without a count of their own.
@@ -617,10 +630,19 @@ impl Document {
             return Err(context(&"a project file ends with .pmesh.json"));
         }
         let mut project = self.state.project.clone();
+        project.surface_max_size = Some(self.surface_max_size);
+        project.surface_growth = Some(self.surface_growth);
         project
             .files_relative_to(folder_of(path))
             .map_err(|e| context(&e))?;
         project.write(path).map_err(|e| context(&e))?;
+        // The mesh goes with the project; one made from other inputs does not.
+        let folder = meshes_folder(path);
+        match &self.generated {
+            Some(generated) => keep_surface(&folder, &generated.surface, &generated.fingerprint),
+            None => forget_surface(&folder),
+        }
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -1065,6 +1087,11 @@ mod tests {
         assert_eq!(doc.import(&[path.to_path_buf()]).unwrap(), ["cube"]);
         assert_eq!(doc.graph.ridges.len(), 14 + 12);
         assert!(doc.import(&[PathBuf::from("missing.stl")]).is_err());
+        // A part is written as it was read.
+        let file = std::env::temp_dir().join(format!("pmesh-gui-part-{}.obj", std::process::id()));
+        doc.export_part(1, &file, VtkEncoding::Binary).unwrap();
+        assert_eq!(read_surface(&file).unwrap().triangles.len(), 12);
+        std::fs::remove_file(file).unwrap();
         assert_eq!(doc.project().parts.len(), 2);
     }
 
@@ -1106,17 +1133,40 @@ mod tests {
         assert_eq!(generated.scene.origin, doc.scene.origin);
 
         let file = std::env::temp_dir().join(format!("pmesh-gui-{}.vtk", std::process::id()));
-        doc.export_surface(&file).unwrap();
+        doc.export_surface(&file, VtkEncoding::Ascii).unwrap();
         assert!(
             std::fs::read_to_string(&file)
                 .unwrap()
                 .contains("SCALARS patch")
         );
         std::fs::remove_file(file).unwrap();
-        assert!(doc.export_surface(Path::new("mesh.obj")).is_err());
+        assert!(
+            doc.export_surface(Path::new("mesh.ply"), VtkEncoding::Binary)
+                .is_err()
+        );
+
+        // Saved with the project, the mesh is there again when it is opened.
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let project = folder.join("case.pmesh.json");
+        doc.save(&project).unwrap();
+        assert!(folder.join("case.meshes/surface.vtk").exists());
+        let opened = Document::open(&project).unwrap();
+        let kept = opened.generated.as_ref().expect("the kept mesh");
+        assert_eq!(kept.surface, doc.generated.as_ref().unwrap().surface);
+        assert!(kept.check.required_hold());
+        // Other settings: the kept mesh is out of date and not shown.
+        let mut text = std::fs::read_to_string(&project).unwrap();
+        text = text.replace("\"surface_max_size\": 0.2", "\"surface_max_size\": 0.3");
+        std::fs::write(&project, text).unwrap();
+        assert!(Document::open(&project).unwrap().generated.is_none());
 
         doc.delete_ridges(&[0]);
         assert!(doc.generated.is_none());
+        // Saving without a mesh forgets the one kept before.
+        doc.save(&project).unwrap();
+        assert!(!folder.join("case.meshes").exists());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

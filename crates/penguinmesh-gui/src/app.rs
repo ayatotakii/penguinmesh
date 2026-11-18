@@ -10,6 +10,7 @@ use eframe::egui_wgpu;
 use eframe::wgpu;
 use glam::Vec2;
 
+use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
 
 use crate::camera::Camera;
@@ -53,6 +54,8 @@ pub struct App {
     tool: Tool,
     /// Show the generated surface mesh instead of the original surface.
     show_surface: bool,
+    /// Export .vtk as text instead of binary.
+    ascii_vtk: bool,
     /// The selected ridges.
     selected: BTreeSet<usize>,
     /// The part selected in the outliner.
@@ -95,6 +98,7 @@ impl App {
             style: ViewStyle::default(),
             tool: Tool::Select,
             show_surface: false,
+            ascii_vtk: false,
             selected: BTreeSet::new(),
             part: None,
             part_name: None,
@@ -126,12 +130,18 @@ impl App {
         match Document::open(path) {
             Ok(document) => {
                 self.camera = document.scene.fitted_camera();
+                let kept = if document.generated.is_some() {
+                    ", with the surface mesh kept with it"
+                } else {
+                    ""
+                };
                 self.message = format!(
-                    "Opened {}: {} parts, {} ridges",
+                    "Opened {}: {} parts, {} ridges{kept}",
                     file_name(path),
                     document.project().parts.len(),
                     document.graph.ridges.len()
                 );
+                self.show_surface = document.generated.is_some();
                 self.path_input = path.display().to_string();
                 self.document = Some(document);
                 self.clear_interaction();
@@ -170,6 +180,15 @@ impl App {
             Err(e) => e,
         };
         self.clear_interaction();
+    }
+
+    /// How .vtk files are written.
+    fn encoding(&self) -> VtkEncoding {
+        if self.ascii_vtk {
+            VtkEncoding::Ascii
+        } else {
+            VtkEncoding::Binary
+        }
     }
 
     /// Save the project, asking where if it was never saved or if `ask`.
@@ -463,6 +482,7 @@ impl App {
     /// The list of parts and of generated meshes, with what can be done to
     /// the selected part. Returns whether the parts changed.
     fn outliner(&mut self, ui: &mut egui::Ui) -> bool {
+        let encoding = self.encoding();
         let Some(document) = &mut self.document else {
             return false;
         };
@@ -594,6 +614,18 @@ impl App {
                         part.geometry.triangles, part.geometry.points
                     ));
                     if ui
+                        .button("Export…")
+                        .on_hover_text("Save the surface of the part as .vtk, .obj or .stl.")
+                        .clicked()
+                        && let Some(path) =
+                            export_dialog(&format!("Export {}", part.name), &part.name)
+                    {
+                        self.message = match document.export_part(i, &path, encoding) {
+                            Ok(()) => format!("Exported {}", file_name(&path)),
+                            Err(e) => e,
+                        };
+                    }
+                    if ui
                         .button("Remove")
                         .on_hover_text("Remove the part with its ridges.")
                         .clicked()
@@ -668,6 +700,17 @@ impl App {
                         "Surface mesh  ({} triangles)",
                         generated.check.triangles
                     ));
+                    if ui
+                        .small_button("Export…")
+                        .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
+                        .clicked()
+                        && let Some(path) = export_dialog("Export the surface mesh", "surface")
+                    {
+                        self.message = match document.export_surface(&path, encoding) {
+                            Ok(()) => format!("Exported {}", file_name(&path)),
+                            Err(e) => e,
+                        };
+                    }
                 });
             }
             None => {
@@ -688,6 +731,7 @@ impl App {
         if self.outliner(ui) {
             return; // the parts changed: everything below is out of date
         }
+        let encoding = self.encoding();
         let Some(document) = &mut self.document else {
             return;
         };
@@ -861,23 +905,23 @@ impl App {
             } else if document.generated.is_some()
                 && ui
                     .button("Export…")
-                    .on_hover_text("Save the surface mesh as .stl or .vtk.")
+                    .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
                     .clicked()
+                && let Some(path) = export_dialog("Export the surface mesh", "surface")
             {
-                let chosen = rfd::FileDialog::new()
-                    .set_title("Export the surface mesh")
-                    .add_filter("VTK (with quality)", &["vtk"])
-                    .add_filter("STL", &["stl"])
-                    .set_file_name("surface.vtk")
-                    .save_file();
-                if let Some(path) = chosen {
-                    self.message = match document.export_surface(&path) {
-                        Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => e,
-                    };
-                }
+                self.message = match document.export_surface(&path, encoding) {
+                    Ok(()) => format!("Exported {}", file_name(&path)),
+                    Err(e) => e,
+                };
             }
         });
+        if document.generated.is_some() && !document.is_generating() {
+            ui.checkbox(&mut self.ascii_vtk, "Export .vtk as text")
+                .on_hover_text(
+                    "Write the numbers of a .vtk file as text, which is easy to read \
+                     but large, instead of binary.",
+                );
+        }
         if let Some(progress) = document.surface_progress() {
             let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
             ui.add(egui::ProgressBar::new(done).text(format!(
@@ -1476,6 +1520,23 @@ fn existing(selected: &BTreeSet<usize>, count: usize) -> Vec<usize> {
         .copied()
         .filter(|&ridge| ridge < count)
         .collect()
+}
+
+/// Ask where to write a surface. The format follows the extension; a name
+/// without one gets .vtk.
+fn export_dialog(title: &str, name: &str) -> Option<PathBuf> {
+    let path = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("VTK (with quality)", &["vtk"])
+        .add_filter("OBJ", &["obj"])
+        .add_filter("STL", &["stl"])
+        .set_file_name(format!("{name}.vtk"))
+        .save_file()?;
+    Some(if path.extension().is_none() {
+        path.with_extension("vtk")
+    } else {
+        path
+    })
 }
 
 /// `path`, ending in .pmesh.json: a file dialog may leave the ending off.

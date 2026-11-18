@@ -44,6 +44,14 @@ pub struct Project {
     /// own, once it has been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_size: Option<f64>,
+    /// Largest edge length in the faces of parts without a mesh size of
+    /// their own, once it has been set. Without it, the segment size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_max_size: Option<f64>,
+    /// How fast the edge length may grow away from the ridges, once it has
+    /// been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_growth: Option<f64>,
     #[serde(default)]
     pub parts: Vec<Part>,
 }
@@ -204,6 +212,8 @@ impl Project {
         Project {
             version: PROJECT_VERSION,
             segment_size: None,
+            surface_max_size: None,
+            surface_growth: None,
             parts: Vec::new(),
         }
     }

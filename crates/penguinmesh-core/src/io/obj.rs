@@ -1,9 +1,10 @@
-//! Wavefront OBJ: reading surfaces.
+//! Wavefront OBJ: reading and writing surfaces.
 //!
 //! Only the geometry is read: `v` lines (points) and `f` lines (faces).
 //! Texture coordinates, normals, groups and materials are ignored. Faces
 //! with more than three corners are split into triangles.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::io::stl::weld;
@@ -14,6 +15,19 @@ use crate::{Error, TriMesh};
 /// for STL: exporters often repeat points along texture seams.
 pub fn read_obj(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
     parse_obj(&std::fs::read_to_string(path)?)
+}
+
+/// Write a surface as OBJ: its points and triangles, nothing else. The
+/// numbers are written so that reading them gives the same values.
+pub fn write_obj(mut w: impl Write, mesh: &TriMesh) -> Result<(), Error> {
+    writeln!(w, "# PenguinMesh surface")?;
+    for [x, y, z] in &mesh.points {
+        writeln!(w, "v {x} {y} {z}")?;
+    }
+    for [a, b, c] in &mesh.triangles {
+        writeln!(w, "f {} {} {}", a + 1, b + 1, c + 1)?;
+    }
+    Ok(())
 }
 
 pub fn parse_obj(text: &str) -> Result<TriMesh, Error> {
@@ -120,5 +134,21 @@ mod tests {
         assert!(error("v 0 0 0\nv 1 0 0\nf 1 2\n").contains("three corners"));
         assert!(error("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").contains("does not exist"));
         assert!(error("v 0 0 0\n").contains("no faces"));
+    }
+
+    #[test]
+    fn written_surface_reads_back() {
+        let mut mesh = crate::testutil::cube();
+        mesh.points[2] = [0.1, -2.5e-7, 3.0e12];
+        let mut out = Vec::new();
+        write_obj(&mut out, &mesh).unwrap();
+        let read = parse_obj(&String::from_utf8(out).unwrap()).unwrap();
+        // Reading numbers the points in the order the faces use them.
+        let corners = |m: &TriMesh| {
+            (0..m.triangles.len())
+                .map(|t| m.corners(t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(corners(&read), corners(&mesh));
     }
 }

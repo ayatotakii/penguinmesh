@@ -93,9 +93,16 @@ pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
 pmesh surface case.pmesh.json --max-size 0.3 --json
 ```
 
+Surfaces are written as `.vtk` (with the quality of every triangle as cell data; binary unless `--ascii` is given), `.obj` or `.stl`. When a project is meshed with its own settings, the mesh is also kept next to it (`case.meshes/` for `case.pmesh.json`), so that the GUI shows it when the project is opened again. A kept mesh is used only if the parts, ridges and settings are still the ones it was made from. Parts and the kept mesh are written out with:
+
+```
+pmesh project export case.pmesh.json body.obj --part body
+pmesh project export case.pmesh.json surface.vtk --surface-mesh
+```
+
 The report lists the properties the mesh must have (ridge points kept, a valid surface without self-intersections) and its quality (smallest angle, shape, edge length against the target size).
 
-In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` or `.stl`. Changing the ridges or their division discards the generated mesh.
+In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** keeps the mesh with the project. Changing the ridges or their division discards the generated mesh.
 
 `pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
 
