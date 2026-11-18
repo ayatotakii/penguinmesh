@@ -182,41 +182,6 @@ fn ridges_text_lists_every_ridge_and_patch() {
 }
 
 #[test]
-fn ridges_follow_the_edits_of_a_recipe() {
-    let dir = workdir("recipe");
-    // All tetrahedron edges except the one between points 0 and 1: two faces merge.
-    let recipe = r#"{"version": 1, "geometry": {"points": 4, "triangles": 4},
-        "ridges": {"corner_angle_deg": 45.0,
-                   "edges": [[0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]}}"#;
-    std::fs::write(dir.join("tetra.recipe.json"), recipe).unwrap();
-    let out = pmesh(
-        &[
-            "ridges",
-            "tetra.stl",
-            "--recipe",
-            "tetra.recipe.json",
-            "--json",
-        ],
-        &dir,
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["patches"].as_array().unwrap().len(), 3);
-
-    let wrong = pmesh(
-        &["ridges", &sample(), "--recipe", "tetra.recipe.json"],
-        &dir,
-    );
-    assert!(!wrong.status.success());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("was made for a geometry"));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn points_divide_the_ridges_of_the_sample() {
     let dir = workdir("points");
     let out = pmesh(
@@ -255,30 +220,87 @@ fn points_divide_the_ridges_of_the_sample() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Run `pmesh` in `dir` and return its output, failing the test if it fails.
+fn ok(args: &[&str], dir: &PathBuf) -> String {
+    let out = pmesh(args, dir);
+    assert!(
+        out.status.success(),
+        "{:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Run `pmesh` in `dir`, expecting it to fail, and return its error text.
+fn fails(args: &[&str], dir: &PathBuf) -> String {
+    let out = pmesh(args, dir);
+    assert!(!out.status.success(), "{args:?} should fail");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 #[test]
-fn points_follow_the_rules_of_a_recipe() {
+fn ridges_of_an_old_recipe_come_into_a_project() {
+    let dir = workdir("recipe");
+    // All tetrahedron edges except the one between points 0 and 1: two faces merge.
+    let recipe = r#"{"version": 1, "geometry": {"points": 4, "triangles": 4},
+        "ridges": {"corner_angle_deg": 45.0,
+                   "edges": [[0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]}}"#;
+    std::fs::write(dir.join("tetra.recipe.json"), recipe).unwrap();
+    ok(
+        &[
+            "project",
+            "import",
+            "t.pmesh.json",
+            "tetra.stl",
+            "--recipe",
+            "tetra.recipe.json",
+        ],
+        &dir,
+    );
+    let report = ok(&["ridges", "t.pmesh.json", "--json"], &dir);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["patches"].as_array().unwrap().len(), 3);
+
+    let error = fails(
+        &[
+            "project",
+            "import",
+            "s.pmesh.json",
+            &sample(),
+            "--recipe",
+            "tetra.recipe.json",
+        ],
+        &dir,
+    );
+    assert!(error.contains("was made for a geometry"), "{error}");
+    // An old recipe is not a project.
+    let error = fails(&["ridges", "tetra.recipe.json"], &dir);
+    assert!(error.contains("unsupported surface format"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn points_follow_the_rules_saved_in_a_project() {
     let dir = workdir("points-recipe");
     let recipe = r#"{"version": 2, "geometry": {"points": 4, "triangles": 4},
         "segment_size": 100.0,
         "ridges": [{"points": [0, 1], "segments": 5, "ratio": 2.0},
                    {"points": [1, 2, 0]}]}"#;
     std::fs::write(dir.join("tetra.recipe.json"), recipe).unwrap();
-    let out = pmesh(
+    ok(
         &[
-            "points",
+            "project",
+            "import",
+            "t.pmesh.json",
             "tetra.stl",
             "--recipe",
             "tetra.recipe.json",
-            "--json",
         ],
         &dir,
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = ok(&["points", "t.pmesh.json", "--json"], &dir);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     let ridges = report["ridges"].as_array().unwrap();
     assert!(ridges[0]["own_rule"].as_bool().unwrap());
     assert_eq!(ridges[0]["segments"].as_u64().unwrap(), 5);
@@ -292,28 +314,21 @@ fn points_follow_the_rules_of_a_recipe() {
 }
 
 #[test]
-fn recipe_commands_edit_the_file_step_by_step() {
+fn ridge_commands_edit_the_project_step_by_step() {
     let dir = workdir("recipe-edit");
-    let run = |args: &[&str]| {
-        let out = pmesh(args, &dir);
-        assert!(
-            out.status.success(),
-            "{:?}: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
+    let run = |args: &[&str]| ok(args, &dir);
     let sample = sample();
-    let text = run(&["recipe", "detect", &sample, "r.json"]);
-    assert!(text.contains("detected 14 ridges"));
-    let text = run(&["recipe", "remove", &sample, "r.json", "--ridge", "0,3"]);
+    let text = run(&["project", "import", "r.pmesh.json", &sample]);
+    assert!(
+        text.contains("added 'box_cylinder' (140 triangles, 14 ridges)"),
+        "{text}"
+    );
+    let text = run(&["project", "remove-ridge", "r.pmesh.json", "--ridge", "0,3"]);
     assert!(text.contains("12 ridges, was 14"));
     run(&[
-        "recipe",
+        "project",
         "set",
-        &sample,
-        "r.json",
+        "r.pmesh.json",
         "--size",
         "0.2",
         "--ridge",
@@ -323,33 +338,54 @@ fn recipe_commands_edit_the_file_step_by_step() {
         "--growth",
         "3",
     ]);
-    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report = run(&["points", "r.pmesh.json", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["size"].as_f64().unwrap(), 0.2);
     assert_eq!(report["ridges"].as_array().unwrap().len(), 12);
     assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 7);
 
-    // A line drawn on the tetrahedron, in a recipe that does not exist yet.
-    let text = run(&["recipe", "add", "tetra.stl", "t.json", "--through", "0,1,2"]);
-    assert!(text.contains("1 ridges, was 0"));
+    // A line drawn on a tetrahedron that has no ridges left.
+    run(&["project", "import", "t.pmesh.json", "tetra.stl"]);
+    run(&[
+        "project",
+        "remove-ridge",
+        "t.pmesh.json",
+        "--ridge",
+        "0,1,2,3,4,5",
+    ]);
+    let text = run(&[
+        "project",
+        "add-ridge",
+        "t.pmesh.json",
+        "--part",
+        "tetra",
+        "--through",
+        "0,1,2",
+    ]);
+    assert!(text.contains("1 ridges, was 0"), "{text}");
 
     // Ridges keep their numbers: 0 and 3 are gone, 5 is still 5, and it
     // can be named and then referred to by name.
     let text = run(&[
-        "recipe", "name", &sample, "r.json", "--ridge", "5", "--name", "front",
+        "project",
+        "name-ridge",
+        "r.pmesh.json",
+        "--ridge",
+        "5",
+        "--name",
+        "front",
     ]);
     assert!(text.contains("ridge 5 is now named 'front'"));
     run(&[
-        "recipe",
+        "project",
         "set",
-        &sample,
-        "r.json",
+        "r.pmesh.json",
         "--ridge",
         "front",
         "--segments",
         "3",
     ]);
-    let listed = run(&["ridges", &sample, "--recipe", "r.json", "--json"]);
+    let listed = run(&["ridges", "r.pmesh.json", "--json"]);
     let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
     let ids: Vec<u64> = listed["ridges"]
         .as_array()
@@ -359,40 +395,43 @@ fn recipe_commands_edit_the_file_step_by_step() {
         .collect();
     assert_eq!(ids, [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     assert_eq!(listed["ridges"][3]["name"].as_str(), Some("front"));
-    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report = run(&["points", "r.pmesh.json", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["ridges"][3]["segments"].as_u64().unwrap(), 3);
     // Two ridges of length 2 and 1 share a size: 7 and 3 segments.
     run(&[
-        "recipe",
+        "project",
         "set",
-        &sample,
-        "r.json",
+        "r.pmesh.json",
         "--ridge",
         "1,2",
         "--ridge-size",
         "0.3",
     ]);
-    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    let report = run(&["points", "r.pmesh.json", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 7);
     assert_eq!(report["ridges"][1]["segments"].as_u64().unwrap(), 3);
 
     // A new size replaces counts set by hand, except on locked ridges.
     run(&[
-        "recipe", "set", &sample, "r.json", "--ridge", "front", "--lock",
+        "project",
+        "set",
+        "r.pmesh.json",
+        "--ridge",
+        "front",
+        "--lock",
     ]);
-    run(&["recipe", "set", &sample, "r.json", "--size", "0.1"]);
-    let report = run(&["points", &sample, "--recipe", "r.json", "--json"]);
+    run(&["project", "set", "r.pmesh.json", "--size", "0.1"]);
+    let report = run(&["points", "r.pmesh.json", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["ridges"][3]["segments"].as_u64().unwrap(), 3);
     assert_eq!(report["ridges"][0]["segments"].as_u64().unwrap(), 20);
-    let locked = pmesh(
+    let error = fails(
         &[
-            "recipe",
+            "project",
             "set",
-            &sample,
-            "r.json",
+            "r.pmesh.json",
             "--ridge",
             "front",
             "--segments",
@@ -400,19 +439,103 @@ fn recipe_commands_edit_the_file_step_by_step() {
         ],
         &dir,
     );
-    assert!(String::from_utf8_lossy(&locked.stderr).contains("is locked"));
+    assert!(error.contains("is locked"));
 
-    let gone = pmesh(
-        &["recipe", "remove", &sample, "r.json", "--ridge", "0"],
+    fails(
+        &["project", "remove-ridge", "r.pmesh.json", "--ridge", "0"],
         &dir,
     );
-    assert!(!gone.status.success());
-
-    let bad = pmesh(
-        &["recipe", "remove", &sample, "r.json", "--ridge", "99"],
+    let error = fails(
+        &["project", "remove-ridge", "r.pmesh.json", "--ridge", "99"],
         &dir,
     );
-    assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("no ridge '99'"));
+    assert!(error.contains("no ridge '99'"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parts_are_added_listed_renamed_hidden_and_removed() {
+    let dir = workdir("parts");
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&["project", "new", "p.pmesh.json"]);
+    let error = fails(&["project", "new", "p.pmesh.json"], &dir);
+    assert!(error.contains("exists already"));
+    run(&[
+        "project",
+        "import",
+        "p.pmesh.json",
+        "tetra.stl",
+        "--name",
+        "body",
+    ]);
+    let text = run(&[
+        "project",
+        "add-box",
+        "p.pmesh.json",
+        "--min",
+        "-2,-2,-2",
+        "--max",
+        "3,3,3",
+        "--name",
+        "farfield",
+    ]);
+    assert!(text.contains("added the box 'farfield'"));
+    run(&[
+        "project",
+        "add-sphere",
+        "p.pmesh.json",
+        "--center",
+        "0.5,0.5,0.5",
+        "--radius",
+        "10",
+    ]);
+    run(&["project", "rename", "p.pmesh.json", "sphere", "outer"]);
+    run(&["project", "hide", "p.pmesh.json", "outer"]);
+
+    let listed = run(&["project", "list", "p.pmesh.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["body", "farfield", "outer"]);
+    assert_eq!(listed[0]["source"]["file"], "tetra.stl");
+    assert_eq!(
+        listed[1]["source"]["box"]["max"],
+        serde_json::json!([3.0, 3.0, 3.0])
+    );
+    assert_eq!(listed[1]["ridges"], 12);
+    assert_eq!(listed[2]["visible"], false);
+    assert_eq!(listed[2]["ridges"], 0);
+    let text = run(&["project", "list", "p.pmesh.json"]);
+    assert!(text.contains("parts         3"), "{text}");
+
+    // The parts are meshed together; ridge numbers are unique in the project.
+    let ridges = run(&["ridges", "p.pmesh.json", "--json"]);
+    let ridges: serde_json::Value = serde_json::from_str(&ridges).unwrap();
+    let ids: Vec<u64> = ridges["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, (0..18).collect::<Vec<u64>>());
+    run(&["project", "remove", "p.pmesh.json", "outer"]);
+    let report = run(&["surface", "p.pmesh.json", "--size", "0.5", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["manifold"], true);
+    assert_eq!(report["self_intersections"], 0);
+
+    let error = fails(
+        &["project", "rename", "p.pmesh.json", "body", "farfield"],
+        &dir,
+    );
+    assert!(error.contains("already named 'farfield'"), "{error}");
+    let error = fails(&["project", "hide", "p.pmesh.json", "wing"], &dir);
+    assert!(error.contains("no part 'wing'"), "{error}");
+    let error = fails(&["project", "list", "p.json"], &dir);
+    assert!(error.contains("ends with .pmesh.json"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }

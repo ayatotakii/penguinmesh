@@ -19,3 +19,4 @@
 
 # Recipes saved while trying the sample
 /samples/*.recipe.json
+/samples/*.pmesh.json

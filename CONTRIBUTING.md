@@ -59,7 +59,7 @@ Follow [Semantic Versioning 2.0.0](https://semver.org/). Versions are `MAJOR.MIN
 Compatibility covers three public interfaces:
 
 1. The `pmesh` CLI: subcommands, options and the structure of `--json` output
-2. The recipe file format
+2. The project file format
 3. The public API of `penguinmesh-core`
 
 Before `1.0.0` (versions `0.y.z`):
@@ -67,6 +67,6 @@ Before `1.0.0` (versions `0.y.z`):
 - A new feature or a breaking change bumps `y` (`0.1.0` → `0.2.0`).
 - Bug fixes alone bump `z` (`0.1.0` → `0.1.1`).
 
-`1.0.0` is released once the workflow from reading geometry to writing a volume mesh is complete and the recipe format is declared stable.
+`1.0.0` is released once the workflow from reading geometry to writing a volume mesh is complete and the project file format is declared stable.
 
 The version is set once in `[workspace.package] version` of the workspace `Cargo.toml` and shared by all crates. Each release gets a Git tag of the form `v0.2.0`.

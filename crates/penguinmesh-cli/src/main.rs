@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::stl::write_stl_binary;
 use penguinmesh_core::io::vtk::{CellData, write_vtk, write_vtk_lines};
+use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
 use penguinmesh_core::quality::{Summary, triangle_quality};
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
@@ -32,7 +33,8 @@ struct Cli {
 enum Command {
     /// Inspect a surface: size, connectivity defects and triangle quality.
     Info {
-        /// Surface file (.stl or .obj).
+        /// Surface file (.stl or .obj), or project file (.pmesh.json) for
+        /// all its parts together.
         file: PathBuf,
         /// Edges whose neighbouring normals differ by more than this many
         /// degrees are counted as feature edges.
@@ -45,7 +47,8 @@ enum Command {
     /// Extract ridges: the feature lines of a surface, the corners where they
     /// end and the patches they enclose.
     Ridges {
-        /// Surface file (.stl or .obj).
+        /// Surface file (.stl or .obj), whose ridges are detected, or project
+        /// file (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
         /// An edge is a feature edge when the normals of its two triangles
         /// differ by more than this many degrees.
@@ -54,10 +57,6 @@ enum Command {
         /// A ridge is split where its direction turns by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
-        /// Take the ridges from this recipe file, as saved by the GUI,
-        /// instead of detecting them.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["feature_angle", "corner_angle"])]
-        recipe: Option<PathBuf>,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
@@ -66,12 +65,13 @@ enum Command {
         vtk: Option<PathBuf>,
     },
     /// Place grid points on the ridges: divide every ridge into segments of
-    /// a target size, or as the recipe says for single ridges.
+    /// a target size, or as the project says for single ridges.
     Points {
-        /// Surface file (.stl or .obj).
+        /// Surface file (.stl or .obj), whose ridges are detected, or project
+        /// file (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
-        /// Target length of a segment. Needed unless the recipe has one;
-        /// replaces the recipe's if both are given.
+        /// Target length of a segment. Needed unless the project has one;
+        /// replaces the project's if both are given.
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
         /// An edge is a feature edge when the normals of its two triangles
@@ -81,10 +81,6 @@ enum Command {
         /// A ridge is split where its direction turns by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
-        /// Take the ridges and their division from this recipe file, as
-        /// saved by the GUI, instead of detecting the ridges.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["feature_angle", "corner_angle"])]
-        recipe: Option<PathBuf>,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
@@ -95,10 +91,11 @@ enum Command {
     /// Generate a surface mesh: triangles of the target size that keep the
     /// grid points on the ridges, and a report of its quality.
     Surface {
-        /// Surface file (.stl or .obj).
+        /// Surface file (.stl or .obj), whose ridges are detected, or project
+        /// file (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
         /// Target length of a grid segment on the ridges. Needed unless
-        /// the recipe has one; replaces the recipe's if both are given.
+        /// the project has one; replaces the project's if both are given.
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
         /// Largest edge length inside the faces. Default: the segment size.
@@ -123,10 +120,6 @@ enum Command {
         /// A ridge is split where its direction turns by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
-        /// Take the ridges and their division from this recipe file
-        /// instead of detecting the ridges.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["feature_angle", "corner_angle"])]
-        recipe: Option<PathBuf>,
         /// Write the mesh to this file (.vtk with quality and patch as
         /// cell data, or .stl).
         #[arg(long, short, value_name = "FILE")]
@@ -135,11 +128,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change a recipe file: the saved ridges of a surface and how they
-    /// are divided. The GUI reads and writes the same file.
-    Recipe {
+    /// Change a project file (.pmesh.json): its parts, their ridges and
+    /// how the ridges are divided. The GUI reads and writes the same file.
+    Project {
         #[command(subcommand)]
-        action: RecipeAction,
+        action: ProjectAction,
     },
     /// Convert a surface. The output format follows the extension:
     /// .vtk (with triangle quality as cell data) or .stl (binary).
@@ -152,14 +145,28 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum RecipeAction {
-    /// Write a recipe with the ridges found by automatic detection,
-    /// replacing the file if it exists.
-    Detect {
-        /// Surface file (.stl or .obj).
-        file: PathBuf,
-        /// Recipe file to write.
-        recipe: PathBuf,
+enum ProjectAction {
+    /// Write a project without parts.
+    New {
+        /// Project file to write (.pmesh.json); it must not exist yet.
+        project: PathBuf,
+    },
+    /// Add surface files as parts, with the ridges found by automatic
+    /// detection. The project is created if it does not exist.
+    Import {
+        /// Project file to change (.pmesh.json).
+        project: PathBuf,
+        /// Surface files (.stl or .obj). The project stores where they are,
+        /// relative to its own folder.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Name of the part, when one file is given. Default: the file name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Take the ridges from this recipe, as saved for the surface by
+        /// earlier versions, instead of detecting them. One file only.
+        #[arg(long, value_name = "FILE")]
+        recipe: Option<PathBuf>,
         /// An edge is a feature edge when the normals of its two triangles
         /// differ by more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
@@ -168,23 +175,125 @@ enum RecipeAction {
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
     },
-    /// Add a ridge through mesh points. Points that are not neighbours are
-    /// joined by the shortest path along mesh edges.
-    Add {
-        /// Surface file (.stl or .obj).
-        file: PathBuf,
-        /// Recipe file to change; it is created if it does not exist.
-        recipe: PathBuf,
-        /// Indices of the mesh points to pass, in order.
+    /// Add a box between two opposite corners, for example as the outer
+    /// boundary of the flow around a body. Its edges become ridges.
+    AddBox {
+        /// Project file to change; it is created if it does not exist.
+        project: PathBuf,
+        /// Corner with the smallest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        min: Vec<f64>,
+        /// Corner with the largest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        max: Vec<f64>,
+        /// Name of the part. Default: box.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Add a sphere, for example as the outer boundary of the flow around
+    /// a body. It has no ridges.
+    AddSphere {
+        /// Project file to change; it is created if it does not exist.
+        project: PathBuf,
+        /// Centre of the sphere.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        center: Vec<f64>,
+        #[arg(long, value_name = "LENGTH")]
+        radius: f64,
+        /// Name of the part. Default: sphere.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List the parts.
+    List {
+        /// Project file (.pmesh.json).
+        project: PathBuf,
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a part another name.
+    Rename {
+        /// Project file to change.
+        project: PathBuf,
+        /// Name or number of the part, as listed by `pmesh project list`.
+        part: String,
+        /// The new name.
+        name: String,
+    },
+    /// Draw parts again in the GUI.
+    Show {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts.
+        #[arg(required = true)]
+        parts: Vec<String>,
+    },
+    /// Stop drawing parts in the GUI. Hidden parts are meshed all the same.
+    Hide {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts.
+        #[arg(required = true)]
+        parts: Vec<String>,
+    },
+    /// Remove parts, with their ridges.
+    Remove {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts.
+        #[arg(required = true)]
+        parts: Vec<String>,
+    },
+    /// Replace the ridges of parts with those found by automatic detection.
+    Detect {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts. Default: every part.
+        #[arg(long, value_name = "PARTS", value_delimiter = ',')]
+        part: Vec<String>,
+        /// An edge is a feature edge when the normals of its two triangles
+        /// differ by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
+        feature_angle: f64,
+        /// A ridge is split where its direction turns by more than this many degrees.
+        #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
+        corner_angle: f64,
+    },
+    /// Add a ridge through points of a part. Points that are not neighbours
+    /// are joined by the shortest path along mesh edges.
+    AddRidge {
+        /// Project file to change.
+        project: PathBuf,
+        /// Name or number of the part.
+        #[arg(long)]
+        part: String,
+        /// Indices of the points of the part to pass, in order.
         #[arg(long, value_name = "POINTS", value_delimiter = ',', required = true)]
         through: Vec<u32>,
     },
     /// Remove ridges, given by number or name as listed by `pmesh ridges`.
-    Remove {
-        /// Surface file (.stl or .obj).
-        file: PathBuf,
-        /// Recipe file to change.
-        recipe: PathBuf,
+    RemoveRidge {
+        /// Project file to change.
+        project: PathBuf,
         /// Numbers or names of the ridges to remove.
         #[arg(long, value_name = "RIDGES", value_delimiter = ',', required = true)]
         ridge: Vec<String>,
@@ -195,11 +304,9 @@ enum RecipeAction {
     },
     /// Give a ridge a name to refer to it by, or take the name away.
     /// A ridge keeps its number either way.
-    Name {
-        /// Surface file (.stl or .obj).
-        file: PathBuf,
-        /// Recipe file to change.
-        recipe: PathBuf,
+    NameRidge {
+        /// Project file to change.
+        project: PathBuf,
         /// Number or current name of the ridge.
         #[arg(long, value_name = "RIDGE")]
         ridge: String,
@@ -212,10 +319,8 @@ enum RecipeAction {
     },
     /// Set how ridges are divided into grid segments.
     Set {
-        /// Surface file (.stl or .obj).
-        file: PathBuf,
-        /// Recipe file to change.
-        recipe: PathBuf,
+        /// Project file to change.
+        project: PathBuf,
         /// Target segment length. Segment counts set for single ridges give
         /// way to it, except on locked ridges.
         #[arg(long, value_name = "LENGTH")]
@@ -277,7 +382,11 @@ fn run(cli: Cli) -> Result<()> {
             feature_angle,
             json,
         } => {
-            let mesh = read_surface(&file)?;
+            let mesh = if is_project_path(&file) {
+                open_project(&file)?.1.mesh
+            } else {
+                read_surface(&file)?
+            };
             let report = inspect_surface(&mesh, feature_angle);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -289,16 +398,14 @@ fn run(cli: Cli) -> Result<()> {
             file,
             feature_angle,
             corner_angle,
-            recipe,
             json,
             vtk,
         } => {
-            let mesh = read_surface(&file)?;
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let (ridges, _) = ridges_of(&mesh, recipe.as_deref(), &options)?;
+            let Input { mesh, ridges, .. } = read_input(&file, &options)?;
             let graph = ridges.graph(&mesh);
             if let Some(path) = &vtk {
                 write_ridge_lines(path, &mesh, &graph)?;
@@ -315,16 +422,18 @@ fn run(cli: Cli) -> Result<()> {
             size,
             feature_angle,
             corner_angle,
-            recipe,
             json,
             vtk,
         } => {
-            let mesh = read_surface(&file)?;
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let (ridges, saved) = ridges_of(&mesh, recipe.as_deref(), &options)?;
+            let Input {
+                mesh,
+                ridges,
+                size: saved,
+            } = read_input(&file, &options)?;
             let size = size
                 .or(saved)
                 .ok_or("give the target segment length with --size")?;
@@ -348,16 +457,18 @@ fn run(cli: Cli) -> Result<()> {
             threads,
             feature_angle,
             corner_angle,
-            recipe,
             output,
             json,
         } => {
-            let mesh = read_surface(&file)?;
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let (ridges, saved) = ridges_of(&mesh, recipe.as_deref(), &options)?;
+            let Input {
+                mesh,
+                ridges,
+                size: saved,
+            } = read_input(&file, &options)?;
             let size = size
                 .or(saved)
                 .ok_or("give the target segment length with --size")?;
@@ -388,7 +499,7 @@ fn run(cli: Cli) -> Result<()> {
                 return Err("the generated mesh does not have the required properties".into());
             }
         }
-        Command::Recipe { action } => edit_recipe(action)?,
+        Command::Project { action } => edit_project(action)?,
         Command::Convert { input, output } => {
             let mesh = read_surface(&input)?;
             write_surface(&output, &mesh)?;
@@ -481,120 +592,382 @@ fn write_surface_with(path: &Path, mesh: &TriMesh, patch: Option<&[f64]>) -> Res
     Ok(())
 }
 
-/// The ridges of a surface: from a recipe if one is given, detected
-/// otherwise. A recipe may also hold the target segment size.
-fn ridges_of(
-    mesh: &TriMesh,
-    recipe: Option<&Path>,
-    options: &RidgeOptions,
-) -> Result<(RidgeSet, Option<f64>)> {
-    match recipe {
-        Some(path) => {
-            let recipe = read_recipe(path, mesh)?;
-            Ok((recipe.ridges, recipe.segment_size))
-        }
-        None => Ok((RidgeSet::detect(mesh, options), None)),
+/// The surface to work on, with its ridges and the saved segment size.
+struct Input {
+    mesh: TriMesh,
+    ridges: RidgeSet,
+    size: Option<f64>,
+}
+
+/// A project file gives all its parts side by side with their ridges; a
+/// surface file gives the surface with the ridges found by detection.
+fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
+    if is_project_path(file) {
+        let (project, assembly) = open_project(file)?;
+        Ok(Input {
+            mesh: assembly.mesh,
+            ridges: assembly.ridges,
+            size: project.segment_size,
+        })
+    } else {
+        let mesh = read_surface(file)?;
+        let ridges = RidgeSet::detect(&mesh, options);
+        Ok(Input {
+            mesh,
+            ridges,
+            size: None,
+        })
     }
 }
 
-fn read_recipe(path: &Path, mesh: &TriMesh) -> Result<Recipe> {
-    let context = |e| format!("{}: {e}", path.display());
-    let recipe = Recipe::read(path, mesh).map_err(context)?;
-    recipe.check(mesh).map_err(context)?;
-    Ok(recipe)
+/// The folder a project's relative paths start from.
+fn folder_of(project: &Path) -> &Path {
+    project
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
-fn edit_recipe(action: RecipeAction) -> Result<()> {
-    let (path, recipe, done) = match action {
-        RecipeAction::Detect {
-            file,
+fn read_project(path: &Path) -> Result<Project> {
+    if !is_project_path(path) {
+        return Err(format!("{}: a project file ends with .pmesh.json", path.display()).into());
+    }
+    Project::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+/// A project with the surfaces of its parts put side by side.
+fn open_project(path: &Path) -> Result<(Project, Assembly)> {
+    let project = read_project(path)?;
+    let surfaces = project
+        .surfaces(folder_of(path))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let assembly = project.assemble(&surfaces);
+    Ok((project, assembly))
+}
+
+/// The project at `path`, or a new one if there is no such file yet.
+fn read_or_new_project(path: &Path) -> Result<Project> {
+    if path.exists() {
+        read_project(path)
+    } else if is_project_path(path) {
+        Ok(Project::new())
+    } else {
+        Err(format!("{}: a project file ends with .pmesh.json", path.display()).into())
+    }
+}
+
+/// `file` as a path from `folder`, so that a project can be moved together
+/// with its surface files.
+fn relative_path(file: &Path, folder: &Path) -> Result<PathBuf> {
+    Ok(penguinmesh_core::project::relative_path(file, folder)?)
+}
+
+/// Positions of the parts given by name or number.
+fn find_parts(keys: &[String], project: &Project) -> Result<Vec<usize>> {
+    let mut parts: Vec<usize> = keys
+        .iter()
+        .map(|key| {
+            project.find(key).ok_or_else(|| {
+                format!("there is no part '{key}'; `pmesh project list` lists them").into()
+            })
+        })
+        .collect::<Result<_>>()?;
+    parts.sort_unstable();
+    parts.dedup();
+    Ok(parts)
+}
+
+/// Three coordinates given as `X,Y,Z`.
+fn vec3(values: &[f64]) -> Result<[f64; 3]> {
+    match values {
+        &[x, y, z] => Ok([x, y, z]),
+        _ => Err(format!(
+            "give three coordinates as X,Y,Z, not {} numbers",
+            values.len()
+        )
+        .into()),
+    }
+}
+
+/// One line of `pmesh project list`.
+struct PartListing<'a> {
+    number: usize,
+    name: &'a str,
+    source: &'a Source,
+    visible: bool,
+    points: usize,
+    triangles: usize,
+    ridges: usize,
+}
+
+fn edit_project(action: ProjectAction) -> Result<()> {
+    let (path, project, done) = match action {
+        ProjectAction::New { project: path } => {
+            if path.exists() {
+                return Err(format!("{}: the file exists already", path.display()).into());
+            }
+            let project = read_or_new_project(&path)?;
+            (path, project, "a project without parts".to_string())
+        }
+        ProjectAction::Import {
+            project: path,
+            files,
+            name,
             recipe,
             feature_angle,
             corner_angle,
         } => {
-            let mesh = read_surface(&file)?;
+            if files.len() > 1 && (name.is_some() || recipe.is_some()) {
+                return Err("--name and --recipe go with one file only".into());
+            }
+            let mut project = read_or_new_project(&path)?;
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let ridges = RidgeSet::detect(&mesh, &options);
-            let done = format!("detected {} ridges", ridges.len());
-            (recipe, Recipe::new(&mesh, ridges), done)
+            let mut added = Vec::new();
+            for file in &files {
+                let mesh = read_surface(file)?;
+                let ridges = match &recipe {
+                    Some(recipe_path) => {
+                        let recipe = read_recipe(recipe_path, &mesh)?;
+                        if project.segment_size.is_none() {
+                            project.segment_size = recipe.segment_size;
+                        }
+                        recipe.ridges
+                    }
+                    None => RidgeSet::detect(&mesh, &options),
+                };
+                let source = Source::File(relative_path(file, folder_of(&path))?);
+                let part = project.add(name.as_deref(), source, &mesh, ridges)?;
+                added.push(format!(
+                    "'{}' ({} triangles, {} ridges)",
+                    project.parts[part].name,
+                    mesh.triangles.len(),
+                    project.parts[part].ridges.len()
+                ));
+            }
+            (path, project, format!("added {}", added.join(", ")))
         }
-        RecipeAction::Add {
-            file,
-            recipe: path,
+        ProjectAction::AddBox {
+            project: path,
+            min,
+            max,
+            name,
+        } => {
+            let mut project = read_or_new_project(&path)?;
+            let source = Source::Box {
+                min: vec3(&min)?,
+                max: vec3(&max)?,
+            };
+            let part = add_shape(&mut project, name.as_deref(), source)?;
+            let done = format!("added the box '{}'", project.parts[part].name);
+            (path, project, done)
+        }
+        ProjectAction::AddSphere {
+            project: path,
+            center,
+            radius,
+            name,
+        } => {
+            let mut project = read_or_new_project(&path)?;
+            let source = Source::Sphere {
+                center: vec3(&center)?,
+                radius,
+            };
+            let part = add_shape(&mut project, name.as_deref(), source)?;
+            let done = format!("added the sphere '{}'", project.parts[part].name);
+            (path, project, done)
+        }
+        ProjectAction::List {
+            project: path,
+            json,
+        } => {
+            let project = read_project(&path)?;
+            let listing: Vec<PartListing> = project
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(number, part)| PartListing {
+                    number,
+                    name: &part.name,
+                    source: &part.source,
+                    visible: part.visible,
+                    points: part.geometry.points,
+                    triangles: part.geometry.triangles,
+                    ridges: part.ridges.len(),
+                })
+                .collect();
+            if json {
+                let parts: Vec<serde_json::Value> = listing
+                    .iter()
+                    .map(|part| {
+                        serde_json::json!({
+                            "number": part.number,
+                            "name": part.name,
+                            "source": part.source,
+                            "visible": part.visible,
+                            "points": part.points,
+                            "triangles": part.triangles,
+                            "ridges": part.ridges,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&parts)?);
+            } else {
+                print_parts(&path, &project, &listing);
+            }
+            return Ok(());
+        }
+        ProjectAction::Rename {
+            project: path,
+            part,
+            name,
+        } => {
+            let mut project = read_project(&path)?;
+            let at = find_parts(std::slice::from_ref(&part), &project)?[0];
+            let old = project.parts[at].name.clone();
+            project.rename(at, &name)?;
+            (path, project, format!("part '{old}' is now named '{name}'"))
+        }
+        ProjectAction::Show {
+            project: path,
+            parts,
+        } => {
+            let mut project = read_project(&path)?;
+            let parts = find_parts(&parts, &project)?;
+            for &part in &parts {
+                project.parts[part].visible = true;
+            }
+            (path, project, format!("{} parts shown", parts.len()))
+        }
+        ProjectAction::Hide {
+            project: path,
+            parts,
+        } => {
+            let mut project = read_project(&path)?;
+            let parts = find_parts(&parts, &project)?;
+            for &part in &parts {
+                project.parts[part].visible = false;
+            }
+            (path, project, format!("{} parts hidden", parts.len()))
+        }
+        ProjectAction::Remove {
+            project: path,
+            parts,
+        } => {
+            let mut project = read_project(&path)?;
+            let parts = find_parts(&parts, &project)?;
+            let names: Vec<String> = parts
+                .iter()
+                .rev()
+                .map(|&part| format!("'{}'", project.remove(part).name))
+                .collect();
+            (path, project, format!("removed {}", names.join(", ")))
+        }
+        ProjectAction::Detect {
+            project: path,
+            part,
+            feature_angle,
+            corner_angle,
+        } => {
+            let mut project = read_project(&path)?;
+            let surfaces = project
+                .surfaces(folder_of(&path))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let parts = if part.is_empty() {
+                (0..project.parts.len()).collect()
+            } else {
+                find_parts(&part, &project)?
+            };
+            let options = RidgeOptions {
+                feature_angle_deg: feature_angle,
+                corner_angle_deg: corner_angle,
+            };
+            let mut count = 0;
+            for &part in &parts {
+                let ridges = RidgeSet::detect(&surfaces[part], &options);
+                count += ridges.len();
+                project.set_ridges(part, &surfaces[part], ridges)?;
+            }
+            let done = format!("detected {count} ridges on {} parts", parts.len());
+            (path, project, done)
+        }
+        ProjectAction::AddRidge {
+            project: path,
+            part,
             through,
         } => {
-            let mesh = read_surface(&file)?;
-            let mut recipe = if path.exists() {
-                read_recipe(&path, &mesh)?
-            } else {
-                Recipe::new(&mesh, RidgeSet::default())
-            };
+            let (mut project, assembly) = open_project(&path)?;
+            let part = find_parts(std::slice::from_ref(&part), &project)?[0];
+            let range = assembly.points[part].clone();
             if through.len() < 2 {
                 return Err("a line needs at least two points".into());
             }
-            if let Some(p) = through.iter().find(|&&p| p as usize >= mesh.points.len()) {
-                return Err(format!("there is no point {p}").into());
+            if let Some(p) = through.iter().find(|&&p| p >= range.end - range.start) {
+                return Err(format!("part '{}' has no point {p}", project.parts[part].name).into());
             }
-            let net = EdgeNet::new(&mesh);
+            let through: Vec<u32> = through.iter().map(|&p| p + range.start).collect();
+            let mesh = &assembly.mesh;
+            let net = EdgeNet::new(mesh);
             let mut line = vec![through[0]];
             for pair in through.windows(2) {
-                let part = net.shortest_path(&mesh, pair[0], pair[1]).ok_or_else(|| {
+                let piece = net.shortest_path(mesh, pair[0], pair[1]).ok_or_else(|| {
                     format!(
                         "points {} and {} are not connected by mesh edges",
-                        pair[0], pair[1]
+                        pair[0] - range.start,
+                        pair[1] - range.start
                     )
                 })?;
-                line.extend_from_slice(&part[1..]);
+                line.extend_from_slice(&piece[1..]);
             }
-            let before = recipe.ridges.len();
-            if !recipe.ridges.add(&line) {
+            let mut ridges = assembly.ridges.clone();
+            let before = ridges.len();
+            if !ridges.add(&line) {
                 return Err("the line follows existing ridges; nothing to add".into());
             }
+            project.take_ridges(&assembly, &ridges)?;
             let done = format!(
                 "added a line through {} points; {} ridges, was {before}",
                 line.len(),
-                recipe.ridges.len()
+                ridges.len()
             );
-            (path, recipe, done)
+            (path, project, done)
         }
-        RecipeAction::Remove {
-            file,
-            recipe: path,
+        ProjectAction::RemoveRidge {
+            project: path,
             ridge,
             join_angle,
         } => {
-            let mesh = read_surface(&file)?;
-            let mut recipe = read_recipe(&path, &mesh)?;
-            let ridge = find_ridges(&ridge, &recipe.ridges)?;
-            let before = recipe.ridges.len();
-            recipe.ridges.remove(&mesh, &ridge, join_angle);
-            let done = format!("{} ridges, was {before}", recipe.ridges.len());
-            (path, recipe, done)
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let ridge = find_ridges(&ridge, &ridges)?;
+            let before = ridges.len();
+            ridges.remove(&assembly.mesh, &ridge, join_angle);
+            project.take_ridges(&assembly, &ridges)?;
+            let done = format!("{} ridges, was {before}", ridges.len());
+            (path, project, done)
         }
-        RecipeAction::Name {
-            file,
-            recipe: path,
+        ProjectAction::NameRidge {
+            project: path,
             ridge,
             name,
             clear: _,
         } => {
-            let mesh = read_surface(&file)?;
-            let mut recipe = read_recipe(&path, &mesh)?;
-            let at = find_ridges(std::slice::from_ref(&ridge), &recipe.ridges)?[0];
-            recipe.ridges.set_name(at, name.as_deref())?;
-            let id = recipe.ridges.lines()[at].id;
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(std::slice::from_ref(&ridge), &ridges)?[0];
+            ridges.set_name(at, name.as_deref())?;
+            let id = ridges.lines()[at].id;
+            project.take_ridges(&assembly, &ridges)?;
             let done = match &name {
                 Some(name) => format!("ridge {id} is now named '{name}'"),
                 None => format!("ridge {id} has no name now"),
             };
-            (path, recipe, done)
+            (path, project, done)
         }
-        RecipeAction::Set {
-            file,
-            recipe: path,
+        ProjectAction::Set {
+            project: path,
             size,
             ridge,
             segments,
@@ -604,16 +977,20 @@ fn edit_recipe(action: RecipeAction) -> Result<()> {
             lock,
             unlock,
         } => {
-            let mesh = read_surface(&file)?;
-            let mut recipe = read_recipe(&path, &mesh)?;
-            let ridge = find_ridges(&ridge, &recipe.ridges)?;
-            if size.is_some() {
-                recipe.segment_size = size;
-                recipe.ridges.follow_size();
+            let (mut project, assembly) = open_project(&path)?;
+            let mesh = &assembly.mesh;
+            let mut ridges = assembly.ridges.clone();
+            let ridge = find_ridges(&ridge, &ridges)?;
+            if let Some(size) = size {
+                if !(size.is_finite() && size > 0.0) {
+                    return Err(format!("the segment size must be positive, not {size}").into());
+                }
+                project.segment_size = Some(size);
+                ridges.follow_size();
             }
             let changes = auto || segments.is_some() || ridge_size.is_some() || growth.is_some();
             for &i in &ridge {
-                let line = &recipe.ridges.lines()[i];
+                let line = &ridges.lines()[i];
                 let mut rule: RidgeRule = line.rule;
                 if unlock {
                     rule.locked = false;
@@ -635,33 +1012,76 @@ fn edit_recipe(action: RecipeAction) -> Result<()> {
                 if lock {
                     rule.locked = true;
                 }
-                recipe.ridges.set_rule(i, rule);
+                ridges.set_rule(i, rule);
             }
             // Report mistakes such as a negative size before writing.
-            recipe.check(&mesh)?;
-            if let Some(size) = recipe.segment_size {
-                let points = distribute_points(&mesh, &recipe.ridges, size)?;
+            ridges.check(mesh)?;
+            if let Some(size) = project.segment_size {
+                let points = distribute_points(mesh, &ridges, size)?;
                 // A ridge locked while following the size keeps the count it has.
                 for &i in &ridge {
-                    let mut rule = recipe.ridges.lines()[i].rule;
+                    let mut rule = ridges.lines()[i].rule;
                     if rule.locked && rule.segments.is_none() {
                         rule.segments = Some(points[i].points.len() as u32 - 1);
                         rule.size = None;
-                        recipe.ridges.set_rule(i, rule);
+                        ridges.set_rule(i, rule);
                     }
                 }
             } else if lock {
                 return Err("set a segment size with --size before locking ridges".into());
             }
+            project.take_ridges(&assembly, &ridges)?;
             let done = format!("set the division of {} ridges", ridge.len());
-            (path, recipe, done)
+            (path, project, done)
         }
     };
-    recipe
+    project
         .write(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     println!("wrote {}: {done}", path.display());
     Ok(())
+}
+
+/// Add a basic shape as a part, with the ridges found by detection.
+fn add_shape(project: &mut Project, name: Option<&str>, source: Source) -> Result<usize> {
+    let mesh = source.surface(Path::new("."))?;
+    let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+    Ok(project.add(name, source, &mesh, ridges)?)
+}
+
+fn read_recipe(path: &Path, mesh: &TriMesh) -> Result<Recipe> {
+    let context = |e| format!("{}: {e}", path.display());
+    let recipe = Recipe::read(path, mesh).map_err(context)?;
+    recipe.check(mesh).map_err(context)?;
+    Ok(recipe)
+}
+
+fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
+    println!("file          {}", file.display());
+    if let Some(size) = project.segment_size {
+        println!("segment size  {size}");
+    }
+    println!("parts         {}", parts.len());
+    if parts.is_empty() {
+        return;
+    }
+    println!();
+    println!("part  name              triangles  ridges  shown  source");
+    for part in parts {
+        let source = match part.source {
+            Source::File(path) => format!("file {}", path.display()),
+            Source::Box { min, max } => format!("box {min:?} to {max:?}"),
+            Source::Sphere { center, radius } => format!("sphere at {center:?}, radius {radius}"),
+        };
+        println!(
+            "{:>4}  {:<16}  {:>9}  {:>6}  {:<5}  {source}",
+            part.number,
+            part.name,
+            part.triangles,
+            part.ridges,
+            if part.visible { "yes" } else { "no" }
+        );
+    }
 }
 
 /// Positions in the ridge list of the ridges given by number or name.

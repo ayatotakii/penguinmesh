@@ -122,7 +122,7 @@ impl Recipe {
 
 /// Put every list of numbers on one line: a ridge of a thousand points
 /// should not be a thousand lines.
-fn lists_on_one_line(pretty: &str) -> String {
+pub(crate) fn lists_on_one_line(pretty: &str) -> String {
     let is_number = |line: &str| {
         let item = line.trim().trim_end_matches(',');
         !item.is_empty() && item.parse::<f64>().is_ok()
@@ -165,7 +165,7 @@ fn check_size(expected: GeometrySize, mesh: &TriMesh) -> Result<(), Error> {
 }
 
 impl GeometrySize {
-    fn of(mesh: &TriMesh) -> Self {
+    pub fn of(mesh: &TriMesh) -> Self {
         GeometrySize {
             points: mesh.points.len(),
             triangles: mesh.triangles.len(),

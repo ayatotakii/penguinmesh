@@ -197,7 +197,7 @@ fn distance_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 }
 
 /// Measurements of the grid points on the ridges.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PointsReport {
     /// Target segment size the points were made with.
     pub size: f64,

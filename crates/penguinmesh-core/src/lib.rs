@@ -7,6 +7,8 @@ pub mod bvh;
 pub mod io;
 pub mod math;
 pub mod mesh;
+pub mod primitive;
+pub mod project;
 pub mod quality;
 pub mod recipe;
 pub mod report;

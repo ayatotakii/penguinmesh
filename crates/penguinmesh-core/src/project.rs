@@ -1,0 +1,577 @@
+//! Project: the saved state of work, as a text file (ADR 0006).
+//!
+//! A project is a list of parts. A part is a surface with a name, taken
+//! from a file or made from a basic shape, together with its ridges. The
+//! project stores where each part comes from, not its triangles, so the
+//! file stays small and readable; the triangles are made again when the
+//! project is opened.
+//!
+//! Meshing works on all parts at once: [`Project::assemble`] puts their
+//! surfaces side by side into one surface, and [`Project::take_ridges`]
+//! hands ridges edited on that surface back to the parts. Ridge numbers
+//! are unique in the whole project, so they mean the same in both.
+
+use std::borrow::Borrow;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::math::Vec3;
+use crate::primitive::{box_surface, sphere_surface};
+use crate::recipe::{GeometrySize, lists_on_one_line};
+use crate::ridge::{RidgeLine, RidgeSet};
+use crate::{Error, TriMesh};
+
+/// Version of the project file format written by this build. Versions 1
+/// and 2 were recipes of a single surface (see [`crate::recipe`]).
+pub const PROJECT_VERSION: u32 = 3;
+
+/// The end of the name of a project file.
+pub const PROJECT_EXTENSION: &str = ".pmesh.json";
+
+/// Whether a path names a project file rather than a surface file.
+pub fn is_project_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(PROJECT_EXTENSION)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    /// Target length of a grid segment on ridges without a rule of their
+    /// own, once it has been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_size: Option<f64>,
+    #[serde(default)]
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    /// Unique in the project.
+    pub name: String,
+    pub source: Source,
+    /// Whether the part is drawn. Hidden parts are meshed all the same.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub visible: bool,
+    /// Size of the surface when the part was made: ridges refer to its
+    /// points by number, so a file that changed since is detected.
+    pub geometry: GeometrySize,
+    /// Ridges, as points of this part's surface.
+    #[serde(default, skip_serializing_if = "RidgeSet::is_empty")]
+    pub ridges: RidgeSet,
+}
+
+fn shown() -> bool {
+    true
+}
+fn is_shown(visible: &bool) -> bool {
+    *visible
+}
+
+/// Where the surface of a part comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A surface file (.stl or .obj). A relative path is taken from the
+    /// folder of the project file.
+    File(PathBuf),
+    /// A box between two opposite corners.
+    Box { min: Vec3, max: Vec3 },
+    /// A sphere.
+    Sphere { center: Vec3, radius: f64 },
+}
+
+impl Source {
+    /// The surface it describes. `folder` is the folder of the project file.
+    pub fn surface(&self, folder: &Path) -> Result<TriMesh, Error> {
+        match self {
+            Source::File(path) => {
+                let path = folder.join(path);
+                crate::io::read_surface(&path)
+                    .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))
+            }
+            Source::Box { min, max } => box_surface(*min, *max),
+            Source::Sphere { center, radius } => sphere_surface(*center, *radius),
+        }
+    }
+
+    /// The name a new part gets from it unless one is given.
+    fn default_name(&self) -> String {
+        match self {
+            Source::File(path) => path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "part".into()),
+            Source::Box { .. } => "box".into(),
+            Source::Sphere { .. } => "sphere".into(),
+        }
+    }
+}
+
+/// The surfaces of all parts side by side in one surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assembly {
+    pub mesh: TriMesh,
+    /// Ridges of all parts, as points of `mesh`.
+    pub ridges: RidgeSet,
+    /// For every part, its points and triangles in `mesh`.
+    pub points: Vec<Range<u32>>,
+    pub triangles: Vec<Range<usize>>,
+}
+
+impl Assembly {
+    /// The part a point of the assembled surface belongs to.
+    pub fn part_of_point(&self, point: u32) -> Option<usize> {
+        self.points.iter().position(|range| range.contains(&point))
+    }
+
+    /// The part a triangle of the assembled surface belongs to.
+    pub fn part_of_triangle(&self, triangle: usize) -> Option<usize> {
+        self.triangles
+            .iter()
+            .position(|range| range.contains(&triangle))
+    }
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project::new()
+    }
+}
+
+impl Project {
+    pub fn new() -> Self {
+        Project {
+            version: PROJECT_VERSION,
+            segment_size: None,
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let text = serde_json::to_string_pretty(self).expect("a project is always valid JSON");
+        lists_on_one_line(&text)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, Error> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let invalid = |e: serde_json::Error| Error::Format(format!("invalid project: {e}"));
+        let Version { version } = serde_json::from_str(text).map_err(invalid)?;
+        match version {
+            PROJECT_VERSION => {
+                let project: Project = serde_json::from_str(text).map_err(invalid)?;
+                project.check_names()?;
+                Ok(project)
+            }
+            1 | 2 => Err(Error::Format(format!(
+                "this is a recipe of version {version}, which belongs to one surface file; \
+                 import that file into a project together with the recipe"
+            ))),
+            other => Err(Error::Format(format!(
+                "project version {other} is not supported \
+                 (this build reads version {PROJECT_VERSION})"
+            ))),
+        }
+    }
+
+    pub fn read(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    pub fn write(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        Ok(std::fs::write(path, self.to_json())?)
+    }
+
+    /// The position of the part that `key` names: its name, or its number
+    /// in the list counted from 0.
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.parts
+            .iter()
+            .position(|part| part.name == key)
+            .or_else(|| key.parse::<usize>().ok().filter(|&i| i < self.parts.len()))
+    }
+
+    /// Add a part made from `source`, whose surface is `mesh`, with the
+    /// given ridges (as points of `mesh`). Without a name, the part is named
+    /// after its source, with a number added if that name is taken. Returns
+    /// the position of the new part.
+    pub fn add(
+        &mut self,
+        name: Option<&str>,
+        source: Source,
+        mesh: &TriMesh,
+        ridges: RidgeSet,
+    ) -> Result<usize, Error> {
+        let name = match name {
+            Some(name) => {
+                self.check_new_name(name, None)?;
+                name.to_string()
+            }
+            None => self.free_name(&source.default_name()),
+        };
+        ridges.check(mesh)?;
+        self.parts.push(Part {
+            name,
+            source,
+            visible: true,
+            geometry: GeometrySize::of(mesh),
+            ridges: RidgeSet::default(),
+        });
+        let part = self.parts.len() - 1;
+        self.set_ridges(part, mesh, ridges)?;
+        Ok(part)
+    }
+
+    /// Replace the ridges of a part, whose surface is `mesh`. The ridges
+    /// get numbers that no other ridge in the project has, in their order.
+    pub fn set_ridges(
+        &mut self,
+        part: usize,
+        mesh: &TriMesh,
+        ridges: RidgeSet,
+    ) -> Result<(), Error> {
+        ridges.check(mesh)?;
+        self.parts[part].ridges = RidgeSet::default();
+        let first = self.next_ridge_id();
+        let lines = ridges
+            .into_lines()
+            .into_iter()
+            .zip(first..)
+            .map(|(line, id)| RidgeLine { id, ..line })
+            .collect();
+        self.parts[part].ridges = RidgeSet::from_lines(lines);
+        Ok(())
+    }
+
+    /// Take the paths of surface files from `folder`: a relative path
+    /// becomes `folder` joined with it. Used when a project is opened.
+    pub fn files_from(&mut self, folder: &Path) {
+        for part in &mut self.parts {
+            if let Source::File(path) = &mut part.source {
+                *path = folder.join(&*path);
+            }
+        }
+    }
+
+    /// Write the paths of surface files relative to `folder` where they
+    /// can be, so that a project moves together with its files. Used when
+    /// a project is saved.
+    pub fn files_relative_to(&mut self, folder: &Path) -> Result<(), Error> {
+        for part in &mut self.parts {
+            if let Source::File(path) = &mut part.source {
+                *path = relative_path(path, folder)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, part: usize, name: &str) -> Result<(), Error> {
+        self.check_new_name(name, Some(part))?;
+        self.parts[part].name = name.to_string();
+        Ok(())
+    }
+
+    pub fn remove(&mut self, part: usize) -> Part {
+        self.parts.remove(part)
+    }
+
+    /// The surfaces of all parts, in order. `folder` is the folder of the
+    /// project file. Fails if a file no longer has the size its part
+    /// recorded.
+    pub fn surfaces(&self, folder: &Path) -> Result<Vec<TriMesh>, Error> {
+        self.parts
+            .iter()
+            .map(|part| {
+                let mesh = part.source.surface(folder)?;
+                let size = GeometrySize::of(&mesh);
+                if size != part.geometry {
+                    return Err(Error::InvalidInput(format!(
+                        "part '{}' was made from a surface with {} points and {} triangles, \
+                         but it now has {} points and {} triangles",
+                        part.name,
+                        part.geometry.points,
+                        part.geometry.triangles,
+                        size.points,
+                        size.triangles
+                    )));
+                }
+                part.ridges
+                    .check(&mesh)
+                    .map_err(|e| Error::InvalidInput(format!("part '{}': {e}", part.name)))?;
+                Ok(mesh)
+            })
+            .collect()
+    }
+
+    /// Put the surfaces of the parts (as given by [`Project::surfaces`])
+    /// side by side into one surface. Points are not joined, so the parts
+    /// stay apart even where they touch.
+    pub fn assemble<M: Borrow<TriMesh>>(&self, surfaces: &[M]) -> Assembly {
+        assert_eq!(surfaces.len(), self.parts.len(), "one surface per part");
+        let mut mesh = TriMesh::default();
+        let (mut points, mut triangles, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+        for (part, surface) in self.parts.iter().zip(surfaces) {
+            let surface: &TriMesh = surface.borrow();
+            let offset = mesh.points.len() as u32;
+            mesh.points.extend_from_slice(&surface.points);
+            let first = mesh.triangles.len();
+            mesh.triangles
+                .extend(surface.triangles.iter().map(|t| t.map(|v| v + offset)));
+            points.push(offset..mesh.points.len() as u32);
+            triangles.push(first..mesh.triangles.len());
+            lines.extend(part.ridges.lines().iter().map(|line| RidgeLine {
+                points: line.points.iter().map(|&v| v + offset).collect(),
+                ..line.clone()
+            }));
+        }
+        Assembly {
+            mesh,
+            ridges: RidgeSet::from_lines(lines),
+            points,
+            triangles,
+        }
+    }
+
+    /// Hand ridges edited on the assembled surface back to the parts. A
+    /// ridge belongs to the part of its points; parts are apart, so a ridge
+    /// never runs through two.
+    pub fn take_ridges(&mut self, assembly: &Assembly, ridges: &RidgeSet) -> Result<(), Error> {
+        let mut parts: Vec<Vec<RidgeLine>> = vec![Vec::new(); self.parts.len()];
+        for line in ridges.lines() {
+            let part = assembly
+                .part_of_point(line.points[0])
+                .filter(|&part| {
+                    let range = &assembly.points[part];
+                    line.points.iter().all(|v| range.contains(v))
+                })
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!("ridge {} does not lie on one part", line.id))
+                })?;
+            let offset = assembly.points[part].start;
+            parts[part].push(RidgeLine {
+                points: line.points.iter().map(|&v| v - offset).collect(),
+                ..line.clone()
+            });
+        }
+        for (part, lines) in self.parts.iter_mut().zip(parts) {
+            part.ridges = RidgeSet::from_lines(lines);
+        }
+        Ok(())
+    }
+
+    /// A number no ridge in the project has.
+    fn next_ridge_id(&self) -> u32 {
+        self.parts
+            .iter()
+            .flat_map(|part| part.ridges.lines())
+            .map(|line| line.id + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `base`, or `base_2`, `base_3`... whichever is free first.
+    fn free_name(&self, base: &str) -> String {
+        let taken = |name: &str| self.parts.iter().any(|part| part.name == name);
+        if !taken(base) && check_part_name(base).is_ok() {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base}_{i}"))
+            .find(|name| !taken(name))
+            .expect("some number is free")
+    }
+
+    /// Fail unless `name` can be given to the part at `part` (or to a new
+    /// part, for `None`).
+    fn check_new_name(&self, name: &str, part: Option<usize>) -> Result<(), Error> {
+        check_part_name(name)?;
+        if let Some(other) = self.parts.iter().position(|p| p.name == name)
+            && Some(other) != part
+        {
+            return Err(Error::InvalidInput(format!(
+                "another part is already named '{name}'"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_names(&self) -> Result<(), Error> {
+        for (i, part) in self.parts.iter().enumerate() {
+            check_part_name(&part.name)?;
+            if self.parts[..i].iter().any(|p| p.name == part.name) {
+                return Err(Error::Format(format!(
+                    "two parts are named '{}'",
+                    part.name
+                )));
+            }
+        }
+        let mut ids: Vec<u32> = self
+            .parts
+            .iter()
+            .flat_map(|part| part.ridges.lines().iter().map(|line| line.id))
+            .collect();
+        ids.sort_unstable();
+        if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(Error::Format(format!(
+                "two ridges have the number {}",
+                pair[0]
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `file` as a path from `folder`. Absolute if the two have nothing but the
+/// root in common.
+pub fn relative_path(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
+    let real = |path: &Path| {
+        path.canonicalize()
+            .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))
+    };
+    let (file, folder) = (real(file)?, real(folder)?);
+    let (a, b): (Vec<_>, Vec<_>) = (file.components().collect(), folder.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if common <= 1 {
+        return Ok(file);
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..b.len() {
+        relative.push("..");
+    }
+    for part in &a[common..] {
+        relative.push(part);
+    }
+    Ok(relative)
+}
+
+/// A part name is not empty, not a number (numbers refer to parts by
+/// position) and has no comma, quote or space at either end.
+fn check_part_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.parse::<usize>().is_ok() || name.contains([',', '"']) {
+        return Err(Error::InvalidInput(format!(
+            "'{name}' cannot be a part name: a name is not empty, not a number, \
+             and has no comma or quote"
+        )));
+    }
+    if name.trim() != name {
+        return Err(Error::InvalidInput(format!(
+            "the part name '{name}' starts or ends with a space"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ridge::RidgeOptions;
+    use crate::testutil::cube;
+
+    fn two_boxes() -> (Project, Vec<TriMesh>) {
+        let mut project = Project::new();
+        let mut surfaces = Vec::new();
+        for (min, max) in [([0.0; 3], [1.0; 3]), ([-5.0; 3], [5.0; 3])] {
+            let source = Source::Box { min, max };
+            let mesh = source.surface(Path::new(".")).unwrap();
+            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+            project.add(None, source, &mesh, ridges).unwrap();
+            surfaces.push(mesh);
+        }
+        (project, surfaces)
+    }
+
+    #[test]
+    fn json_round_trip_reproduces_the_project() {
+        let (mut project, _) = two_boxes();
+        project.segment_size = Some(0.25);
+        project.parts[1].visible = false;
+        let text = project.to_json();
+        assert_eq!(Project::from_json(&text).unwrap(), project);
+        assert!(text.contains("\"name\": \"box_2\""), "{text}");
+        assert!(text.contains("\"visible\": false"));
+        assert!(text.contains("\"min\": [-5.0, -5.0, -5.0]"), "{text}");
+    }
+
+    #[test]
+    fn ridge_numbers_are_unique_in_the_project() {
+        let (project, _) = two_boxes();
+        let ids: Vec<u32> = project
+            .parts
+            .iter()
+            .flat_map(|part| part.ridges.lines().iter().map(|line| line.id))
+            .collect();
+        assert_eq!(ids, (0..24).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn assembling_and_taking_back_ridges_changes_nothing() {
+        let (mut project, surfaces) = two_boxes();
+        let before = project.clone();
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.mesh.points.len(), 16);
+        assert_eq!(assembly.mesh.triangles.len(), 24);
+        assert_eq!(assembly.part_of_point(9), Some(1));
+        assert_eq!(assembly.part_of_triangle(11), Some(0));
+        assembly.ridges.check(&assembly.mesh).unwrap();
+        let ridges = assembly.ridges.clone();
+        project.take_ridges(&assembly, &ridges).unwrap();
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn parts_are_found_by_name_or_number_and_names_stay_unique() {
+        let (mut project, _) = two_boxes();
+        assert_eq!(project.find("box_2"), Some(1));
+        assert_eq!(project.find("0"), Some(0));
+        assert_eq!(project.find("2"), None);
+        assert!(project.rename(0, "box_2").is_err());
+        assert!(project.rename(0, "7").is_err());
+        project.rename(0, "body").unwrap();
+        assert_eq!(project.find("body"), Some(0));
+    }
+
+    #[test]
+    fn a_changed_file_is_reported() {
+        let folder = std::env::temp_dir().join(format!("pmesh-project-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("cube.stl");
+        let mut out = std::fs::File::create(&file).unwrap();
+        crate::io::stl::write_stl_binary(&mut out, &cube()).unwrap();
+        drop(out);
+        let mut project = Project::new();
+        let source = Source::File("cube.stl".into());
+        let mesh = source.surface(&folder).unwrap();
+        project
+            .add(None, source, &mesh, RidgeSet::default())
+            .unwrap();
+        assert_eq!(project.parts[0].name, "cube");
+        assert_eq!(project.surfaces(&folder).unwrap()[0], mesh);
+        project.parts[0].geometry.triangles = 10;
+        let error = project.surfaces(&folder).unwrap_err().to_string();
+        assert!(
+            error.contains("now has 8 points and 12 triangles"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn old_recipes_and_bad_files_are_rejected() {
+        let recipe = r#"{"version": 2, "geometry": {"points": 8, "triangles": 12}, "ridges": []}"#;
+        let error = Project::from_json(recipe).unwrap_err().to_string();
+        assert!(error.contains("recipe of version 2"), "{error}");
+        let twice = r#"{"version": 3, "parts": [
+            {"name": "a", "source": {"sphere": {"center": [0, 0, 0], "radius": 1}},
+             "geometry": {"points": 1, "triangles": 1}},
+            {"name": "a", "source": {"sphere": {"center": [0, 0, 0], "radius": 2}},
+             "geometry": {"points": 1, "triangles": 1}}]}"#;
+        assert!(Project::from_json(twice).is_err());
+    }
+}

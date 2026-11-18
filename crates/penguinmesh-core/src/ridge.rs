@@ -231,6 +231,15 @@ impl RidgeSet {
         &self.0
     }
 
+    /// Ridges as given, kept in this order.
+    pub fn from_lines(lines: Vec<RidgeLine>) -> Self {
+        RidgeSet(lines)
+    }
+
+    pub fn into_lines(self) -> Vec<RidgeLine> {
+        self.0
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -970,7 +979,7 @@ impl DisjointSets {
 }
 
 /// Description of a ridge graph for people and programs.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RidgeReport {
     pub corners: Vec<CornerInfo>,
     pub ridges: Vec<RidgeInfo>,
