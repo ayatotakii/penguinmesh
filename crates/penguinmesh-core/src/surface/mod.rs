@@ -466,33 +466,44 @@ fn put_grid_points_on_ridge(
     }
     line.push(chain[chain.len() - 1]);
 
+    // A point next to both ends of the edge, other than the points opposite
+    // it, stands in the way of collapsing the edge.
+    let blocking = |work: &Work, v: u32, w: u32| {
+        let opposite: Vec<u32> = work
+            .edge_triangles(v, w)
+            .iter()
+            .map(|&t| work.third(t, v, w))
+            .collect();
+        let near_w = work.neighbors(w);
+        work.neighbors(v)
+            .into_iter()
+            .find(|x| near_w.binary_search(x).is_ok() && !opposite.contains(x))
+    };
     let mut previous = line[0];
-    for &v in &line[1..] {
+    for (i, &v) in line.iter().enumerate().skip(1) {
         if kept.binary_search(&v).is_ok() {
             previous = v;
             continue;
         }
-        // A point next to both ends of the edge, other than the points
-        // opposite it, stands in the way of the collapse. Splitting the
-        // edge that leads to it clears the way.
+        // The last point of the line is a grid point, so there is a next one.
+        // Collapse onto the point before, or else onto the one after: the
+        // triangles around `v` can go flat on the way to one of them.
+        // Splitting the edge to a blocking point clears the way.
+        let next = line[i + 1];
         let mut done = false;
         for _ in 0..RIDGE_ATTEMPTS {
-            if work.can_collapse(v, previous) {
-                work.collapse(v, previous);
+            if let Some(target) = [previous, next]
+                .into_iter()
+                .find(|&w| work.can_collapse(v, w))
+            {
+                work.collapse(v, target);
                 done = true;
                 break;
             }
-            let opposite: Vec<u32> = work
-                .edge_triangles(v, previous)
-                .iter()
-                .map(|&t| work.third(t, v, previous))
-                .collect();
-            let near_previous = work.neighbors(previous);
-            let blocking = work
-                .neighbors(v)
-                .into_iter()
-                .find(|w| near_previous.binary_search(w).is_ok() && !opposite.contains(w));
-            let Some(blocking) = blocking else { break };
+            let Some(blocking) = blocking(work, v, previous).or_else(|| blocking(work, v, next))
+            else {
+                break;
+            };
             let middle = midpoint(work.points[v as usize], work.points[blocking as usize]);
             work.split(v, blocking, middle);
         }
