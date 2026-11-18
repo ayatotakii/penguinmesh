@@ -39,7 +39,7 @@ fn encode(linear: vec3<f32>) -> vec4<f32> {
 struct SurfaceIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
+    @location(2) color: vec4<f32>,   // a: opacity of the part
     @location(3) bary: vec3<f32>,
 }
 
@@ -47,7 +47,7 @@ struct SurfaceOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
+    @location(2) color: vec4<f32>,
     @location(3) bary: vec3<f32>,
 }
 
@@ -69,7 +69,7 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     let v = normalize(g.eye.xyz - in.world);
     let diffuse = abs(dot(n, v));
 
-    var base = mix(g.surface_color.rgb, in.color, g.style.y);
+    var base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
     if (!front) {
         base = mix(base, g.back_color.rgb, 0.65);
     }
@@ -84,7 +84,7 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
         let edge = 1.0 - min(a.x, min(a.y, a.z));
         color = mix(color, g.edge_color.rgb, edge * g.edge_color.a);
     }
-    return encode(color);
+    return vec4<f32>(encode(color).rgb, in.color.a);
 }
 
 // ------------------------------------------------------------------ lines

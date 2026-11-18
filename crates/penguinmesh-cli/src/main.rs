@@ -246,6 +246,10 @@ enum ProjectAction {
         /// Names or numbers of the parts.
         #[arg(required = true)]
         parts: Vec<String>,
+        /// Draw them see-through: 1 hides what lies behind, smaller values
+        /// let it show through.
+        #[arg(long, value_name = "0-1")]
+        opacity: Option<f64>,
     },
     /// Stop drawing parts in the GUI. Hidden parts are meshed all the same.
     Hide {
@@ -833,11 +837,20 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         ProjectAction::Show {
             project: path,
             parts,
+            opacity,
         } => {
+            if let Some(opacity) = opacity
+                && !(opacity > 0.0 && opacity <= 1.0)
+            {
+                return Err(format!("the opacity is above 0 and at most 1, not {opacity}").into());
+            }
             let mut project = read_project(&path)?;
             let parts = find_parts(&parts, &project)?;
             for &part in &parts {
                 project.parts[part].visible = true;
+                if let Some(opacity) = opacity {
+                    project.parts[part].opacity = opacity;
+                }
             }
             (path, project, format!("{} parts shown", parts.len()))
         }

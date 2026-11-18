@@ -491,6 +491,25 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     ]);
     run(&["project", "rename", "p.pmesh.json", "sphere", "outer"]);
     run(&["project", "hide", "p.pmesh.json", "outer"]);
+    run(&[
+        "project",
+        "show",
+        "p.pmesh.json",
+        "farfield",
+        "--opacity",
+        "0.3",
+    ]);
+    fails(
+        &[
+            "project",
+            "show",
+            "p.pmesh.json",
+            "farfield",
+            "--opacity",
+            "0",
+        ],
+        &dir,
+    );
 
     let listed = run(&["project", "list", "p.pmesh.json", "--json"]);
     let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
@@ -508,6 +527,8 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     );
     assert_eq!(listed[1]["ridges"], 12);
     assert_eq!(listed[2]["visible"], false);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"opacity\": 0.3"), "{text}");
     assert_eq!(listed[2]["ridges"], 0);
     let text = run(&["project", "list", "p.pmesh.json"]);
     assert!(text.contains("parts         3"), "{text}");

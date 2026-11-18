@@ -45,9 +45,13 @@ impl Camera {
     }
 
     /// Near and far planes that enclose the scene wherever the camera is.
+    /// From inside the scene, the near plane stays well in front of the
+    /// target, so that a small part seen up close inside a large one is
+    /// not cut.
     fn clip_planes(&self) -> (f32, f32) {
         let to_centre = self.eye().length();
-        let near = (to_centre - 1.01 * self.scene_radius).max(2e-3 * self.scene_radius);
+        let close = (2e-3 * self.scene_radius).min(0.05 * self.distance);
+        let near = (to_centre - 1.01 * self.scene_radius).max(close);
         (near, to_centre + 1.01 * self.scene_radius)
     }
 

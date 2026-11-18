@@ -56,6 +56,10 @@ pub struct Part {
     /// Whether the part is drawn. Hidden parts are meshed all the same.
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub visible: bool,
+    /// How much the part hides what lies behind it when drawn: 1 hides
+    /// everything, smaller values let the parts behind show through.
+    #[serde(default = "opaque", skip_serializing_if = "is_opaque")]
+    pub opacity: f64,
     /// Size of the surface when the part was made: ridges refer to its
     /// points by number, so a file that changed since is detected.
     pub geometry: GeometrySize,
@@ -69,6 +73,12 @@ fn shown() -> bool {
 }
 fn is_shown(visible: &bool) -> bool {
     *visible
+}
+fn opaque() -> f64 {
+    1.0
+}
+fn is_opaque(opacity: &f64) -> bool {
+    *opacity == 1.0
 }
 
 /// Where the surface of a part comes from.
@@ -221,6 +231,7 @@ impl Project {
             name,
             source,
             visible: true,
+            opacity: 1.0,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
         });
@@ -492,10 +503,13 @@ mod tests {
         let (mut project, _) = two_boxes();
         project.segment_size = Some(0.25);
         project.parts[1].visible = false;
+        project.parts[1].opacity = 0.25;
         let text = project.to_json();
         assert_eq!(Project::from_json(&text).unwrap(), project);
         assert!(text.contains("\"name\": \"box_2\""), "{text}");
         assert!(text.contains("\"visible\": false"));
+        assert!(text.contains("\"opacity\": 0.25"));
+        assert_eq!(text.matches("opacity").count(), 1);
         assert!(text.contains("\"min\": [-5.0, -5.0, -5.0]"), "{text}");
     }
 

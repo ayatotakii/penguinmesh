@@ -17,8 +17,8 @@ use crate::camera::Camera;
 pub struct SurfaceVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    /// Colour of the vertex's patch, linear RGB.
-    pub color: [f32; 3],
+    /// Colour of the vertex's patch, linear RGB, and the opacity of its part.
+    pub color: [f32; 4],
     /// Barycentric coordinate, used to draw the triangle edges.
     pub bary: [f32; 3],
 }
@@ -62,7 +62,10 @@ pub struct Scene {
     pub origin: DVec3,
     /// Radius of a sphere around the origin that contains the model.
     pub radius: f32,
+    /// Triangles of parts that hide what lies behind them.
     pub surface: Vec<SurfaceVertex>,
+    /// Triangles of see-through parts, drawn after everything else.
+    pub transparent: Vec<SurfaceVertex>,
     pub lines: Vec<LineInstance>,
     /// Corners of the ridge graph.
     pub corners: Vec<PointInstance>,
@@ -70,18 +73,20 @@ pub struct Scene {
     pub mesh_points: Vec<PointInstance>,
     /// Grid points on the ridges, without those at corners.
     pub grid_points: Vec<PointInstance>,
-    /// Whether each point of the mesh belongs to a part that is shown;
-    /// empty if every point is. Hidden parts are not drawn and cannot be
-    /// picked.
-    pub shown: Vec<bool>,
+    /// The opacity of the part of each point of the mesh: 0 for a hidden
+    /// part, which is neither drawn nor picked; below 1 for a see-through
+    /// part, which hides nothing from picking. Empty if every part is
+    /// opaque.
+    pub opacity: Vec<f32>,
     /// Whether each ridge of the graph is drawn; empty if every one is.
     ridge_shown: Vec<bool>,
 }
 
 impl Scene {
-    /// The scene of a surface with its ridges. `shown` tells for every
-    /// point whether it is drawn; an empty list draws everything.
-    pub fn new(mesh: &TriMesh, graph: &RidgeGraph, shown: Vec<bool>) -> Self {
+    /// The scene of a surface with its ridges. `opacity` gives for every
+    /// point the opacity of its part (see [`Scene::opacity`]); an empty
+    /// list draws everything opaque.
+    pub fn new(mesh: &TriMesh, graph: &RidgeGraph, opacity: Vec<f32>) -> Self {
         let (origin, radius) = match mesh.bounding_box() {
             Some(bb) => {
                 let (min, max) = (DVec3::from(bb.min), DVec3::from(bb.max));
@@ -90,21 +95,30 @@ impl Scene {
             None => (DVec3::ZERO, 0.0),
         };
         let local = |i: u32| (DVec3::from(mesh.points[i as usize]) - origin).as_vec3();
-        let is_shown = |i: u32| shown.get(i as usize).copied().unwrap_or(true);
+        let alpha = |i: u32| opacity.get(i as usize).copied().unwrap_or(1.0);
+        let is_shown = |i: u32| alpha(i) > 0.0;
 
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut surface = Vec::with_capacity(mesh.triangles.len() * 3);
+        let mut transparent = Vec::new();
         for (t, tri) in mesh.triangles.iter().enumerate() {
-            if !is_shown(tri[0]) {
+            let a = alpha(tri[0]);
+            if a <= 0.0 {
                 continue;
             }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
                 .cross(corners[2] - corners[0])
                 .normalize_or_zero();
-            let color = patch_color(graph.triangle_patch[t]);
+            let [r, g, b] = patch_color(graph.triangle_patch[t]);
+            let color = [r, g, b, a];
+            let list = if a < 1.0 {
+                &mut transparent
+            } else {
+                &mut surface
+            };
             for (corner, bary) in corners.iter().zip(BARY) {
-                surface.push(SurfaceVertex {
+                list.push(SurfaceVertex {
                     position: corner.to_array(),
                     normal: normal.to_array(),
                     color,
@@ -149,6 +163,7 @@ impl Scene {
             // A single point or an empty mesh still needs a usable view.
             radius: if radius > 0.0 { radius as f32 } else { 1.0 },
             surface,
+            transparent,
             lines,
             corners,
             mesh_points,
@@ -158,18 +173,22 @@ impl Scene {
                 .iter()
                 .map(|ridge| is_shown(ridge.points[0]))
                 .collect(),
-            shown,
+            opacity,
         }
     }
 
     /// A camera that looks at the parts that are shown.
     pub fn fitted_camera(&self) -> Camera {
         let points = || {
-            self.surface.iter().map(|v| Vec3::from(v.position)).chain(
-                self.lines
-                    .iter()
-                    .flat_map(|l| [Vec3::from(l.a), Vec3::from(l.b)]),
-            )
+            self.surface
+                .iter()
+                .chain(&self.transparent)
+                .map(|v| Vec3::from(v.position))
+                .chain(
+                    self.lines
+                        .iter()
+                        .flat_map(|l| [Vec3::from(l.a), Vec3::from(l.b)]),
+                )
         };
         let Some(first) = points().next() else {
             return Camera::fit(self.radius);
@@ -183,31 +202,44 @@ impl Scene {
         )
     }
 
+    /// The opacity of the part of a point of the mesh.
+    pub fn opacity(&self, point: u32) -> f32 {
+        self.opacity.get(point as usize).copied().unwrap_or(1.0)
+    }
+
     /// Whether a point of the mesh is drawn.
     pub fn is_shown(&self, point: u32) -> bool {
-        self.shown.get(point as usize).copied().unwrap_or(true)
+        self.opacity(point) > 0.0
     }
 
     /// The scene of a generated surface mesh, in the frame of the scene of
     /// the surface it was made from, so that the view does not jump.
-    /// `patch_shown` tells for every patch whether it is drawn; the ridges
-    /// are drawn where this scene draws them.
-    pub fn of_surface(&self, surface: &SurfaceMesh, patch_shown: &[bool]) -> Scene {
+    /// `patch_opacity` gives for every patch the opacity of its part; the
+    /// ridges are drawn where this scene draws them.
+    pub fn of_surface(&self, surface: &SurfaceMesh, patch_opacity: &[f32]) -> Scene {
         let mesh = &surface.mesh;
         let local = |i: u32| self.to_local(mesh.points[i as usize]);
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
+        let mut transparent = Vec::new();
         for (tri, &patch) in mesh.triangles.iter().zip(&surface.triangle_patch) {
-            if !patch_shown.get(patch as usize).copied().unwrap_or(true) {
+            let a = patch_opacity.get(patch as usize).copied().unwrap_or(1.0);
+            if a <= 0.0 {
                 continue;
             }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
                 .cross(corners[2] - corners[0])
                 .normalize_or_zero();
-            let color = patch_color(patch);
+            let [r, g, b] = patch_color(patch);
+            let color = [r, g, b, a];
+            let list = if a < 1.0 {
+                &mut transparent
+            } else {
+                &mut triangles
+            };
             for (corner, bary) in corners.iter().zip(BARY) {
-                triangles.push(SurfaceVertex {
+                list.push(SurfaceVertex {
                     position: corner.to_array(),
                     normal: normal.to_array(),
                     color,
@@ -249,6 +281,7 @@ impl Scene {
             origin: self.origin,
             radius: self.radius,
             surface: triangles,
+            transparent,
             lines,
             corners: ends
                 .into_iter()
@@ -259,7 +292,7 @@ impl Scene {
                 .collect(),
             mesh_points: Vec::new(),
             grid_points,
-            shown: Vec::new(),
+            opacity: Vec::new(),
             ridge_shown: Vec::new(),
         }
     }

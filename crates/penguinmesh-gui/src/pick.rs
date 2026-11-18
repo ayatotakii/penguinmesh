@@ -159,8 +159,8 @@ fn first_visible(
 fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
     let mut nearest: Option<f64> = None;
     for t in 0..mesh.triangles.len() {
-        if !scene.is_shown(mesh.triangles[t][0]) {
-            continue; // hidden parts hide nothing
+        if scene.opacity(mesh.triangles[t][0]) < 1.0 {
+            continue; // hidden and see-through parts hide nothing
         }
         let [a, b, c] = mesh.corners(t).map(DVec3::from);
         let (edge1, edge2) = (b - a, c - a);
@@ -259,12 +259,19 @@ mod tests {
             nearest_hit(&mesh, &everything, DVec3::new(3.0, 0.4, 5.0), -DVec3::Z),
             None
         );
-        // A hidden part hides nothing.
-        let hidden = Scene::new(&mesh, &graph, vec![false; 8]);
+        // A hidden part hides nothing, nor does a see-through one.
+        let hidden = Scene::new(&mesh, &graph, vec![0.0; 8]);
         assert_eq!(
             nearest_hit(&mesh, &hidden, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
             None
         );
+        let glass = Scene::new(&mesh, &graph, vec![0.3; 8]);
+        assert_eq!(
+            nearest_hit(&mesh, &glass, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
+            None
+        );
+        assert_eq!(glass.transparent.len(), 12 * 3);
+        assert!(glass.surface.is_empty());
     }
 
     #[test]

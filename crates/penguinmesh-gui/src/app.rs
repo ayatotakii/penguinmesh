@@ -13,7 +13,7 @@ use glam::Vec2;
 use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
 
 use crate::camera::Camera;
-use crate::document::{Document, RATIO_RANGE};
+use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
@@ -542,6 +542,20 @@ impl App {
                         };
                         self.part_name = None;
                         changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    let mut opacity = part.opacity;
+                    if ui
+                        .add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).max_decimals(2))
+                        .on_hover_text(
+                            "Let the parts behind show through. See-through parts \
+                             do not keep you from picking what lies behind them.",
+                        )
+                        .changed()
+                    {
+                        document.set_part_opacity(i, opacity);
                     }
                 });
                 if let Source::File(path) = &part.source {
@@ -1112,6 +1126,11 @@ impl App {
 
     /// The 3D view: handle the pointer, then draw.
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        // Parts may have been added since the view was fitted: the clip
+        // planes must enclose the whole scene as it is now.
+        if let Some(document) = &self.document {
+            self.camera.scene_radius = document.scene.radius;
+        }
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let Some(render_state) = frame.wgpu_render_state() else {

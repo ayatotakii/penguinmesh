@@ -73,6 +73,9 @@ fn same_surfaces(a: &[Arc<TriMesh>], b: &[Arc<TriMesh>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
+/// The faintest a part can be drawn; hiding it is for less.
+pub const MIN_OPACITY: f64 = 0.05;
+
 /// Smallest and largest growth ratio along a ridge that can be set.
 pub const RATIO_RANGE: std::ops::RangeInclusive<f64> = 0.02..=50.0;
 
@@ -101,8 +104,8 @@ pub struct Document {
     net: EdgeNet,
     /// Shortest paths from the point the pointer's path last started at.
     search: Option<PathSearch>,
-    /// Whether each patch belongs to a part that is shown.
-    patch_shown: Vec<bool>,
+    /// The opacity of the part of each patch, 0 for a hidden part.
+    patch_opacity: Vec<f32>,
     /// Largest edge length inside the faces of the surface mesh.
     pub surface_max_size: f64,
     /// How fast the edge length of the surface mesh may grow away from
@@ -173,7 +176,7 @@ impl Document {
             scene_version: 0,
             net: EdgeNet::new(&assembly.mesh),
             search: None,
-            patch_shown: Vec::new(),
+            patch_opacity: Vec::new(),
             built: surfaces.clone(),
             assembly,
             state: State { project, surfaces },
@@ -235,22 +238,25 @@ impl Document {
     /// Make the pictures again, for instance after a part was hidden.
     fn rebuild_scene(&mut self) {
         let mesh = &self.assembly.mesh;
-        let mut shown = vec![true; mesh.points.len()];
+        let mut opacity = vec![1.0f32; mesh.points.len()];
         for (part, range) in self.state.project.parts.iter().zip(&self.assembly.points) {
-            if !part.visible {
-                shown[range.start as usize..range.end as usize].fill(false);
-            }
+            let a = if part.visible {
+                part.opacity as f32
+            } else {
+                0.0
+            };
+            opacity[range.start as usize..range.end as usize].fill(a);
         }
-        let mut patch_shown = vec![true; self.graph.patches.len()];
+        let mut patch_opacity = vec![1.0f32; self.graph.patches.len()];
         for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
-            patch_shown[patch as usize] = shown[mesh.triangles[t][0] as usize];
+            patch_opacity[patch as usize] = opacity[mesh.triangles[t][0] as usize];
         }
-        self.scene = Scene::new(mesh, &self.graph, shown);
+        self.scene = Scene::new(mesh, &self.graph, opacity);
         self.scene.set_grid(&self.graph, &self.grid);
         if let Some(generated) = &mut self.generated {
-            generated.scene = self.scene.of_surface(&generated.surface, &patch_shown);
+            generated.scene = self.scene.of_surface(&generated.surface, &patch_opacity);
         }
-        self.patch_shown = patch_shown;
+        self.patch_opacity = patch_opacity;
         self.scene_version += 1;
     }
 
@@ -348,7 +354,7 @@ impl Document {
         };
         self.job = None;
         Some(outcome.map(|(surface, check)| {
-            let scene = self.scene.of_surface(&surface, &self.patch_shown);
+            let scene = self.scene.of_surface(&surface, &self.patch_opacity);
             self.generated = Some(Generated {
                 surface,
                 check,
@@ -707,6 +713,21 @@ impl Document {
         }
     }
 
+    /// Let the parts behind a part show through it: 1 hides them, smaller
+    /// values let them show. Like hiding, this is not an undo step.
+    pub fn set_part_opacity(&mut self, part: usize, opacity: f64) {
+        let opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        if self.state.project.parts[part].opacity != opacity {
+            self.state.project.parts[part].opacity = opacity;
+            for state in self.undo.iter_mut().chain(&mut self.redo) {
+                if let Some(entry) = state.project.parts.get_mut(part) {
+                    entry.opacity = opacity;
+                }
+            }
+            self.rebuild_scene();
+        }
+    }
+
     /// A box around all parts, three times their size, for the outer
     /// boundary of the flow around them.
     pub fn default_box(&self) -> Source {
@@ -973,6 +994,15 @@ mod tests {
         assert_eq!(doc.project().parts.len(), 1);
         doc.redo();
         assert!(!doc.project().parts[1].visible);
+
+        // A see-through part goes to the second list of triangles.
+        doc.set_part_visible(1, true);
+        doc.set_part_opacity(1, 0.3);
+        assert_eq!(doc.scene.transparent.len(), 12 * 3);
+        assert_eq!(doc.scene.surface.len(), drawn - 12 * 3);
+        doc.set_part_opacity(1, 0.0);
+        assert_eq!(doc.project().parts[1].opacity, MIN_OPACITY);
+        doc.set_part_visible(1, false);
 
         doc.rename_part(1, "farfield").unwrap();
         assert!(doc.rename_part(0, "farfield").is_err());
