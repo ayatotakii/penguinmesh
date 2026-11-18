@@ -10,6 +10,8 @@ use eframe::egui_wgpu;
 use eframe::wgpu;
 use glam::Vec2;
 
+use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
+
 use crate::camera::Camera;
 use crate::document::{Document, RATIO_RANGE};
 use crate::headless::write_png;
@@ -53,6 +55,13 @@ pub struct App {
     show_surface: bool,
     /// The selected ridges.
     selected: BTreeSet<usize>,
+    /// The part selected in the outliner.
+    part: Option<usize>,
+    /// The name being typed for the selected part, and which part it was
+    /// started for.
+    part_name: Option<(usize, String)>,
+    /// The dimensions being typed for the selected box or sphere.
+    shape: Option<(usize, Source)>,
     /// The name being typed for the selected ridge, and which ridge
     /// (by position and number) it was started for.
     name_input: Option<((usize, u32), String)>,
@@ -75,15 +84,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(
-        file: Option<PathBuf>,
-        recipe: Option<PathBuf>,
-        surface: bool,
-        capture: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(file: Option<PathBuf>, surface: bool, capture: Option<PathBuf>) -> Self {
         let mut app = App {
             document: None,
-            message: "Open an STL or OBJ file with the Open button, or drop it on the window."
+            message: "Open a project, or an STL or OBJ file, with the Open button, \
+                      or drop it on the window."
                 .into(),
             path_input: String::new(),
             camera: Camera::fit(1.0),
@@ -91,6 +96,9 @@ impl App {
             tool: Tool::Select,
             show_surface: false,
             selected: BTreeSet::new(),
+            part: None,
+            part_name: None,
+            shape: None,
             name_input: None,
             box_start: None,
             hovered: None,
@@ -107,12 +115,6 @@ impl App {
         };
         if let Some(file) = file {
             app.open(&file);
-            if let (Some(recipe), Some(document)) = (recipe, &mut app.document) {
-                app.message = match document.load_recipe(&recipe) {
-                    Ok(()) => format!("Loaded ridges from {}", file_name(&recipe)),
-                    Err(e) => e,
-                };
-            }
             if let (true, Some(document)) = (surface, &mut app.document) {
                 document.start_surface();
             }
@@ -123,10 +125,11 @@ impl App {
     fn open(&mut self, path: &Path) {
         match Document::open(path) {
             Ok(document) => {
-                self.camera = Camera::fit(document.scene.radius);
+                self.camera = document.scene.fitted_camera();
                 self.message = format!(
-                    "Opened {}: {} ridges detected",
+                    "Opened {}: {} parts, {} ridges",
                     file_name(path),
+                    document.project().parts.len(),
                     document.graph.ridges.len()
                 );
                 self.path_input = path.display().to_string();
@@ -140,10 +143,75 @@ impl App {
         }
     }
 
+    /// Files dropped on the window: a project is opened; surface files
+    /// are added as parts, or opened if nothing is open yet.
+    fn take_files(&mut self, paths: &[PathBuf]) {
+        if let Some(project) = paths.iter().find(|path| is_project_path(path)) {
+            self.open(project);
+        } else if self.document.is_none() {
+            if let Some((first, rest)) = paths.split_first() {
+                self.open(first);
+                if self.document.is_some() && !rest.is_empty() {
+                    self.import(rest);
+                }
+            }
+        } else if !paths.is_empty() {
+            self.import(paths);
+        }
+    }
+
+    /// Add surface files as parts.
+    fn import(&mut self, paths: &[PathBuf]) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        self.message = match document.import(paths) {
+            Ok(names) => format!("Added {}", names.join(", ")),
+            Err(e) => e,
+        };
+        self.clear_interaction();
+    }
+
+    /// Save the project, asking where if it was never saved or if `ask`.
+    fn save(&mut self, ask: bool) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let path = match &document.path {
+            Some(path) if !ask => Some(path.clone()),
+            _ => {
+                let default = document.default_path();
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save the project")
+                    .add_filter("PenguinMesh project", &["json"]);
+                if let Some(folder) = default.parent().filter(|f| !f.as_os_str().is_empty()) {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(name) = default.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy());
+                }
+                dialog.save_file().map(with_project_extension)
+            }
+        };
+        if let Some(path) = path {
+            self.message = match document.save(&path) {
+                Ok(()) => format!("Saved {}", file_name(&path)),
+                Err(e) => e,
+            };
+        }
+    }
+
     /// Forget selection and tool state that refer to ridges by index:
     /// indices change whenever the ridges change.
     fn clear_interaction(&mut self) {
         self.selected.clear();
+        self.part_name = None;
+        self.shape = None;
+        if let Some(document) = &self.document {
+            self.part = self
+                .part
+                .filter(|&part| part < document.project().parts.len());
+        }
         self.box_start = None;
         self.hovered = None;
         self.cancel_stroke();
@@ -210,9 +278,18 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &egui::Ui) {
-        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
-            self.open(&path);
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        });
+        self.take_files(&dropped);
+        // Saving works while typing too.
+        if ui.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command) {
+            self.save(false);
         }
         if ui.ctx().egui_wants_keyboard_input() {
             return; // typing in a text field
@@ -262,21 +339,41 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .button("Open…")
-                .on_hover_text("Choose an STL or OBJ file. You can also drop one on the window.")
+                .on_hover_text(
+                    "Open a project (.pmesh.json), or an STL or OBJ file as a new project.",
+                )
                 .clicked()
             {
                 let chosen = rfd::FileDialog::new()
-                    .set_title("Open a surface")
-                    .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
+                    .set_title("Open a project or a surface")
+                    .add_filter(
+                        "Project or surface (.pmesh.json, STL, OBJ)",
+                        &["json", "stl", "STL", "obj", "OBJ"],
+                    )
                     .pick_file();
                 if let Some(path) = chosen {
                     self.open(&path);
                 }
             }
+            if ui
+                .button("Import…")
+                .on_hover_text(
+                    "Add STL or OBJ files as parts. You can also drop them on the window.",
+                )
+                .clicked()
+            {
+                let chosen = rfd::FileDialog::new()
+                    .set_title("Import surfaces as parts")
+                    .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
+                    .pick_files();
+                if let Some(paths) = chosen {
+                    self.take_files(&paths);
+                }
+            }
             // The path can also be typed or pasted; Enter opens it.
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.path_input)
-                    .hint_text("path to an .stl or .obj file")
+                    .hint_text("path to a .pmesh.json, .stl or .obj file")
                     .desired_width(320.0),
             );
             if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -339,78 +436,257 @@ impl App {
                 if ui.button("Fit view").clicked()
                     && let Some(document) = &self.document
                 {
-                    self.camera = Camera::fit(document.scene.radius);
+                    self.camera = document.scene.fitted_camera();
                 }
                 ui.separator();
 
                 if ui
-                    .button("Save recipe")
-                    .on_hover_text("Save the ridges next to the STL file.")
+                    .button("Save")
+                    .on_hover_text(
+                        "Save the project: the parts, their ridges and the settings (Ctrl+S).",
+                    )
                     .clicked()
-                    && let Some(document) = &self.document
                 {
-                    let path = document.recipe_path();
-                    self.message = match document.save_recipe(&path) {
-                        Ok(()) => format!("Saved {}", file_name(&path)),
-                        Err(e) => e,
-                    };
+                    self.save(false);
                 }
                 if ui
-                    .button("Load recipe")
-                    .on_hover_text("Load the ridges saved next to the STL file.")
+                    .button("Save as…")
+                    .on_hover_text("Save the project under another name.")
                     .clicked()
-                    && let Some(document) = &mut self.document
                 {
-                    let path = document.recipe_path();
-                    self.message = match document.load_recipe(&path) {
-                        Ok(()) => format!("Loaded {}", file_name(&path)),
-                        Err(e) => e,
-                    };
-                    self.clear_interaction();
+                    self.save(true);
                 }
             });
         });
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
+    /// The list of parts and of generated meshes, with what can be done to
+    /// the selected part. Returns whether the parts changed.
+    fn outliner(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(document) = &mut self.document else {
-            ui.label("No surface is open.");
+            return false;
+        };
+        let mut changed = false;
+        let mut remove = None;
+        ui.heading("Outliner");
+        ui.label("Parts");
+        let parts = document.project().parts.clone();
+        for (i, part) in parts.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut visible = part.visible;
+                if ui
+                    .checkbox(&mut visible, "")
+                    .on_hover_text("Show the part. Hidden parts are meshed all the same.")
+                    .changed()
+                {
+                    document.set_part_visible(i, visible);
+                }
+                let kind = match part.source {
+                    Source::File(_) => "file",
+                    Source::Box { .. } => "box",
+                    Source::Sphere { .. } => "sphere",
+                };
+                let label = format!("{}  ({kind}, {} ridges)", part.name, part.ridges.len());
+                if ui.selectable_label(self.part == Some(i), label).clicked() {
+                    self.part = (self.part != Some(i)).then_some(i);
+                    self.part_name = None;
+                    self.shape = None;
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button("Add box")
+                .on_hover_text("Add a box around the parts, as the outer boundary of the flow.")
+                .clicked()
+            {
+                let shape = document.default_box();
+                self.message = match document.add_shape(shape) {
+                    Ok(part) => {
+                        self.part = Some(part);
+                        format!("Added {}", document.project().parts[part].name)
+                    }
+                    Err(e) => e,
+                };
+                changed = true;
+            }
+            if ui
+                .button("Add sphere")
+                .on_hover_text("Add a sphere around the parts, as the outer boundary of the flow.")
+                .clicked()
+            {
+                let shape = document.default_sphere();
+                self.message = match document.add_shape(shape) {
+                    Ok(part) => {
+                        self.part = Some(part);
+                        format!("Added {}", document.project().parts[part].name)
+                    }
+                    Err(e) => e,
+                };
+                changed = true;
+            }
+        });
+        // The selected part: its name and, for a box or a sphere, its size.
+        if let Some(i) = self.part.filter(|&i| i < parts.len() && !changed) {
+            let part = &parts[i];
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    let (_, typed) = self.part_name.get_or_insert_with(|| (i, part.name.clone()));
+                    let field = ui.add(egui::TextEdit::singleline(typed).desired_width(140.0));
+                    if field.lost_focus() && *typed != part.name {
+                        let typed = typed.clone();
+                        self.message = match document.rename_part(i, &typed) {
+                            Ok(()) => format!("Renamed {} to {}", part.name, typed.trim()),
+                            Err(e) => e,
+                        };
+                        self.part_name = None;
+                        changed = true;
+                    }
+                });
+                if let Source::File(path) = &part.source {
+                    ui.label(format!("File: {}", path.display()))
+                        .on_hover_text(path.display().to_string());
+                }
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{} triangles, {} points",
+                        part.geometry.triangles, part.geometry.points
+                    ));
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Remove the part with its ridges.")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+                if !matches!(part.source, Source::File(_)) {
+                    let (_, shape) = self.shape.get_or_insert_with(|| (i, part.source.clone()));
+                    let speed = f64::from(document.scene.radius) * 0.005;
+                    let coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            for x in v.iter_mut() {
+                                ui.add(egui::DragValue::new(x).speed(speed).max_decimals(6));
+                            }
+                        });
+                    };
+                    match shape {
+                        Source::Box { min, max } => {
+                            coordinates(ui, "Min", min);
+                            coordinates(ui, "Max", max);
+                        }
+                        Source::Sphere { center, radius } => {
+                            coordinates(ui, "Centre", center);
+                            ui.horizontal(|ui| {
+                                ui.label("Radius");
+                                ui.add(
+                                    egui::DragValue::new(radius)
+                                        .speed(speed)
+                                        .range(0.0..=f64::INFINITY)
+                                        .max_decimals(6),
+                                );
+                            });
+                        }
+                        Source::File(_) => {}
+                    }
+                    let edited = *shape != part.source;
+                    if ui
+                        .add_enabled(edited, egui::Button::new("Apply"))
+                        .on_hover_text("Make the shape again with these dimensions.")
+                        .clicked()
+                    {
+                        let shape = shape.clone();
+                        self.message = match document.set_shape(i, shape) {
+                            Ok(()) => format!("Changed {}", part.name),
+                            Err(e) => e,
+                        };
+                        self.shape = None;
+                        changed = true;
+                    }
+                }
+            });
+        }
+
+        if let Some(part) = remove {
+            let name = parts[part].name.clone();
+            document.remove_part(part);
+            self.part = None;
+            self.message = format!("Removed {name}");
+            changed = true;
+        }
+
+        ui.add_space(4.0);
+        ui.label("Meshes");
+        match &document.generated {
+            Some(generated) => {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_surface, "")
+                        .on_hover_text("Show the surface mesh instead of the parts.");
+                    ui.label(format!(
+                        "Surface mesh  ({} triangles)",
+                        generated.check.triangles
+                    ));
+                });
+            }
+            None => {
+                ui.weak("No mesh generated yet.");
+            }
+        }
+        if changed {
+            self.clear_interaction();
+        }
+        changed
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        if self.document.is_none() {
+            ui.label("Nothing is open.");
+            return;
+        }
+        if self.outliner(ui) {
+            return; // the parts changed: everything below is out of date
+        }
+        let Some(document) = &mut self.document else {
             return;
         };
         let mut changed = false;
         let mut delete = false;
         let mut rename = None;
 
-        ui.heading("Surface");
-        egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
-            let report = &document.report;
-            let row = |ui: &mut egui::Ui, name: &str, value: String| {
-                ui.label(name);
-                ui.label(value);
-                ui.end_row();
-            };
-            row(ui, "Points", report.points.to_string());
-            row(ui, "Triangles", report.triangles.to_string());
-            let topology = &report.topology;
-            let closed = if topology.watertight { "yes" } else { "no" };
-            row(ui, "Watertight", closed.to_string());
-            if topology.boundary_edges > 0 {
-                row(ui, "Border edges", topology.boundary_edges.to_string());
-            }
-            if topology.nonmanifold_edges > 0 {
-                row(
-                    ui,
-                    "Non-manifold edges",
-                    topology.nonmanifold_edges.to_string(),
-                );
-            }
-            if topology.misoriented_edges > 0 {
-                row(
-                    ui,
-                    "Misoriented edges",
-                    topology.misoriented_edges.to_string(),
-                );
-            }
+        ui.separator();
+        ui.collapsing("Surface of all parts", |ui| {
+            egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
+                let report = &document.report;
+                let row = |ui: &mut egui::Ui, name: &str, value: String| {
+                    ui.label(name);
+                    ui.label(value);
+                    ui.end_row();
+                };
+                row(ui, "Points", report.points.to_string());
+                row(ui, "Triangles", report.triangles.to_string());
+                let topology = &report.topology;
+                let closed = if topology.watertight { "yes" } else { "no" };
+                row(ui, "Watertight", closed.to_string());
+                if topology.boundary_edges > 0 {
+                    row(ui, "Border edges", topology.boundary_edges.to_string());
+                }
+                if topology.nonmanifold_edges > 0 {
+                    row(
+                        ui,
+                        "Non-manifold edges",
+                        topology.nonmanifold_edges.to_string(),
+                    );
+                }
+                if topology.misoriented_edges > 0 {
+                    row(
+                        ui,
+                        "Misoriented edges",
+                        topology.misoriented_edges.to_string(),
+                    );
+                }
+            });
         });
 
         ui.separator();
@@ -572,7 +848,6 @@ impl App {
         }
         if let Some(generated) = &document.generated {
             let c = &generated.check;
-            ui.checkbox(&mut self.show_surface, "Show the surface mesh");
             ui.label(format!("{} triangles, {} points", c.triangles, c.points));
             ui.label(format!(
                 "min angle {:.1}° (mean {:.1}°), shape {:.2}",
@@ -896,7 +1171,7 @@ impl App {
                 Tool::Select => {
                     self.hovered_point = None;
                     if let Some(pointer) = &pointer {
-                        self.hovered = pick_ridge(&document.mesh, &document.graph, pointer);
+                        self.hovered = pick_ridge(document.mesh(), &document.graph, pointer);
                     }
                     if response.clicked() {
                         match (self.hovered, shift) {
@@ -927,7 +1202,7 @@ impl App {
                                 view_size,
                             };
                             let picked = pick_ridges_in_rect(
-                                &document.mesh,
+                                document.mesh(),
                                 &document.graph,
                                 &view,
                                 local(start),
@@ -947,7 +1222,7 @@ impl App {
                     // While the view is being dragged the pointer is not
                     // pointing at anything; keep what was hovered.
                     if let Some(pointer) = &pointer {
-                        let hovered = pick_point(&document.mesh, pointer);
+                        let hovered = pick_point(document.mesh(), pointer);
                         if hovered != self.hovered_point {
                             self.hovered_point = hovered;
                             self.preview = match (self.stroke.last(), hovered) {
@@ -1158,6 +1433,22 @@ fn existing(selected: &BTreeSet<usize>, count: usize) -> Vec<usize> {
         .collect()
 }
 
+/// `path`, ending in .pmesh.json: a file dialog may leave the ending off.
+fn with_project_extension(path: PathBuf) -> PathBuf {
+    if is_project_path(&path) {
+        return path;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        name = path.file_stem().unwrap_or_default().to_os_string();
+    }
+    name.push(PROJECT_EXTENSION);
+    path.with_file_name(name)
+}
+
 /// The last part of a path, for short messages.
 fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -1204,7 +1495,7 @@ fn draw_marks(
     let local = |point: u32| {
         document
             .scene
-            .to_local(document.mesh.points[point as usize])
+            .to_local(document.mesh().points[point as usize])
             .to_array()
     };
     let points = stroke

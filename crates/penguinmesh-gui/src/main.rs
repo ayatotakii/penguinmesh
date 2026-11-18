@@ -16,18 +16,15 @@ use clap::Parser;
 use eframe::egui;
 
 use crate::app::App;
-use crate::camera::Camera;
 use crate::document::Document;
 use crate::renderer::ViewStyle;
 
 #[derive(Parser)]
 #[command(name = "pmesh-gui", version, about = "PenguinMesh graphical interface")]
 struct Args {
-    /// Surface file to open (.stl or .obj).
+    /// Project file to open (.pmesh.json), or a surface file (.stl or
+    /// .obj) to open as a new project.
     file: Option<PathBuf>,
-    /// Recipe with the ridges to load for the surface.
-    #[arg(long, value_name = "FILE", requires = "file")]
-    recipe: Option<PathBuf>,
     /// Write a picture of the surface and its ridges to this PNG file
     /// instead of opening a window.
     #[arg(long, value_name = "PNG", requires = "file")]
@@ -66,10 +63,7 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(picture), Some(file)) = (&args.screenshot, &args.file) {
         let mut document = Document::open(file)?;
-        if let Some(recipe) = &args.recipe {
-            document.load_recipe(recipe)?;
-        }
-        let camera = Camera::fit(document.scene.radius);
+        let camera = document.scene.fitted_camera();
         let style = ViewStyle::default();
         if args.surface {
             document.start_surface();
@@ -100,7 +94,6 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |_| {
             Ok(Box::new(App::new(
                 args.file,
-                args.recipe,
                 args.surface,
                 args.capture_window,
             )))

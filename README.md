@@ -46,24 +46,30 @@ In the window, the tools of the ridge mode are **Select** and **Add ridge**:
 - **Size for all ridges** divides every ridge into grid points about that far apart.
 - With ridges selected, **Segments** gives each of them that number of segments, and **Size** gives each the number of segments that comes closest to that length, so ridges of different lengths get different numbers. **Growth** makes the segments grow from one end to the other.
 - Changing **Size for all ridges** replaces the segments and sizes set for single ridges. **Locked** protects a ridge from that, and from settings applied to several ridges at once.
-- **Save recipe** writes the ridges and their division to `<name>.recipe.json` next to the surface file.
+- **Save** writes the project: its parts, their ridges and the settings, to a `.pmesh.json` file you name.
 
-The saved ridges can be used from the command line:
+### Projects and parts
+
+A project (`.pmesh.json`) is a list of parts. A part is a surface file (STL, OBJ) or a box or sphere made in the program, for example as the outer boundary of the flow around a body. The project stores where each part comes from (files relative to the project), not its triangles. Every command that takes a surface file also takes a project, and then works on all its parts together.
+
+In the window, the **Outliner** lists the parts and the generated meshes. **Import…** (or dropping files on the window) adds surface files as parts; **Add box** and **Add sphere** add an outer boundary around the parts, whose dimensions can be changed. A part can be hidden; hidden parts are meshed all the same.
+
+The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
 ```
-pmesh ridges samples/box_cylinder.stl --recipe samples/box_cylinder.recipe.json
+pmesh project import  case.pmesh.json samples/box_cylinder.stl
+pmesh project add-box case.pmesh.json --min -2,-2,-1 --max 4,3,3 --name farfield
+pmesh project list    case.pmesh.json
+pmesh project hide    case.pmesh.json farfield
+pmesh project remove-ridge case.pmesh.json --ridge 0,3
+pmesh project add-ridge    case.pmesh.json --part box_cylinder --through 12,40,7
+pmesh project set          case.pmesh.json --size 0.2 --ridge 5 --segments 16 --growth 2
+pmesh project name-ridge   case.pmesh.json --ridge 12 --name rim
+pmesh project set          case.pmesh.json --ridge rim --segments 24
+pmesh ridges case.pmesh.json
 ```
 
-The recipe can also be made and changed from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
-
-```
-pmesh recipe detect samples/box_cylinder.stl work.recipe.json
-pmesh recipe remove samples/box_cylinder.stl work.recipe.json --ridge 0,3
-pmesh recipe add    samples/box_cylinder.stl work.recipe.json --through 12,40,7
-pmesh recipe set    samples/box_cylinder.stl work.recipe.json --size 0.2 --ridge 5 --segments 16 --growth 2
-pmesh recipe name   samples/box_cylinder.stl work.recipe.json --ridge 12 --name rim
-pmesh recipe set    samples/box_cylinder.stl work.recipe.json --ridge rim --segments 24
-```
+Recipes saved by earlier versions are taken over with `pmesh project import case.pmesh.json part.stl --recipe part.recipe.json`.
 
 ### Grid points on ridges
 
@@ -72,8 +78,8 @@ pmesh recipe set    samples/box_cylinder.stl work.recipe.json --ridge rim --segm
 pmesh points samples/box_cylinder.stl --size 0.2
 pmesh points samples/box_cylinder.stl --size 0.2 --vtk points.vtk
 
-# Use the ridges, segment size and per-ridge settings saved by the GUI
-pmesh points samples/box_cylinder.stl --recipe samples/box_cylinder.recipe.json
+# Use the ridges, segment size and per-ridge settings of a project
+pmesh points case.pmesh.json
 ```
 
 The report lists, per ridge, the number of segments, the shortest and longest spacing, and the deviation: the largest distance of the ridge from the straight segments between its grid points.
@@ -83,14 +89,14 @@ The report lists, per ridge, the number of segments, the shortest and longest sp
 ```
 # Fill the faces with triangles of about the given size; the grid points on the ridges are kept
 pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
-pmesh surface samples/box_cylinder.stl --recipe work.recipe.json --max-size 0.3 --json
+pmesh surface case.pmesh.json --max-size 0.3 --json
 ```
 
 The report lists the properties the mesh must have (ridge points kept, a valid surface without self-intersections) and its quality (smallest angle, shape, edge length against the target size).
 
-In the window, **Generate** under *Surface mesh* does the same in the background; **Show the surface mesh** switches between the result and the original surface, and **Export…** saves it as `.vtk` or `.stl`. Changing the ridges or their division discards the generated mesh.
+In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` or `.stl`. Changing the ridges or their division discards the generated mesh.
 
-`pmesh-gui FILE.stl --screenshot out.png` writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
+`pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
 
 ## Documentation
 

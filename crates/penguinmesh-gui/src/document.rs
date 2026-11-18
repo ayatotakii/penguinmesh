@@ -1,5 +1,6 @@
-//! The model being worked on: a surface, its ridges and what follows from
-//! them. All changes go through the core; nothing here depends on egui.
+//! The model being worked on: a project of parts, their ridges and what
+//! follows from them. All changes go through the core; nothing here
+//! depends on egui.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -12,8 +13,8 @@ use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::stl::write_stl_binary;
 use penguinmesh_core::io::vtk::{CellData, write_vtk};
+use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
 use penguinmesh_core::quality::triangle_quality;
-use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
@@ -53,19 +54,35 @@ impl Drop for Job {
 }
 
 /// What the user edits, and what undo restores.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct State {
-    ridges: RidgeSet,
-    /// Target length of a grid segment.
-    size: f64,
+    /// The parts with their ridges. The segment size is always set.
+    project: Project,
+    /// The surface of every part, in the order of the parts. Surfaces are
+    /// shared between states: undo does not read files again.
+    surfaces: Vec<Arc<TriMesh>>,
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &Self) -> bool {
+        self.project == other.project && same_surfaces(&self.surfaces, &other.surfaces)
+    }
+}
+
+fn same_surfaces(a: &[Arc<TriMesh>], b: &[Arc<TriMesh>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
 /// Smallest and largest growth ratio along a ridge that can be set.
 pub const RATIO_RANGE: std::ops::RangeInclusive<f64> = 0.02..=50.0;
 
 pub struct Document {
-    pub path: PathBuf,
-    pub mesh: TriMesh,
+    /// Where the project was opened from or last saved to.
+    pub path: Option<PathBuf>,
+    /// The surfaces of all parts side by side, with their ridges.
+    assembly: Assembly,
+    /// The surfaces `assembly` was made from.
+    built: Vec<Arc<TriMesh>>,
     pub report: SurfaceReport,
     /// Angle used by the next automatic detection.
     pub feature_angle: f64,
@@ -84,6 +101,8 @@ pub struct Document {
     net: EdgeNet,
     /// Shortest paths from the point the pointer's path last started at.
     search: Option<PathSearch>,
+    /// Whether each patch belongs to a part that is shown.
+    patch_shown: Vec<bool>,
     /// Largest edge length inside the faces of the surface mesh.
     pub surface_max_size: f64,
     /// How fast the edge length of the surface mesh may grow away from
@@ -107,31 +126,57 @@ enum Setting {
 }
 
 impl Document {
-    /// Read a surface file and detect its ridges with the default angles.
+    /// Open a project file, or a surface file as a new project of one part
+    /// whose ridges are detected with the default angles.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let mesh = read_surface(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        if is_project_path(path) {
+            let mut project = Project::read(path).map_err(|e| context(&e))?;
+            project.files_from(folder_of(path));
+            let surfaces = project.surfaces(Path::new("")).map_err(|e| context(&e))?;
+            Self::from_project(project, surfaces, Some(path.to_path_buf()))
+        } else {
+            let mesh = read_surface(path).map_err(|e| context(&e))?;
+            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+            let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let mut project = Project::new();
+            project
+                .add(None, Source::File(file), &mesh, ridges)
+                .map_err(|e| context(&e))?;
+            Self::from_project(project, vec![mesh], None)
+        }
+    }
+
+    fn from_project(
+        mut project: Project,
+        surfaces: Vec<TriMesh>,
+        path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let surfaces: Vec<Arc<TriMesh>> = surfaces.into_iter().map(Arc::new).collect();
+        let assembly = project.assemble(&surfaces);
+        let size = match project.segment_size {
+            Some(size) => size,
+            None => default_size(radius(&assembly.mesh)),
+        };
+        project.segment_size = Some(size);
         let options = RidgeOptions::default();
-        let ridges = RidgeSet::detect(&mesh, &options);
-        let graph = ridges.graph(&mesh);
-        let mut scene = Scene::new(&mesh, &graph);
-        let size = default_size(scene.radius);
-        let grid = distribute_points(&mesh, &ridges, size).map_err(|e| e.to_string())?;
-        scene.set_grid(&graph, &grid);
-        Ok(Document {
-            path: path.to_path_buf(),
-            report: inspect_surface(&mesh, options.feature_angle_deg),
+        let mut document = Document {
+            path,
+            report: inspect_surface(&assembly.mesh, options.feature_angle_deg),
             feature_angle: options.feature_angle_deg,
             corner_angle: options.corner_angle_deg,
-            info: describe_ridges(&mesh, &graph),
-            grid_info: describe_points(&mesh, &ridges, size, &grid),
-            grid,
-            scene,
+            graph: RidgeGraph::default(),
+            info: RidgeReport::default(),
+            grid: Vec::new(),
+            grid_info: PointsReport::default(),
+            scene: Scene::new(&TriMesh::default(), &RidgeGraph::default(), Vec::new()),
             scene_version: 0,
-            net: EdgeNet::new(&mesh),
+            net: EdgeNet::new(&assembly.mesh),
             search: None,
-            graph,
-            state: State { ridges, size },
-            mesh,
+            patch_shown: Vec::new(),
+            built: surfaces.clone(),
+            assembly,
+            state: State { project, surfaces },
             surface_max_size: size,
             surface_growth: SurfaceOptions::DEFAULT_GRADATION,
             generated: None,
@@ -139,23 +184,74 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             dragging: None,
-        })
+        };
+        // The segment size is checked here once; later it is checked wherever it is set.
+        distribute_points(&document.assembly.mesh, &document.assembly.ridges, size)
+            .map_err(|e| e.to_string())?;
+        document.rebuild();
+        Ok(document)
     }
 
-    /// Recompute everything that follows from the ridges.
+    /// The surfaces of all parts side by side.
+    pub fn mesh(&self) -> &TriMesh {
+        &self.assembly.mesh
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.state.project
+    }
+
+    /// The ridges of all parts, in the order of `graph.ridges`.
+    fn ridges(&self) -> &RidgeSet {
+        &self.assembly.ridges
+    }
+
+    /// Recompute everything that follows from the parts and the ridges.
     fn rebuild(&mut self) {
-        let State { ridges, size } = &self.state;
-        self.graph = ridges.graph(&self.mesh);
-        self.info = describe_ridges(&self.mesh, &self.graph);
-        self.grid = distribute_points(&self.mesh, ridges, *size)
+        self.assembly = self.state.project.assemble(&self.state.surfaces);
+        if !same_surfaces(&self.built, &self.state.surfaces) {
+            let mesh = &self.assembly.mesh;
+            self.net = EdgeNet::new(mesh);
+            self.search = None;
+            self.report = inspect_surface(mesh, self.feature_angle);
+            self.built = self.state.surfaces.clone();
+        }
+        let (mesh, ridges, size) = (
+            &self.assembly.mesh,
+            &self.assembly.ridges,
+            self.segment_size(),
+        );
+        self.graph = ridges.graph(mesh);
+        self.info = describe_ridges(mesh, &self.graph);
+        self.grid = distribute_points(mesh, ridges, size)
             .expect("the segment size is checked wherever it is set");
-        self.grid_info = describe_points(&self.mesh, ridges, *size, &self.grid);
-        self.scene = Scene::new(&self.mesh, &self.graph);
-        self.scene.set_grid(&self.graph, &self.grid);
-        self.scene_version += 1;
+        self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         // A surface mesh belongs to the ridges it was made from.
         self.generated = None;
         self.job = None;
+        self.rebuild_scene();
+    }
+
+    /// Make the pictures again, for instance after a part was hidden.
+    fn rebuild_scene(&mut self) {
+        let mesh = &self.assembly.mesh;
+        let mut shown = vec![true; mesh.points.len()];
+        for (part, range) in self.state.project.parts.iter().zip(&self.assembly.points) {
+            if !part.visible {
+                shown[range.start as usize..range.end as usize].fill(false);
+            }
+        }
+        let mut patch_shown = vec![true; self.graph.patches.len()];
+        for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
+            patch_shown[patch as usize] = shown[mesh.triangles[t][0] as usize];
+        }
+        self.scene = Scene::new(mesh, &self.graph, shown);
+        self.scene.set_grid(&self.graph, &self.grid);
+        if let Some(generated) = &mut self.generated {
+            generated.scene = self.scene.of_surface(&generated.surface, &patch_shown);
+        }
+        self.patch_shown = patch_shown;
+        self.scene_version += 1;
     }
 
     /// Change the state. Returns whether anything changed; a change can be
@@ -175,6 +271,21 @@ impl Document {
         true
     }
 
+    /// Change the ridges, as ridges of the assembled surface.
+    fn change_ridges(
+        &mut self,
+        setting: Option<Setting>,
+        edit: impl FnOnce(&mut RidgeSet),
+    ) -> bool {
+        let mut ridges = self.ridges().clone();
+        edit(&mut ridges);
+        let mut project = self.state.project.clone();
+        project
+            .take_ridges(&self.assembly, &ridges)
+            .expect("parts are apart, so every ridge lies on one part");
+        self.change(setting, |state| state.project = project)
+    }
+
     /// Start generating a surface mesh from the current ridges, in the
     /// background: large meshes take a while.
     pub fn start_surface(&mut self) {
@@ -184,7 +295,7 @@ impl Document {
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
         };
-        let (mesh, graph, grid) = (self.mesh.clone(), self.graph.clone(), self.grid.clone());
+        let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -237,7 +348,7 @@ impl Document {
         };
         self.job = None;
         Some(outcome.map(|(surface, check)| {
-            let scene = self.scene.of_surface(&surface);
+            let scene = self.scene.of_surface(&surface, &self.patch_shown);
             self.generated = Some(Generated {
                 surface,
                 check,
@@ -301,7 +412,10 @@ impl Document {
 
     /// Target length of a segment on ridges without a count of their own.
     pub fn segment_size(&self) -> f64 {
-        self.state.size
+        self.state
+            .project
+            .segment_size
+            .expect("a document always has a segment size")
     }
 
     /// Set the target size. Segment counts set by hand give way to it,
@@ -309,8 +423,10 @@ impl Document {
     pub fn set_segment_size(&mut self, size: f64) {
         if size.is_finite() && size > 0.0 {
             self.change(Some(Setting::Size), |state| {
-                state.size = size;
-                state.ridges.follow_size();
+                state.project.segment_size = Some(size);
+                for part in &mut state.project.parts {
+                    part.ridges.follow_size();
+                }
             });
         }
     }
@@ -323,18 +439,18 @@ impl Document {
 
     /// How a ridge is divided, in the direction of its points.
     pub fn ridge_rule(&self, ridge: usize) -> RidgeRule {
-        self.state.ridges.lines()[ridge].rule
+        self.ridges().lines()[ridge].rule
     }
 
     /// Change the division of the given ridges, leaving locked ones as
     /// they are.
     fn change_rules(&mut self, ridges: &[usize], change: impl Fn(&mut RidgeRule)) {
-        self.change(Some(Setting::Rule), |state| {
+        self.change_ridges(Some(Setting::Rule), |all| {
             for &ridge in ridges {
-                let mut rule = state.ridges.lines()[ridge].rule;
+                let mut rule = all.lines()[ridge].rule;
                 if !rule.locked {
                     change(&mut rule);
-                    state.ridges.set_rule(ridge, rule);
+                    all.set_rule(ridge, rule);
                 }
             }
         });
@@ -378,27 +494,27 @@ impl Document {
             .iter()
             .map(|&ridge| self.grid_info.ridges[ridge].segments as u32)
             .collect();
-        self.change(None, |state| {
+        self.change_ridges(None, |all| {
             for (&ridge, count) in ridges.iter().zip(counts) {
-                let mut rule = state.ridges.lines()[ridge].rule;
+                let mut rule = all.lines()[ridge].rule;
                 rule.locked = locked;
                 if locked {
                     rule.segments = Some(count);
                     rule.size = None;
                 }
-                state.ridges.set_rule(ridge, rule);
+                all.set_rule(ridge, rule);
             }
         });
     }
 
     /// Name a ridge, or take its name away with an empty name.
     pub fn set_ridge_name(&mut self, ridge: usize, name: &str) -> Result<(), String> {
-        let mut ridges = self.state.ridges.clone();
+        let mut named = self.ridges().clone();
         let name = name.trim();
-        ridges
+        named
             .set_name(ridge, (!name.is_empty()).then_some(name))
             .map_err(|e| e.to_string())?;
-        self.change(None, |state| state.ridges = ridges);
+        self.change_ridges(None, |all| *all = named);
         Ok(())
     }
 
@@ -408,20 +524,20 @@ impl Document {
             feature_angle_deg: self.feature_angle,
             corner_angle_deg: self.corner_angle,
         };
-        let detected = RidgeSet::detect(&self.mesh, &options);
-        self.change(None, |state| state.ridges = detected)
+        let detected = RidgeSet::detect(self.mesh(), &options);
+        self.change_ridges(None, |all| *all = detected)
     }
 
     /// Remove every ridge.
     pub fn clear_ridges(&mut self) -> bool {
-        self.change(None, |state| state.ridges = RidgeSet::default())
+        self.change_ridges(None, |all| *all = RidgeSet::default())
     }
 
     /// Remove ridges by index.
     pub fn delete_ridges(&mut self, ridges: &[usize]) -> bool {
-        let mut left = self.state.ridges.clone();
-        left.remove(&self.mesh, ridges, self.corner_angle);
-        self.change(None, |state| state.ridges = left)
+        let mut left = self.ridges().clone();
+        left.remove(self.mesh(), ridges, self.corner_angle);
+        self.change_ridges(None, |all| *all = left)
     }
 
     /// The path along mesh edges that drawing from one point to another adds.
@@ -429,15 +545,15 @@ impl Document {
     pub fn path(&mut self, from: u32, to: u32) -> Option<Vec<u32>> {
         let search = match &mut self.search {
             Some(search) if search.from() == from => search,
-            slot => slot.insert(PathSearch::new(&self.mesh, from)),
+            slot => slot.insert(PathSearch::new(&self.assembly.mesh, from)),
         };
-        search.path_to(&self.net, &self.mesh, to)
+        search.path_to(&self.net, &self.assembly.mesh, to)
     }
 
     /// Make a path of mesh points a ridge.
     pub fn add_ridge(&mut self, points: &[u32]) -> bool {
-        self.change(None, |state| {
-            state.ridges.add(points);
+        self.change_ridges(None, |all| {
+            all.add(points);
         })
     }
 
@@ -465,34 +581,190 @@ impl Document {
         }
     }
 
-    /// Where the recipe of this surface is saved: `part.stl` → `part.recipe.json`.
-    pub fn recipe_path(&self) -> PathBuf {
-        self.path.with_extension("recipe.json")
-    }
-
-    pub fn save_recipe(&self, path: &Path) -> Result<(), String> {
-        let mut recipe = Recipe::new(&self.mesh, self.state.ridges.clone());
-        recipe.segment_size = Some(self.state.size);
-        recipe
-            .write(path)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    }
-
-    /// Replace the ridges by those of a recipe. This can be undone.
-    pub fn load_recipe(&mut self, path: &Path) -> Result<(), String> {
-        let context = |e| format!("{}: {e}", path.display());
-        let recipe = Recipe::read(path, &self.mesh).map_err(context)?;
-        recipe.check(&self.mesh).map_err(context)?;
-        // A recipe without a segment size keeps the current one.
-        let size = recipe.segment_size.unwrap_or(self.state.size);
-        distribute_points(&self.mesh, &recipe.ridges, size).map_err(context)?;
-        let state = State {
-            ridges: recipe.ridges,
-            size,
+    /// Where to save the project if it has not been saved: next to the
+    /// file of the first part, named after it.
+    pub fn default_path(&self) -> PathBuf {
+        if let Some(path) = &self.path {
+            return path.clone();
+        }
+        let first = self.state.project.parts.first();
+        let folder = match first.map(|part| &part.source) {
+            Some(Source::File(file)) => file.parent().map(Path::to_path_buf),
+            _ => None,
         };
+        let name = first.map_or("project", |part| part.name.as_str());
+        folder.unwrap_or_default().join(format!(
+            "{name}{}",
+            penguinmesh_core::project::PROJECT_EXTENSION
+        ))
+    }
+
+    /// Save the project. Paths of surface files are written relative to the
+    /// project file where they can be.
+    pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        if !is_project_path(path) {
+            return Err(context(&"a project file ends with .pmesh.json"));
+        }
+        let mut project = self.state.project.clone();
+        project
+            .files_relative_to(folder_of(path))
+            .map_err(|e| context(&e))?;
+        project.write(path).map_err(|e| context(&e))?;
+        self.path = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Add surface files as parts, with ridges detected by the current
+    /// angles. This can be undone. Returns the names of the new parts.
+    pub fn import(&mut self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+        let options = RidgeOptions {
+            feature_angle_deg: self.feature_angle,
+            corner_angle_deg: self.corner_angle,
+        };
+        let mut state = self.state.clone();
+        let mut names = Vec::new();
+        for path in paths {
+            let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+            let mesh = read_surface(path).map_err(|e| context(&e))?;
+            let ridges = RidgeSet::detect(&mesh, &options);
+            let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let part = state
+                .project
+                .add(None, Source::File(file), &mesh, ridges)
+                .map_err(|e| context(&e))?;
+            names.push(state.project.parts[part].name.clone());
+            state.surfaces.push(Arc::new(mesh));
+        }
+        self.change(None, |current| *current = state);
+        Ok(names)
+    }
+
+    /// Add a box or a sphere as a part, with its ridges detected. This can
+    /// be undone. Returns the position of the new part.
+    pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
+        let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let mut state = self.state.clone();
+        let part = state
+            .project
+            .add(None, source, &mesh, ridges)
+            .map_err(|e| e.to_string())?;
+        state.surfaces.push(Arc::new(mesh));
+        self.change(None, |current| *current = state);
+        Ok(part)
+    }
+
+    /// Give a box or a sphere other dimensions. Its ridges are detected
+    /// again. This can be undone.
+    pub fn set_shape(&mut self, part: usize, source: Source) -> Result<(), String> {
+        if matches!(source, Source::File(_)) {
+            return Err("only boxes and spheres can be changed".into());
+        }
+        let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let mut state = self.state.clone();
+        let entry = &mut state.project.parts[part];
+        entry.source = source;
+        entry.geometry = penguinmesh_core::recipe::GeometrySize::of(&mesh);
+        state
+            .project
+            .set_ridges(part, &mesh, ridges)
+            .map_err(|e| e.to_string())?;
+        state.surfaces[part] = Arc::new(mesh);
         self.change(None, |current| *current = state);
         Ok(())
     }
+
+    /// Remove a part with its ridges. This can be undone.
+    pub fn remove_part(&mut self, part: usize) -> bool {
+        self.change(None, |state| {
+            state.project.remove(part);
+            state.surfaces.remove(part);
+        })
+    }
+
+    pub fn rename_part(&mut self, part: usize, name: &str) -> Result<(), String> {
+        let mut project = self.state.project.clone();
+        project
+            .rename(part, name.trim())
+            .map_err(|e| e.to_string())?;
+        self.change(None, |state| state.project = project);
+        Ok(())
+    }
+
+    /// Show or hide a part. Hidden parts are meshed all the same, so this
+    /// keeps the generated mesh, and it is not an undo step.
+    pub fn set_part_visible(&mut self, part: usize, visible: bool) {
+        if self.state.project.parts[part].visible != visible {
+            self.state.project.parts[part].visible = visible;
+            for state in self.undo.iter_mut().chain(&mut self.redo) {
+                if let Some(entry) = state.project.parts.get_mut(part) {
+                    entry.visible = visible;
+                }
+            }
+            self.rebuild_scene();
+        }
+    }
+
+    /// A box around all parts, three times their size, for the outer
+    /// boundary of the flow around them.
+    pub fn default_box(&self) -> Source {
+        let (min, max) = self.bounds();
+        let size: Vec<f64> = (0..3).map(|k| max[k] - min[k]).collect();
+        let largest = size.iter().copied().fold(0.0, f64::max).max(1.0e-9);
+        let margin = |k: usize| size[k].max(0.1 * largest);
+        Source::Box {
+            min: [0, 1, 2].map(|k| round(min[k] - margin(k))),
+            max: [0, 1, 2].map(|k| round(max[k] + margin(k))),
+        }
+    }
+
+    /// A sphere around all parts, five times their size.
+    pub fn default_sphere(&self) -> Source {
+        let (min, max) = self.bounds();
+        let center = [0, 1, 2].map(|k| round(0.5 * (min[k] + max[k])));
+        let radius = 0.5
+            * (0..3)
+                .map(|k| (max[k] - min[k]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+        Source::Sphere {
+            center,
+            radius: round(5.0 * radius.max(1.0e-9)),
+        }
+    }
+
+    fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        self.mesh()
+            .bounding_box()
+            .map_or(([0.0; 3], [1.0; 3]), |bb| (bb.min, bb.max))
+    }
+}
+
+/// The folder a project's relative paths start from.
+fn folder_of(project: &Path) -> &Path {
+    project
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Half the diagonal of the box around a mesh.
+fn radius(mesh: &TriMesh) -> f32 {
+    mesh.bounding_box().map_or(1.0, |bb| {
+        let d: f64 = (0..3).map(|k| (bb.max[k] - bb.min[k]).powi(2)).sum();
+        (0.5 * d.sqrt()) as f32
+    })
+}
+
+/// A number rounded to two significant digits, for sizes the user reads.
+fn round(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let unit = 10f64.powf(x.abs().log10().floor() - 1.0);
+    (x / unit).round() * unit
 }
 
 /// A round segment size that divides a model of this radius into a few
@@ -506,6 +778,7 @@ fn default_size(radius: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use penguinmesh_core::spacing::RidgeRule;
 
     fn sample() -> Document {
         let path = concat!(
@@ -649,25 +922,88 @@ mod tests {
     }
 
     #[test]
-    fn recipe_round_trip_restores_the_ridges() {
+    fn saved_project_opens_with_the_same_ridges() {
         let mut doc = sample();
         doc.delete_ridges(&[3]);
         doc.set_segment_size(0.3);
         doc.set_ridge_segments(&[5], 9);
         doc.set_ridge_growth(&[5], 0.5);
         doc.set_ridges_locked(&[5], true);
-        let file =
-            std::env::temp_dir().join(format!("pmesh-gui-{}.recipe.json", std::process::id()));
-        doc.save_recipe(&file).unwrap();
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("case.pmesh.json");
+        assert!(doc.save(&folder.join("case.json")).is_err());
+        doc.save(&file).unwrap();
+        assert_eq!(doc.path.as_deref(), Some(file.as_path()));
 
-        let mut fresh = sample();
-        fresh.load_recipe(&file).unwrap();
+        let fresh = Document::open(&file).unwrap();
         assert_eq!(fresh.graph, doc.graph);
         assert_eq!(fresh.segment_size(), 0.3);
         assert_eq!(fresh.grid, doc.grid);
-        fresh.undo();
-        assert_eq!(fresh.graph.ridges.len(), 14);
-        std::fs::remove_file(file).unwrap();
+        assert!(!fresh.can_undo());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn parts_are_added_hidden_and_removed() {
+        let mut doc = sample();
+        let triangles = doc.mesh().triangles.len();
+        let box_ = doc.default_box();
+        let Source::Box { min, max } = box_ else {
+            panic!("a box");
+        };
+        assert!(min[0] < 0.0 && max[0] > 2.0, "{min:?} {max:?}");
+        let part = doc.add_shape(box_).unwrap();
+        assert_eq!(part, 1);
+        assert_eq!(doc.project().parts[1].name, "box");
+        assert_eq!(doc.mesh().triangles.len(), triangles + 12);
+        assert_eq!(doc.graph.ridges.len(), 14 + 12);
+        // Ridge numbers stay unique.
+        let mut ids: Vec<u32> = doc.info.ridges.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 26);
+
+        // A hidden part is not drawn, and it is not an undo step.
+        let drawn = doc.scene.surface.len();
+        doc.set_part_visible(1, false);
+        assert_eq!(doc.scene.surface.len(), drawn - 12 * 3);
+        assert!(!doc.scene.is_shown(doc.mesh().points.len() as u32 - 1));
+        doc.undo(); // adding the box
+        assert_eq!(doc.project().parts.len(), 1);
+        doc.redo();
+        assert!(!doc.project().parts[1].visible);
+
+        doc.rename_part(1, "farfield").unwrap();
+        assert!(doc.rename_part(0, "farfield").is_err());
+        let Source::Box { max, .. } = doc.project().parts[1].source.clone() else {
+            panic!("a box");
+        };
+        doc.set_shape(
+            1,
+            Source::Box {
+                min: [-10.0; 3],
+                max,
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.graph.ridges.len(), 26);
+        assert!(doc.remove_part(0));
+        assert_eq!(doc.project().parts[0].name, "farfield");
+        assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    #[test]
+    fn a_surface_file_is_imported_as_a_part() {
+        let mut doc = sample();
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cases/cube.stl"
+        ));
+        assert_eq!(doc.import(&[path.to_path_buf()]).unwrap(), ["cube"]);
+        assert_eq!(doc.graph.ridges.len(), 14 + 12);
+        assert!(doc.import(&[PathBuf::from("missing.stl")]).is_err());
+        assert_eq!(doc.project().parts.len(), 2);
     }
 
     #[test]

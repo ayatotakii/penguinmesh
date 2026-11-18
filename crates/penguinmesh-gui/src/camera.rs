@@ -23,9 +23,15 @@ pub struct Camera {
 impl Camera {
     /// A view of the whole scene from the front, slightly from above.
     pub fn fit(scene_radius: f32) -> Self {
+        Camera::fit_to(scene_radius, Vec3::ZERO, scene_radius)
+    }
+
+    /// A view of the sphere with this centre and radius, in a scene of
+    /// `scene_radius`, from the front, slightly from above.
+    pub fn fit_to(scene_radius: f32, center: Vec3, radius: f32) -> Self {
         Camera {
-            target: Vec3::ZERO,
-            distance: 1.15 * scene_radius / (0.5 * FOV_Y).sin(),
+            target: center,
+            distance: 1.15 * radius / (0.5 * FOV_Y).sin(),
             yaw: -60f32.to_radians(),
             pitch: 25f32.to_radians(),
             scene_radius,

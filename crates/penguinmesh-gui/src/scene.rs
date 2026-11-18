@@ -10,6 +10,8 @@ use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::spacing::RidgePoints;
 use penguinmesh_core::surface::SurfaceMesh;
 
+use crate::camera::Camera;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SurfaceVertex {
@@ -68,10 +70,18 @@ pub struct Scene {
     pub mesh_points: Vec<PointInstance>,
     /// Grid points on the ridges, without those at corners.
     pub grid_points: Vec<PointInstance>,
+    /// Whether each point of the mesh belongs to a part that is shown;
+    /// empty if every point is. Hidden parts are not drawn and cannot be
+    /// picked.
+    pub shown: Vec<bool>,
+    /// Whether each ridge of the graph is drawn; empty if every one is.
+    ridge_shown: Vec<bool>,
 }
 
 impl Scene {
-    pub fn new(mesh: &TriMesh, graph: &RidgeGraph) -> Self {
+    /// The scene of a surface with its ridges. `shown` tells for every
+    /// point whether it is drawn; an empty list draws everything.
+    pub fn new(mesh: &TriMesh, graph: &RidgeGraph, shown: Vec<bool>) -> Self {
         let (origin, radius) = match mesh.bounding_box() {
             Some(bb) => {
                 let (min, max) = (DVec3::from(bb.min), DVec3::from(bb.max));
@@ -80,10 +90,14 @@ impl Scene {
             None => (DVec3::ZERO, 0.0),
         };
         let local = |i: u32| (DVec3::from(mesh.points[i as usize]) - origin).as_vec3();
+        let is_shown = |i: u32| shown.get(i as usize).copied().unwrap_or(true);
 
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut surface = Vec::with_capacity(mesh.triangles.len() * 3);
         for (t, tri) in mesh.triangles.iter().enumerate() {
+            if !is_shown(tri[0]) {
+                continue;
+            }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
                 .cross(corners[2] - corners[0])
@@ -101,6 +115,9 @@ impl Scene {
 
         let mut lines = Vec::new();
         for (id, ridge) in graph.ridges.iter().enumerate() {
+            if !is_shown(ridge.points[0]) {
+                continue;
+            }
             for segment in ridge.points.windows(2) {
                 lines.push(LineInstance {
                     a: local(segment[0]).to_array(),
@@ -113,12 +130,14 @@ impl Scene {
         let corners = graph
             .corners
             .iter()
+            .filter(|corner| is_shown(corner.point))
             .map(|corner| PointInstance {
                 position: local(corner.point).to_array(),
                 kind: PointInstance::CORNER,
             })
             .collect();
         let mesh_points = (0..mesh.points.len() as u32)
+            .filter(|&i| is_shown(i))
             .map(|i| PointInstance {
                 position: local(i).to_array(),
                 kind: PointInstance::MESH_POINT,
@@ -134,17 +153,54 @@ impl Scene {
             corners,
             mesh_points,
             grid_points: Vec::new(),
+            ridge_shown: graph
+                .ridges
+                .iter()
+                .map(|ridge| is_shown(ridge.points[0]))
+                .collect(),
+            shown,
         }
+    }
+
+    /// A camera that looks at the parts that are shown.
+    pub fn fitted_camera(&self) -> Camera {
+        let points = || {
+            self.surface.iter().map(|v| Vec3::from(v.position)).chain(
+                self.lines
+                    .iter()
+                    .flat_map(|l| [Vec3::from(l.a), Vec3::from(l.b)]),
+            )
+        };
+        let Some(first) = points().next() else {
+            return Camera::fit(self.radius);
+        };
+        let (min, max) = points().fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+        let radius = 0.5 * (max - min).length();
+        Camera::fit_to(
+            self.radius,
+            0.5 * (min + max),
+            radius.max(1e-6 * self.radius),
+        )
+    }
+
+    /// Whether a point of the mesh is drawn.
+    pub fn is_shown(&self, point: u32) -> bool {
+        self.shown.get(point as usize).copied().unwrap_or(true)
     }
 
     /// The scene of a generated surface mesh, in the frame of the scene of
     /// the surface it was made from, so that the view does not jump.
-    pub fn of_surface(&self, surface: &SurfaceMesh) -> Scene {
+    /// `patch_shown` tells for every patch whether it is drawn; the ridges
+    /// are drawn where this scene draws them.
+    pub fn of_surface(&self, surface: &SurfaceMesh, patch_shown: &[bool]) -> Scene {
         let mesh = &surface.mesh;
         let local = |i: u32| self.to_local(mesh.points[i as usize]);
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
         for (tri, &patch) in mesh.triangles.iter().zip(&surface.triangle_patch) {
+            if !patch_shown.get(patch as usize).copied().unwrap_or(true) {
+                continue;
+            }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
                 .cross(corners[2] - corners[0])
@@ -163,6 +219,9 @@ impl Scene {
         let mut ends: Vec<u32> = Vec::new();
         let mut grid_points = Vec::new();
         for (id, ridge) in surface.ridge_points.iter().enumerate() {
+            if !self.ridge_shown.get(id).copied().unwrap_or(true) {
+                continue;
+            }
             for segment in ridge.windows(2) {
                 lines.push(LineInstance {
                     a: local(segment[0]).to_array(),
@@ -200,6 +259,8 @@ impl Scene {
                 .collect(),
             mesh_points: Vec::new(),
             grid_points,
+            shown: Vec::new(),
+            ridge_shown: Vec::new(),
         }
     }
 
@@ -208,6 +269,9 @@ impl Scene {
     pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[RidgePoints]) {
         self.grid_points.clear();
         for (ridge, grid) in graph.ridges.iter().zip(ridges) {
+            if !self.is_shown(ridge.points[0]) {
+                continue;
+            }
             let n = grid.points.len();
             let inner = if ridge.is_closed() {
                 0..n - 1
@@ -276,7 +340,7 @@ mod tests {
     fn scene_is_centred_and_complete() {
         let mesh = tetrahedron();
         let graph = extract_ridges(&mesh, &RidgeOptions::default());
-        let scene = Scene::new(&mesh, &graph);
+        let scene = Scene::new(&mesh, &graph, Vec::new());
         assert_eq!(scene.origin, DVec3::splat(11.0));
         assert!((scene.radius - 3f32.sqrt()).abs() < 1e-6);
         assert_eq!(scene.surface.len(), 12);

@@ -37,7 +37,8 @@ impl Pointer<'_> {
         let direction = (point - eye) / distance;
         // The point lies on the surface, so the ray reaches the surface there
         // at the latest; anything clearly nearer hides it.
-        nearest_hit(mesh, eye, direction).is_none_or(|hit| hit > distance * (1.0 - 2e-3))
+        nearest_hit(mesh, self.scene, eye, direction)
+            .is_none_or(|hit| hit > distance * (1.0 - 2e-3))
     }
 }
 
@@ -45,6 +46,9 @@ impl Pointer<'_> {
 pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Option<usize> {
     let mut candidates = Vec::new();
     for (id, ridge) in graph.ridges.iter().enumerate() {
+        if !pointer.scene.is_shown(ridge.points[0]) {
+            continue;
+        }
         for segment in ridge.points.windows(2) {
             let (a, b) = (
                 mesh.points[segment[0] as usize],
@@ -73,6 +77,9 @@ pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Opti
 pub fn pick_point(mesh: &TriMesh, pointer: &Pointer) -> Option<u32> {
     let mut candidates = Vec::new();
     for (id, &point) in mesh.points.iter().enumerate() {
+        if !pointer.scene.is_shown(id as u32) {
+            continue;
+        }
         if let Some(pixel) = pointer.project(point) {
             let distance = pointer.position.distance(pixel);
             if distance <= REACH {
@@ -104,6 +111,7 @@ pub fn pick_ridges_in_rect(
         })
     };
     (0..graph.ridges.len())
+        .filter(|&id| pointer.scene.is_shown(graph.ridges[id].points[0]))
         .filter(|&id| inside(&graph.ridges[id]))
         .collect()
 }
@@ -147,9 +155,13 @@ fn first_visible(
 }
 
 /// Distance along a ray to the nearest triangle it hits (Möller–Trumbore).
-fn nearest_hit(mesh: &TriMesh, origin: DVec3, direction: DVec3) -> Option<f64> {
+/// Distance along the ray to the nearest triangle of a shown part.
+fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
     let mut nearest: Option<f64> = None;
     for t in 0..mesh.triangles.len() {
+        if !scene.is_shown(mesh.triangles[t][0]) {
+            continue; // hidden parts hide nothing
+        }
         let [a, b, c] = mesh.corners(t).map(DVec3::from);
         let (edge1, edge2) = (b - a, c - a);
         let p = direction.cross(edge2);
@@ -212,7 +224,7 @@ mod tests {
         fn new() -> Self {
             let mesh = cube();
             let graph = extract_ridges(&mesh, &RidgeOptions::default());
-            let scene = Scene::new(&mesh, &graph);
+            let scene = Scene::new(&mesh, &graph, Vec::new());
             let camera = Camera::fit(scene.radius);
             Fixture {
                 mesh,
@@ -238,10 +250,19 @@ mod tests {
 
     #[test]
     fn ray_hits_the_near_face_of_the_cube() {
-        let hit = nearest_hit(&cube(), DVec3::new(0.3, 0.4, 5.0), -DVec3::Z);
+        let mesh = cube();
+        let graph = extract_ridges(&mesh, &RidgeOptions::default());
+        let everything = Scene::new(&mesh, &graph, Vec::new());
+        let hit = nearest_hit(&mesh, &everything, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z);
         assert_eq!(hit, Some(4.0));
         assert_eq!(
-            nearest_hit(&cube(), DVec3::new(3.0, 0.4, 5.0), -DVec3::Z),
+            nearest_hit(&mesh, &everything, DVec3::new(3.0, 0.4, 5.0), -DVec3::Z),
+            None
+        );
+        // A hidden part hides nothing.
+        let hidden = Scene::new(&mesh, &graph, vec![false; 8]);
+        assert_eq!(
+            nearest_hit(&mesh, &hidden, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
             None
         );
     }
