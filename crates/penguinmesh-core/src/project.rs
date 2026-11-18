@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::math::Vec3;
 use crate::primitive::{box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
-use crate::ridge::{RidgeLine, RidgeSet};
+use crate::ridge::{RidgeGraph, RidgeLine, RidgeSet};
 use crate::{Error, TriMesh};
 
 /// Version of the project file format written by this build. Versions 1
@@ -60,6 +60,11 @@ pub struct Part {
     /// everything, smaller values let the parts behind show through.
     #[serde(default = "opaque", skip_serializing_if = "is_opaque")]
     pub opacity: f64,
+    /// Target edge length on this part: the segment length of its ridges
+    /// that have no division of their own, and the largest edge length in
+    /// its faces. Without it, the part follows the sizes of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_size: Option<f64>,
     /// Size of the surface when the part was made: ridges refer to its
     /// points by number, so a file that changed since is detected.
     pub geometry: GeometrySize,
@@ -108,6 +113,18 @@ impl Source {
         }
     }
 
+    /// A mesh size for a new box or sphere: a fifteenth of its largest
+    /// extent, rounded to two digits. A surface file gets none and follows
+    /// the sizes of the project.
+    pub fn suggested_mesh_size(&self) -> Option<f64> {
+        let extent = match self {
+            Source::File(_) => return None,
+            Source::Box { min, max } => (0..3).map(|k| max[k] - min[k]).fold(0.0, f64::max),
+            Source::Sphere { radius, .. } => 2.0 * radius,
+        };
+        (extent > 0.0 && extent.is_finite()).then(|| round_to_two_digits(extent / 15.0))
+    }
+
     /// The name a new part gets from it unless one is given.
     fn default_name(&self) -> String {
         match self {
@@ -131,12 +148,41 @@ pub struct Assembly {
     /// For every part, its points and triangles in `mesh`.
     pub points: Vec<Range<u32>>,
     pub triangles: Vec<Range<usize>>,
+    /// For every part, its own mesh size if it has one.
+    pub mesh_sizes: Vec<Option<f64>>,
 }
 
 impl Assembly {
     /// The part a point of the assembled surface belongs to.
     pub fn part_of_point(&self, point: u32) -> Option<usize> {
         self.points.iter().position(|range| range.contains(&point))
+    }
+
+    /// The target segment length of every one of `ridges`, ridges of the
+    /// assembled surface: the mesh size of its part, or `size`.
+    pub fn ridge_sizes(&self, ridges: &RidgeSet, size: f64) -> Vec<f64> {
+        ridges
+            .lines()
+            .iter()
+            .map(|line| self.size_of_point(line.points[0]).unwrap_or(size))
+            .collect()
+    }
+
+    /// The largest edge length in every patch of `graph`, a ridge graph of
+    /// the assembled surface: the mesh size of its part, or `max_size`.
+    pub fn patch_max_sizes(&self, graph: &RidgeGraph, max_size: f64) -> Vec<f64> {
+        let mut sizes = vec![max_size; graph.patches.len()];
+        for (t, &patch) in graph.triangle_patch.iter().enumerate() {
+            if let Some(size) = self.size_of_point(self.mesh.triangles[t][0]) {
+                sizes[patch as usize] = size;
+            }
+        }
+        sizes
+    }
+
+    fn size_of_point(&self, point: u32) -> Option<f64> {
+        self.part_of_point(point)
+            .and_then(|part| self.mesh_sizes[part])
     }
 
     /// The part a triangle of the assembled surface belongs to.
@@ -232,6 +278,7 @@ impl Project {
             source,
             visible: true,
             opacity: 1.0,
+            mesh_size: None,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
         });
@@ -280,6 +327,19 @@ impl Project {
                 *path = relative_path(path, folder)?;
             }
         }
+        Ok(())
+    }
+
+    /// Give a part a mesh size of its own, or take it away with `None`.
+    pub fn set_mesh_size(&mut self, part: usize, size: Option<f64>) -> Result<(), Error> {
+        if let Some(size) = size
+            && !(size.is_finite() && size > 0.0)
+        {
+            return Err(Error::InvalidInput(format!(
+                "the mesh size must be positive, not {size}"
+            )));
+        }
+        self.parts[part].mesh_size = size;
         Ok(())
     }
 
@@ -347,6 +407,7 @@ impl Project {
             ridges: RidgeSet::from_lines(lines),
             points,
             triangles,
+            mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
         }
     }
 
@@ -437,6 +498,12 @@ impl Project {
         }
         Ok(())
     }
+}
+
+/// `x` rounded to two significant digits.
+fn round_to_two_digits(x: f64) -> f64 {
+    let unit = 10f64.powf(x.abs().log10().floor() - 1.0);
+    (x / unit).round() * unit
 }
 
 /// `file` as a path from `folder`. Absolute if the two have nothing but the
@@ -537,6 +604,25 @@ mod tests {
         let ridges = assembly.ridges.clone();
         project.take_ridges(&assembly, &ridges).unwrap();
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn a_part_with_a_mesh_size_of_its_own_sizes_its_ridges_and_faces() {
+        let (mut project, surfaces) = two_boxes();
+        assert_eq!(project.parts[1].source.suggested_mesh_size(), Some(0.67));
+        project.set_mesh_size(1, Some(2.0)).unwrap();
+        assert!(project.set_mesh_size(1, Some(-1.0)).is_err());
+        let assembly = project.assemble(&surfaces);
+        let sizes = assembly.ridge_sizes(&assembly.ridges, 0.1);
+        assert_eq!(&sizes[..12], &[0.1; 12]);
+        assert_eq!(&sizes[12..], &[2.0; 12]);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        let max = assembly.patch_max_sizes(&graph, 0.3);
+        assert_eq!(max.iter().filter(|&&size| size == 2.0).count(), 6);
+        assert_eq!(max.iter().filter(|&&size| size == 0.3).count(), 6);
+        let text = project.to_json();
+        assert!(text.contains("\"mesh_size\": 2.0"), "{text}");
+        assert_eq!(Project::from_json(&text).unwrap(), project);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use penguinmesh_core::ridge::{
     EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
 };
 use penguinmesh_core::spacing::{
-    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
+    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points, distribute_points_by,
 };
 
 use penguinmesh_core::surface::{
@@ -226,8 +226,9 @@ impl Document {
         );
         self.graph = ridges.graph(mesh);
         self.info = describe_ridges(mesh, &self.graph);
-        self.grid = distribute_points(mesh, ridges, size)
-            .expect("the segment size is checked wherever it is set");
+        let sizes = self.assembly.ridge_sizes(ridges, size);
+        self.grid = distribute_points_by(mesh, ridges, &sizes)
+            .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         // A surface mesh belongs to the ridges it was made from.
         self.generated = None;
@@ -297,6 +298,9 @@ impl Document {
     pub fn start_surface(&mut self) {
         let options = SurfaceOptions {
             max_size: self.surface_max_size,
+            patch_max_size: self
+                .assembly
+                .patch_max_sizes(&self.graph, self.surface_max_size),
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -651,10 +655,15 @@ impl Document {
     pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
         let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let size = source.suggested_mesh_size();
         let mut state = self.state.clone();
         let part = state
             .project
             .add(None, source, &mesh, ridges)
+            .map_err(|e| e.to_string())?;
+        state
+            .project
+            .set_mesh_size(part, size)
             .map_err(|e| e.to_string())?;
         state.surfaces.push(Arc::new(mesh));
         self.change(None, |current| *current = state);
@@ -688,6 +697,16 @@ impl Document {
             state.project.remove(part);
             state.surfaces.remove(part);
         })
+    }
+
+    /// Give a part a mesh size of its own, or let it follow the sizes of
+    /// the project with `None`. This can be undone; dragging the value is
+    /// one undo step.
+    pub fn set_part_mesh_size(&mut self, part: usize, size: Option<f64>) {
+        let mut project = self.state.project.clone();
+        if project.set_mesh_size(part, size).is_ok() {
+            self.change(Some(Setting::Size), |state| state.project = project);
+        }
     }
 
     pub fn rename_part(&mut self, part: usize, name: &str) -> Result<(), String> {
@@ -994,6 +1013,19 @@ mod tests {
         assert_eq!(doc.project().parts.len(), 1);
         doc.redo();
         assert!(!doc.project().parts[1].visible);
+
+        // A new box gets a coarse mesh size of its own, which can be changed.
+        let suggested = doc.project().parts[1].mesh_size.unwrap();
+        assert!(suggested > doc.segment_size(), "{suggested}");
+        let box_ridge = doc.graph.ridges.len() - 1;
+        let coarse = doc.grid[box_ridge].points.len();
+        doc.set_part_mesh_size(1, Some(suggested / 4.0));
+        assert!(doc.grid[box_ridge].points.len() > coarse);
+        doc.undo();
+        assert_eq!(doc.grid[box_ridge].points.len(), coarse);
+        doc.set_part_mesh_size(1, None);
+        assert_eq!(doc.project().parts[1].mesh_size, None);
+        doc.undo();
 
         // A see-through part goes to the second list of triangles.
         doc.set_part_visible(1, true);

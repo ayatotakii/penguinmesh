@@ -52,7 +52,7 @@ In the window, the tools of the ridge mode are **Select** and **Add ridge**:
 
 A project (`.pmesh.json`) is a list of parts. A part is a surface file (STL, OBJ) or a box or sphere made in the program, for example as the outer boundary of the flow around a body. The project stores where each part comes from (files relative to the project), not its triangles. Every command that takes a surface file also takes a project, and then works on all its parts together.
 
-In the window, the **Outliner** lists the parts and the generated meshes. **Import…** (or dropping files on the window) adds surface files as parts; **Add box** and **Add sphere** add an outer boundary around the parts, whose dimensions can be changed. A part can be hidden; hidden parts are meshed all the same.
+In the window, the **Outliner** lists the parts and the generated meshes. **Import…** (or dropping files on the window) adds surface files as parts; **Add box** and **Add sphere** add an outer boundary around the parts, whose dimensions can be changed. A part can be hidden or made see-through; hidden parts are meshed all the same. A part can have a **mesh size** of its own, the target edge length on its ridges and in its faces; a new box or sphere gets one of a fifteenth of its size, so that an outer boundary comes out much coarser than the body.
 
 The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
@@ -61,6 +61,7 @@ pmesh project import  case.pmesh.json samples/box_cylinder.stl
 pmesh project add-box case.pmesh.json --min -2,-2,-1 --max 4,3,3 --name farfield
 pmesh project list    case.pmesh.json
 pmesh project hide    case.pmesh.json farfield
+pmesh project set     case.pmesh.json --part farfield --mesh-size 0.5
 pmesh project remove-ridge case.pmesh.json --ridge 0,3
 pmesh project add-ridge    case.pmesh.json --part box_cylinder --through 12,40,7
 pmesh project set          case.pmesh.json --size 0.2 --ridge 5 --segments 16 --growth 2

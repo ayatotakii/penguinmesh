@@ -85,7 +85,27 @@ pub fn distribute_points(
     ridges: &RidgeSet,
     size: f64,
 ) -> Result<Vec<RidgePoints>, Error> {
-    if !(size.is_finite() && size > 0.0) {
+    distribute_points_by(mesh, ridges, &vec![size; ridges.len()])
+}
+
+/// Like [`distribute_points`], with a target segment length of its own for
+/// every ridge, in the order of the ridges: for ridges of different parts.
+pub fn distribute_points_by(
+    mesh: &TriMesh,
+    ridges: &RidgeSet,
+    sizes: &[f64],
+) -> Result<Vec<RidgePoints>, Error> {
+    if sizes.len() != ridges.len() {
+        return Err(Error::InvalidInput(format!(
+            "{} segment sizes for {} ridges",
+            sizes.len(),
+            ridges.len()
+        )));
+    }
+    if let Some(size) = sizes
+        .iter()
+        .find(|size| !(size.is_finite() && **size > 0.0))
+    {
         return Err(Error::InvalidInput(format!(
             "the segment size must be positive, not {size}"
         )));
@@ -93,7 +113,8 @@ pub fn distribute_points(
     Ok(ridges
         .lines()
         .iter()
-        .map(|line| {
+        .zip(sizes)
+        .map(|(line, &size)| {
             let points: Vec<Vec3> = line
                 .points
                 .iter()

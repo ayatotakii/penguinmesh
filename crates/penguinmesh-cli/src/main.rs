@@ -18,7 +18,7 @@ use penguinmesh_core::ridge::{
     EdgeNet, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
 };
 use penguinmesh_core::spacing::{
-    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
+    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
 };
 use penguinmesh_core::surface::{SurfaceCheck, SurfaceOptions, check_surface, generate_surface};
 
@@ -201,6 +201,11 @@ enum ProjectAction {
         /// Name of the part. Default: box.
         #[arg(long)]
         name: Option<String>,
+        /// Target edge length on the part, instead of the sizes of the
+        /// project: an outer boundary is usually much coarser than the body.
+        /// Default: a fifteenth of its largest side.
+        #[arg(long, value_name = "LENGTH")]
+        mesh_size: Option<f64>,
     },
     /// Add a sphere, for example as the outer boundary of the flow around
     /// a body. It has no ridges.
@@ -221,6 +226,11 @@ enum ProjectAction {
         /// Name of the part. Default: sphere.
         #[arg(long)]
         name: Option<String>,
+        /// Target edge length on the part, instead of the sizes of the
+        /// project: an outer boundary is usually much coarser than the body.
+        /// Default: a fifteenth of its diameter.
+        #[arg(long, value_name = "LENGTH")]
+        mesh_size: Option<f64>,
     },
     /// List the parts.
     List {
@@ -321,7 +331,8 @@ enum ProjectAction {
         #[arg(long, conflicts_with = "name")]
         clear: bool,
     },
-    /// Set how ridges are divided into grid segments.
+    /// Set the sizes: of the whole project, of parts, and how ridges are
+    /// divided into grid segments.
     Set {
         /// Project file to change.
         project: PathBuf,
@@ -329,6 +340,23 @@ enum ProjectAction {
         /// way to it, except on locked ridges.
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
+        /// Names or numbers of the parts that --mesh-size and
+        /// --no-mesh-size apply to.
+        #[arg(long, value_name = "PARTS", value_delimiter = ',')]
+        part: Vec<String>,
+        /// Target edge length on the parts: the segment length of their
+        /// ridges without a division of their own, and the largest edge
+        /// length in their faces.
+        #[arg(
+            long,
+            value_name = "LENGTH",
+            requires = "part",
+            conflicts_with = "no_mesh_size"
+        )]
+        mesh_size: Option<f64>,
+        /// Let the parts follow the sizes of the project again.
+        #[arg(long, requires = "part")]
+        no_mesh_size: bool,
         /// Numbers or names of the ridges that --segments, --auto and
         /// --growth apply to.
         #[arg(long, value_name = "RIDGES", value_delimiter = ',')]
@@ -433,19 +461,16 @@ fn run(cli: Cli) -> Result<()> {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let Input {
-                mesh,
-                ridges,
-                size: saved,
-            } = read_input(&file, &options)?;
+            let input = read_input(&file, &options)?;
             let size = size
-                .or(saved)
+                .or(input.size)
                 .ok_or("give the target segment length with --size")?;
-            let points = distribute_points(&mesh, &ridges, size)?;
+            let points = input.grid(size)?;
+            let (mesh, ridges) = (&input.mesh, &input.ridges);
             if let Some(path) = &vtk {
                 write_point_lines(path, &points)?;
             }
-            let report = describe_points(&mesh, &ridges, size, &points);
+            let report = describe_points(mesh, ridges, size, &points);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -468,24 +493,23 @@ fn run(cli: Cli) -> Result<()> {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let Input {
-                mesh,
-                ridges,
-                size: saved,
-            } = read_input(&file, &options)?;
+            let input = read_input(&file, &options)?;
             let size = size
-                .or(saved)
+                .or(input.size)
                 .ok_or("give the target segment length with --size")?;
-            let grid = distribute_points(&mesh, &ridges, size)?;
-            let graph = ridges.graph(&mesh);
+            let grid = input.grid(size)?;
+            let (mesh, ridges) = (&input.mesh, &input.ridges);
+            let graph = ridges.graph(mesh);
+            let max_size = max_size.unwrap_or(size);
             let options = SurfaceOptions {
-                max_size: max_size.unwrap_or(size),
+                max_size,
+                patch_max_size: input.patch_max_sizes(&graph, max_size),
                 gradation: growth,
                 iterations,
                 threads,
             };
-            let result = generate_surface(&mesh, &graph, &grid, &options)?;
-            let check = check_surface(&mesh, &graph, &grid, &options, &result);
+            let result = generate_surface(mesh, &graph, &grid, &options)?;
+            let check = check_surface(mesh, &graph, &grid, &options, &result);
             if let Some(path) = &output {
                 let patch: Vec<f64> = result
                     .triangle_patch
@@ -601,6 +625,29 @@ struct Input {
     mesh: TriMesh,
     ridges: RidgeSet,
     size: Option<f64>,
+    /// The parts of a project, for their own mesh sizes.
+    parts: Option<Assembly>,
+}
+
+impl Input {
+    /// Grid points on the ridges: `size` apart, or as far as the mesh size
+    /// of their part.
+    fn grid(&self, size: f64) -> Result<Vec<RidgePoints>> {
+        let sizes = match &self.parts {
+            Some(parts) => parts.ridge_sizes(&self.ridges, size),
+            None => vec![size; self.ridges.len()],
+        };
+        Ok(distribute_points_by(&self.mesh, &self.ridges, &sizes)?)
+    }
+
+    /// The largest edge length in every patch: `max_size`, or the mesh
+    /// size of its part.
+    fn patch_max_sizes(&self, graph: &RidgeGraph, max_size: f64) -> Vec<f64> {
+        match &self.parts {
+            Some(parts) => parts.patch_max_sizes(graph, max_size),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A project file gives all its parts side by side with their ridges; a
@@ -609,9 +656,10 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
     if is_project_path(file) {
         let (project, assembly) = open_project(file)?;
         Ok(Input {
-            mesh: assembly.mesh,
-            ridges: assembly.ridges,
+            mesh: assembly.mesh.clone(),
+            ridges: assembly.ridges.clone(),
             size: project.segment_size,
+            parts: Some(assembly),
         })
     } else {
         let mesh = read_surface(file)?;
@@ -620,6 +668,7 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             mesh,
             ridges,
             size: None,
+            parts: None,
         })
     }
 }
@@ -699,6 +748,7 @@ struct PartListing<'a> {
     name: &'a str,
     source: &'a Source,
     visible: bool,
+    mesh_size: Option<f64>,
     points: usize,
     triangles: usize,
     ridges: usize,
@@ -758,13 +808,14 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             min,
             max,
             name,
+            mesh_size,
         } => {
             let mut project = read_or_new_project(&path)?;
             let source = Source::Box {
                 min: vec3(&min)?,
                 max: vec3(&max)?,
             };
-            let part = add_shape(&mut project, name.as_deref(), source)?;
+            let part = add_shape(&mut project, name.as_deref(), source, mesh_size)?;
             let done = format!("added the box '{}'", project.parts[part].name);
             (path, project, done)
         }
@@ -773,13 +824,14 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             center,
             radius,
             name,
+            mesh_size,
         } => {
             let mut project = read_or_new_project(&path)?;
             let source = Source::Sphere {
                 center: vec3(&center)?,
                 radius,
             };
-            let part = add_shape(&mut project, name.as_deref(), source)?;
+            let part = add_shape(&mut project, name.as_deref(), source, mesh_size)?;
             let done = format!("added the sphere '{}'", project.parts[part].name);
             (path, project, done)
         }
@@ -797,6 +849,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     name: &part.name,
                     source: &part.source,
                     visible: part.visible,
+                    mesh_size: part.mesh_size,
                     points: part.geometry.points,
                     triangles: part.geometry.triangles,
                     ridges: part.ridges.len(),
@@ -811,6 +864,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                             "name": part.name,
                             "source": part.source,
                             "visible": part.visible,
+                            "mesh_size": part.mesh_size,
                             "points": part.points,
                             "triangles": part.triangles,
                             "ridges": part.ridges,
@@ -982,6 +1036,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         ProjectAction::Set {
             project: path,
             size,
+            part,
+            mesh_size,
+            no_mesh_size,
             ridge,
             segments,
             ridge_size,
@@ -990,7 +1047,14 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             lock,
             unlock,
         } => {
-            let (mut project, assembly) = open_project(&path)?;
+            let (mut project, mut assembly) = open_project(&path)?;
+            if !part.is_empty() && mesh_size.is_none() && !no_mesh_size {
+                return Err("give --mesh-size or --no-mesh-size for the parts".into());
+            }
+            for part in find_parts(&part, &project)? {
+                project.set_mesh_size(part, mesh_size)?;
+                assembly.mesh_sizes[part] = mesh_size;
+            }
             let mesh = &assembly.mesh;
             let mut ridges = assembly.ridges.clone();
             let ridge = find_ridges(&ridge, &ridges)?;
@@ -1030,7 +1094,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             // Report mistakes such as a negative size before writing.
             ridges.check(mesh)?;
             if let Some(size) = project.segment_size {
-                let points = distribute_points(mesh, &ridges, size)?;
+                let sizes = assembly.ridge_sizes(&ridges, size);
+                let points = distribute_points_by(mesh, &ridges, &sizes)?;
                 // A ridge locked while following the size keeps the count it has.
                 for &i in &ridge {
                     let mut rule = ridges.lines()[i].rule;
@@ -1044,7 +1109,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 return Err("set a segment size with --size before locking ridges".into());
             }
             project.take_ridges(&assembly, &ridges)?;
-            let done = format!("set the division of {} ridges", ridge.len());
+            let done = format!("set the sizes; {} ridges changed", ridge.len());
             (path, project, done)
         }
     };
@@ -1055,11 +1120,20 @@ fn edit_project(action: ProjectAction) -> Result<()> {
     Ok(())
 }
 
-/// Add a basic shape as a part, with the ridges found by detection.
-fn add_shape(project: &mut Project, name: Option<&str>, source: Source) -> Result<usize> {
+/// Add a basic shape as a part, with the ridges found by detection and
+/// the given mesh size or the suggested one.
+fn add_shape(
+    project: &mut Project,
+    name: Option<&str>,
+    source: Source,
+    mesh_size: Option<f64>,
+) -> Result<usize> {
     let mesh = source.surface(Path::new("."))?;
     let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
-    Ok(project.add(name, source, &mesh, ridges)?)
+    let size = mesh_size.or(source.suggested_mesh_size());
+    let part = project.add(name, source, &mesh, ridges)?;
+    project.set_mesh_size(part, size)?;
+    Ok(part)
 }
 
 fn read_recipe(path: &Path, mesh: &TriMesh) -> Result<Recipe> {
@@ -1079,15 +1153,18 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
         return;
     }
     println!();
-    println!("part  name              triangles  ridges  shown  source");
+    println!("part  name              triangles  ridges  shown  mesh size  source");
     for part in parts {
         let source = match part.source {
             Source::File(path) => format!("file {}", path.display()),
             Source::Box { min, max } => format!("box {min:?} to {max:?}"),
             Source::Sphere { center, radius } => format!("sphere at {center:?}, radius {radius}"),
         };
+        let size = part
+            .mesh_size
+            .map_or_else(|| "project".to_string(), |size| size.to_string());
         println!(
-            "{:>4}  {:<16}  {:>9}  {:>6}  {:<5}  {source}",
+            "{:>4}  {:<16}  {:>9}  {:>6}  {:<5}  {size:<9}  {source}",
             part.number,
             part.name,
             part.triangles,

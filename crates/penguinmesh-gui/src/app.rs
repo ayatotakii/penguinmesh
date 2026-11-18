@@ -545,6 +545,32 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
+                    let mut own = part.mesh_size.is_some();
+                    let toggled = ui
+                        .checkbox(&mut own, "Mesh size")
+                        .on_hover_text(
+                            "Give the part a target edge length of its own: the spacing of \
+                             the grid points on its ridges and the largest edge in its faces. \
+                             Otherwise it follows the sizes of the whole project.",
+                        )
+                        .changed();
+                    let mut size = part.mesh_size.unwrap_or_else(|| document.segment_size());
+                    let speed = size * 0.01;
+                    let dragged = ui
+                        .add_enabled(
+                            own,
+                            egui::DragValue::new(&mut size)
+                                .speed(speed)
+                                .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
+                                .max_decimals(6),
+                        )
+                        .changed();
+                    if toggled || dragged {
+                        document.set_part_mesh_size(i, own.then_some(size));
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("Opacity");
                     let mut opacity = part.opacity;
                     if ui

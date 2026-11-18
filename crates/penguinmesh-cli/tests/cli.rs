@@ -544,6 +544,32 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
         .collect();
     assert_eq!(ids, (0..18).collect::<Vec<u64>>());
     run(&["project", "remove", "p.pmesh.json", "outer"]);
+
+    // The outer box is meshed coarser than the body.
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--part",
+        "farfield",
+        "--mesh-size",
+        "1",
+    ]);
+    let points = run(&["points", "p.pmesh.json", "--size", "0.25", "--json"]);
+    let points: serde_json::Value = serde_json::from_str(&points).unwrap();
+    let segments: Vec<u64> = points["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["segments"].as_u64().unwrap())
+        .collect();
+    // Tetrahedron edges of length 1 and 1.41, box edges of length 5.
+    assert_eq!(&segments[..6], &[4, 4, 4, 6, 6, 6]);
+    assert_eq!(&segments[6..], &[5; 12]);
+    fails(
+        &["project", "set", "p.pmesh.json", "--part", "farfield"],
+        &dir,
+    );
     let report = run(&["surface", "p.pmesh.json", "--size", "0.5", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["manifold"], true);

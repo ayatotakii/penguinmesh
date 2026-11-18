@@ -201,7 +201,10 @@ pub(super) fn size_fields(
     }
     border
         .into_iter()
-        .map(|border| SizeField::new(border, options.gradation, options.max_size))
+        .enumerate()
+        .map(|(patch, border)| {
+            SizeField::new(border, options.gradation, options.max_size_of(patch))
+        })
         .collect()
 }
 

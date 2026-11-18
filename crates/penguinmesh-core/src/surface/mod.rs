@@ -31,10 +31,13 @@ use crate::spacing::RidgePoints;
 use crate::{Error, TriMesh};
 
 /// Settings of the surface mesh generation (guide 6.2, 6.3).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceOptions {
     /// Upper limit of the size field, `h_max` (guide 6.3).
     pub max_size: f64,
+    /// Upper limit of the size field for each patch, in the order of the
+    /// patches; empty for `max_size` everywhere (guide 6.3).
+    pub patch_max_size: Vec<f64>,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -52,10 +55,19 @@ impl SurfaceOptions {
     pub fn new(max_size: f64) -> Self {
         SurfaceOptions {
             max_size,
+            patch_max_size: Vec::new(),
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
         }
+    }
+
+    /// Upper limit of the size field in a patch.
+    pub fn max_size_of(&self, patch: usize) -> f64 {
+        self.patch_max_size
+            .get(patch)
+            .copied()
+            .unwrap_or(self.max_size)
     }
 }
 
@@ -113,10 +125,12 @@ pub fn generate_surface_watched(
     watch: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<SurfaceMesh, Error> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
-    if !positive(options.max_size) {
+    if let Some(&size) = std::iter::once(&options.max_size)
+        .chain(&options.patch_max_size)
+        .find(|&&size| !positive(size))
+    {
         return Err(Error::InvalidInput(format!(
-            "the largest edge length must be positive, not {}",
-            options.max_size
+            "the largest edge length must be positive, not {size}"
         )));
     }
     if !(options.gradation.is_finite() && options.gradation >= 0.0) {
@@ -690,7 +704,7 @@ mod tests {
         let run = |threads: usize| {
             let options = SurfaceOptions {
                 threads,
-                ..case.options
+                ..case.options.clone()
             };
             generate_surface(&case.mesh, &case.graph, &case.grid, &options).unwrap()
         };

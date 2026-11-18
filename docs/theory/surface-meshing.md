@@ -2,7 +2,7 @@
 type: theory-manual
 title: 表面メッシュ生成
 status: reviewed
-revision: 3
+revision: 4
 authors:
   - Ayato Takii
   - Claude Fable 5.2 (AI)
@@ -22,16 +22,20 @@ verified:
     at: 2026-11-18
     revision: 3
     scope: all
+  - by: Ayato Takii
+    at: 2026-11-18
+    revision: 4
+    scope: all
 ---
 
 # 理論マニュアル: 表面メッシュ生成
 
 | | |
 |---|---|
-| 状態 | 第 3 版 |
+| 状態 | 第 4 版 |
 | 著者 | Ayato Takii、AI(Claude Fable 5.2) |
 | 初稿 | AI(Claude Fable 5.2)、2026-11-17 |
-| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-17、第 2 版と第 3 版 2026-11-18) |
+| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-17、第 2 版から第 4 版 2026-11-18) |
 
 表面メッシュ生成が基づく理論と、採用するアルゴリズムの仕様をまとめる。
 
@@ -485,7 +489,7 @@ $V_i$ は点 $\mathbf{x}_i$ のボロノイ領域、$\rho$ は「どこを密に
 1. 面パッチの縁の各頂点 $\mathbf{p}_i$ に、その頂点に集まる縁の辺の長さの平均 $h_i$ を割り当てる。稜線の途中の頂点では、両隣の区間の長さの平均になる。
 2. 面の内側の点 $\mathbf{x}$ では、
 $$ h(\mathbf{x}) = \min\Bigl(h_{\max},\ \min_i \bigl( h_i + g\,\lVert \mathbf{x} - \mathbf{p}_i \rVert \bigr)\Bigr) $$
-とする。$g$ は勾配の上限、$h_{\max}$ は全体の上限である。$\mathbf{p}_i$ は、その面パッチの縁の頂点だけを取る。
+とする。$g$ は勾配の上限、$h_{\max}$ は大きさの上限である。$\mathbf{p}_i$ は、その面パッチの縁の頂点だけを取る。
 
 この式は、3.3 節の勾配の制限を必ず満たす(各項が傾き $g$ の円錐で、その最小値を取っているため)。凸な領域では、これが勾配の制限を満たす最大のサイズ場である [Persson 2006]。縁が細かければその近くは細かく、縁から離れるにつれて粗くなるサイズ場になる。
 
