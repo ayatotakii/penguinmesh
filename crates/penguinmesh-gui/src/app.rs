@@ -825,7 +825,7 @@ impl App {
                     }
                 };
                 ui.weak(format!(
-                    "{hint} · Wheel-drag: rotate · Right-drag: pan · Scroll: zoom"
+                    "{hint} · Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
                 ));
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -854,10 +854,10 @@ impl App {
         // Camera.
         let drag = response.drag_delta();
         let drag = Vec2::new(drag.x, drag.y);
-        // Dragging with the wheel pressed turns the view, in every tool;
-        // so does dragging with the left button while Ctrl is held, for
-        // pointers without a wheel. A plain left drag in the select tool
-        // draws a selection rectangle.
+        // Dragging with the right button turns the view, in every tool; so
+        // does dragging with the left button while Ctrl is held. Dragging
+        // with the wheel pressed moves the view. A plain left drag in the
+        // select tool draws a selection rectangle.
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
         if response.drag_started_by(egui::PointerButton::Primary)
             && self.tool == Tool::Select
@@ -867,10 +867,10 @@ impl App {
         }
         let left_turns =
             response.dragged_by(egui::PointerButton::Primary) && ctrl && self.box_start.is_none();
-        if response.dragged_by(egui::PointerButton::Middle) || left_turns {
+        if response.dragged_by(egui::PointerButton::Secondary) || left_turns {
             self.camera.orbit(drag);
         }
-        if response.dragged_by(egui::PointerButton::Secondary) {
+        if response.dragged_by(egui::PointerButton::Middle) {
             self.camera.pan(drag, view_size.y);
         }
         if response.hovered() {
