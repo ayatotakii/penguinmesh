@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Write the input shapes of the test corpus (tests/cases/*.stl).
+
+Most shapes imitate what a CAD system exports: points only where the shape
+needs them, so flat faces get a few large triangles and curved faces get
+long thin ones. The cases and what each one checks are listed in
+cases.json. The files are committed; run this again only to change a
+shape, and check the corpus test afterwards.
+
+Usage: python3 tests/cases/make_cases.py
+"""
+
+import math
+from pathlib import Path
+
+
+def flat_square():
+    """Unit square in z = 0 from two triangles, facing +z."""
+    a, b, c, d = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)
+    return [(a, b, c), (a, c, d)]
+
+
+def grid_square(n):
+    """Unit square in z = 0 from an n x n grid of squares, each cut into two
+    triangles. Unlike CAD output, it has points inside the face."""
+    p = lambda i, j: (i / n, j / n, 0.0)
+    tris = []
+    for i in range(n):
+        for j in range(n):
+            tris.append((p(i, j), p(i + 1, j), p(i + 1, j + 1)))
+            tris.append((p(i, j), p(i + 1, j + 1), p(i, j + 1)))
+    return tris
+
+
+def box(lx, ly, lz):
+    """Box [0, lx] x [0, ly] x [0, lz], two triangles per face, facing out."""
+    p = [(x, y, z) for z in (0.0, lz) for y in (0.0, ly) for x in (0.0, lx)]
+    # Each face as four corners, counter-clockwise seen from outside.
+    faces = [
+        (0, 2, 3, 1),  # z = 0
+        (4, 5, 7, 6),  # z = lz
+        (0, 1, 5, 4),  # y = 0
+        (2, 6, 7, 3),  # y = ly
+        (0, 4, 6, 2),  # x = 0
+        (1, 3, 7, 5),  # x = lx
+    ]
+    tris = []
+    for a, b, c, d in faces:
+        tris.append((p[a], p[b], p[c]))
+        tris.append((p[a], p[c], p[d]))
+    return tris
+
+
+def sphere(levels):
+    """Unit sphere: an icosahedron with each triangle split into four
+    `levels` times, the new points pushed out onto the sphere."""
+    t = (1.0 + math.sqrt(5.0)) / 2.0
+    points = [
+        (-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0),
+        (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
+        (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1),
+    ]
+    tris = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+
+    def unit(p):
+        length = math.sqrt(sum(x * x for x in p))
+        return tuple(x / length for x in p)
+
+    points = [unit(p) for p in points]
+    for _ in range(levels):
+        middle = {}
+
+        def mid(i, j):
+            key = (min(i, j), max(i, j))
+            if key not in middle:
+                points.append(unit(tuple((a + b) / 2 for a, b in zip(points[i], points[j]))))
+                middle[key] = len(points) - 1
+            return middle[key]
+
+        finer = []
+        for a, b, c in tris:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            finer += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+        tris = finer
+    return [tuple(points[i] for i in tri) for tri in tris]
+
+
+def slender_plane(strips):
+    """Unit square in z = 0 cut into `strips` strips across, each of two
+    triangles, so every triangle is `strips` times longer than wide.
+    The bottom and top edges get points that are not grid points."""
+    tris = []
+    for i in range(strips):
+        x0, x1 = i / strips, (i + 1) / strips
+        b0, b1 = (x0, 0.0, 0.0), (x1, 0.0, 0.0)
+        t0, t1 = (x0, 1.0, 0.0), (x1, 1.0, 0.0)
+        tris.append((b0, b1, t1))
+        tris.append((b0, t1, t0))
+    return tris
+
+
+def naca_wing(points_per_side, span):
+    """Wing of the NACA 0012 section with a sharp trailing edge, chord 1,
+    extruded along z by `span` and closed by flat end faces."""
+
+    def thickness(x):
+        # NACA 4-digit half thickness, with the closed trailing edge coefficient.
+        return 0.12 / 0.2 * (
+            0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4
+        )
+
+    # Cosine spacing: fine at the leading and trailing edges.
+    xs = [0.5 * (1.0 - math.cos(math.pi * i / points_per_side)) for i in range(points_per_side + 1)]
+    # Counter-clockwise seen from +z: from the trailing edge along the upper
+    # side to the leading edge, then back along the lower side.
+    upper = [(x, thickness(x)) for x in reversed(xs)]
+    lower = [(x, -thickness(x)) for x in xs[1:-1]]
+    loop = [(round(x, 9), round(y, 9)) for x, y in upper + lower]
+
+    def at(p, z):
+        return (p[0], p[1], z)
+
+    tris = []
+    n = len(loop)
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        tris.append((at(a, 0.0), at(b, 0.0), at(b, span)))
+        tris.append((at(a, 0.0), at(b, span), at(a, span)))
+    # End faces: fans from the trailing edge. The section is convex, so
+    # every fan triangle is inside it.
+    for i in range(1, n - 1):
+        tris.append((at(loop[0], span), at(loop[i], span), at(loop[i + 1], span)))
+        tris.append((at(loop[0], 0.0), at(loop[i + 1], 0.0), at(loop[i], 0.0)))
+    return tris
+
+
+def normal(a, b, c):
+    u = [b[k] - a[k] for k in range(3)]
+    v = [c[k] - a[k] for k in range(3)]
+    n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    length = math.sqrt(sum(x * x for x in n))
+    return [x / length + 0.0 for x in n]
+
+
+def write(name, tris):
+    tris = [tuple(tuple(round(x, 12) + 0.0 for x in p) for p in tri) for tri in tris]
+    lines = [f"solid {name}"]
+    for tri in tris:
+        lines.append("facet normal {:.6g} {:.6g} {:.6g}".format(*normal(*tri)))
+        lines.append(" outer loop")
+        lines.extend("  vertex {!r} {!r} {!r}".format(*p) for p in tri)
+        lines.append(" endloop")
+        lines.append("endfacet")
+    lines.append(f"endsolid {name}")
+    out = Path(__file__).with_name(f"{name}.stl")
+    out.write_text("\n".join(lines) + "\n")
+    print(f"wrote {out} ({len(tris)} triangles)")
+
+
+def main():
+    write("flat_square", flat_square())
+    write("grid_square", grid_square(10))
+    write("cube", box(1.0, 1.0, 1.0))
+    write("sphere", sphere(2))
+    write("thin_plate", box(1.0, 1.0, 0.02))
+    write("slender_plane", slender_plane(50))
+    write("naca_wing", naca_wing(40, 0.5))
+
+
+if __name__ == "__main__":
+    main()

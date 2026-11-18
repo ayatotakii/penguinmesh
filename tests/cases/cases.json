@@ -1,0 +1,84 @@
+[
+  {
+    "name": "flat_square",
+    "file": "flat_square.stl",
+    "size": 0.05,
+    "checks": "following the size field and the number of edges at points on the simplest shape",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "grid_square",
+    "file": "grid_square.stl",
+    "size": 0.05,
+    "checks": "points of the input inside a face, which move while remeshing",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "cube",
+    "file": "cube.stl",
+    "size": 0.1,
+    "checks": "keeping corners and ridges",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "box_cylinder",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.05,
+    "checks": "a flat face with a hole and a cylindrical face of long thin triangles",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "sphere",
+    "file": "sphere.stl",
+    "size": 0.1,
+    "checks": "a closed surface without ridges",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "thin_plate",
+    "file": "thin_plate.stl",
+    "size": 0.05,
+    "checks": "faces close to each other, and faces narrower than the target length",
+    "limits": {
+      "min_angle_deg": 20.0,
+      "size_ratio": [0.35, 1.5],
+      "why": "the side faces are 0.02 high, 0.4 times the target length, so their triangles cannot be better than atan(0.4) = 21.8 degrees"
+    }
+  },
+  {
+    "name": "slender_plane",
+    "file": "slender_plane.stl",
+    "size": 0.05,
+    "checks": "an input of only very long thin triangles",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "naca_wing",
+    "file": "naca_wing.stl",
+    "size": 0.02,
+    "checks": "a sharp trailing edge, and a face whose curvature changes a lot",
+    "limits": {
+      "min_angle_deg": 14.0,
+      "size_ratio": [0.25, 1.5],
+      "why": "the end faces end in a corner of 16.5 degrees at the trailing edge, and are much narrower than the target length near it"
+    }
+  }
+]
