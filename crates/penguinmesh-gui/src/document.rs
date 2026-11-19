@@ -167,6 +167,12 @@ pub struct Document {
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
     volume_job: Option<VolumeJob>,
+    /// The surface mesh was made from ridges or sizes that have changed
+    /// since. It stays to look at, but nothing is made from it.
+    surface_stale: bool,
+    /// The volume mesh was made from a surface mesh that is gone or out of
+    /// date, or from sizes that have changed since.
+    volume_stale: bool,
     /// Where the volume mesh is cut open.
     cut: Cut,
     undo: Vec<State>,
@@ -250,6 +256,8 @@ impl Document {
             volume_growth,
             volume: None,
             volume_job: None,
+            surface_stale: false,
+            volume_stale: false,
             // The cut faces the view as it is when a model is opened.
             cut: Cut {
                 axis: 1,
@@ -304,10 +312,11 @@ impl Document {
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         // A surface mesh belongs to the ridges it was made from, and a
-        // volume mesh to its surface mesh.
-        self.generated = None;
+        // volume mesh to its surface mesh: from now on they are out of
+        // date. What is being generated is given up.
+        self.surface_stale = self.generated.is_some();
+        self.volume_stale = self.volume.is_some();
         self.job = None;
-        self.volume = None;
         self.volume_job = None;
         self.rebuild_scene();
     }
@@ -440,8 +449,10 @@ impl Document {
         self.job = None;
         Some(outcome.map(|(surface, check)| {
             let scene = self.scene.of_surface(&surface, &self.patch_opacity);
-            self.volume = None;
+            // The volume mesh was made from the surface mesh before this.
+            self.volume_stale = self.volume.is_some();
             self.volume_job = None;
+            self.surface_stale = false;
             self.generated = Some(Generated {
                 surface,
                 check,
@@ -458,6 +469,9 @@ impl Document {
             .generated
             .as_ref()
             .ok_or("generate the surface mesh first")?;
+        if self.surface_stale {
+            return Err("the surface mesh is out of date: generate it again first".into());
+        }
         let surface = generated.surface.mesh.clone();
         let options = VolumeOptions {
             max_size: self.volume_max_size,
@@ -492,6 +506,18 @@ impl Document {
         Ok(())
     }
 
+    /// Whether the surface mesh was made from ridges or sizes that have
+    /// changed since.
+    pub fn surface_is_stale(&self) -> bool {
+        self.surface_stale && self.generated.is_some()
+    }
+
+    /// Whether the volume mesh was made from a surface mesh that has been
+    /// replaced or is out of date.
+    pub fn volume_is_stale(&self) -> bool {
+        self.volume_stale && self.volume.is_some()
+    }
+
     pub fn is_filling(&self) -> bool {
         self.volume_job.is_some()
     }
@@ -519,6 +545,7 @@ impl Document {
         Some(outcome.map(|(mesh, check)| {
             let neighbors = neighbors_of(&mesh.tets);
             let scene = self.volume_scene(&mesh, &neighbors);
+            self.volume_stale = false;
             self.volume = Some(GeneratedVolume {
                 mesh,
                 check,
@@ -575,6 +602,9 @@ impl Document {
     /// tetrahedron.
     pub fn export_volume(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
         let volume = self.volume.as_ref().ok_or("there is no volume mesh yet")?;
+        if self.volume_stale {
+            return Err("the volume mesh is out of date: generate it again first".into());
+        }
         write_volume(path, &volume.mesh, encoding).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -585,6 +615,9 @@ impl Document {
             .generated
             .as_ref()
             .ok_or("there is no surface mesh yet")?;
+        if self.surface_stale {
+            return Err("the surface mesh is out of date: generate it again first".into());
+        }
         let surface = &generated.surface;
         write_surface(path, &surface.mesh, Some(&surface.triangle_patch), encoding)
             .map_err(|e| format!("{}: {e}", path.display()))
@@ -1331,8 +1364,15 @@ mod tests {
             (Some(0.4), 0.1)
         );
 
+        // Once the ridges change, the mesh stays to look at but is out of
+        // date: nothing is made from it and it is not written out.
         doc.delete_ridges(&[0]);
-        assert!(doc.generated.is_none());
+        assert!(doc.generated.is_some() && doc.surface_is_stale());
+        assert!(doc.start_volume().is_err());
+        assert!(
+            doc.export_surface(&folder.join("old.vtk"), VtkEncoding::Binary)
+                .is_err()
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 

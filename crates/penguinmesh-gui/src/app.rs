@@ -16,6 +16,7 @@ use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
+use crate::icons::{Icon, MeshState, eye, icon, state_dot};
 use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
@@ -31,6 +32,57 @@ enum Tool {
     Add,
 }
 
+/// The step of the work that the window is showing: the settings on the
+/// right and what the pointer does in the 3D view belong to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The parts: reading them, adding shapes, their names and sizes.
+    Geometry,
+    /// The ridges and their division into grid segments.
+    Ridges,
+    /// The surface mesh.
+    Surface,
+    /// The volume mesh.
+    Volume,
+}
+
+impl Mode {
+    const ALL: [Mode; 4] = [Mode::Geometry, Mode::Ridges, Mode::Surface, Mode::Volume];
+
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Geometry => "Geometry",
+            Mode::Ridges => "Ridges",
+            Mode::Surface => "Surface",
+            Mode::Volume => "Volume",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Mode::Geometry => {
+                "The parts: read them, add an outer box or sphere, name and size them."
+            }
+            Mode::Ridges => {
+                "The ridges: detect, draw and delete them, and divide them into grid segments."
+            }
+            Mode::Surface => "The surface mesh: triangles on the faces between the ridges.",
+            Mode::Volume => "The volume mesh: tetrahedra in the region the surfaces enclose.",
+        }
+    }
+}
+
+/// Which of the pictures the 3D view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Picture {
+    /// The parts with their ridges and grid points.
+    Parts,
+    /// The surface mesh, with the ridges and grid points it kept.
+    SurfaceMesh,
+    /// The volume mesh, cut open.
+    VolumeMesh,
+}
+
 /// GPU resources of the 3D view.
 struct View {
     renderer: Renderer,
@@ -39,7 +91,7 @@ struct View {
     texture: Option<egui::TextureId>,
     /// `Document::scene_version` of the uploaded scene, and which of the
     /// pictures it is: the parts, the surface mesh or the volume mesh.
-    scene_version: Option<(u64, u8)>,
+    scene_version: Option<(u64, Picture)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
 }
@@ -48,9 +100,14 @@ pub struct App {
     document: Option<Document>,
     /// Outcome of the last action, shown in the status bar.
     message: String,
+    /// Something that went wrong and must not be overlooked, such as a
+    /// file that could not be opened. Shown over the 3D view until it is
+    /// dismissed.
+    problem: Option<String>,
     path_input: String,
     camera: Camera,
     style: ViewStyle,
+    mode: Mode,
     tool: Tool,
     /// Show the generated surface mesh instead of the original surface.
     show_surface: bool,
@@ -92,19 +149,20 @@ pub struct App {
 
 impl App {
     pub fn new(
-        file: Option<PathBuf>,
+        opened: Option<(PathBuf, Document)>,
         surface: bool,
         volume: bool,
+        step: Option<Mode>,
         capture: Option<PathBuf>,
     ) -> Self {
         let mut app = App {
             document: None,
-            message: "Open a project, or an STL or OBJ file, with the Open button, \
-                      or drop it on the window."
-                .into(),
+            message: String::new(),
+            problem: None,
             path_input: String::new(),
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
+            mode: Mode::Ridges,
             tool: Tool::Select,
             show_surface: false,
             show_volume: false,
@@ -128,11 +186,20 @@ impl App {
             }),
             frames: 0,
         };
-        if let Some(file) = file {
-            app.open(&file);
+        if let Some((file, document)) = opened {
+            app.adopt(&file, document);
             if let (true, Some(document)) = (surface || volume, &mut app.document) {
                 document.start_surface();
                 app.volume_wanted = volume;
+                app.mode = if volume { Mode::Volume } else { Mode::Surface };
+            }
+            if let Some(step) = step {
+                app.mode = step;
+                // Something to show the settings of.
+                let parts = app.document.as_ref().map_or(0, |d| d.project().parts.len());
+                if step == Mode::Geometry && parts > 0 {
+                    app.part = Some(parts - 1);
+                }
             }
         }
         app
@@ -140,23 +207,32 @@ impl App {
 
     fn open(&mut self, path: &Path) {
         match Document::open(path) {
-            Ok(document) => {
-                self.camera = document.scene.fitted_camera();
-                self.message = format!(
-                    "Opened {}: {} parts, {} ridges",
-                    file_name(path),
-                    document.project().parts.len(),
-                    document.graph.ridges.len()
-                );
-                self.show_surface = document.generated.is_some();
-                self.path_input = path.display().to_string();
-                self.document = Some(document);
-                self.clear_interaction();
-                if let Some(view) = &mut self.view {
-                    view.scene_version = None;
-                }
+            Ok(document) => self.adopt(path, document),
+            Err(e) => {
+                self.message = format!("Could not open {}", file_name(path));
+                self.problem = Some(e);
             }
-            Err(e) => self.message = e,
+        }
+    }
+
+    /// Show a document that was opened from `path`.
+    fn adopt(&mut self, path: &Path, document: Document) {
+        self.camera = document.scene.fitted_camera();
+        self.message = format!(
+            "Opened {}: {} parts, {} ridges",
+            file_name(path),
+            document.project().parts.len(),
+            document.graph.ridges.len()
+        );
+        self.problem = None;
+        self.show_surface = false;
+        self.show_volume = false;
+        self.path_input = path.display().to_string();
+        self.document = Some(document);
+        self.part = None;
+        self.clear_interaction();
+        if let Some(view) = &mut self.view {
+            view.scene_version = None;
         }
     }
 
@@ -275,6 +351,22 @@ impl App {
         self.clear_interaction();
     }
 
+    /// Remove a part with its ridges. Undo brings it back.
+    fn remove_part(&mut self, part: usize) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let Some(name) = document.project().parts.get(part).map(|p| p.name.clone()) else {
+            return;
+        };
+        document.remove_part(part);
+        self.part = None;
+        self.part_name = None;
+        self.shape = None;
+        self.message = format!("Removed {name}");
+        self.clear_interaction();
+    }
+
     fn delete_selected(&mut self) {
         let Some(document) = &mut self.document else {
             return;
@@ -331,6 +423,16 @@ impl App {
                 i.key_pressed(egui::Key::A) && i.modifiers.command,
             )
         });
+        // In the Geometry step, Delete removes the selected part.
+        if delete
+            && self.mode == Mode::Geometry
+            && let Some(part) = self.part
+        {
+            self.remove_part(part);
+        }
+        // The keys for ridges act in their step only.
+        let ridges = self.mode == Mode::Ridges;
+        let (delete, enter, select_all) = (delete && ridges, enter && ridges, select_all && ridges);
         // While a line is being drawn, the keys act on the line.
         let drawing = !self.stroke.is_empty();
         if delete || (undo && drawing) {
@@ -361,83 +463,138 @@ impl App {
         }
     }
 
+    fn open_dialog(&mut self) {
+        let chosen = rfd::FileDialog::new()
+            .set_title("Open a project or a surface")
+            .add_filter(
+                "Project or surface (.pmesh.json, STL, OBJ)",
+                &["json", "stl", "STL", "obj", "OBJ"],
+            )
+            .pick_file();
+        if let Some(path) = chosen {
+            self.open(&path);
+        }
+    }
+
+    fn import_dialog(&mut self) {
+        let chosen = rfd::FileDialog::new()
+            .set_title("Import surfaces as parts")
+            .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
+            .pick_files();
+        if let Some(paths) = chosen {
+            self.take_files(&paths);
+        }
+    }
+
+    /// Which picture the 3D view shows now: the eyes of the meshes in the
+    /// outliner decide, as far as the meshes are there.
+    fn picture(&self) -> Picture {
+        match &self.document {
+            Some(document) if self.show_volume && document.volume.is_some() => Picture::VolumeMesh,
+            Some(document) if self.show_surface && document.generated.is_some() => {
+                Picture::SurfaceMesh
+            }
+            _ => Picture::Parts,
+        }
+    }
+
+    /// Go to another step of the work, and show what belongs to it.
+    fn set_mode(&mut self, mode: Mode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        self.cancel_stroke();
+        self.hovered = None;
+        self.hovered_point = None;
+        self.box_start = None;
+        if mode != Mode::Ridges {
+            self.tool = Tool::Select;
+        }
+        // What is shown follows the step; the eyes in the outliner change
+        // it from there.
+        let (surface, volume) = self.document.as_ref().map_or((false, false), |d| {
+            (d.generated.is_some(), d.volume.is_some())
+        });
+        (self.show_surface, self.show_volume) = match mode {
+            Mode::Geometry | Mode::Ridges => (false, false),
+            Mode::Surface => (surface, false),
+            Mode::Volume => (surface, volume),
+        };
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui
-                .button("Open…")
-                .on_hover_text(
-                    "Open a project (.pmesh.json), or an STL or OBJ file as a new project.",
-                )
-                .clicked()
-            {
-                let chosen = rfd::FileDialog::new()
-                    .set_title("Open a project or a surface")
-                    .add_filter(
-                        "Project or surface (.pmesh.json, STL, OBJ)",
-                        &["json", "stl", "STL", "obj", "OBJ"],
+            let has_document = self.document.is_some();
+            ui.menu_button("File", |ui| {
+                if ui
+                    .button("Open…")
+                    .on_hover_text(
+                        "Open a project (.pmesh.json), or an STL or OBJ file as a new project.",
                     )
-                    .pick_file();
-                if let Some(path) = chosen {
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_dialog();
+                }
+                if ui
+                    .button("Import…")
+                    .on_hover_text(
+                        "Add STL or OBJ files as parts. You can also drop them on the window.",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.import_dialog();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_document, egui::Button::new("Save"))
+                    .on_hover_text(
+                        "Save the project: the parts, their ridges and the settings (Ctrl+S).",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.save(false);
+                }
+                if ui
+                    .add_enabled(has_document, egui::Button::new("Save as…"))
+                    .on_hover_text("Save the project under another name.")
+                    .clicked()
+                {
+                    ui.close();
+                    self.save(true);
+                }
+                ui.separator();
+                // The path can also be typed or pasted; Enter opens it.
+                ui.label("Open by path");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_input)
+                        .hint_text("path to a .pmesh.json, .stl or .obj file")
+                        .desired_width(320.0),
+                );
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let path = PathBuf::from(self.path_input.trim());
+                    ui.close();
                     self.open(&path);
                 }
-            }
-            if ui
-                .button("Import…")
-                .on_hover_text(
-                    "Add STL or OBJ files as parts. You can also drop them on the window.",
-                )
-                .clicked()
-            {
-                let chosen = rfd::FileDialog::new()
-                    .set_title("Import surfaces as parts")
-                    .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
-                    .pick_files();
-                if let Some(paths) = chosen {
-                    self.take_files(&paths);
-                }
-            }
-            // The path can also be typed or pasted; Enter opens it.
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.path_input)
-                    .hint_text("path to a .pmesh.json, .stl or .obj file")
-                    .desired_width(320.0),
-            );
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let path = PathBuf::from(self.path_input.trim());
-                self.open(&path);
-            }
+            });
             ui.separator();
 
-            let has_document = self.document.is_some();
             ui.add_enabled_ui(has_document, |ui| {
-                // The tools belong to the mode: the stage of work they act on.
-                // Ridges are the only stage so far.
-                ui.strong("Ridge mode").on_hover_text(
-                    "Tools for working on ridges: selecting, adding and deleting them.",
-                );
-                if ui
-                    .selectable_label(self.tool == Tool::Select, "Select")
-                    .on_hover_text(
-                        "Click a ridge to select it, or drag a rectangle to select every \
-                         ridge it touches, hidden ones too. Hold Shift to add to the selection. \
-                         Delete removes the selected ridges.",
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Select;
-                    self.cancel_stroke();
-                }
-                if ui
-                    .selectable_label(self.tool == Tool::Add, "Add ridge")
-                    .on_hover_text(
-                        "Click mesh points one after another to lay a line along mesh edges. \
-                         Double-click, Enter or right-click makes it a ridge. \
-                         Backspace takes back the last point, Esc drops the line.",
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Add;
-                    self.selected.clear();
+                // The steps of the work, in their order.
+                for (i, mode) in Mode::ALL.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.weak("›");
+                    }
+                    if ui
+                        .selectable_label(self.mode == mode, mode.name())
+                        .on_hover_text(mode.hint())
+                        .clicked()
+                    {
+                        self.set_mode(mode);
+                    }
                 }
                 ui.separator();
 
@@ -464,95 +621,227 @@ impl App {
                 {
                     self.camera = document.scene.fitted_camera();
                 }
-                ui.separator();
-
-                if ui
-                    .button("Save")
-                    .on_hover_text(
-                        "Save the project: the parts, their ridges and the settings (Ctrl+S).",
-                    )
-                    .clicked()
-                {
-                    self.save(false);
-                }
-                if ui
-                    .button("Save as…")
-                    .on_hover_text("Save the project under another name.")
-                    .clicked()
-                {
-                    self.save(true);
-                }
             });
+            if let Some(path) = self.document.as_ref().and_then(|d| d.path.as_ref()) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(file_name(path));
+                });
+            }
         });
     }
 
-    /// The list of parts and of generated meshes, with what can be done to
-    /// the selected part. Returns whether the parts changed.
-    fn outliner(&mut self, ui: &mut egui::Ui) -> bool {
+    /// The list of what there is: the parts, and the meshes made from them.
+    /// The eye of a row shows it in the 3D view.
+    fn outliner(&mut self, ui: &mut egui::Ui) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let mut go_to = None;
+        let mut remove = None;
+        ui.weak("GEOMETRY");
+        let parts = document.project().parts.clone();
+        for (i, part) in parts.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut visible = part.visible;
+                if eye(ui, &mut visible)
+                    .on_hover_text("Show the part. Hidden parts are meshed all the same.")
+                    .changed()
+                {
+                    document.set_part_visible(i, visible);
+                }
+                let (kind, what) = match part.source {
+                    Source::File(_) => (Icon::File, "Read from a file."),
+                    Source::Box { .. } => (Icon::Box, "A box made here."),
+                    Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
+                };
+                icon(ui, kind).on_hover_text(what);
+                let row = ui
+                    .selectable_label(self.part == Some(i), &part.name)
+                    .on_hover_text(
+                        "Select the part; its settings are in the Geometry step. \
+                         Right-click for more.",
+                    );
+                if row.clicked() {
+                    self.part = (self.part != Some(i)).then_some(i);
+                    self.part_name = None;
+                    self.shape = None;
+                }
+                row.context_menu(|ui| {
+                    if ui
+                        .button("Settings")
+                        .on_hover_text("Go to the Geometry step, to this part.")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.part = Some(i);
+                        self.part_name = None;
+                        self.shape = None;
+                        go_to = Some(Mode::Geometry);
+                    }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Remove the part with its ridges. Undo brings it back.")
+                        .clicked()
+                    {
+                        ui.close();
+                        remove = Some(i);
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(format!("{} ridges", part.ridges.len()));
+                });
+            });
+        }
+        ui.add_space(8.0);
+        ui.weak("MESHES");
+        // The surface mesh.
+        let state = match (&document.generated, document.is_generating()) {
+            (_, true) => MeshState::Generating,
+            (None, false) => MeshState::None,
+            (Some(_), false) if document.surface_is_stale() => MeshState::OutOfDate,
+            (Some(_), false) => MeshState::UpToDate,
+        };
+        let note = match (&document.generated, state) {
+            (_, MeshState::Generating) => "being generated…".to_string(),
+            (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
+            (Some(generated), _) => format!("{} triangles", generated.check.triangles),
+            (None, _) => "none yet".to_string(),
+        };
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(document.generated.is_some(), |ui| {
+                eye(ui, &mut self.show_surface)
+                    .on_hover_text("Show the surface mesh instead of the parts.");
+            });
+            icon(ui, Icon::SurfaceMesh);
+            if ui
+                .selectable_label(self.mode == Mode::Surface, "Surface mesh")
+                .on_hover_text("Go to the Surface step.")
+                .clicked()
+            {
+                go_to = Some(Mode::Surface);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                state_dot(ui, state);
+            });
+        });
+        ui.horizontal(|ui| {
+            // Under the name, past the eye and the icon.
+            ui.add_space(50.0);
+            ui.weak(egui::RichText::new(note).small());
+        });
+        // The volume mesh.
+        let state = match (&document.volume, document.is_filling()) {
+            (_, true) => MeshState::Generating,
+            (None, false) => MeshState::None,
+            (Some(_), false) if document.volume_is_stale() => MeshState::OutOfDate,
+            (Some(_), false) => MeshState::UpToDate,
+        };
+        let note = match (&document.volume, state) {
+            (_, MeshState::Generating) => "being generated…".to_string(),
+            (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
+            (Some(volume), _) => format!("{} tetrahedra", volume.check.tetrahedra),
+            (None, _) => "none yet".to_string(),
+        };
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(document.volume.is_some(), |ui| {
+                eye(ui, &mut self.show_volume)
+                    .on_hover_text("Show the volume mesh, cut open, instead of the surfaces.");
+            });
+            icon(ui, Icon::VolumeMesh);
+            if ui
+                .selectable_label(self.mode == Mode::Volume, "Volume mesh")
+                .on_hover_text("Go to the Volume step.")
+                .clicked()
+            {
+                go_to = Some(Mode::Volume);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                state_dot(ui, state);
+            });
+        });
+        ui.horizontal(|ui| {
+            // Under the name, past the eye and the icon.
+            ui.add_space(50.0);
+            ui.weak(egui::RichText::new(note).small());
+        });
+        if let Some(mode) = go_to {
+            self.set_mode(mode);
+        }
+        if let Some(part) = remove {
+            self.remove_part(part);
+        }
+    }
+
+    /// The selected part: its name, its sizes and, for a box or a sphere,
+    /// its dimensions. Returns whether the parts changed.
+    fn part_settings(&mut self, ui: &mut egui::Ui) -> bool {
         let encoding = self.encoding();
         let Some(document) = &mut self.document else {
             return false;
         };
         let mut changed = false;
         let mut remove = None;
-        ui.heading("Outliner");
-        ui.label("Parts");
-        let parts = document.project().parts.clone();
-        for (i, part) in parts.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let mut visible = part.visible;
-                if ui
-                    .checkbox(&mut visible, "")
-                    .on_hover_text("Show the part. Hidden parts are meshed all the same.")
-                    .changed()
-                {
-                    document.set_part_visible(i, visible);
+        let mut import = false;
+        ui.menu_button("Add", |ui| {
+            if ui
+                .button("Files…")
+                .on_hover_text(
+                    "Add STL or OBJ files as parts. You can also drop them on the window.",
+                )
+                .clicked()
+            {
+                ui.close();
+                import = true;
+            }
+            let shapes = [
+                (
+                    "Box",
+                    "A box around the parts, as the outer boundary of the flow.",
+                ),
+                (
+                    "Sphere",
+                    "A sphere around the parts, as the outer boundary of the flow.",
+                ),
+            ];
+            for (name, hint) in shapes {
+                if ui.button(name).on_hover_text(hint).clicked() {
+                    ui.close();
+                    let shape = if name == "Box" {
+                        document.default_box()
+                    } else {
+                        document.default_sphere()
+                    };
+                    self.message = match document.add_shape(shape) {
+                        Ok(part) => {
+                            self.part = Some(part);
+                            self.part_name = None;
+                            self.shape = None;
+                            format!("Added {}", document.project().parts[part].name)
+                        }
+                        Err(e) => e,
+                    };
+                    changed = true;
                 }
-                let kind = match part.source {
-                    Source::File(_) => "file",
-                    Source::Box { .. } => "box",
-                    Source::Sphere { .. } => "sphere",
-                };
-                let label = format!("{}  ({kind}, {} ridges)", part.name, part.ridges.len());
-                if ui.selectable_label(self.part == Some(i), label).clicked() {
-                    self.part = (self.part != Some(i)).then_some(i);
-                    self.part_name = None;
-                    self.shape = None;
-                }
-            });
+            }
+        })
+        .response
+        .on_hover_text("Add a part: surfaces from files, or a box or a sphere made here.");
+        if import {
+            self.import_dialog();
+            return true;
         }
-        ui.horizontal(|ui| {
-            if ui
-                .button("Add box")
-                .on_hover_text("Add a box around the parts, as the outer boundary of the flow.")
-                .clicked()
-            {
-                let shape = document.default_box();
-                self.message = match document.add_shape(shape) {
-                    Ok(part) => {
-                        self.part = Some(part);
-                        format!("Added {}", document.project().parts[part].name)
-                    }
-                    Err(e) => e,
-                };
-                changed = true;
-            }
-            if ui
-                .button("Add sphere")
-                .on_hover_text("Add a sphere around the parts, as the outer boundary of the flow.")
-                .clicked()
-            {
-                let shape = document.default_sphere();
-                self.message = match document.add_shape(shape) {
-                    Ok(part) => {
-                        self.part = Some(part);
-                        format!("Added {}", document.project().parts[part].name)
-                    }
-                    Err(e) => e,
-                };
-                changed = true;
-            }
-        });
+        if changed {
+            self.clear_interaction();
+            return true;
+        }
+        ui.separator();
+        let Some(document) = &mut self.document else {
+            return false;
+        };
+        let parts = document.project().parts.clone();
+        if self.part.is_none_or(|i| i >= parts.len()) {
+            ui.weak("Select a part in the outliner to change it.");
+        }
         // The selected part: its name and, for a box or a sphere, its size.
         if let Some(i) = self.part.filter(|&i| i < parts.len() && !changed) {
             let part = &parts[i];
@@ -689,74 +978,25 @@ impl App {
         }
 
         if let Some(part) = remove {
-            let name = parts[part].name.clone();
-            document.remove_part(part);
-            self.part = None;
-            self.message = format!("Removed {name}");
-            changed = true;
+            self.remove_part(part);
+            return true;
         }
 
-        ui.add_space(4.0);
-        ui.label("Meshes");
-        match &document.generated {
-            Some(generated) => {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_surface, "")
-                        .on_hover_text("Show the surface mesh instead of the parts.");
-                    ui.label(format!(
-                        "Surface mesh  ({} triangles)",
-                        generated.check.triangles
-                    ));
-                    if ui
-                        .small_button("Export…")
-                        .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
-                        .clicked()
-                        && let Some(path) = export_dialog("Export the surface mesh", "surface")
-                    {
-                        self.message = match document.export_surface(&path, encoding) {
-                            Ok(()) => format!("Exported {}", file_name(&path)),
-                            Err(e) => e,
-                        };
-                    }
-                });
-            }
-            None => {
-                ui.weak("No mesh generated yet.");
-            }
-        }
-        if let Some(volume) = &document.volume {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_volume, "")
-                    .on_hover_text("Show the volume mesh, cut open, instead of the surfaces.");
-                ui.label(format!(
-                    "Volume mesh  ({} tetrahedra)",
-                    volume.check.tetrahedra
-                ));
-                if ui
-                    .small_button("Export…")
-                    .on_hover_text("Save the volume mesh as .vtk.")
-                    .clicked()
-                    && let Some(path) = export_dialog("Export the volume mesh", "volume")
-                {
-                    self.message = match document.export_volume(&path, encoding) {
-                        Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => e,
-                    };
-                }
-            });
-        }
         if changed {
             self.clear_interaction();
         }
         changed
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
+    /// The settings of the step of the work that is open.
+    fn mode_panel(&mut self, ui: &mut egui::Ui) {
         if self.document.is_none() {
-            ui.label("Nothing is open.");
             return;
         }
-        if self.outliner(ui) {
+        let mode = self.mode;
+        let picture = self.picture();
+        ui.heading(mode.name());
+        if mode == Mode::Geometry && self.part_settings(ui) {
             return; // the parts changed: everything below is out of date
         }
         let encoding = self.encoding();
@@ -767,229 +1007,260 @@ impl App {
         let mut delete = false;
         let mut rename = None;
 
-        ui.separator();
-        ui.collapsing("Surface of all parts", |ui| {
-            egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
-                let report = &document.report;
-                let row = |ui: &mut egui::Ui, name: &str, value: String| {
-                    ui.label(name);
-                    ui.label(value);
-                    ui.end_row();
-                };
-                row(ui, "Points", report.points.to_string());
-                row(ui, "Triangles", report.triangles.to_string());
-                let topology = &report.topology;
-                let closed = if topology.watertight { "yes" } else { "no" };
-                row(ui, "Watertight", closed.to_string());
-                if topology.boundary_edges > 0 {
-                    row(ui, "Border edges", topology.boundary_edges.to_string());
-                }
-                if topology.nonmanifold_edges > 0 {
-                    row(
-                        ui,
-                        "Non-manifold edges",
-                        topology.nonmanifold_edges.to_string(),
-                    );
-                }
-                if topology.misoriented_edges > 0 {
-                    row(
-                        ui,
-                        "Misoriented edges",
-                        topology.misoriented_edges.to_string(),
-                    );
-                }
+        if mode == Mode::Geometry {
+            ui.collapsing("Surface of all parts", |ui| {
+                egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
+                    let report = &document.report;
+                    let row = |ui: &mut egui::Ui, name: &str, value: String| {
+                        ui.label(name);
+                        ui.label(value);
+                        ui.end_row();
+                    };
+                    row(ui, "Points", report.points.to_string());
+                    row(ui, "Triangles", report.triangles.to_string());
+                    let topology = &report.topology;
+                    let closed = if topology.watertight { "yes" } else { "no" };
+                    row(ui, "Watertight", closed.to_string());
+                    if topology.boundary_edges > 0 {
+                        row(ui, "Border edges", topology.boundary_edges.to_string());
+                    }
+                    if topology.nonmanifold_edges > 0 {
+                        row(
+                            ui,
+                            "Non-manifold edges",
+                            topology.nonmanifold_edges.to_string(),
+                        );
+                    }
+                    if topology.misoriented_edges > 0 {
+                        row(
+                            ui,
+                            "Misoriented edges",
+                            topology.misoriented_edges.to_string(),
+                        );
+                    }
+                });
             });
-        });
-
-        ui.separator();
-        ui.heading("Detect ridges");
-        ui.add(
-            egui::Slider::new(&mut document.feature_angle, 1.0..=120.0)
-                .text("feature angle")
-                .suffix("°"),
-        )
-        .on_hover_text(
-            "An edge becomes a ridge when the faces on its two sides differ in direction \
-             by more than this angle.",
-        );
-        ui.horizontal(|ui| {
-            if ui
-                .button("Detect")
-                .on_hover_text("Replace all ridges by automatic detection.")
-                .clicked()
-            {
-                changed |= document.detect();
-                self.message = format!(
-                    "Detected {} ridges at {:.0}°",
-                    document.graph.ridges.len(),
-                    document.feature_angle
-                );
-            }
-            if ui
-                .button("Clear")
-                .on_hover_text("Remove all ridges, to draw them by hand.")
-                .clicked()
-            {
-                changed |= document.clear_ridges();
-                self.message = "Removed all ridges".into();
-            }
-        });
-        ui.add(
-            egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
-                .text("corner angle")
-                .suffix("°"),
-        )
-        .on_hover_text(
-            "Detect ends a ridge where it turns by more than this angle. \
-             After deleting a ridge, two ridges left end to end are joined \
-             if they turn by less.",
-        );
-
-        ui.separator();
-        ui.heading("Grid points");
-        let mut size = document.segment_size();
-        let speed = size * 0.01;
-        let field = ui
-            .horizontal(|ui| {
-                ui.label("Size for all ridges");
-                ui.add(
-                    egui::DragValue::new(&mut size)
-                        .speed(speed)
-                        .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
-                        .max_decimals(6),
-                )
-            })
-            .inner
-            .on_hover_text(
-                "Every ridge is divided into segments of about this length. \
-                 Changing it replaces the segments and sizes set for single ridges, \
-                 except on locked ridges.",
-            );
-        if field.changed() {
-            document.set_segment_size(size);
         }
-        let mut settled = field.drag_stopped() || field.lost_focus();
-        ui.label(format!(
-            "{} points, {} segments, deviation {:.4}",
-            document.grid_info.points,
-            document.grid_info.segments,
-            document.grid_info.max_deviation
-        ))
-        .on_hover_text(
-            "Deviation: the largest distance of a ridge from the straight \
-             segments between its grid points.",
-        );
-
-        ui.separator();
-        ui.heading("Surface mesh");
-        let smallest = f64::from(document.scene.radius) * 1e-4;
-        ui.horizontal(|ui| {
-            ui.label("Max size");
-            let speed = document.surface_max_size * 0.01;
-            ui.add(
-                egui::DragValue::new(&mut document.surface_max_size)
-                    .speed(speed)
-                    .range(smallest..=f64::INFINITY)
-                    .max_decimals(6),
-            )
-            .on_hover_text(
-                "Largest edge length inside the faces. Near the ridges the edges \
-                 follow the spacing of the grid points.",
-            );
-            ui.label("Growth");
-            ui.add(
-                egui::DragValue::new(&mut document.surface_growth)
-                    .speed(0.005)
-                    .range(0.0..=2.0)
-                    .max_decimals(3),
-            )
-            .on_hover_text(
-                "How fast the edge length may grow away from the ridges: \
-                 the increase in length per unit of distance.",
-            );
-        });
-        ui.horizontal(|ui| {
-            let generating = document.is_generating();
-            if ui
-                .add_enabled(!generating, egui::Button::new("Generate"))
-                .on_hover_text(
-                    "Fill the faces with triangles that keep the grid points on the ridges.",
-                )
-                .clicked()
-            {
-                document.start_surface();
-                self.message = "Generating the surface mesh…".into();
-            }
-            if generating {
+        if mode == Mode::Ridges {
+            ui.horizontal(|ui| {
+                ui.label("Tool");
                 if ui
-                    .button("Cancel")
-                    .on_hover_text("Stop generating. Nothing is kept.")
+                    .selectable_label(self.tool == Tool::Select, "Select")
+                    .on_hover_text(
+                        "Click a ridge to select it, or drag a rectangle to select every \
+                         ridge it touches, hidden ones too. Hold Shift to add to the selection. \
+                         Delete removes the selected ridges.",
+                    )
                     .clicked()
                 {
-                    document.cancel_surface();
-                    self.message = "Cancelled the surface mesh generation".into();
+                    self.tool = Tool::Select;
+                    self.stroke.clear();
+                    self.preview.clear();
+                    self.marks_version += 1;
                 }
-                ui.spinner();
-            } else if document.generated.is_some()
-                && ui
-                    .button("Export…")
-                    .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
+                if ui
+                    .selectable_label(self.tool == Tool::Add, "Draw")
+                    .on_hover_text(
+                        "Click mesh points one after another to lay a line along mesh edges. \
+                         Double-click, Enter or right-click makes it a ridge. \
+                         Backspace takes back the last point, Esc drops the line.",
+                    )
                     .clicked()
-                && let Some(path) = export_dialog("Export the surface mesh", "surface")
-            {
-                self.message = match document.export_surface(&path, encoding) {
-                    Ok(()) => format!("Exported {}", file_name(&path)),
-                    Err(e) => e,
-                };
-            }
-        });
-        if document.generated.is_some() && !document.is_generating() {
-            ui.checkbox(&mut self.ascii_vtk, "Export .vtk as text")
+                {
+                    self.tool = Tool::Add;
+                    self.selected.clear();
+                }
+            });
+            ui.separator();
+            ui.heading("Detect ridges");
+            ui.add(
+                egui::Slider::new(&mut document.feature_angle, 1.0..=120.0)
+                    .text("feature angle")
+                    .suffix("°"),
+            )
+            .on_hover_text(
+                "An edge becomes a ridge when the faces on its two sides differ in direction \
+             by more than this angle.",
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Detect")
+                    .on_hover_text("Replace all ridges by automatic detection.")
+                    .clicked()
+                {
+                    changed |= document.detect();
+                    self.message = format!(
+                        "Detected {} ridges at {:.0}°",
+                        document.graph.ridges.len(),
+                        document.feature_angle
+                    );
+                }
+                if ui
+                    .button("Clear")
+                    .on_hover_text("Remove all ridges, to draw them by hand.")
+                    .clicked()
+                {
+                    changed |= document.clear_ridges();
+                    self.message = "Removed all ridges".into();
+                }
+            });
+            ui.add(
+                egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
+                    .text("corner angle")
+                    .suffix("°"),
+            )
+            .on_hover_text(
+                "Detect ends a ridge where it turns by more than this angle. \
+             After deleting a ridge, two ridges left end to end are joined \
+             if they turn by less.",
+            );
+        }
+        let mut settled = false;
+        if mode == Mode::Ridges {
+            ui.separator();
+            ui.heading("Grid points");
+            let mut size = document.segment_size();
+            let speed = size * 0.01;
+            let field = ui
+                .horizontal(|ui| {
+                    ui.label("Size for all ridges");
+                    ui.add(
+                        egui::DragValue::new(&mut size)
+                            .speed(speed)
+                            .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
+                            .max_decimals(6),
+                    )
+                })
+                .inner
                 .on_hover_text(
-                    "Write the numbers of a .vtk file as text, which is easy to read \
-                     but large, instead of binary.",
+                    "Every ridge is divided into segments of about this length. \
+                 Changing it replaces the segments and sizes set for single ridges, \
+                 except on locked ridges.",
                 );
-        }
-        if let Some(progress) = document.surface_progress() {
-            let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
-            ui.add(egui::ProgressBar::new(done).text(format!(
-                "{} of {} faces done",
-                progress.patches_done, progress.patches
-            )));
-            ui.label(format!("{} triangles so far", progress.triangles));
-        }
-        if let Some(generated) = &document.generated {
-            let c = &generated.check;
-            ui.label(format!("{} triangles, {} points", c.triangles, c.points));
-            ui.label(format!(
-                "min angle {:.1}° (mean {:.1}°), shape {:.2}",
-                c.min_angle_deg, c.mean_min_angle_deg, c.min_shape
-            ))
-            .on_hover_text("Smallest angle and shape measure of the worst triangle.");
-            ui.label(format!(
-                "six-edge points {:.0}%, edge/size {:.2}–{:.2}",
-                100.0 * c.regular_points,
-                c.min_size_ratio,
-                c.max_size_ratio
-            ));
-            if c.required_hold() {
-                ui.label("Ridge points kept, surface valid.");
-            } else {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!(
-                        "Problem: ridge points kept {}, manifold {}, oriented {}, self-intersections {}",
-                        c.ridge_points_kept, c.manifold, c.oriented, c.self_intersections
-                    ),
-                );
+            if field.changed() {
+                document.set_segment_size(size);
             }
-        } else if !document.is_generating() {
-            ui.weak("Not generated yet.");
+            settled = field.drag_stopped() || field.lost_focus();
+            ui.label(format!(
+                "{} points, {} segments, deviation {:.4}",
+                document.grid_info.points,
+                document.grid_info.segments,
+                document.grid_info.max_deviation
+            ))
+            .on_hover_text(
+                "Deviation: the largest distance of a ridge from the straight \
+             segments between its grid points.",
+            );
         }
-
-        ui.separator();
-        ui.heading("Volume mesh");
-        ui.horizontal(|ui| {
+        if mode == Mode::Surface {
+            let smallest = f64::from(document.scene.radius) * 1e-4;
+            ui.horizontal(|ui| {
+                ui.label("Max size");
+                let speed = document.surface_max_size * 0.01;
+                ui.add(
+                    egui::DragValue::new(&mut document.surface_max_size)
+                        .speed(speed)
+                        .range(smallest..=f64::INFINITY)
+                        .max_decimals(6),
+                )
+                .on_hover_text(
+                    "Largest edge length inside the faces. Near the ridges the edges \
+                 follow the spacing of the grid points.",
+                );
+                ui.label("Growth");
+                ui.add(
+                    egui::DragValue::new(&mut document.surface_growth)
+                        .speed(0.005)
+                        .range(0.0..=2.0)
+                        .max_decimals(3),
+                )
+                .on_hover_text(
+                    "How fast the edge length may grow away from the ridges: \
+                 the increase in length per unit of distance.",
+                );
+            });
+            ui.horizontal(|ui| {
+                let generating = document.is_generating();
+                if ui
+                    .add_enabled(!generating, egui::Button::new("Generate"))
+                    .on_hover_text(
+                        "Fill the faces with triangles that keep the grid points on the ridges.",
+                    )
+                    .clicked()
+                {
+                    document.start_surface();
+                    self.message = "Generating the surface mesh…".into();
+                }
+                if generating {
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Stop generating. Nothing is kept.")
+                        .clicked()
+                    {
+                        document.cancel_surface();
+                        self.message = "Cancelled the surface mesh generation".into();
+                    }
+                    ui.spinner();
+                } else if document.generated.is_some()
+                    && ui
+                        .button("Export…")
+                        .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
+                        .clicked()
+                    && let Some(path) = export_dialog("Export the surface mesh", "surface")
+                {
+                    self.message = match document.export_surface(&path, encoding) {
+                        Ok(()) => format!("Exported {}", file_name(&path)),
+                        Err(e) => e,
+                    };
+                }
+            });
+            if document.generated.is_some() && !document.is_generating() {
+                ui.checkbox(&mut self.ascii_vtk, "Export .vtk as text")
+                    .on_hover_text(
+                        "Write the numbers of a .vtk file as text, which is easy to read \
+                     but large, instead of binary.",
+                    );
+            }
+            if let Some(progress) = document.surface_progress() {
+                let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
+                ui.add(egui::ProgressBar::new(done).text(format!(
+                    "{} of {} faces done",
+                    progress.patches_done, progress.patches
+                )));
+                ui.label(format!("{} triangles so far", progress.triangles));
+            }
+            if let Some(generated) = &document.generated {
+                let c = &generated.check;
+                let yes = |ok: bool| if ok { "yes" } else { "NO" }.to_string();
+                let rows = [
+                    ("triangles", c.triangles.to_string()),
+                    ("points", c.points.to_string()),
+                    ("min angle", format!("{:.2} deg", c.min_angle_deg)),
+                    ("mean angle", format!("{:.2} deg", c.mean_min_angle_deg)),
+                    ("min shape", format!("{:.3}", c.min_shape)),
+                    ("six-edge", format!("{:.1} %", 100.0 * c.regular_points)),
+                    (
+                        "edge/size",
+                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                    ),
+                    ("deviation", format!("{:.3e}", c.deviation)),
+                    ("ridges kept", yes(c.ridge_points_kept)),
+                    ("manifold", yes(c.manifold)),
+                    ("oriented", yes(c.oriented)),
+                    ("intersections", c.self_intersections.to_string()),
+                ];
+                let problem = (!c.required_hold())
+                    .then_some("The mesh does not have the required properties.");
+                let stale = document
+                    .surface_is_stale()
+                    .then_some("Out of date: the ridges or sizes have changed since.");
+                result_box(ui, "surface result", &rows, problem.or(stale));
+            } else if !document.is_generating() {
+                ui.weak("Not generated yet.");
+            }
+        }
+        if mode == Mode::Volume {
+            ui.horizontal(|ui| {
             let mut limited = document.volume_max_size.is_some();
             ui.checkbox(&mut limited, "Largest edge").on_hover_text(
                 "Limit the edge length inside. Without a limit the inside is as coarse                  as the coarsest part of the surface mesh.",
@@ -1009,325 +1280,335 @@ impl App {
                 );
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Growth");
-            ui.add(
-                egui::DragValue::new(&mut document.volume_growth)
-                    .speed(0.01)
-                    .range(0.0..=2.0)
-                    .max_decimals(3),
-            )
-            .on_hover_text(
-                "How fast the edge length may grow away from the surface: \
+            ui.horizontal(|ui| {
+                ui.label("Growth");
+                ui.add(
+                    egui::DragValue::new(&mut document.volume_growth)
+                        .speed(0.01)
+                        .range(0.0..=2.0)
+                        .max_decimals(3),
+                )
+                .on_hover_text(
+                    "How fast the edge length may grow away from the surface: \
                  the increase in length per unit of distance.",
-            );
-        });
-        ui.horizontal(|ui| {
-            let filling = document.is_filling();
-            let ready = document.generated.is_some() && !document.is_generating();
-            if ui
-                .add_enabled(ready && !filling, egui::Button::new("Generate"))
-                .on_hover_text("Fill the region enclosed by the surface mesh with tetrahedra.")
-                .on_disabled_hover_text("Generate the surface mesh first.")
-                .clicked()
-            {
-                self.message = match document.start_volume() {
-                    Ok(()) => "Generating the volume mesh…".into(),
-                    Err(e) => e,
-                };
-            }
-            if filling {
+                );
+            });
+            ui.horizontal(|ui| {
+                let filling = document.is_filling();
+                let ready = document.generated.is_some() && !document.is_generating();
                 if ui
-                    .button("Cancel")
-                    .on_hover_text("Stop generating. Nothing is kept.")
+                    .add_enabled(ready && !filling, egui::Button::new("Generate"))
+                    .on_hover_text("Fill the region enclosed by the surface mesh with tetrahedra.")
+                    .on_disabled_hover_text("Generate the surface mesh first.")
                     .clicked()
                 {
-                    document.cancel_volume();
-                    self.message = "Cancelled the volume mesh generation".into();
+                    self.message = match document.start_volume() {
+                        Ok(()) => "Generating the volume mesh…".into(),
+                        Err(e) => e,
+                    };
                 }
-                ui.spinner();
-            } else if document.volume.is_some()
-                && ui
-                    .button("Export…")
-                    .on_hover_text("Save the volume mesh as .vtk.")
-                    .clicked()
-                && let Some(path) = export_dialog("Export the volume mesh", "volume")
-            {
-                self.message = match document.export_volume(&path, encoding) {
-                    Ok(()) => format!("Exported {}", file_name(&path)),
-                    Err(e) => e,
-                };
-            }
-        });
-        if let Some(progress) = document.volume_progress() {
-            use penguinmesh_core::volume::VolumeStage;
-            let stage = match progress.stage {
-                VolumeStage::Triangulating => "Joining the points of the surface",
-                VolumeStage::Recovering => "Recovering the surface",
-                VolumeStage::AddingPoints => "Adding points inside",
-                VolumeStage::Improving => "Improving the worst tetrahedra",
-            };
-            ui.label(format!("{stage}…"));
-            ui.label(format!(
-                "{} tetrahedra, {} points so far",
-                progress.tetrahedra, progress.points
-            ));
-        }
-        if let Some(volume) = &document.volume {
-            let c = &volume.check;
-            ui.label(format!(
-                "{} tetrahedra, {} points ({} added)",
-                c.tetrahedra, c.points, c.added_points
-            ));
-            ui.label(format!(
-                "dihedral angles {:.1}°–{:.1}°, mean ratio from {:.2}",
-                c.min_dihedral_deg, c.max_dihedral_deg, c.min_mean_ratio
-            ))
-            .on_hover_text(
-                "Smallest and largest angle between two faces of a tetrahedron, and the \
-                 worst shape measure (1 for a regular tetrahedron).",
-            );
-            ui.label(format!(
-                "edge/size {:.2}–{:.2}",
-                c.min_size_ratio, c.max_size_ratio
-            ))
-            .on_hover_text("Shortest and longest edge, as multiples of the target size there.");
-            if c.required_hold() {
-                ui.label("Surface kept, mesh valid.");
-            } else {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!(
-                        "Problem: surface triangles missing {}, inverted {}, open faces {}",
-                        c.surface_triangles_missing, c.inverted, c.open_faces
-                    ),
-                );
-            }
-            let mut cut = document.cut();
-            ui.horizontal(|ui| {
-                ui.label("Cut");
-                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                    ui.radio_value(&mut cut.axis, axis, name);
+                if filling {
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Stop generating. Nothing is kept.")
+                        .clicked()
+                    {
+                        document.cancel_volume();
+                        self.message = "Cancelled the volume mesh generation".into();
+                    }
+                    ui.spinner();
+                } else if document.volume.is_some()
+                    && ui
+                        .button("Export…")
+                        .on_hover_text("Save the volume mesh as .vtk.")
+                        .clicked()
+                    && let Some(path) = export_dialog("Export the volume mesh", "volume")
+                {
+                    self.message = match document.export_volume(&path, encoding) {
+                        Ok(()) => format!("Exported {}", file_name(&path)),
+                        Err(e) => e,
+                    };
                 }
-                ui.checkbox(&mut cut.flip, "Invert")
-                    .on_hover_text("Keep the tetrahedra on the other side of the cut.");
             });
-            ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
-                .on_hover_text(
-                    "Where the mesh is cut open. Tetrahedra are shown whole; the colour \
+            if let Some(progress) = document.volume_progress() {
+                use penguinmesh_core::volume::VolumeStage;
+                let stage = match progress.stage {
+                    VolumeStage::Triangulating => "Joining the points of the surface",
+                    VolumeStage::Recovering => "Recovering the surface",
+                    VolumeStage::AddingPoints => "Adding points inside",
+                    VolumeStage::Improving => "Improving the worst tetrahedra",
+                };
+                ui.add(egui::ProgressBar::new(progress.fraction).text(format!("{stage}…")))
+                    .on_hover_text(
+                        "About how much is done. It is an estimate: how many points \
+                         will be needed is not known beforehand.",
+                    );
+                ui.label(format!(
+                    "{} tetrahedra, {} points so far",
+                    progress.tetrahedra, progress.points
+                ));
+            }
+            if let Some(volume) = &document.volume {
+                let c = &volume.check;
+                let rows = [
+                    ("tetrahedra", c.tetrahedra.to_string()),
+                    ("points", c.points.to_string()),
+                    ("added", c.added_points.to_string()),
+                    ("min dihedral", format!("{:.2} deg", c.min_dihedral_deg)),
+                    ("max dihedral", format!("{:.2} deg", c.max_dihedral_deg)),
+                    ("mean ratio", format!("{:.3}", c.min_mean_ratio)),
+                    (
+                        "edge/size",
+                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                    ),
+                    ("volume", format!("{:.6e}", c.volume)),
+                    ("lost faces", c.surface_triangles_missing.to_string()),
+                    ("inverted", c.inverted.to_string()),
+                    ("open faces", c.open_faces.to_string()),
+                ];
+                let problem = (!c.required_hold())
+                    .then_some("The mesh does not have the required properties.");
+                let stale = document
+                    .volume_is_stale()
+                    .then_some("Out of date: the surface mesh has changed since.");
+                result_box(ui, "volume result", &rows, problem.or(stale));
+                ui.separator();
+                ui.strong("Cut");
+                let mut cut = document.cut();
+                ui.horizontal(|ui| {
+                    ui.label("Axis");
+                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.radio_value(&mut cut.axis, axis, name);
+                    }
+                    ui.checkbox(&mut cut.flip, "Invert")
+                        .on_hover_text("Keep the tetrahedra on the other side of the cut.");
+                });
+                ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
+                    .on_hover_text(
+                        "Where the mesh is cut open. Tetrahedra are shown whole; the colour \
                      tells their smallest dihedral angle: red near 0°, yellow at 30°, \
                      green from 70°.",
-                );
-            ui.horizontal(|ui| {
-                ui.label("Opacity");
-                ui.add(egui::Slider::new(&mut cut.opacity, MIN_OPACITY..=1.0).show_value(false))
+                    );
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    ui.add(
+                        egui::Slider::new(&mut cut.opacity, MIN_OPACITY..=1.0).show_value(false),
+                    )
                     .on_hover_text(
                         "How much the volume mesh hides what lies behind it: \
                          to the right it hides everything.",
                     );
-            });
-            document.set_cut(cut);
-        } else if !document.is_filling() {
-            ui.weak("Not generated yet.");
-        }
-
-        ui.separator();
-        ui.heading("Show");
-        ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
-        ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
-        ui.checkbox(&mut self.style.ridges, "Ridges");
-        ui.checkbox(&mut self.style.corners, "Corners");
-        ui.checkbox(&mut self.style.grid_points, "Grid points");
-
-        ui.separator();
-        ui.heading(format!(
-            "Ridges ({})   Patches ({})",
-            document.info.ridges.len(),
-            document.info.patches.len()
-        ));
-        // The ridges may just have been replaced by a button above (Detect,
-        // Clear): the selection then refers to ridges that no longer exist.
-        let chosen = if changed {
-            Vec::new()
-        } else {
-            existing(&self.selected, document.info.ridges.len())
-        };
-        if let Some(&first) = chosen.first() {
-            if let [id] = chosen.as_slice() {
-                let ridge = &document.info.ridges[*id];
-                let grid = &document.grid_info.ridges[*id];
-                ui.label(format!(
-                    "Ridge {}: length {:.4}, {}",
-                    ridge.id,
-                    ridge.length,
-                    match ridge.corners {
-                        Some([a, b]) => format!("corners {a} and {b}"),
-                        None => "closed".to_string(),
-                    }
-                ));
-                ui.label(format!(
-                    "{} grid segments, spacing {:.4} to {:.4}",
-                    grid.segments, grid.min_spacing, grid.max_spacing
-                ));
-                // The name field keeps what is typed until Enter or leaving it.
-                let key = (*id, ridge.id);
-                let current = ridge.name.clone().unwrap_or_default();
-                if self.name_input.as_ref().is_none_or(|(k, _)| *k != key) {
-                    self.name_input = Some((key, current.clone()));
-                }
-                let typed = &mut self.name_input.as_mut().expect("just set").1;
-                let field = ui
-                    .horizontal(|ui| {
-                        ui.label("Name");
-                        ui.add(
-                            egui::TextEdit::singleline(typed)
-                                .hint_text("none")
-                                .desired_width(150.0),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(
-                        "A name to refer to this ridge by, besides its number. \
-                         Leave it empty for none.",
-                    );
-                if field.lost_focus() && typed.trim() != current {
-                    rename = Some((*id, typed.clone()));
-                }
-            } else {
-                let segments: usize = chosen
-                    .iter()
-                    .map(|&id| document.grid_info.ridges[id].segments)
-                    .sum();
-                ui.label(format!(
-                    "{} ridges selected, {segments} grid segments",
-                    chosen.len()
-                ));
+                });
+                document.set_cut(cut);
+            } else if !document.is_filling() {
+                ui.weak("Not generated yet.");
             }
-            // The settings show the first selected ridge; a change applies
-            // to all selected ridges that are not locked.
-            let before = document.ridge_rule(first);
-            let shown = document.grid_info.ridges[first].segments as u32;
-            // The size field shows what was asked for if a size is set, and
-            // otherwise the size the count gives. The exact spacing is in
-            // the line above: a size rarely divides a ridge evenly.
-            let shown_size = before
-                .size
-                .unwrap_or(document.info.ridges[first].length / f64::from(shown));
-            let (mut count, mut size) = (shown, shown_size);
-            let (mut ratio, mut locked) = (before.ratio, before.locked);
-            let mut reset = false;
-            let smallest = f64::from(document.scene.radius) * 1e-4;
-            ui.add_enabled_ui(!before.locked, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Segments");
+        }
+        ui.separator();
+        // What the 3D view draws. Folded, it leaves the room to what follows.
+        egui::CollapsingHeader::new(egui::RichText::new("Show").heading())
+            .default_open(true)
+            .show(ui, |ui| {
+                // Only what the picture in the 3D view has.
+                ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
+                if picture != Picture::VolumeMesh {
+                    ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
+                    ui.checkbox(&mut self.style.ridges, "Ridges");
+                    ui.checkbox(&mut self.style.corners, "Corners");
+                    ui.checkbox(&mut self.style.grid_points, "Grid points");
+                }
+            });
+
+        if mode == Mode::Ridges {
+            ui.separator();
+            ui.heading(format!(
+                "Ridges ({})   Patches ({})",
+                document.info.ridges.len(),
+                document.info.patches.len()
+            ));
+            // The ridges may just have been replaced by a button above (Detect,
+            // Clear): the selection then refers to ridges that no longer exist.
+            let chosen = if changed {
+                Vec::new()
+            } else {
+                existing(&self.selected, document.info.ridges.len())
+            };
+            if let Some(&first) = chosen.first() {
+                if let [id] = chosen.as_slice() {
+                    let ridge = &document.info.ridges[*id];
+                    let grid = &document.grid_info.ridges[*id];
+                    ui.label(format!(
+                        "Ridge {}: length {:.4}, {}",
+                        ridge.id,
+                        ridge.length,
+                        match ridge.corners {
+                            Some([a, b]) => format!("corners {a} and {b}"),
+                            None => "closed".to_string(),
+                        }
+                    ));
+                    ui.label(format!(
+                        "{} grid segments, spacing {:.4} to {:.4}",
+                        grid.segments, grid.min_spacing, grid.max_spacing
+                    ));
+                    // The name field keeps what is typed until Enter or leaving it.
+                    let key = (*id, ridge.id);
+                    let current = ridge.name.clone().unwrap_or_default();
+                    if self.name_input.as_ref().is_none_or(|(k, _)| *k != key) {
+                        self.name_input = Some((key, current.clone()));
+                    }
+                    let typed = &mut self.name_input.as_mut().expect("just set").1;
                     let field = ui
-                        .add(
-                            egui::DragValue::new(&mut count)
-                                .speed(0.1)
-                                .range(1..=100_000),
-                        )
-                        .on_hover_text("Number of grid segments of each selected ridge.");
-                    settled |= field.drag_stopped() || field.lost_focus();
-                    ui.label("Size");
-                    let field = ui
-                        .add(
-                            egui::DragValue::new(&mut size)
-                                .speed(shown_size * 0.01)
-                                .range(smallest..=f64::INFINITY)
-                                .max_decimals(6),
-                        )
+                        .horizontal(|ui| {
+                            ui.label("Name");
+                            ui.add(
+                                egui::TextEdit::singleline(typed)
+                                    .hint_text("none")
+                                    .desired_width(150.0),
+                            )
+                        })
+                        .inner
                         .on_hover_text(
-                            "Length of a grid segment. Each selected ridge gets the number \
+                            "A name to refer to this ridge by, besides its number. \
+                         Leave it empty for none.",
+                        );
+                    if field.lost_focus() && typed.trim() != current {
+                        rename = Some((*id, typed.clone()));
+                    }
+                } else {
+                    let segments: usize = chosen
+                        .iter()
+                        .map(|&id| document.grid_info.ridges[id].segments)
+                        .sum();
+                    ui.label(format!(
+                        "{} ridges selected, {segments} grid segments",
+                        chosen.len()
+                    ));
+                }
+                // The settings show the first selected ridge; a change applies
+                // to all selected ridges that are not locked.
+                let before = document.ridge_rule(first);
+                let shown = document.grid_info.ridges[first].segments as u32;
+                // The size field shows what was asked for if a size is set, and
+                // otherwise the size the count gives. The exact spacing is in
+                // the line above: a size rarely divides a ridge evenly.
+                let shown_size = before
+                    .size
+                    .unwrap_or(document.info.ridges[first].length / f64::from(shown));
+                let (mut count, mut size) = (shown, shown_size);
+                let (mut ratio, mut locked) = (before.ratio, before.locked);
+                let mut reset = false;
+                let smallest = f64::from(document.scene.radius) * 1e-4;
+                ui.add_enabled_ui(!before.locked, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Segments");
+                        let field = ui
+                            .add(
+                                egui::DragValue::new(&mut count)
+                                    .speed(0.1)
+                                    .range(1..=100_000),
+                            )
+                            .on_hover_text("Number of grid segments of each selected ridge.");
+                        settled |= field.drag_stopped() || field.lost_focus();
+                        ui.label("Size");
+                        let field = ui
+                            .add(
+                                egui::DragValue::new(&mut size)
+                                    .speed(shown_size * 0.01)
+                                    .range(smallest..=f64::INFINITY)
+                                    .max_decimals(6),
+                            )
+                            .on_hover_text(
+                                "Length of a grid segment. Each selected ridge gets the number \
                              of segments that comes closest to it, so ridges of different \
                              lengths get different numbers.",
-                        );
-                    settled |= field.drag_stopped() || field.lost_focus();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Growth");
-                    let field = ui
-                        .add(
-                            egui::DragValue::new(&mut ratio)
-                                .speed(0.01)
-                                .range(RATIO_RANGE)
-                                .max_decimals(3),
-                        )
-                        .on_hover_text(
-                            "Length of the last segment divided by the first. \
+                            );
+                        settled |= field.drag_stopped() || field.lost_focus();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Growth");
+                        let field = ui
+                            .add(
+                                egui::DragValue::new(&mut ratio)
+                                    .speed(0.01)
+                                    .range(RATIO_RANGE)
+                                    .max_decimals(3),
+                            )
+                            .on_hover_text(
+                                "Length of the last segment divided by the first. \
                              1 gives equal segments.",
-                        );
-                    settled |= field.drag_stopped() || field.lost_focus();
-                    if ui
-                        .button("Flip")
-                        .on_hover_text("Grow the other way.")
-                        .clicked()
-                    {
-                        ratio = 1.0 / ratio;
-                    }
-                    reset = ui
-                        .button("Reset")
-                        .on_hover_text("Equal segments of the size set under Grid points.")
-                        .clicked();
-                });
-            });
-            ui.checkbox(&mut locked, "Locked").on_hover_text(
-                "A locked ridge keeps its segments and growth: changing the size under \
-                 Grid points or the settings of several ridges at once leaves it alone.",
-            );
-            if reset {
-                document.reset_ridge_rules(&chosen);
-            } else if count != shown {
-                document.set_ridge_segments(&chosen, count);
-            } else if size != shown_size {
-                document.set_ridge_size(&chosen, size);
-            } else if ratio != before.ratio {
-                document.set_ridge_growth(&chosen, ratio);
-            }
-            if locked != before.locked {
-                document.set_ridges_locked(&chosen, locked);
-            }
-            let label = if chosen.len() == 1 {
-                "Delete ridge".to_string()
-            } else {
-                format!("Delete {} ridges", chosen.len())
-            };
-            delete = ui.button(label).clicked();
-        } else {
-            ui.label("No ridge selected.");
-        }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (at, ridge) in document.info.ridges.iter().enumerate() {
-                    let kind = if ridge.closed { "closed" } else { "open" };
-                    let text = format!(
-                        "{:>3}   {:<6}  {:>4} seg   {:.4}  {}",
-                        ridge.id,
-                        kind,
-                        ridge.segments,
-                        ridge.length,
-                        ridge.name.as_deref().unwrap_or("")
-                    );
-                    let label = ui.selectable_label(
-                        self.selected.contains(&at),
-                        egui::RichText::new(text).monospace(),
-                    );
-                    if label.clicked() {
-                        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
-                        if !add {
-                            self.selected.clear();
-                            self.selected.insert(at);
-                        } else if !self.selected.remove(&at) {
-                            self.selected.insert(at);
+                            );
+                        settled |= field.drag_stopped() || field.lost_focus();
+                        if ui
+                            .button("Flip")
+                            .on_hover_text("Grow the other way.")
+                            .clicked()
+                        {
+                            ratio = 1.0 / ratio;
                         }
-                        self.tool = Tool::Select;
-                    }
-                    if label.hovered() {
-                        self.hovered = Some(at);
-                    }
+                        reset = ui
+                            .button("Reset")
+                            .on_hover_text("Equal segments of the size set under Grid points.")
+                            .clicked();
+                    });
+                });
+                ui.checkbox(&mut locked, "Locked").on_hover_text(
+                    "A locked ridge keeps its segments and growth: changing the size under \
+                 Grid points or the settings of several ridges at once leaves it alone.",
+                );
+                if reset {
+                    document.reset_ridge_rules(&chosen);
+                } else if count != shown {
+                    document.set_ridge_segments(&chosen, count);
+                } else if size != shown_size {
+                    document.set_ridge_size(&chosen, size);
+                } else if ratio != before.ratio {
+                    document.set_ridge_growth(&chosen, ratio);
                 }
-            });
-
+                if locked != before.locked {
+                    document.set_ridges_locked(&chosen, locked);
+                }
+                let label = if chosen.len() == 1 {
+                    "Delete ridge".to_string()
+                } else {
+                    format!("Delete {} ridges", chosen.len())
+                };
+                delete = ui.button(label).clicked();
+            } else {
+                ui.label("No ridge selected.");
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (at, ridge) in document.info.ridges.iter().enumerate() {
+                        let kind = if ridge.closed { "closed" } else { "open" };
+                        let text = format!(
+                            "{:>3}   {:<6}  {:>4} seg   {:.4}  {}",
+                            ridge.id,
+                            kind,
+                            ridge.segments,
+                            ridge.length,
+                            ridge.name.as_deref().unwrap_or("")
+                        );
+                        let label = ui.selectable_label(
+                            self.selected.contains(&at),
+                            egui::RichText::new(text).monospace(),
+                        );
+                        if label.clicked() {
+                            let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                            if !add {
+                                self.selected.clear();
+                                self.selected.insert(at);
+                            } else if !self.selected.remove(&at) {
+                                self.selected.insert(at);
+                            }
+                            self.tool = Tool::Select;
+                        }
+                        if label.hovered() {
+                            self.hovered = Some(at);
+                        }
+                    }
+                });
+        }
         if settled {
             document.end_drag();
         }
@@ -1348,15 +1629,18 @@ impl App {
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hint = match self.tool {
-                    Tool::Select => "Click / drag: select · Shift: add · Delete: remove",
-                    Tool::Add => {
-                        "Click points: lay line · Double-click / Enter: add ridge · \
-                         Backspace: back · Esc: cancel"
+                let hint = match (self.mode, self.tool) {
+                    (Mode::Ridges, Tool::Select) => {
+                        "Click / drag: select · Shift: add · Delete: remove · "
                     }
+                    (Mode::Ridges, Tool::Add) => {
+                        "Click points: lay line · Double-click / Enter: add ridge · \
+                         Backspace: back · Esc: cancel · "
+                    }
+                    _ => "",
                 };
                 ui.weak(format!(
-                    "{hint} · Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
+                    "{hint}Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
                 ));
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1375,6 +1659,16 @@ impl App {
         }
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        if self.document.is_none() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Nothing is open.\n\nOpen a project (.pmesh.json) or an STL or OBJ file\nwith File › Open…, or drop it here.",
+                egui::FontId::proportional(16.0),
+                ui.visuals().weak_text_color(),
+            );
+            return;
+        }
         let Some(render_state) = frame.wgpu_render_state() else {
             ui.painter().text(
                 rect.center(),
@@ -1396,6 +1690,7 @@ impl App {
         // select tool draws a selection rectangle.
         let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
         if response.drag_started_by(egui::PointerButton::Primary)
+            && self.mode == Mode::Ridges
             && self.tool == Tool::Select
             && !ctrl
         {
@@ -1428,8 +1723,13 @@ impl App {
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
                     view_size,
                 });
-            match self.tool {
-                Tool::Select => {
+            let tool = (self.mode == Mode::Ridges).then_some(self.tool);
+            match tool {
+                None => {
+                    self.hovered = None;
+                    self.hovered_point = None;
+                }
+                Some(Tool::Select) => {
                     self.hovered_point = None;
                     if let Some(pointer) = &pointer {
                         self.hovered = pick_ridge(document.mesh(), &document.graph, pointer);
@@ -1478,7 +1778,7 @@ impl App {
                         }
                     }
                 }
-                Tool::Add => {
+                Some(Tool::Add) => {
                     self.hovered = None;
                     // While the view is being dragged the pointer is not
                     // pointing at anything; keep what was hovered.
@@ -1521,6 +1821,7 @@ impl App {
         }
 
         // Draw into the off-screen target and show it.
+        let picture = self.picture();
         let view = self.view.get_or_insert_with(|| View {
             renderer: Renderer::new(&render_state.device),
             target: None,
@@ -1542,10 +1843,10 @@ impl App {
         }
 
         if let Some(document) = &self.document {
-            let (shown, picture) = match (&document.volume, &document.generated) {
-                (Some(volume), _) if self.show_volume => (&volume.scene, 2),
-                (_, Some(generated)) if self.show_surface => (&generated.scene, 1),
-                _ => (&document.scene, 0),
+            let shown = match (picture, &document.volume, &document.generated) {
+                (Picture::VolumeMesh, Some(volume), _) => &volume.scene,
+                (Picture::SurfaceMesh, _, Some(generated)) => &generated.scene,
+                _ => &document.scene,
             };
             let scene_key = (document.scene_version, picture);
             if view.scene_version != Some(scene_key) {
@@ -1572,9 +1873,12 @@ impl App {
 
         let style = ViewStyle {
             dark: ui.visuals().dark_mode,
-            mesh_points: self.tool == Tool::Add,
+            mesh_points: self.mode == Mode::Ridges && self.tool == Tool::Add,
             hovered: self.hovered,
             pixels_per_point,
+            // The colours of the volume mesh tell its quality: they are
+            // not the colours of faces, which can be switched off.
+            patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
             ..self.style
         };
         let (Some(target), Some(texture)) = (&view.target, view.texture) else {
@@ -1697,14 +2001,89 @@ impl eframe::App for App {
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("side")
-            .default_size(300.0)
-            .show(ui, |ui| self.side_panel(ui));
+        egui::Panel::left("outliner")
+            .default_size(240.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.document.is_none() {
+                        ui.label("Nothing is open.");
+                        if ui.button("Open…").clicked() {
+                            self.open_dialog();
+                        }
+                    } else {
+                        self.outliner(ui);
+                    }
+                });
+            });
+        egui::Panel::right("step")
+            .default_size(290.0)
+            .show(ui, |ui| self.mode_panel(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
+        // Something went wrong: say so where it cannot be overlooked.
+        if let Some(problem) = &self.problem {
+            let mut dismissed = false;
+            egui::Area::new(egui::Id::unique("problem"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.label(egui::RichText::new("This did not work").strong().size(16.0));
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            egui::RichText::new(problem).size(14.0),
+                        );
+                        ui.add_space(8.0);
+                        if ui.button("OK").clicked() {
+                            dismissed = true;
+                        }
+                    });
+                });
+            if dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.problem = None;
+            }
+        }
         self.capture_window(ui);
     }
+}
+
+/// The measurements of a generated mesh, in a section of their own: one
+/// per line, as text that can be selected and copied.
+fn result_box(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)], warning: Option<&str>) {
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    let text: String = rows
+        .iter()
+        .map(|(name, value)| format!("{name:<width$}  {value}\n"))
+        .collect();
+    let text = text.trim_end().to_string();
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.strong("Result");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Copy")
+                .on_hover_text("Copy the result as text.")
+                .clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+            }
+        });
+    });
+    if let Some(warning) = warning {
+        ui.colored_label(ui.visuals().error_fg_color, warning);
+    }
+    // Text that is not changed, only read: it can be selected and copied.
+    let mut shown = text.as_str();
+    ui.add(
+        egui::TextEdit::multiline(&mut shown)
+            .id_salt(id)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows.len()),
+    );
 }
 
 /// The selected ridges that exist among `count` ridges, ascending.

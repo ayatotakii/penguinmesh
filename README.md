@@ -38,11 +38,13 @@ pmesh ridges samples/box_cylinder.stl --feature-angle 20 --json
 pmesh-gui samples/box_cylinder.stl
 ```
 
-In the window, the tools of the ridge mode are **Select** and **Add ridge**:
+The window follows the steps of the work, chosen in the bar at the top: **Geometry** › **Ridges** › **Surface** › **Volume**. The outliner on the left lists the parts and the meshes made from them: the eye of a row shows it in the 3D view, the icon tells what it is, and the dot of a mesh tells whether it is there, being generated, or out of date (made from ridges or sizes that have changed since; it stays to look at, but nothing is made from it or exported). The panel on the right holds the settings of the step. Ridges are selected and drawn in the Ridges step only.
+
+In the Ridges step, the tools are **Select** and **Draw**:
 
 - **Detect** finds ridges from the feature angle; **Clear** removes them all.
 - **Select** tool: click a ridge to select it, or drag a rectangle to select every ridge it touches (also hidden ones). Hold Shift to add to the selection; Shift-click removes a selected ridge; Ctrl+A selects all. Delete removes the selected ridges.
-- **Add ridge** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be turned while adding.
+- **Draw** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be turned while adding.
 - **Size for all ridges** divides every ridge into grid points about that far apart.
 - With ridges selected, **Segments** gives each of them that number of segments, and **Size** gives each the number of segments that comes closest to that length, so ridges of different lengths get different numbers. **Growth** makes the segments grow from one end to the other.
 - Changing **Size for all ridges** replaces the segments and sizes set for single ridges. **Locked** protects a ridge from that, and from settings applied to several ridges at once.
@@ -52,7 +54,7 @@ In the window, the tools of the ridge mode are **Select** and **Add ridge**:
 
 A project (`.pmesh.json`) is a list of parts. A part is a surface file (STL, OBJ) or a box or sphere made in the program, for example as the outer boundary of the flow around a body. The project stores where each part comes from (files relative to the project), not its triangles. Every command that takes a surface file also takes a project, and then works on all its parts together.
 
-In the window, the **Outliner** lists the parts and the generated meshes. **Import…** (or dropping files on the window) adds surface files as parts; **Add box** and **Add sphere** add an outer boundary around the parts, whose dimensions can be changed. A part can be hidden or made see-through; hidden parts are meshed all the same. A part can have a **mesh size** of its own, the target edge length on its ridges and in its faces; a new box or sphere gets one of a fifteenth of its size, so that an outer boundary comes out much coarser than the body.
+In the window, the **Outliner** lists the parts and the generated meshes. Parts are added in the Geometry step, with **Add**: **Files…** (or dropping files on the window) adds surface files as parts; **Box** and **Sphere** add an outer boundary around the parts, whose dimensions can be changed. The settings of the part selected in the outliner are shown there too. A part is removed with **Remove** there, from the menu that a right-click on its row opens, or, in the Geometry step, with the Delete key; Undo brings it back. A part can be hidden or made see-through; hidden parts are meshed all the same. A part can have a **mesh size** of its own, the target edge length on its ridges and in its faces; a new box or sphere gets one of a fifteenth of its size, so that an outer boundary comes out much coarser than the body.
 
 The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
@@ -101,7 +103,7 @@ pmesh project export case.pmesh.json body.obj --part body
 
 The report lists the properties the mesh must have (ridge points kept, a valid surface without self-intersections) and its quality (smallest angle, shape, edge length against the target size).
 
-In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** writes the project file and nothing else: the settings of the meshes are saved, the meshes are not, and are generated again after opening. Changing the ridges or their division discards the generated mesh.
+In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** writes the project file and nothing else: the settings of the meshes are saved, the meshes are not, and are generated again after opening. Changing the ridges or their division leaves the generated mesh out of date.
 
 `pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh, or `--volume` to generate the volume mesh as well and show it cut open.
 

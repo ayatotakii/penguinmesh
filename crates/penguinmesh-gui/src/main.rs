@@ -4,6 +4,7 @@ mod app;
 mod camera;
 mod document;
 mod headless;
+mod icons;
 mod pick;
 mod renderer;
 mod scene;
@@ -15,7 +16,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use eframe::egui;
 
-use crate::app::App;
+use crate::app::{App, Mode};
 use crate::document::Document;
 use crate::renderer::ViewStyle;
 
@@ -42,6 +43,20 @@ struct Args {
     /// Write a picture of the whole window to this PNG file once it is up, then quit.
     #[arg(long, value_name = "PNG", hide = true)]
     capture_window: Option<PathBuf>,
+    /// Open the window at this step of the work: geometry, ridges, surface
+    /// or volume.
+    #[arg(long, value_name = "STEP", value_parser = parse_step)]
+    step: Option<Mode>,
+}
+
+fn parse_step(text: &str) -> Result<Mode, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "geometry" => Ok(Mode::Geometry),
+        "ridges" => Ok(Mode::Ridges),
+        "surface" => Ok(Mode::Surface),
+        "volume" => Ok(Mode::Volume),
+        _ => Err("expected geometry, ridges, surface or volume".into()),
+    }
 }
 
 fn parse_size(text: &str) -> Result<(u32, u32), String> {
@@ -97,6 +112,12 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return headless::render_png(picture, scene, &camera, &style, args.size);
     }
 
+    // A file given on the command line that cannot be opened is reported
+    // here, in the terminal the command was typed in, not in a window.
+    let opened = match &args.file {
+        Some(file) => Some((file.clone(), Document::open(file)?)),
+        None => None,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
@@ -108,9 +129,10 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |_| {
             Ok(Box::new(App::new(
-                args.file,
+                opened,
                 args.surface,
                 args.volume,
+                args.step,
                 args.capture_window,
             )))
         }),
