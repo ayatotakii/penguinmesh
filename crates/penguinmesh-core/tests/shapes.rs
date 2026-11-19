@@ -34,7 +34,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         let name = case["name"].as_str().unwrap();
         let size = case["size"].as_f64().unwrap();
         let mesh = read_surface(cases_dir().join(case["file"].as_str().unwrap())).unwrap();
-        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        // A shape may be meshed without any ridge, its corners and creases
+        // left to the faces.
+        let ridges = if case["ridges"].as_str() == Some("none") {
+            RidgeSet::default()
+        } else {
+            RidgeSet::detect(&mesh, &RidgeOptions::default())
+        };
         let grid = distribute_points(&mesh, &ridges, size).unwrap();
         let graph = ridges.graph(&mesh);
         // The faces may have a limit of their own, apart from the ridges.
