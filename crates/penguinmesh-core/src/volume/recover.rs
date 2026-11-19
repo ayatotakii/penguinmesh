@@ -78,6 +78,215 @@ pub fn recover_by_swaps(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<M
     Ok(missing)
 }
 
+/// How many points may be added inside for one edge or triangle of the
+/// surface that swaps do not recover (`N_s` of section 6.4).
+const MAX_ADDED: usize = 20;
+
+/// Recover the edges and triangles of the surface (section 6.2 step 3):
+/// by swaps, and where swaps do not get further, by adding points inside
+/// and swapping again. No point is put on the surface. Returns what is
+/// still missing and the number of points added.
+pub fn recover(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<(Missing, usize), Error> {
+    let surface = Surface::new(triangles);
+    let mut missing = recover_by_swaps(mesh, triangles)?;
+    let mut added = 0;
+    // An edge or triangle recovered with added points may free others, so
+    // the ones left are tried again as long as that helps.
+    loop {
+        let before = missing.edges.len() + missing.triangles.len();
+        if before == 0 {
+            break;
+        }
+        let mut edges = Vec::new();
+        for [a, b] in std::mem::take(&mut missing.edges) {
+            let mut done = recover_edge(mesh, &surface, a, b)?;
+            for _ in 0..MAX_ADDED {
+                if done {
+                    break;
+                }
+                let crossed = crossed_by_segment(mesh, a, b)?;
+                // An edge that crosses the segment is replaced by a point
+                // off the plane of the two; otherwise a crossed tetrahedron
+                // is divided.
+                let mut put = false;
+                for &(u, v) in &crossed.edges {
+                    if !surface.has_edge(u, v) && replace_edge_by_point(mesh, u, v, (a, b))? {
+                        put = true;
+                        break;
+                    }
+                }
+                if !put {
+                    let tets: Vec<u32> = crossed
+                        .faces
+                        .iter()
+                        .filter_map(|&face| mesh.tet_with_face(face))
+                        .collect();
+                    put = add_point_inside(mesh, &tets)?;
+                }
+                if !put {
+                    break;
+                }
+                added += 1;
+                done = recover_edge(mesh, &surface, a, b)?;
+            }
+            if !done {
+                edges.push([a, b]);
+            }
+        }
+        missing.edges = edges;
+        let mut left = Vec::new();
+        for triangle in std::mem::take(&mut missing.triangles) {
+            let has_edges = (0..3).all(|k| {
+                mesh.tet_with_edge(triangle[k], triangle[(k + 1) % 3])
+                    .is_some()
+            });
+            if !has_edges {
+                left.push(triangle);
+                continue;
+            }
+            let mut done = recover_triangle(mesh, &surface, triangle)?;
+            for _ in 0..MAX_ADDED {
+                if done {
+                    break;
+                }
+                // An edge through the triangle is divided on one side of it.
+                let mut put = false;
+                for (u, v) in edges_through_triangle(mesh, triangle) {
+                    if !surface.has_edge(u, v) && divide_edge_beside(mesh, u, v, triangle)? {
+                        put = true;
+                        break;
+                    }
+                }
+                if !put {
+                    break;
+                }
+                added += 1;
+                done = recover_triangle(mesh, &surface, triangle)?;
+            }
+            if !done {
+                left.push(triangle);
+            }
+        }
+        missing.triangles = left;
+        if missing.edges.len() + missing.triangles.len() == before {
+            break;
+        }
+    }
+    Ok((missing, added))
+}
+
+/// Replace the tetrahedra around the edge `u`–`v` by tetrahedra around a
+/// new point `at`: two for each of the old ones, without the edge. `false`,
+/// and nothing changed, if one of them would not be valid.
+fn star_edge_from(mesh: &mut WorkMesh, u: u32, v: u32, at: Vec3) -> Result<bool, Error> {
+    let Some((_, ring)) = mesh.ring(u, v) else {
+        return Ok(false);
+    };
+    let before: Vec<[u32; 4]> = ring.iter().map(|&t| mesh.tets[t as usize]).collect();
+    // Each tetrahedron is cut in two: one with the new point in place of
+    // either end of the edge. Both must stay positive as they are written.
+    for tet in &before {
+        for end in [u, v] {
+            let [a, b, c, d] = tet.map(|w| if w == end { at } else { mesh.point(w) });
+            if orient(a, b, c, d) != Ordering::Greater {
+                return Ok(false);
+            }
+        }
+    }
+    let number = mesh.add_point(at);
+    let mut new = Vec::with_capacity(2 * before.len());
+    for tet in &before {
+        new.push(tet.map(|w| if w == u { number } else { w }));
+        new.push(tet.map(|w| if w == v { number } else { w }));
+    }
+    mesh.replace(&ring, &new)?;
+    Ok(true)
+}
+
+/// Put a point near the middle of the edge `u`–`v`, which crosses the
+/// segment between the points of `segment` in one plane, a little off that
+/// plane, and connect it to everything around the edge. The edge is gone
+/// then, and the new point does not lie on the segment (section 3.4).
+fn replace_edge_by_point(
+    mesh: &mut WorkMesh,
+    u: u32,
+    v: u32,
+    segment: (u32, u32),
+) -> Result<bool, Error> {
+    use crate::math::{cross, norm, sub};
+    let (pu, pv) = (mesh.point(u), mesh.point(v));
+    let (pa, pb) = (mesh.point(segment.0), mesh.point(segment.1));
+    let across = cross(sub(pb, pa), sub(pv, pu));
+    let length = norm(across);
+    if length == 0.0 {
+        return Ok(false);
+    }
+    let reach = 0.25 * norm(sub(pv, pu));
+    let mut step = 1.0;
+    for _ in 0..MAX_ADDED {
+        for side in [1.0, -1.0] {
+            let at: Vec3 = std::array::from_fn(|k| {
+                0.5 * (pu[k] + pv[k]) + side * step * reach * across[k] / length
+            });
+            // Off the plane of the edge and the segment, exactly.
+            if orient(pa, pb, pu, at) != Ordering::Equal && star_edge_from(mesh, u, v, at)? {
+                return Ok(true);
+            }
+        }
+        step *= 0.5;
+    }
+    Ok(false)
+}
+
+/// Divide the edge `u`–`v`, which passes through a triangle, at a point
+/// that is not in the plane of the triangle.
+fn divide_edge_beside(
+    mesh: &mut WorkMesh,
+    u: u32,
+    v: u32,
+    triangle: [u32; 3],
+) -> Result<bool, Error> {
+    let (pu, pv) = (mesh.point(u), mesh.point(v));
+    let [a, b, c] = triangle.map(|w| mesh.point(w));
+    for share in [0.5, 0.25, 0.75, 0.125, 0.875] {
+        let at: Vec3 = std::array::from_fn(|k| pu[k] + share * (pv[k] - pu[k]));
+        if orient(a, b, c, at) != Ordering::Equal && star_edge_from(mesh, u, v, at)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Add a point at the middle of the first of `tets` that has its middle
+/// strictly inside, and divide that tetrahedron in four. `false` if there
+/// is none.
+fn add_point_inside(mesh: &mut WorkMesh, tets: &[u32]) -> Result<bool, Error> {
+    for &tet in tets {
+        let corners = mesh.corners(tet);
+        let middle: Vec3 = std::array::from_fn(|k| corners.iter().map(|c| c[k]).sum::<f64>() / 4.0);
+        let inside = (0..4).all(|i| {
+            let mut q = corners;
+            q[i] = middle;
+            orient(q[0], q[1], q[2], q[3]) == Ordering::Greater
+        });
+        if !inside {
+            continue;
+        }
+        let t = mesh.tets[tet as usize];
+        let number = mesh.add_point(middle);
+        let new: Vec<[u32; 4]> = (0..4)
+            .map(|i| {
+                let mut tet = t;
+                tet[i] = number;
+                tet
+            })
+            .collect();
+        mesh.replace(&[tet], &new)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// The edges and triangles that swaps must leave alone.
 pub(super) struct Surface {
     edges: HashSet<(u32, u32)>,

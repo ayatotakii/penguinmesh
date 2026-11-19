@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::delaunay::{NONE, delaunay};
 use super::predicates::orient;
 use super::quality::{tet_dihedral_angles_deg, tet_mean_ratio, tet_volume};
-use super::recover::{Surface, recover_by_swaps};
+use super::recover::{Surface, recover};
 use super::refine::Refiner;
 use super::work::{WorkMesh, face_key};
 use crate::math::{Vec3, norm, sub};
@@ -107,11 +107,11 @@ pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Er
     // Step 2: the tetrahedra of the points of the surface.
     let mut mesh = WorkMesh::new(&delaunay(&surface.points)?);
     // Step 3: the edges and triangles of the surface.
-    let missing = recover_by_swaps(&mut mesh, &surface.triangles)?;
+    let (missing, _) = recover(&mut mesh, &surface.triangles)?;
     if !missing.is_empty() {
         return Err(Error::Failed(format!(
-            "{} edges and {} triangles of the surface could not be recovered by swaps alone \
-             (first: {}); recovery with added points is not implemented yet",
+            "{} edges and {} triangles of the surface could not be recovered without points on the \
+             surface (first: {}); recovery with points on the surface is not implemented yet",
             missing.edges.len(),
             missing.triangles.len(),
             match (missing.edges.first(), missing.triangles.first()) {
@@ -144,12 +144,15 @@ pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Er
             .zip(given.iter().copied())
             .collect();
         let field = SizeField::new(border, options.gradation, max_size);
+        // The corners of the box are points of no tetrahedron any more; the
+        // points after them were added for the recovery.
+        let first_free = surface.points.len() + super::delaunay::BOX_CORNERS;
         let mut size = given;
-        // The corners of the box are points of no tetrahedron any more.
-        size.resize(mesh.points.len(), max_size);
+        size.resize(first_free, max_size);
+        size.extend(mesh.points[first_free..].iter().map(|&p| field.at(p)));
         let constraints = Surface::new(&surface.triangles);
         let mut refiner = Refiner {
-            first_free: mesh.points.len() as u32,
+            first_free: first_free as u32,
             mesh: &mut mesh,
             surface: &constraints,
             size,
@@ -241,12 +244,14 @@ fn depths(mesh: &WorkMesh, surface: &TriMesh) -> Vec<u32> {
             (key, ())
         })
         .collect();
+    // The points after the corners of the box were added for the recovery.
     let first_corner = surface.points.len() as u32;
+    let corners = first_corner..first_corner + super::delaunay::BOX_CORNERS as u32;
     let mut depth = vec![u32::MAX; mesh.tets.len()];
     // Depth 0: the tetrahedra at the corners of the box.
     let mut level: Vec<u32> = mesh
         .live()
-        .filter(|&t| mesh.tets[t as usize].iter().any(|&v| v >= first_corner))
+        .filter(|&t| mesh.tets[t as usize].iter().any(|v| corners.contains(v)))
         .collect();
     let mut d = 0;
     while !level.is_empty() {
@@ -519,15 +524,18 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_that_swaps_cannot_recover_is_reported() {
+    fn a_regular_grid_on_a_box_is_filled() {
         // The exact grid has very many points on common planes and spheres.
-        // Swaps alone do not recover all of it; the later stages of
-        // section 3.6 will, and then this test is to expect a mesh.
-        match fill(&grid_box(4), &VolumeOptions::default()) {
-            Err(Error::Failed(message)) => {
-                assert!(message.contains("could not be recovered"), "{message}")
-            }
-            other => panic!("{:?}", other.map(|m| m.tets.len())),
+        // From 4 squares a side on, swaps alone do not recover all of it,
+        // and points are added inside for the recovery.
+        for n in [2, 3, 4, 6] {
+            let surface = grid_box(n);
+            let mesh = fill(&surface, &VolumeOptions::default()).unwrap();
+            let check = check_volume(&surface, &mesh);
+            assert!(check.required_hold(), "{n}: {check:?}");
+            assert!((check.volume - 1.0).abs() < 1e-12);
+            // The points of the surface are the first points, unchanged.
+            assert_eq!(mesh.points[..surface.points.len()], surface.points[..]);
         }
     }
 

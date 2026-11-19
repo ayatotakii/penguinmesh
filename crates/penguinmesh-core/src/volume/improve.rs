@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use super::predicates::orient;
 use super::recover::removal_options;
-use super::refine::{Criterion, Refiner, distance, quality, quality_any};
+use super::refine::{Criterion, Refiner, distance, quality};
 use crate::Error;
 use crate::math::{Vec3, cross, dot, norm, sub};
 
@@ -42,14 +42,14 @@ impl Refiner<'_> {
             let mut list: Vec<(f64, u32)> = self
                 .mesh
                 .live()
-                .map(|t| (quality(&self.mesh.corners(t)), t))
+                .map(|t| (self.quality_of(t), t))
                 .filter(|&(q, _)| q < bad)
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut changed = false;
             for (was, tet) in list {
                 // Skip what an earlier change has already replaced.
-                if !self.mesh.alive[tet as usize] || quality(&self.mesh.corners(tet)) != was {
+                if !self.mesh.alive[tet as usize] || self.quality_of(tet) != was {
                     continue;
                 }
                 if self.improve_tet(tet)? {
@@ -107,9 +107,13 @@ impl Refiner<'_> {
         })
     }
 
+    fn quality_of(&self, tet: u32) -> f64 {
+        quality(&self.ordered(self.mesh.tets[tet as usize]))
+    }
+
     fn worst(&self, tets: &[u32]) -> f64 {
         tets.iter()
-            .map(|&t| quality(&self.mesh.corners(t)))
+            .map(|&t| self.quality_of(t))
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -254,7 +258,7 @@ impl Refiner<'_> {
         for new in &options {
             let q = new
                 .iter()
-                .map(|t| quality_any(&t.map(|w| self.mesh.point(w))))
+                .map(|t| quality(&self.ordered(*t)))
                 .fold(f64::INFINITY, f64::min);
             if q > before && best.is_none_or(|(b, _)| q > b) {
                 best = Some((q, new));

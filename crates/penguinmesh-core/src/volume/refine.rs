@@ -41,6 +41,9 @@ pub(super) fn distance(a: Vec3, b: Vec3) -> f64 {
     norm(sub(a, b))
 }
 
+/// A number for a tetrahedron that is larger the better it is.
+type Measure = fn(&[Vec3; 4]) -> f64;
+
 /// Which way a local reconnection is judged (section 4.3, item 8).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Criterion {
@@ -78,6 +81,20 @@ impl Refiner<'_> {
             self.reconnect(changed)?;
         }
         Ok(added)
+    }
+
+    /// The corners of a tetrahedron in an order that depends on its points
+    /// alone, not on how it is written down. A quality computed from them
+    /// is the same number whenever the same tetrahedron is looked at, so
+    /// two ways of connecting points that are equally good are never each
+    /// taken for the better one.
+    pub(super) fn ordered(&self, mut tet: [u32; 4]) -> [Vec3; 4] {
+        tet.sort_unstable();
+        let mut corners = tet.map(|v| self.mesh.point(v));
+        if tet_volume(&corners) < 0.0 {
+            corners.swap(0, 1);
+        }
+        corners
     }
 
     pub(super) fn is_wall(&self, tet: u32, slot: usize) -> bool {
@@ -456,26 +473,18 @@ impl Refiner<'_> {
             }
             _ => return Ok(None),
         };
-        if criterion == Criterion::Weight {
-            let weight = |tets: &mut dyn Iterator<Item = [Vec3; 4]>| {
-                tets.map(|c| min_edge_weight(&c))
+        let measure: Option<Measure> = match criterion {
+            Criterion::Sphere => None,
+            Criterion::Weight => Some(min_edge_weight),
+            Criterion::Quality => Some(quality),
+        };
+        if let Some(measure) = measure {
+            let worst = |tets: &mut dyn Iterator<Item = [u32; 4]>| {
+                tets.map(|t| measure(&self.ordered(t)))
                     .fold(f64::INFINITY, f64::min)
             };
-            let before = weight(&mut old.iter().map(|&t| self.mesh.corners(t)));
-            let after = weight(&mut new.iter().map(|t| t.map(|v| self.mesh.point(v))));
-            if after <= before {
-                return Ok(None);
-            }
-        }
-        if criterion == Criterion::Quality {
-            let before = old
-                .iter()
-                .map(|&t| quality(&self.mesh.corners(t)))
-                .fold(f64::INFINITY, f64::min);
-            let after = new
-                .iter()
-                .map(|t| quality_any(&t.map(|v| self.mesh.point(v))))
-                .fold(f64::INFINITY, f64::min);
+            let before = worst(&mut old.iter().map(|&t| self.mesh.tets[t as usize]));
+            let after = worst(&mut new.iter().copied());
             if after <= before {
                 return Ok(None);
             }
@@ -556,15 +565,4 @@ pub(super) fn quality(p: &[Vec3; 4]) -> f64 {
         least = least.min(norm(cross(n1, n2)) / lengths);
     }
     least
-}
-
-/// The quality of a tetrahedron whose corners may be given in either
-/// order.
-pub(super) fn quality_any(p: &[Vec3; 4]) -> f64 {
-    let q = quality(p);
-    if q > 0.0 {
-        q
-    } else {
-        quality(&[p[1], p[0], p[2], p[3]])
-    }
 }
