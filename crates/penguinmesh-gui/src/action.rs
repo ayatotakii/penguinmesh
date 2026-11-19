@@ -1,0 +1,418 @@
+//! What can be done to a document in the window, as values that are
+//! written to the log of a session and read back to do the same again
+//! (ADR 0010).
+//!
+//! An action is one line of text: a word for what is done, and what it is
+//! done to. Ridges are given by their numbers, parts by their position in
+//! the list of parts, points by their index in the surface of all parts.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use penguinmesh_core::project::Source;
+
+use crate::journal::{quoted, quoted_path};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Open a project or a surface file.
+    Open(PathBuf),
+    /// Add surface files as parts, their ridges detected with these angles.
+    Import {
+        feature_angle: f64,
+        corner_angle: f64,
+        files: Vec<PathBuf>,
+    },
+    /// Add a box or a sphere as a part.
+    AddShape(Source),
+    /// Give a box or a sphere other dimensions.
+    SetShape(usize, Source),
+    RemovePart(usize),
+    RenamePart(usize, String),
+    PartMeshSize(usize, Option<f64>),
+    PartKept(usize, bool),
+    PartVisible(usize, bool),
+    PartOpacity(usize, f64),
+    SegmentSize(f64),
+    RidgeSegments(Vec<u32>, u32),
+    RidgeSize(Vec<u32>, f64),
+    RidgeGrowth(Vec<u32>, f64),
+    ResetRidges(Vec<u32>),
+    LockRidges(Vec<u32>, bool),
+    /// Name a ridge; an empty name takes the name away.
+    NameRidge(u32, String),
+    Detect {
+        feature_angle: f64,
+        corner_angle: f64,
+    },
+    ClearRidges,
+    DeleteRidges {
+        ridges: Vec<u32>,
+        join_angle: f64,
+    },
+    /// Make a path of points a ridge.
+    AddRidge(Vec<u32>),
+    Undo,
+    Redo,
+    GenerateSurface {
+        max_size: f64,
+        growth: f64,
+    },
+    CancelSurface,
+    GenerateVolume {
+        max_size: Option<f64>,
+        growth: f64,
+    },
+    CancelVolume,
+    Save(PathBuf),
+    ExportSurface(PathBuf),
+    ExportVolume(PathBuf),
+    ExportPart(usize, PathBuf),
+}
+
+fn list<T: fmt::Display>(items: &[T]) -> String {
+    let items: Vec<String> = items.iter().map(T::to_string).collect();
+    items.join(",")
+}
+
+fn optional(size: &Option<f64>) -> String {
+    size.map_or("none".to_string(), |size| size.to_string())
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        use Action::*;
+        match self {
+            Open(path) => write!(f, "open {}", quoted_path(path)),
+            Import {
+                feature_angle,
+                corner_angle,
+                files,
+            } => {
+                write!(f, "import {feature_angle} {corner_angle}")?;
+                files
+                    .iter()
+                    .try_for_each(|file| write!(f, " {}", quoted_path(file)))
+            }
+            AddShape(Source::Box { min, max }) => {
+                write!(f, "add-box {} {}", list(min), list(max))
+            }
+            AddShape(Source::Sphere { center, radius }) => {
+                write!(f, "add-sphere {} {radius}", list(center))
+            }
+            // Files are added by `import`.
+            AddShape(Source::File(file)) => write!(f, "import 30 45 {}", quoted_path(file)),
+            SetShape(part, Source::Box { min, max }) => {
+                write!(f, "set-box {part} {} {}", list(min), list(max))
+            }
+            SetShape(part, Source::Sphere { center, radius }) => {
+                write!(f, "set-sphere {part} {} {radius}", list(center))
+            }
+            SetShape(part, Source::File(file)) => {
+                write!(f, "set-file {part} {}", quoted_path(file))
+            }
+            RemovePart(part) => write!(f, "remove-part {part}"),
+            RenamePart(part, name) => write!(f, "rename-part {part} {}", quoted(name)),
+            PartMeshSize(part, size) => write!(f, "part-mesh-size {part} {}", optional(size)),
+            PartKept(part, keep) => write!(f, "part-kept {part} {keep}"),
+            PartVisible(part, visible) => write!(f, "part-visible {part} {visible}"),
+            PartOpacity(part, opacity) => write!(f, "part-opacity {part} {opacity}"),
+            SegmentSize(size) => write!(f, "segment-size {size}"),
+            RidgeSegments(ridges, count) => write!(f, "ridge-segments {} {count}", list(ridges)),
+            RidgeSize(ridges, size) => write!(f, "ridge-size {} {size}", list(ridges)),
+            RidgeGrowth(ridges, ratio) => write!(f, "ridge-growth {} {ratio}", list(ridges)),
+            ResetRidges(ridges) => write!(f, "reset-ridges {}", list(ridges)),
+            LockRidges(ridges, true) => write!(f, "lock-ridges {}", list(ridges)),
+            LockRidges(ridges, false) => write!(f, "unlock-ridges {}", list(ridges)),
+            NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
+            Detect {
+                feature_angle,
+                corner_angle,
+            } => write!(f, "detect {feature_angle} {corner_angle}"),
+            ClearRidges => write!(f, "clear-ridges"),
+            DeleteRidges { ridges, join_angle } => {
+                write!(f, "delete-ridges {} {join_angle}", list(ridges))
+            }
+            AddRidge(points) => write!(f, "add-ridge {}", list(points)),
+            Undo => write!(f, "undo"),
+            Redo => write!(f, "redo"),
+            GenerateSurface { max_size, growth } => {
+                write!(f, "generate-surface {max_size} {growth}")
+            }
+            CancelSurface => write!(f, "cancel-surface"),
+            GenerateVolume { max_size, growth } => {
+                write!(f, "generate-volume {} {growth}", optional(max_size))
+            }
+            CancelVolume => write!(f, "cancel-volume"),
+            Save(path) => write!(f, "save {}", quoted_path(path)),
+            ExportSurface(path) => write!(f, "export-surface {}", quoted_path(path)),
+            ExportVolume(path) => write!(f, "export-volume {}", quoted_path(path)),
+            ExportPart(part, path) => write!(f, "export-part {part} {}", quoted_path(path)),
+        }
+    }
+}
+
+/// The words of a line; a word in single quotes may hold blanks, and
+/// `'\''` in it is a quote.
+fn words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let word = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err("a quote is not closed".into()),
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some(c) => word.get_or_insert_with(String::new).push(c),
+                None => return Err("nothing follows the backslash".into()),
+            },
+            c if c.is_whitespace() => words.extend(word.take()),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+/// The arguments of an action, taken one by one.
+struct Args<'a> {
+    words: std::slice::Iter<'a, String>,
+}
+
+impl Args<'_> {
+    fn text(&mut self) -> Result<String, String> {
+        self.words
+            .next()
+            .cloned()
+            .ok_or_else(|| "something is missing at the end".to_string())
+    }
+
+    fn value<T: std::str::FromStr>(&mut self) -> Result<T, String> {
+        let word = self.text()?;
+        word.parse()
+            .map_err(|_| format!("'{word}' is not understood"))
+    }
+
+    fn optional(&mut self) -> Result<Option<f64>, String> {
+        let word = self.text()?;
+        match word.as_str() {
+            "none" => Ok(None),
+            _ => word
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("'{word}' is neither a size nor 'none'")),
+        }
+    }
+
+    fn list<T: std::str::FromStr>(&mut self) -> Result<Vec<T>, String> {
+        let word = self.text()?;
+        word.split(',')
+            .map(|item| {
+                item.parse()
+                    .map_err(|_| format!("'{item}' in '{word}' is not understood"))
+            })
+            .collect()
+    }
+
+    fn triple(&mut self) -> Result<[f64; 3], String> {
+        let values: Vec<f64> = self.list()?;
+        <[f64; 3]>::try_from(values).map_err(|_| "three coordinates are needed".to_string())
+    }
+
+    fn path(&mut self) -> Result<PathBuf, String> {
+        self.text().map(PathBuf::from)
+    }
+}
+
+impl std::str::FromStr for Action {
+    type Err = String;
+
+    fn from_str(line: &str) -> Result<Self, String> {
+        use Action::*;
+        let words = words(line)?;
+        let (name, rest) = words.split_first().ok_or("the line is empty")?;
+        let mut a = Args { words: rest.iter() };
+        let action = match name.as_str() {
+            "open" => Open(a.path()?),
+            "import" => Import {
+                feature_angle: a.value()?,
+                corner_angle: a.value()?,
+                files: std::iter::from_fn(|| a.words.next().map(PathBuf::from)).collect(),
+            },
+            "add-box" => AddShape(Source::Box {
+                min: a.triple()?,
+                max: a.triple()?,
+            }),
+            "add-sphere" => AddShape(Source::Sphere {
+                center: a.triple()?,
+                radius: a.value()?,
+            }),
+            "set-box" => SetShape(
+                a.value()?,
+                Source::Box {
+                    min: a.triple()?,
+                    max: a.triple()?,
+                },
+            ),
+            "set-sphere" => SetShape(
+                a.value()?,
+                Source::Sphere {
+                    center: a.triple()?,
+                    radius: a.value()?,
+                },
+            ),
+            "set-file" => SetShape(a.value()?, Source::File(a.path()?)),
+            "remove-part" => RemovePart(a.value()?),
+            "rename-part" => RenamePart(a.value()?, a.text()?),
+            "part-mesh-size" => PartMeshSize(a.value()?, a.optional()?),
+            "part-kept" => PartKept(a.value()?, a.value()?),
+            "part-visible" => PartVisible(a.value()?, a.value()?),
+            "part-opacity" => PartOpacity(a.value()?, a.value()?),
+            "segment-size" => SegmentSize(a.value()?),
+            "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
+            "ridge-size" => RidgeSize(a.list()?, a.value()?),
+            "ridge-growth" => RidgeGrowth(a.list()?, a.value()?),
+            "reset-ridges" => ResetRidges(a.list()?),
+            "lock-ridges" => LockRidges(a.list()?, true),
+            "unlock-ridges" => LockRidges(a.list()?, false),
+            "name-ridge" => NameRidge(a.value()?, a.text()?),
+            "detect" => Detect {
+                feature_angle: a.value()?,
+                corner_angle: a.value()?,
+            },
+            "clear-ridges" => ClearRidges,
+            "delete-ridges" => DeleteRidges {
+                ridges: a.list()?,
+                join_angle: a.value()?,
+            },
+            "add-ridge" => AddRidge(a.list()?),
+            "undo" => Undo,
+            "redo" => Redo,
+            "generate-surface" => GenerateSurface {
+                max_size: a.value()?,
+                growth: a.value()?,
+            },
+            "cancel-surface" => CancelSurface,
+            "generate-volume" => GenerateVolume {
+                max_size: a.optional()?,
+                growth: a.value()?,
+            },
+            "cancel-volume" => CancelVolume,
+            "save" => Save(a.path()?),
+            "export-surface" => ExportSurface(a.path()?),
+            "export-volume" => ExportVolume(a.path()?),
+            "export-part" => ExportPart(a.value()?, a.path()?),
+            other => return Err(format!("'{other}' is not an action")),
+        };
+        match a.words.next() {
+            Some(extra) => Err(format!("'{extra}' is too much")),
+            None => Ok(action),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_action_reads_back_as_it_was_written() {
+        use Action::*;
+        let file = || PathBuf::from("/tmp/it's a case/wing.stl");
+        let shapes = [
+            Source::Box {
+                min: [-1.0, 0.1, 1e-9],
+                max: [2.0, 2.5, 1.0 / 3.0],
+            },
+            Source::Sphere {
+                center: [0.0, -0.0, 3.5],
+                radius: 0.7,
+            },
+        ];
+        let mut actions = vec![
+            Open(file()),
+            Import {
+                feature_angle: 30.0,
+                corner_angle: 45.5,
+                files: vec![file(), PathBuf::from("/tmp/b.obj")],
+            },
+            RemovePart(2),
+            RenamePart(1, "far field".into()),
+            RenamePart(1, "#1".into()),
+            PartMeshSize(0, Some(0.1 + 0.2)),
+            PartMeshSize(0, None),
+            PartKept(3, true),
+            PartVisible(0, false),
+            PartOpacity(1, 0.35),
+            SegmentSize(0.09),
+            RidgeSegments(vec![3, 14], 12),
+            RidgeSize(vec![7], 0.065),
+            RidgeGrowth(vec![7, 8, 9], 2.07),
+            ResetRidges(vec![1]),
+            LockRidges(vec![0, 2], true),
+            LockRidges(vec![0], false),
+            NameRidge(5, "inlet rim".into()),
+            NameRidge(5, String::new()),
+            Detect {
+                feature_angle: 30.0,
+                corner_angle: 45.0,
+            },
+            ClearRidges,
+            DeleteRidges {
+                ridges: vec![4, 5],
+                join_angle: 45.0,
+            },
+            AddRidge(vec![10, 11, 25]),
+            Undo,
+            Redo,
+            GenerateSurface {
+                max_size: 0.01,
+                growth: 0.25,
+            },
+            CancelSurface,
+            GenerateVolume {
+                max_size: None,
+                growth: 0.3,
+            },
+            GenerateVolume {
+                max_size: Some(0.5),
+                growth: 0.3,
+            },
+            CancelVolume,
+            Save(file()),
+            ExportSurface(file()),
+            ExportVolume(file()),
+            ExportPart(1, file()),
+        ];
+        for shape in shapes {
+            actions.push(AddShape(shape.clone()));
+            actions.push(SetShape(4, shape));
+        }
+        for action in actions {
+            let line = action.to_string();
+            assert_eq!(line.parse::<Action>(), Ok(action), "{line}");
+        }
+    }
+
+    #[test]
+    fn lines_that_are_not_actions_are_refused() {
+        for line in [
+            "",
+            "fly",
+            "undo 3",
+            "segment-size",
+            "segment-size big",
+            "name-ridge 2 'rim",
+        ] {
+            assert!(line.parse::<Action>().is_err(), "{line}");
+        }
+    }
+}

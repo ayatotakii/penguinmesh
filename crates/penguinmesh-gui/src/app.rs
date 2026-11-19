@@ -13,12 +13,14 @@ use glam::Vec2;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 
+use crate::action::Action;
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
+use crate::journal::Journal;
 use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
@@ -144,6 +146,8 @@ pub struct App {
     /// Increases whenever the draw tool's marks change.
     marks_version: u64,
     view: Option<View>,
+    /// Where what is done in the window is written down (ADR 0010).
+    journal: Journal,
     /// Debug: write the window to this file once it has settled, then quit.
     capture: Option<Capture>,
     frames: u32,
@@ -155,6 +159,7 @@ impl App {
         surface: bool,
         volume: bool,
         step: Option<Mode>,
+        journal: Journal,
         capture: Option<PathBuf>,
     ) -> Self {
         let mut app = App {
@@ -182,6 +187,7 @@ impl App {
             preview: Vec::new(),
             marks_version: 0,
             view: None,
+            journal,
             capture: capture.map(|path| Capture {
                 path,
                 done: Arc::default(),
@@ -208,9 +214,11 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) {
+        self.journal.action(&Action::Open(path.to_path_buf()));
         match Document::open(path) {
             Ok(document) => self.adopt(path, document),
             Err(e) => {
+                self.journal.note(&format!("open failed: {e}"));
                 self.message = format!("Could not open {}", file_name(path));
                 self.problem = Some(e);
             }
@@ -218,7 +226,8 @@ impl App {
     }
 
     /// Show a document that was opened from `path`.
-    fn adopt(&mut self, path: &Path, document: Document) {
+    fn adopt(&mut self, path: &Path, mut document: Document) {
+        document.journal = self.journal.clone();
         self.camera = document.scene.fitted_camera();
         // A project that was saved with a view opens with that view.
         if let Some(view) = document.view
@@ -615,6 +624,23 @@ impl App {
                 {
                     ui.close();
                     self.save(true);
+                }
+                if let Some(log) = self.journal.path() {
+                    ui.separator();
+                    if ui
+                        .button("Copy the path of the log")
+                        .on_hover_text(format!(
+                            "What is done in this window is written to\n{}\n\
+                             `pmesh-gui --replay` with that file does the same again. \
+                             Start with --no-log, or set PENGUINMESH_LOG=off, to write no log.",
+                            log.display()
+                        ))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(log.display().to_string());
+                        ui.close();
+                        self.message = format!("Copied {}", log.display());
+                    }
                 }
                 ui.separator();
                 // The path can also be typed or pasted; Enter opens it.

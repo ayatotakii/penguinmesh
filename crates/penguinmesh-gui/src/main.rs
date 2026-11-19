@@ -1,12 +1,15 @@
 //! `pmesh-gui`: the PenguinMesh window.
 
+mod action;
 mod app;
 mod camera;
 mod document;
 mod headless;
 mod icons;
+mod journal;
 mod pick;
 mod renderer;
+mod replay;
 mod scene;
 mod stroke;
 
@@ -16,8 +19,10 @@ use std::process::ExitCode;
 use clap::Parser;
 use eframe::egui;
 
+use crate::action::Action;
 use crate::app::{App, Mode};
 use crate::document::Document;
+use crate::journal::Journal;
 use crate::renderer::ViewStyle;
 
 #[derive(Parser)]
@@ -43,6 +48,14 @@ struct Args {
     /// Write a picture of the whole window to this PNG file once it is up, then quit.
     #[arg(long, value_name = "PNG", hide = true)]
     capture_window: Option<PathBuf>,
+    /// Do again what the log of an earlier session says, then show what
+    /// it leaves. The lines are printed as they are done. Nothing is
+    /// saved or exported.
+    #[arg(long, value_name = "LOG", conflicts_with = "file")]
+    replay: Option<PathBuf>,
+    /// Write no log of what is done in the window, for this run.
+    #[arg(long)]
+    no_log: bool,
     /// Open the window at this step of the work: geometry, ridges, surface
     /// or volume.
     #[arg(long, value_name = "STEP", value_parser = parse_step)]
@@ -79,9 +92,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// The document to begin with: the file given, or what the log to replay
+/// leaves. What is done is written to `journal`.
+fn load(args: &Args, journal: &Journal) -> Result<Option<(PathBuf, Document)>, String> {
+    if let Some(log) = &args.replay {
+        let document = replay::replay(log, journal, |line| eprintln!("{line}"))?;
+        Ok(document.map(|document| (document.default_path(), document)))
+    } else if let Some(file) = &args.file {
+        journal.action(&Action::Open(file.clone()));
+        let mut document = Document::open(file).inspect_err(|e| {
+            journal.note(&format!("open failed: {e}"));
+        })?;
+        document.journal = journal.clone();
+        Ok(Some((file.clone(), document)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if let (Some(picture), Some(file)) = (&args.screenshot, &args.file) {
-        let mut document = Document::open(file)?;
+    if let (Some(picture), true) = (
+        &args.screenshot,
+        args.file.is_some() || args.replay.is_some(),
+    ) {
+        let Some((_, mut document)) = load(&args, &Journal::off())? else {
+            return Err("the log opens nothing to take a picture of".into());
+        };
         let camera = document.scene.fitted_camera();
         let style = ViewStyle::default();
         if args.surface || args.volume {
@@ -112,12 +148,16 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         return headless::render_png(picture, scene, &camera, &style, args.size);
     }
 
+    // A run that only takes a picture of the window is not a session of
+    // work.
+    let journal = if args.no_log || args.capture_window.is_some() {
+        Journal::off()
+    } else {
+        Journal::start()
+    };
     // A file given on the command line that cannot be opened is reported
     // here, in the terminal the command was typed in, not in a window.
-    let opened = match &args.file {
-        Some(file) => Some((file.clone(), Document::open(file)?)),
-        None => None,
-    };
+    let opened = load(&args, &journal)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
@@ -133,6 +173,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 args.surface,
                 args.volume,
                 args.step,
+                journal,
                 args.capture_window,
             )))
         }),

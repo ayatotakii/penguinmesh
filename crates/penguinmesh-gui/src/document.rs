@@ -31,6 +31,8 @@ use penguinmesh_core::volume::{
     VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume, fill_watched,
 };
 
+use crate::action::Action;
+use crate::journal::Journal;
 use crate::scene::Scene;
 
 /// A generated surface mesh with its measurements and its picture.
@@ -183,6 +185,8 @@ pub struct Document {
     cut: Cut,
     /// The view the project was saved with, and the view to save it with.
     pub view: Option<SavedView>,
+    /// Where what is done is written down (ADR 0010).
+    pub journal: Journal,
     undo: Vec<State>,
     redo: Vec<State>,
     /// What the last edit changed, if it was a setting that is dragged:
@@ -271,6 +275,7 @@ impl Document {
             surface_stale: false,
             volume_stale: false,
             view,
+            journal: Journal::off(),
             // The cut faces the view as it is when a model is opened.
             cut: Cut {
                 axis: 1,
@@ -405,6 +410,10 @@ impl Document {
     /// Start generating a surface mesh from the current ridges, in the
     /// background: large meshes take a while.
     pub fn start_surface(&mut self) {
+        self.journal.action(&Action::GenerateSurface {
+            max_size: self.surface_max_size,
+            growth: self.surface_growth,
+        });
         let options = self.surface_options();
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         let (sender, receiver) = channel();
@@ -456,6 +465,9 @@ impl Document {
 
     /// Stop generating the surface mesh.
     pub fn cancel_surface(&mut self) {
+        if self.job.is_some() {
+            self.journal.action(&Action::CancelSurface);
+        }
         self.job = None; // dropping the job asks it to stop
     }
 
@@ -472,6 +484,27 @@ impl Document {
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
         self.job = None;
+        match &outcome {
+            Ok((_, c)) => self.journal.note(&format!(
+                "surface mesh: {} triangles, {} points, min angle {:.2} deg, edge/size {:.3} to {:.3}, \
+                 ridge points kept {}, manifold {}, oriented {}, self-intersections {}{}",
+                c.triangles,
+                c.points,
+                c.min_angle_deg,
+                c.min_size_ratio,
+                c.max_size_ratio,
+                c.ridge_points_kept,
+                c.manifold,
+                c.oriented,
+                c.self_intersections,
+                if c.required_hold() {
+                    ""
+                } else {
+                    "  -- REQUIRED PROPERTIES DO NOT HOLD"
+                }
+            )),
+            Err(e) => self.journal.note(&format!("surface mesh failed: {e}")),
+        }
         Some(outcome.map(|(surface, check)| {
             let scene = self.scene.of_surface(&surface, &self.patch_opacity);
             // The volume mesh was made from the surface mesh before this.
@@ -490,6 +523,10 @@ impl Document {
     /// Start generating a volume mesh from the generated surface mesh, in
     /// the background.
     pub fn start_volume(&mut self) -> Result<(), String> {
+        self.journal.action(&Action::GenerateVolume {
+            max_size: self.volume_max_size,
+            growth: self.volume_growth,
+        });
         let generated = self
             .generated
             .as_ref()
@@ -555,6 +592,9 @@ impl Document {
 
     /// Stop generating the volume mesh.
     pub fn cancel_volume(&mut self) {
+        if self.volume_job.is_some() {
+            self.journal.action(&Action::CancelVolume);
+        }
         self.volume_job = None; // dropping the job asks it to stop
     }
 
@@ -567,6 +607,28 @@ impl Document {
             Err(TryRecvError::Disconnected) => Err("the volume mesh generation stopped".into()),
         };
         self.volume_job = None;
+        match &outcome {
+            Ok((_, c)) => self.journal.note(&format!(
+                "volume mesh: {} tetrahedra, {} points ({} added), dihedral angles {:.2} to {:.2} deg, \
+                 edge/size {:.3} to {:.3}, surface triangles lost {}, inverted {}, open faces {}{}",
+                c.tetrahedra,
+                c.points,
+                c.added_points,
+                c.min_dihedral_deg,
+                c.max_dihedral_deg,
+                c.min_size_ratio,
+                c.max_size_ratio,
+                c.surface_triangles_missing,
+                c.inverted,
+                c.open_faces,
+                if c.required_hold() {
+                    ""
+                } else {
+                    "  -- REQUIRED PROPERTIES DO NOT HOLD"
+                }
+            )),
+            Err(e) => self.journal.note(&format!("volume mesh failed: {e}")),
+        }
         Some(outcome.map(|(mesh, check)| {
             let neighbors = neighbors_of(&mesh.tets);
             let scene = self.volume_scene(&mesh, &neighbors);
@@ -640,6 +702,8 @@ impl Document {
     /// Write the generated volume mesh as .vtk, with the quality of every
     /// tetrahedron.
     pub fn export_volume(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
+        self.journal
+            .action(&Action::ExportVolume(path.to_path_buf()));
         let volume = self.volume.as_ref().ok_or("there is no volume mesh yet")?;
         if self.volume_stale {
             return Err("the volume mesh is out of date: generate it again first".into());
@@ -650,6 +714,8 @@ impl Document {
     /// Write the generated surface mesh: .vtk with the quality and the
     /// patch of every triangle, .obj or .stl.
     pub fn export_surface(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
+        self.journal
+            .action(&Action::ExportSurface(path.to_path_buf()));
         let generated = self
             .generated
             .as_ref()
@@ -670,6 +736,8 @@ impl Document {
         path: &Path,
         encoding: VtkEncoding,
     ) -> Result<(), String> {
+        self.journal
+            .action(&Action::ExportPart(part, path.to_path_buf()));
         write_surface(path, &self.state.surfaces[part], None, encoding)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -686,6 +754,8 @@ impl Document {
     /// except on locked ridges.
     pub fn set_segment_size(&mut self, size: f64) {
         if size.is_finite() && size > 0.0 {
+            self.journal
+                .setting("segment size", &Action::SegmentSize(size));
             self.change(Some(Setting::Size), |state| {
                 state.project.segment_size = Some(size);
                 for part in &mut state.project.parts {
@@ -695,9 +765,115 @@ impl Document {
         }
     }
 
+    /// The numbers of the ridges at these places in the list of ridges.
+    fn ridge_ids(&self, ridges: &[usize]) -> Vec<u32> {
+        ridges.iter().map(|&at| self.info.ridges[at].id).collect()
+    }
+
+    /// The places in the list of ridges of the ridges with these numbers.
+    fn ridges_at(&self, ids: &[u32]) -> Result<Vec<usize>, String> {
+        ids.iter()
+            .map(|&id| {
+                self.info
+                    .ridges
+                    .iter()
+                    .position(|ridge| ridge.id == id)
+                    .ok_or_else(|| format!("there is no ridge {id}"))
+            })
+            .collect()
+    }
+
+    fn has_part(&self, part: usize) -> Result<usize, String> {
+        if part < self.state.project.parts.len() {
+            Ok(part)
+        } else {
+            Err(format!("there is no part {part}"))
+        }
+    }
+
+    /// Do what an action of a log says (ADR 0010). Opening is not done
+    /// here: it makes a document. Nothing is written to files: saving and
+    /// exporting are left out. Generating is started only; the caller
+    /// waits for it.
+    pub fn apply(&mut self, action: &Action) -> Result<(), String> {
+        use Action::*;
+        match action {
+            Open(_) => return Err("a document is open already".into()),
+            Import {
+                feature_angle,
+                corner_angle,
+                files,
+            } => {
+                self.feature_angle = *feature_angle;
+                self.corner_angle = *corner_angle;
+                self.import(files)?;
+            }
+            AddShape(source) => {
+                self.add_shape(source.clone())?;
+            }
+            SetShape(part, source) => self.set_shape(self.has_part(*part)?, source.clone())?,
+            RemovePart(part) => {
+                self.remove_part(self.has_part(*part)?);
+            }
+            RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
+            PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
+            PartKept(part, keep) => self.set_part_kept(self.has_part(*part)?, *keep),
+            PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
+            PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
+            SegmentSize(size) => self.set_segment_size(*size),
+            RidgeSegments(ids, count) => self.set_ridge_segments(&self.ridges_at(ids)?, *count),
+            RidgeSize(ids, size) => self.set_ridge_size(&self.ridges_at(ids)?, *size),
+            RidgeGrowth(ids, ratio) => self.set_ridge_growth(&self.ridges_at(ids)?, *ratio),
+            ResetRidges(ids) => self.reset_ridge_rules(&self.ridges_at(ids)?),
+            LockRidges(ids, locked) => self.set_ridges_locked(&self.ridges_at(ids)?, *locked),
+            NameRidge(id, name) => self.set_ridge_name(self.ridges_at(&[*id])?[0], name)?,
+            Detect {
+                feature_angle,
+                corner_angle,
+            } => {
+                self.feature_angle = *feature_angle;
+                self.corner_angle = *corner_angle;
+                self.detect();
+            }
+            ClearRidges => {
+                self.clear_ridges();
+            }
+            DeleteRidges { ridges, join_angle } => {
+                self.corner_angle = *join_angle;
+                self.delete_ridges(&self.ridges_at(ridges)?);
+            }
+            AddRidge(points) => {
+                let count = self.assembly.mesh.points.len();
+                if let Some(point) = points.iter().find(|&&point| point as usize >= count) {
+                    return Err(format!("there is no point {point}"));
+                }
+                self.add_ridge(points);
+            }
+            Undo => self.undo(),
+            Redo => self.redo(),
+            GenerateSurface { max_size, growth } => {
+                self.surface_max_size = *max_size;
+                self.surface_growth = *growth;
+                self.start_surface();
+            }
+            CancelSurface => self.cancel_surface(),
+            GenerateVolume { max_size, growth } => {
+                self.volume_max_size = *max_size;
+                self.volume_growth = *growth;
+                self.start_volume()?;
+            }
+            CancelVolume => self.cancel_volume(),
+            Save(_) | ExportSurface(_) | ExportVolume(_) | ExportPart(..) => {}
+        }
+        // Each line of a log is a change of its own.
+        self.end_drag();
+        Ok(())
+    }
+
     /// Say that a setting is no longer being dragged: its next change is a
     /// new undo step.
     pub fn end_drag(&mut self) {
+        self.journal.settle();
         self.dragging = None;
     }
 
@@ -722,6 +898,11 @@ impl Document {
 
     /// Give each of the ridges this number of segments.
     pub fn set_ridge_segments(&mut self, ridges: &[usize], segments: u32) {
+        let ids = self.ridge_ids(ridges);
+        self.journal.setting(
+            &format!("segments {ids:?}"),
+            &Action::RidgeSegments(ids, segments.max(1)),
+        );
         self.change_rules(ridges, |rule| {
             rule.segments = Some(segments.max(1));
             rule.size = None;
@@ -731,6 +912,9 @@ impl Document {
     /// Give each of the ridges segments of about this length.
     pub fn set_ridge_size(&mut self, ridges: &[usize], size: f64) {
         if size.is_finite() && size > 0.0 {
+            let ids = self.ridge_ids(ridges);
+            self.journal
+                .setting(&format!("size {ids:?}"), &Action::RidgeSize(ids, size));
             self.change_rules(ridges, |rule| {
                 rule.segments = None;
                 rule.size = Some(size);
@@ -742,18 +926,25 @@ impl Document {
     pub fn set_ridge_growth(&mut self, ridges: &[usize], ratio: f64) {
         if ratio.is_finite() {
             let ratio = ratio.clamp(*RATIO_RANGE.start(), *RATIO_RANGE.end());
+            let ids = self.ridge_ids(ridges);
+            self.journal
+                .setting(&format!("growth {ids:?}"), &Action::RidgeGrowth(ids, ratio));
             self.change_rules(ridges, |rule| rule.ratio = ratio);
         }
     }
 
     /// Give the ridges equal segments that follow the size of the model.
     pub fn reset_ridge_rules(&mut self, ridges: &[usize]) {
+        self.journal
+            .action(&Action::ResetRidges(self.ridge_ids(ridges)));
         self.change_rules(ridges, |rule| *rule = RidgeRule::default());
     }
 
     /// Lock or unlock the division of the given ridges. Locking fixes the
     /// number of segments a ridge has now.
     pub fn set_ridges_locked(&mut self, ridges: &[usize], locked: bool) {
+        self.journal
+            .action(&Action::LockRidges(self.ridge_ids(ridges), locked));
         let counts: Vec<u32> = ridges
             .iter()
             .map(|&ridge| self.grid_info.ridges[ridge].segments as u32)
@@ -773,6 +964,10 @@ impl Document {
 
     /// Name a ridge, or take its name away with an empty name.
     pub fn set_ridge_name(&mut self, ridge: usize, name: &str) -> Result<(), String> {
+        self.journal.action(&Action::NameRidge(
+            self.info.ridges[ridge].id,
+            name.trim().to_string(),
+        ));
         let mut named = self.ridges().clone();
         let name = name.trim();
         named
@@ -784,6 +979,10 @@ impl Document {
 
     /// Replace all ridges by automatic detection with the current angles.
     pub fn detect(&mut self) -> bool {
+        self.journal.action(&Action::Detect {
+            feature_angle: self.feature_angle,
+            corner_angle: self.corner_angle,
+        });
         let options = RidgeOptions {
             feature_angle_deg: self.feature_angle,
             corner_angle_deg: self.corner_angle,
@@ -794,11 +993,16 @@ impl Document {
 
     /// Remove every ridge.
     pub fn clear_ridges(&mut self) -> bool {
+        self.journal.action(&Action::ClearRidges);
         self.change_ridges(None, |all| *all = RidgeSet::default())
     }
 
     /// Remove ridges by index.
     pub fn delete_ridges(&mut self, ridges: &[usize]) -> bool {
+        self.journal.action(&Action::DeleteRidges {
+            ridges: self.ridge_ids(ridges),
+            join_angle: self.corner_angle,
+        });
         let mut left = self.ridges().clone();
         left.remove(self.mesh(), ridges, self.corner_angle);
         self.change_ridges(None, |all| *all = left)
@@ -816,6 +1020,7 @@ impl Document {
 
     /// Make a path of mesh points a ridge.
     pub fn add_ridge(&mut self, points: &[u32]) -> bool {
+        self.journal.action(&Action::AddRidge(points.to_vec()));
         self.change_ridges(None, |all| {
             all.add(points);
         })
@@ -830,6 +1035,7 @@ impl Document {
     }
 
     pub fn undo(&mut self) {
+        self.journal.action(&Action::Undo);
         if let Some(previous) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.state, previous));
             self.dragging = None;
@@ -838,6 +1044,7 @@ impl Document {
     }
 
     pub fn redo(&mut self) {
+        self.journal.action(&Action::Redo);
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.state, next));
             self.dragging = None;
@@ -866,6 +1073,7 @@ impl Document {
     /// Save the project. Paths of surface files are written relative to the
     /// project file where they can be.
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.journal.action(&Action::Save(path.to_path_buf()));
         let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         if !is_project_path(path) {
             return Err(context(&"a project file ends with .pmesh.json"));
@@ -887,6 +1095,11 @@ impl Document {
     /// Add surface files as parts, with ridges detected by the current
     /// angles. This can be undone. Returns the names of the new parts.
     pub fn import(&mut self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+        self.journal.action(&Action::Import {
+            feature_angle: self.feature_angle,
+            corner_angle: self.corner_angle,
+            files: paths.to_vec(),
+        });
         let options = RidgeOptions {
             feature_angle_deg: self.feature_angle,
             corner_angle_deg: self.corner_angle,
@@ -912,6 +1125,7 @@ impl Document {
     /// Add a box or a sphere as a part, with its ridges detected. This can
     /// be undone. Returns the position of the new part.
     pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
+        self.journal.action(&Action::AddShape(source.clone()));
         let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         let size = source.suggested_mesh_size();
@@ -932,6 +1146,7 @@ impl Document {
     /// Give a box or a sphere other dimensions. Its ridges are detected
     /// again. This can be undone.
     pub fn set_shape(&mut self, part: usize, source: Source) -> Result<(), String> {
+        self.journal.action(&Action::SetShape(part, source.clone()));
         if matches!(source, Source::File(_)) {
             return Err("only boxes and spheres can be changed".into());
         }
@@ -952,6 +1167,7 @@ impl Document {
 
     /// Remove a part with its ridges. This can be undone.
     pub fn remove_part(&mut self, part: usize) -> bool {
+        self.journal.action(&Action::RemovePart(part));
         self.change(None, |state| {
             state.project.remove(part);
             state.surfaces.remove(part);
@@ -1013,6 +1229,7 @@ impl Document {
     /// Take the triangles of a part into the surface mesh as they are, or
     /// make them anew. This can be undone.
     pub fn set_part_kept(&mut self, part: usize, keep: bool) {
+        self.journal.action(&Action::PartKept(part, keep));
         self.change(None, |state| state.project.parts[part].keep_mesh = keep);
     }
 
@@ -1020,6 +1237,10 @@ impl Document {
     /// the project with `None`. This can be undone; dragging the value is
     /// one undo step.
     pub fn set_part_mesh_size(&mut self, part: usize, size: Option<f64>) {
+        self.journal.setting(
+            &format!("mesh size {part}"),
+            &Action::PartMeshSize(part, size),
+        );
         let mut project = self.state.project.clone();
         if project.set_mesh_size(part, size).is_ok() {
             self.change(Some(Setting::Size), |state| state.project = project);
@@ -1027,6 +1248,8 @@ impl Document {
     }
 
     pub fn rename_part(&mut self, part: usize, name: &str) -> Result<(), String> {
+        self.journal
+            .action(&Action::RenamePart(part, name.trim().to_string()));
         let mut project = self.state.project.clone();
         project
             .rename(part, name.trim())
@@ -1039,6 +1262,7 @@ impl Document {
     /// keeps the generated mesh, and it is not an undo step.
     pub fn set_part_visible(&mut self, part: usize, visible: bool) {
         if self.state.project.parts[part].visible != visible {
+            self.journal.action(&Action::PartVisible(part, visible));
             self.state.project.parts[part].visible = visible;
             for state in self.undo.iter_mut().chain(&mut self.redo) {
                 if let Some(entry) = state.project.parts.get_mut(part) {
@@ -1054,6 +1278,10 @@ impl Document {
     pub fn set_part_opacity(&mut self, part: usize, opacity: f64) {
         let opacity = opacity.clamp(MIN_OPACITY, 1.0);
         if self.state.project.parts[part].opacity != opacity {
+            self.journal.setting(
+                &format!("opacity {part}"),
+                &Action::PartOpacity(part, opacity),
+            );
             self.state.project.parts[part].opacity = opacity;
             for state in self.undo.iter_mut().chain(&mut self.redo) {
                 if let Some(entry) = state.project.parts.get_mut(part) {
