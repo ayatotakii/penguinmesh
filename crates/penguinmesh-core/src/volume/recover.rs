@@ -35,7 +35,11 @@ const MAX_RING: usize = 7;
 /// (section 6.2 step 3, stage 1). Every swap brings an edge or a triangle
 /// into the mesh or lowers the number of faces and edges that cross it, so
 /// the work ends. No swap removes an edge or a triangle of the surface.
-pub fn recover_by_swaps(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<Missing, Error> {
+pub fn recover_by_swaps(
+    mesh: &mut WorkMesh,
+    triangles: &[[u32; 3]],
+    watch: &mut dyn FnMut() -> bool,
+) -> Result<Missing, Error> {
     let surface = Surface::new(triangles);
     // An edge that cannot be recovered now may be recovered once others
     // are, so the ones left are tried again as long as that helps.
@@ -44,6 +48,9 @@ pub fn recover_by_swaps(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<M
         let before = edges.len();
         let mut left = Vec::new();
         for [a, b] in edges {
+            if !watch() {
+                return Err(Error::Cancelled);
+            }
             if !recover_edge(mesh, &surface, a, b)? {
                 left.push([a, b]);
             }
@@ -58,6 +65,9 @@ pub fn recover_by_swaps(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<M
         let before = left_triangles.len();
         let mut left = Vec::new();
         for triangle in left_triangles {
+            if !watch() {
+                return Err(Error::Cancelled);
+            }
             let has_edges = (0..3).all(|k| {
                 mesh.tet_with_edge(triangle[k], triangle[(k + 1) % 3])
                     .is_some()
@@ -86,9 +96,13 @@ const MAX_ADDED: usize = 20;
 /// by swaps, and where swaps do not get further, by adding points inside
 /// and swapping again. No point is put on the surface. Returns what is
 /// still missing and the number of points added.
-pub fn recover(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<(Missing, usize), Error> {
+pub fn recover(
+    mesh: &mut WorkMesh,
+    triangles: &[[u32; 3]],
+    watch: &mut dyn FnMut() -> bool,
+) -> Result<(Missing, usize), Error> {
     let surface = Surface::new(triangles);
-    let mut missing = recover_by_swaps(mesh, triangles)?;
+    let mut missing = recover_by_swaps(mesh, triangles, watch)?;
     let mut added = 0;
     // An edge or triangle recovered with added points may free others, so
     // the ones left are tried again as long as that helps.
@@ -99,6 +113,9 @@ pub fn recover(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<(Missing, 
         }
         let mut edges = Vec::new();
         for [a, b] in std::mem::take(&mut missing.edges) {
+            if !watch() {
+                return Err(Error::Cancelled);
+            }
             let mut done = recover_edge(mesh, &surface, a, b)?;
             for _ in 0..MAX_ADDED {
                 if done {
@@ -136,6 +153,9 @@ pub fn recover(mesh: &mut WorkMesh, triangles: &[[u32; 3]]) -> Result<(Missing, 
         missing.edges = edges;
         let mut left = Vec::new();
         for triangle in std::mem::take(&mut missing.triangles) {
+            if !watch() {
+                return Err(Error::Cancelled);
+            }
             let has_edges = (0..3).all(|k| {
                 mesh.tet_with_edge(triangle[k], triangle[(k + 1) % 3])
                     .is_some()
@@ -834,7 +854,7 @@ mod tests {
     fn recovered(surface: &TriMesh) -> (WorkMesh, Missing) {
         let start = delaunay(&surface.points).unwrap();
         let mut mesh = WorkMesh::new(&start);
-        let missing = recover_by_swaps(&mut mesh, &surface.triangles).unwrap();
+        let missing = recover_by_swaps(&mut mesh, &surface.triangles, &mut || true).unwrap();
         // Still a valid mesh of the same box.
         let live: Vec<u32> = mesh.live().collect();
         for &t in &live {
@@ -893,7 +913,7 @@ mod tests {
             [0.0, 0.0, 1.0],
         ];
         let mut mesh = WorkMesh::new(&delaunay(&points).unwrap());
-        match recover_by_swaps(&mut mesh, &[[0, 1, 2]]) {
+        match recover_by_swaps(&mut mesh, &[[0, 1, 2]], &mut || true) {
             Err(Error::InvalidInput(message)) => assert!(message.contains("point 3"), "{message}"),
             other => panic!("{other:?}"),
         }

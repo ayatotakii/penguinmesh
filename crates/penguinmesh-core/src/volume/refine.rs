@@ -4,7 +4,8 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use super::delaunay::NONE;
+use super::delaunay::{BOX_CORNERS, NONE};
+use super::fill::{VolumeProgress, VolumeStage};
 use super::predicates::{in_sphere, orient};
 use super::quality::tet_volume;
 use super::recover::{Surface, pierces};
@@ -35,6 +36,8 @@ pub(super) struct Refiner<'a> {
     /// The first point that may be moved or removed: the points before it
     /// are those of the surface and the corners of the box.
     pub first_free: u32,
+    /// Told how far the work has come; returns false to stop it.
+    pub watch: &'a mut dyn FnMut(VolumeProgress) -> bool,
 }
 
 pub(super) fn distance(a: Vec3, b: Vec3) -> f64 {
@@ -63,6 +66,7 @@ impl Refiner<'_> {
         self.reconnect(all)?;
         let mut added = 0;
         for _ in 0..MAX_ROUNDS {
+            self.report(VolumeStage::AddingPoints)?;
             let accepted = self.candidates();
             if accepted.is_empty() {
                 break;
@@ -81,6 +85,20 @@ impl Refiner<'_> {
             self.reconnect(changed)?;
         }
         Ok(added)
+    }
+
+    /// Tell the watcher where the work is, and stop if it says so.
+    pub(super) fn report(&mut self, stage: VolumeStage) -> Result<(), Error> {
+        let progress = VolumeProgress {
+            stage,
+            points: self.mesh.points.len() - BOX_CORNERS,
+            tetrahedra: self.mesh.live().count(),
+        };
+        if (self.watch)(progress) {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
     }
 
     /// The corners of a tetrahedron in an order that depends on its points

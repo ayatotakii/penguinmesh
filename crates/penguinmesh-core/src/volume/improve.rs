@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use super::fill::VolumeStage;
 use super::predicates::orient;
 use super::recover::removal_options;
 use super::refine::{Criterion, Refiner, distance, quality};
@@ -30,6 +31,7 @@ impl Refiner<'_> {
     pub fn improve(&mut self) -> Result<(), Error> {
         // Smoothing and reconnection, the first pass without smoothing.
         for pass in 0..PASSES {
+            self.report(VolumeStage::Improving)?;
             if pass > 0 {
                 self.smooth_all();
             }
@@ -39,6 +41,7 @@ impl Refiner<'_> {
         // The bad tetrahedra, the worst first.
         let bad = BAD_ANGLE_DEG.to_radians().sin();
         for _ in 0..MAX_SWEEPS {
+            self.report(VolumeStage::Improving)?;
             let mut list: Vec<(f64, u32)> = self
                 .mesh
                 .live()

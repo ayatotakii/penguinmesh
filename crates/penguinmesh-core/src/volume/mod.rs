@@ -11,4 +11,7 @@ mod refine;
 pub mod work;
 
 pub use delaunay::{Tetrahedralization, delaunay};
-pub use fill::{VolumeCheck, VolumeMesh, VolumeOptions, check_volume, fill};
+pub use fill::{
+    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage, check_volume, fill,
+    fill_watched,
+};

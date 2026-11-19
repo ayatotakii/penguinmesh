@@ -60,11 +60,24 @@ impl Tetrahedralization {
 /// on one sphere are decided by their numbers (section 6.3), and no flat
 /// tetrahedron is made.
 pub fn delaunay(points: &[Vec3]) -> Result<Tetrahedralization, Error> {
+    delaunay_watched(points, &mut |_, _| true)
+}
+
+/// As [`delaunay`], telling `watch` now and then how many points are in
+/// and how many tetrahedra there are. When `watch` returns false the work
+/// stops with [`Error::Cancelled`].
+pub fn delaunay_watched(
+    points: &[Vec3],
+    watch: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Tetrahedralization, Error> {
     if let Some(i) = points.iter().position(|p| p.iter().any(|x| !x.is_finite())) {
         return Err(Error::InvalidInput(format!("point {i} is not finite")));
     }
     let mut builder = Builder::around(points)?;
-    for point in insertion_order(points) {
+    for (done, point) in insertion_order(points).into_iter().enumerate() {
+        if done % 4096 == 0 && !watch(done, builder.tets.len() - builder.free.len()) {
+            return Err(Error::Cancelled);
+        }
         builder.insert(point)?;
     }
     Ok(builder.finish(points.len()))

@@ -1039,7 +1039,7 @@ impl App {
             if filling {
                 if ui
                     .button("Cancel")
-                    .on_hover_text("Stop waiting. Nothing is kept.")
+                    .on_hover_text("Stop generating. Nothing is kept.")
                     .clicked()
                 {
                     document.cancel_volume();
@@ -1059,6 +1059,20 @@ impl App {
                 };
             }
         });
+        if let Some(progress) = document.volume_progress() {
+            use penguinmesh_core::volume::VolumeStage;
+            let stage = match progress.stage {
+                VolumeStage::Triangulating => "Joining the points of the surface",
+                VolumeStage::Recovering => "Recovering the surface",
+                VolumeStage::AddingPoints => "Adding points inside",
+                VolumeStage::Improving => "Improving the worst tetrahedra",
+            };
+            ui.label(format!("{stage}…"));
+            ui.label(format!(
+                "{} tetrahedra, {} points so far",
+                progress.tetrahedra, progress.points
+            ));
+        }
         if let Some(volume) = &document.volume {
             let c = &volume.check;
             ui.label(format!(
@@ -1104,6 +1118,14 @@ impl App {
                      tells their smallest dihedral angle: red near 0°, yellow at 30°, \
                      green from 70°.",
                 );
+            ui.horizontal(|ui| {
+                ui.label("Opacity");
+                ui.add(egui::Slider::new(&mut cut.opacity, MIN_OPACITY..=1.0).show_value(false))
+                    .on_hover_text(
+                        "How much the volume mesh hides what lies behind it: \
+                         to the right it hides everything.",
+                    );
+            });
             document.set_cut(cut);
         } else if !document.is_filling() {
             ui.weak("Not generated yet.");

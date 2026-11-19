@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
-use super::delaunay::{NONE, delaunay};
+use super::delaunay::{NONE, delaunay_watched};
 use super::predicates::orient;
 use super::quality::{tet_dihedral_angles_deg, tet_mean_ratio, tet_volume};
 use super::recover::{Surface, recover};
@@ -107,9 +107,43 @@ fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeField, Vec<f
     (SizeField::new(border, options.gradation, max_size), given)
 }
 
+/// What the generation of a volume mesh is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeStage {
+    /// Joining the points of the surface by tetrahedra (step 2).
+    #[default]
+    Triangulating,
+    /// Bringing the edges and triangles of the surface into them (step 3).
+    Recovering,
+    /// Adding points inside and reconnecting (step 5).
+    AddingPoints,
+    /// Improving the worst tetrahedra (step 6).
+    Improving,
+}
+
+/// How far the generation of a volume mesh has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeProgress {
+    pub stage: VolumeStage,
+    /// Points and tetrahedra at this moment. Until the regions are told
+    /// apart, the tetrahedra outside the region are counted too.
+    pub points: usize,
+    pub tetrahedra: usize,
+}
+
 /// Fill the region enclosed by `surface` with tetrahedra: the regions an
 /// odd number of surfaces away from the outside (section 6.2).
 pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Error> {
+    fill_watched(surface, options, &mut |_| true)
+}
+
+/// As [`fill`], reporting progress to `watch` now and then. When `watch`
+/// returns false the generation stops with [`Error::Cancelled`].
+pub fn fill_watched(
+    surface: &TriMesh,
+    options: &VolumeOptions,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<VolumeMesh, Error> {
     check_input(surface)?;
     let positive = |x: f64| x > 0.0 && x.is_finite();
     if options.gradation < 0.0
@@ -121,9 +155,21 @@ pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Er
         ));
     }
     // Step 2: the tetrahedra of the points of the surface.
-    let mut mesh = WorkMesh::new(&delaunay(&surface.points)?);
+    let start = delaunay_watched(&surface.points, &mut |points, tetrahedra| {
+        watch(VolumeProgress {
+            stage: VolumeStage::Triangulating,
+            points,
+            tetrahedra,
+        })
+    })?;
+    let mut mesh = WorkMesh::new(&start);
     // Step 3: the edges and triangles of the surface.
-    let (missing, _) = recover(&mut mesh, &surface.triangles)?;
+    let at_recovery = VolumeProgress {
+        stage: VolumeStage::Recovering,
+        points: surface.points.len(),
+        tetrahedra: start.tets.len(),
+    };
+    let (missing, _) = recover(&mut mesh, &surface.triangles, &mut || watch(at_recovery))?;
     if !missing.is_empty() {
         return Err(Error::Failed(format!(
             "{} edges and {} triangles of the surface could not be recovered without points on the \
@@ -160,6 +206,7 @@ pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Er
         let constraints = Surface::new(&surface.triangles);
         let mut refiner = Refiner {
             first_free: first_free as u32,
+            watch,
             mesh: &mut mesh,
             surface: &constraints,
             size,
@@ -527,9 +574,8 @@ mod tests {
         surface
     }
 
-    #[test]
-    fn points_are_added_inside_at_the_spacing_of_the_surface() {
-        // The surface mesh of a cube, of edge length about 0.25.
+    /// The surface mesh of a cube, of edge length about 0.25.
+    fn cube_mesh() -> TriMesh {
         use crate::ridge::{RidgeOptions, RidgeSet};
         use crate::spacing::distribute_points;
         use crate::surface::{SurfaceOptions, generate_surface};
@@ -543,7 +589,12 @@ mod tests {
             &SurfaceOptions::new(0.25),
         )
         .unwrap();
-        let surface = made.mesh;
+        made.mesh
+    }
+
+    #[test]
+    fn points_are_added_inside_at_the_spacing_of_the_surface() {
+        let surface = cube_mesh();
 
         let mesh = fill(&surface, &VolumeOptions::default()).unwrap();
         let check = check_volume(&surface, &mesh, &VolumeOptions::default());
@@ -584,6 +635,43 @@ mod tests {
             fill(&surface, &plain()).unwrap(),
             fill(&surface, &plain()).unwrap()
         );
+    }
+
+    #[test]
+    fn progress_is_reported_and_the_generation_can_be_stopped() {
+        let surface = cube_mesh();
+        let options = VolumeOptions::default();
+        let mut stages = Vec::new();
+        let mesh = fill_watched(&surface, &options, &mut |progress| {
+            if stages.last() != Some(&progress.stage) {
+                stages.push(progress.stage);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            stages,
+            [
+                VolumeStage::Triangulating,
+                VolumeStage::Recovering,
+                VolumeStage::AddingPoints,
+                VolumeStage::Improving
+            ]
+        );
+        // Watching changes nothing.
+        assert_eq!(mesh, fill(&surface, &options).unwrap());
+        // Stopped at any stage, nothing comes back.
+        for stop_at in [
+            VolumeStage::Triangulating,
+            VolumeStage::Recovering,
+            VolumeStage::AddingPoints,
+            VolumeStage::Improving,
+        ] {
+            let stopped = fill_watched(&surface, &options, &mut |progress| {
+                progress.stage != stop_at
+            });
+            assert!(matches!(stopped, Err(Error::Cancelled)), "{stop_at:?}");
+        }
     }
 
     #[test]

@@ -26,7 +26,9 @@ use penguinmesh_core::surface::{
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
-use penguinmesh_core::volume::{VolumeCheck, VolumeMesh, VolumeOptions, check_volume, fill};
+use penguinmesh_core::volume::{
+    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume, fill_watched,
+};
 
 use crate::scene::Scene;
 
@@ -55,6 +57,23 @@ pub struct Cut {
     pub position: f64,
     /// Keep the side with the larger coordinates instead of the smaller.
     pub flip: bool,
+    /// How much the mesh hides what lies behind it: 1 hides everything.
+    pub opacity: f64,
+}
+
+/// A volume mesh being generated in the background.
+struct VolumeJob {
+    result: Receiver<VolumeResult>,
+    progress: Arc<Mutex<VolumeProgress>>,
+    /// Set to ask the generation to stop.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for VolumeJob {
+    fn drop(&mut self) {
+        // Nobody waits for the result any more: do not let it run on.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 type VolumeResult = Result<(VolumeMesh, VolumeCheck), String>;
@@ -147,7 +166,7 @@ pub struct Document {
     /// The volume mesh made from the generated surface mesh, if any. It is
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
-    volume_job: Option<Receiver<VolumeResult>>,
+    volume_job: Option<VolumeJob>,
     /// Where the volume mesh is cut open.
     cut: Cut,
     undo: Vec<State>,
@@ -236,6 +255,7 @@ impl Document {
                 axis: 1,
                 position: 0.5,
                 flip: true,
+                opacity: 1.0,
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -445,8 +465,17 @@ impl Document {
             ..VolumeOptions::default()
         };
         let (sender, receiver) = channel();
+        let progress = Arc::new(Mutex::new(VolumeProgress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (shown, stop) = (progress.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let result = fill(&surface, &options)
+            let mut watch = |now: VolumeProgress| {
+                if let Ok(mut slot) = shown.lock() {
+                    *slot = now;
+                }
+                !stop.load(Ordering::Relaxed)
+            };
+            let result = fill_watched(&surface, &options, &mut watch)
                 .map(|mesh| {
                     let check = check_volume(&surface, &mesh, &options);
                     (mesh, check)
@@ -455,7 +484,11 @@ impl Document {
             // Nobody listens any more if the surface mesh changed meanwhile.
             let _ = sender.send(result);
         });
-        self.volume_job = Some(receiver);
+        self.volume_job = Some(VolumeJob {
+            result: receiver,
+            progress,
+            cancel,
+        });
         Ok(())
     }
 
@@ -463,16 +496,21 @@ impl Document {
         self.volume_job.is_some()
     }
 
-    /// Stop waiting for the volume mesh. What is being computed is thrown
-    /// away when it arrives.
+    /// How far the volume mesh being generated has come.
+    pub fn volume_progress(&self) -> Option<VolumeProgress> {
+        let job = self.volume_job.as_ref()?;
+        job.progress.lock().ok().map(|progress| *progress)
+    }
+
+    /// Stop generating the volume mesh.
     pub fn cancel_volume(&mut self) {
-        self.volume_job = None;
+        self.volume_job = None; // dropping the job asks it to stop
     }
 
     /// Take over a volume mesh that has finished. Returns the outcome
     /// once, when it arrives.
     pub fn poll_volume(&mut self) -> Option<Result<(), String>> {
-        let outcome = match self.volume_job.as_ref()?.try_recv() {
+        let outcome = match self.volume_job.as_ref()?.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the volume mesh generation stopped".into()),
@@ -501,6 +539,7 @@ impl Document {
             axis: cut.axis.min(2),
             position: cut.position.clamp(0.0, 1.0),
             flip: cut.flip,
+            opacity: cut.opacity.clamp(MIN_OPACITY, 1.0),
         };
         if cut == self.cut {
             return;
@@ -522,8 +561,14 @@ impl Document {
             high = high.max(p[axis]);
         }
         let value = low + self.cut.position * (high - low);
-        self.scene
-            .of_volume(mesh, neighbors, axis, value, self.cut.flip)
+        self.scene.of_volume(
+            mesh,
+            neighbors,
+            axis,
+            value,
+            self.cut.flip,
+            self.cut.opacity as f32,
+        )
     }
 
     /// Write the generated volume mesh as .vtk, with the quality of every

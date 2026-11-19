@@ -305,7 +305,8 @@ impl Scene {
     /// `axis = value` are drawn whole: their faces on the boundary, and the
     /// faces they show where their neighbours were taken away. With `flip`
     /// the other side is kept. The colour of a face tells the smallest
-    /// dihedral angle of its tetrahedron.
+    /// dihedral angle of its tetrahedron. With `opacity` below 1 the faces
+    /// let what lies behind them show through.
     pub fn of_volume(
         &self,
         mesh: &VolumeMesh,
@@ -313,6 +314,7 @@ impl Scene {
         axis: usize,
         value: f64,
         flip: bool,
+        opacity: f32,
     ) -> Scene {
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let kept: Vec<bool> = (0..mesh.tets.len())
@@ -357,17 +359,22 @@ impl Scene {
                     surface.push(SurfaceVertex {
                         position: corner.to_array(),
                         normal: normal.to_array(),
-                        color: [r, g, b, 1.0],
+                        color: [r, g, b, opacity],
                         bary,
                     });
                 }
             }
         }
+        let (surface, transparent) = if opacity < 1.0 {
+            (Vec::new(), surface)
+        } else {
+            (surface, Vec::new())
+        };
         Scene {
             origin: self.origin,
             radius: self.radius,
             surface,
-            transparent: Vec::new(),
+            transparent,
             lines: Vec::new(),
             corners: Vec::new(),
             mesh_points: Vec::new(),
@@ -523,14 +530,19 @@ mod tests {
         let frame = Scene::new(&surface, &graph, Vec::new());
         let neighbors = neighbors_of(&mesh.tets);
         // With the cut beyond the mesh, the boundary is drawn: 6 faces.
-        let whole = frame.of_volume(&mesh, &neighbors, 0, 2.0, false);
+        let whole = frame.of_volume(&mesh, &neighbors, 0, 2.0, false, 1.0);
         assert_eq!(whole.surface.len(), 6 * 3);
         // Cut between the two, the one on the lower side is drawn whole:
         // its 4 faces, one of them where the other was taken away.
-        let half = frame.of_volume(&mesh, &neighbors, 0, 0.0, false);
+        let half = frame.of_volume(&mesh, &neighbors, 0, 0.0, false, 1.0);
         assert_eq!(half.surface.len(), 4 * 3);
-        let other = frame.of_volume(&mesh, &neighbors, 0, 0.0, true);
+        let other = frame.of_volume(&mesh, &neighbors, 0, 0.0, true, 1.0);
         assert_eq!(other.surface.len(), 4 * 3);
+        // See-through, the same faces are drawn after everything else.
+        let glass = frame.of_volume(&mesh, &neighbors, 0, 0.0, false, 0.4);
+        assert!(glass.surface.is_empty());
+        assert_eq!(glass.transparent.len(), 4 * 3);
+        assert_eq!(glass.transparent[0].color[3], 0.4);
         // Every face is seen from outside its tetrahedron: its normal
         // points away from the middle of the tetrahedron it belongs to.
         let middle = frame.to_local([-0.25, 0.25, 0.25]);

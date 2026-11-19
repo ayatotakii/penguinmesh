@@ -117,7 +117,7 @@ The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.stl`
 
 The triangles of the surface are brought into the tetrahedra by swaps and, where these do not suffice, with points added inside; no point is put on the surface. A surface for which this fails is refused with a message.
 
-In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background. The volume mesh is shown cut open along whole tetrahedra: *Cut* chooses the axis and the side, the slider the place. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°). **Export…** saves it as `.vtk`.
+In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown cut open along whole tetrahedra: *Cut* chooses the axis and the side, the slider the place, and *Opacity* lets what lies behind show through. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°). **Export…** saves it as `.vtk`.
 
 ## Documentation
 
