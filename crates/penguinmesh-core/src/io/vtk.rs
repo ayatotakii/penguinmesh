@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use crate::math::Vec3;
+use crate::math::{Vec3, norm, sub};
 use crate::{Error, TriMesh};
 
 /// One scalar value per cell (triangle or line), written as VTK cell data.
@@ -25,48 +25,80 @@ pub enum VtkEncoding {
 
 /// Cell type of a triangle in VTK.
 const VTK_TRIANGLE: i32 = 5;
+/// Cell type of a quadrilateral in VTK.
+const VTK_QUAD: i32 = 9;
 
 /// Write a surface mesh as a legacy VTK unstructured grid.
 pub fn write_vtk(
-    mut w: impl Write,
+    w: impl Write,
     mesh: &TriMesh,
     cell_data: &[CellData],
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
-    let cells = mesh.triangles.len();
+    let faces: Vec<&[u32]> = mesh.triangles.iter().map(|t| t.as_slice()).collect();
+    write_vtk_faces(w, &mesh.points, &faces, cell_data, encoding)
+}
+
+/// Write a surface of triangles and quadrilaterals as a legacy VTK
+/// unstructured grid: a face of three points is a triangle cell, one of
+/// four a quadrilateral cell. The points of a face go round it.
+pub fn write_vtk_faces(
+    mut w: impl Write,
+    points: &[Vec3],
+    faces: &[&[u32]],
+    cell_data: &[CellData],
+    encoding: VtkEncoding,
+) -> Result<(), Error> {
+    if let Some(face) = faces.iter().find(|f| !matches!(f.len(), 3 | 4)) {
+        return Err(Error::InvalidInput(format!(
+            "a face of {} points is neither a triangle nor a quadrilateral",
+            face.len()
+        )));
+    }
+    let cells = faces.len();
     check_cell_data(cell_data, cells)?;
     let binary = encoding == VtkEncoding::Binary;
     writeln!(w, "# vtk DataFile Version 3.0")?;
     writeln!(w, "PenguinMesh surface")?;
     writeln!(w, "{}", if binary { "BINARY" } else { "ASCII" })?;
     writeln!(w, "DATASET UNSTRUCTURED_GRID")?;
-    writeln!(w, "POINTS {} double", mesh.points.len())?;
+    writeln!(w, "POINTS {} double", points.len())?;
     if binary {
-        let values: Vec<f64> = mesh.points.iter().flatten().copied().collect();
+        let values: Vec<f64> = points.iter().flatten().copied().collect();
         write_f64(&mut w, &values)?;
     } else {
-        for [x, y, z] in &mesh.points {
+        for [x, y, z] in points {
             writeln!(w, "{x} {y} {z}")?;
         }
     }
-    writeln!(w, "CELLS {} {}", cells, cells * 4)?;
+    let size: usize = faces.iter().map(|f| f.len() + 1).sum();
+    writeln!(w, "CELLS {cells} {size}")?;
     if binary {
-        let mut values = Vec::with_capacity(cells * 4);
-        for [a, b, c] in &mesh.triangles {
-            values.extend([3, *a as i32, *b as i32, *c as i32]);
+        let mut values = Vec::with_capacity(size);
+        for face in faces {
+            values.push(face.len() as i32);
+            values.extend(face.iter().map(|&v| v as i32));
         }
         write_i32(&mut w, &values)?;
     } else {
-        for [a, b, c] in &mesh.triangles {
-            writeln!(w, "3 {a} {b} {c}")?;
+        for face in faces {
+            let ids: Vec<String> = face.iter().map(u32::to_string).collect();
+            writeln!(w, "{} {}", face.len(), ids.join(" "))?;
         }
     }
+    let kind = |face: &&[u32]| {
+        if face.len() == 3 {
+            VTK_TRIANGLE
+        } else {
+            VTK_QUAD
+        }
+    };
     writeln!(w, "CELL_TYPES {cells}")?;
     if binary {
-        write_i32(&mut w, &vec![VTK_TRIANGLE; cells])?;
+        write_i32(&mut w, &faces.iter().map(kind).collect::<Vec<i32>>())?;
     } else {
-        for _ in 0..cells {
-            writeln!(w, "{VTK_TRIANGLE}")?;
+        for face in faces {
+            writeln!(w, "{}", kind(face))?;
         }
     }
     if cell_data.is_empty() {
@@ -171,12 +203,18 @@ fn write_i32(w: &mut impl Write, values: &[i32]) -> Result<(), Error> {
 /// A surface read from a VTK file, with its cell data by name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VtkSurface {
+    /// The cells as triangles: a quadrilateral cell is two triangles, split
+    /// along its shorter diagonal.
     pub mesh: TriMesh,
+    /// The quadrilateral cells.
+    pub quads: Vec<[u32; 4]>,
+    /// One value for every cell of the file.
     pub cell_data: Vec<(String, Vec<f64>)>,
 }
 
-/// Read a legacy VTK unstructured grid of triangles, ASCII or binary, as
-/// [`write_vtk`] writes it: points, triangle cells and scalar cell data.
+/// Read a legacy VTK unstructured grid of triangles and quadrilaterals,
+/// ASCII or binary, as [`write_vtk_faces`] writes it: points, cells and
+/// scalar cell data.
 pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
     let mut r = VtkReader { bytes, at: 0 };
     let bad = |what: String| Error::Format(format!("VTK: {what}"));
@@ -193,8 +231,10 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
         return Err(bad("only unstructured grids are read".into()));
     }
     let mut mesh = TriMesh::default();
+    let mut quads = Vec::new();
     let mut cell_data = Vec::new();
     let mut cells = 0;
+    let mut sizes = Vec::new();
     while let Some(line) = r.next_line()? {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
@@ -207,24 +247,58 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
             ["CELLS", n, size] => {
                 cells = number(n)?;
                 let values = r.integers(number(size)?, binary)?;
-                for cell in values.chunks(4) {
-                    if cell.len() != 4 || cell[0] != 3 {
-                        return Err(bad("only triangles are read".into()));
-                    }
-                    let point = |i: i64| {
-                        u32::try_from(i)
-                            .ok()
-                            .filter(|&p| (p as usize) < mesh.points.len())
-                            .ok_or_else(|| bad(format!("there is no point {i}")))
+                let point = |i: i64| {
+                    u32::try_from(i)
+                        .ok()
+                        .filter(|&p| (p as usize) < mesh.points.len())
+                        .ok_or_else(|| bad(format!("there is no point {i}")))
+                };
+                let mut at = 0;
+                while at < values.len() {
+                    let corners = match values[at] {
+                        3 => 3,
+                        4 => 4,
+                        _ => return Err(bad("only triangles and quadrilaterals are read".into())),
                     };
-                    mesh.triangles
-                        .push([point(cell[1])?, point(cell[2])?, point(cell[3])?]);
+                    let cell = values
+                        .get(at + 1..at + 1 + corners)
+                        .ok_or_else(|| bad("a cell is cut short".into()))?;
+                    let ids = cell
+                        .iter()
+                        .map(|&i| point(i))
+                        .collect::<Result<Vec<u32>, _>>()?;
+                    sizes.push(corners);
+                    if let [a, b, c] = ids[..] {
+                        mesh.triangles.push([a, b, c]);
+                    } else {
+                        let c = [ids[0], ids[1], ids[2], ids[3]];
+                        let p = c.map(|v| mesh.points[v as usize]);
+                        let length = |u: usize, v: usize| norm(sub(p[u], p[v]));
+                        if length(0, 2) <= length(1, 3) {
+                            mesh.triangles
+                                .extend([[c[0], c[1], c[2]], [c[0], c[2], c[3]]]);
+                        } else {
+                            mesh.triangles
+                                .extend([[c[0], c[1], c[3]], [c[1], c[2], c[3]]]);
+                        }
+                        quads.push(c);
+                    }
+                    at += corners + 1;
                 }
             }
             ["CELL_TYPES", n] => {
                 let types = r.integers(number(n)?, binary)?;
-                if types.iter().any(|&t| t != i64::from(VTK_TRIANGLE)) {
-                    return Err(bad("only triangles are read".into()));
+                let expected = |corners: &usize| {
+                    i64::from(if *corners == 3 {
+                        VTK_TRIANGLE
+                    } else {
+                        VTK_QUAD
+                    })
+                };
+                if types.len() != sizes.len()
+                    || types.iter().zip(&sizes).any(|(&t, s)| t != expected(s))
+                {
+                    return Err(bad("only triangles and quadrilaterals are read".into()));
                 }
             }
             ["CELL_DATA", n] => {
@@ -246,10 +320,14 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
             other => return Err(bad(format!("cannot read '{}'", other.join(" ")))),
         }
     }
-    if mesh.triangles.len() != cells {
+    if sizes.len() != cells {
         return Err(bad("the cells are missing".into()));
     }
-    Ok(VtkSurface { mesh, cell_data })
+    Ok(VtkSurface {
+        mesh,
+        quads,
+        cell_data,
+    })
 }
 
 fn number<T: std::str::FromStr>(word: &str) -> Result<T, Error> {
@@ -492,6 +570,39 @@ mod tests {
         // Cut short, or of another kind: an error, not a panic.
         assert!(read_vtk(&binary[..binary.len() / 2]).is_err());
         assert!(read_vtk(b"# vtk DataFile Version 3.0\nx\nASCII\nDATASET POLYDATA\n").is_err());
+    }
+
+    #[test]
+    fn quadrilaterals_are_written_as_quad_cells_and_read_back_as_triangles() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [4.0, 0.5, 0.0],
+        ];
+        let faces: [&[u32]; 2] = [&[0, 1, 2, 3], &[1, 4, 2]];
+        let values = [1.0, 2.0];
+        let data = [CellData {
+            name: "patch",
+            values: &values,
+        }];
+        for encoding in [VtkEncoding::Ascii, VtkEncoding::Binary] {
+            let mut out = Vec::new();
+            write_vtk_faces(&mut out, &points, &faces, &data, encoding).unwrap();
+            if encoding == VtkEncoding::Ascii {
+                let text = String::from_utf8(out.clone()).unwrap();
+                assert!(text.contains("CELLS 2 9\n4 0 1 2 3\n3 1 4 2\n"), "{text}");
+                assert!(text.contains("CELL_TYPES 2\n9\n5\n"), "{text}");
+            }
+            let read = read_vtk(&out).unwrap();
+            assert_eq!(read.quads, [[0, 1, 2, 3]]);
+            // Split along the shorter diagonal, 1-3.
+            assert_eq!(read.mesh.triangles, [[0, 1, 3], [1, 2, 3], [1, 4, 2]]);
+            assert_eq!(read.cell_data, [("patch".to_string(), values.to_vec())]);
+        }
+        let five: [&[u32]; 1] = [&[0, 1, 4, 2, 3]];
+        assert!(write_vtk_faces(Vec::new(), &points, &five, &[], VtkEncoding::Ascii).is_err());
     }
 
     #[test]

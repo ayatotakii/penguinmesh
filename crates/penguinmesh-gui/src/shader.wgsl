@@ -7,7 +7,8 @@ struct Globals {
     eye: vec4<f32>,            // xyz: camera position
     viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
     style: vec4<f32>,          // x: draw triangle edges; y: colour by patch;
-                               // z: unused; w: hovered ridge (-1: none)
+                               // z: selected patch (-1: none);
+                               // w: hovered ridge (-1: none)
     sizes: vec4<f32>,          // x: ridge width; y: highlighted ridge width;
                                // z: corner size; w: mesh point size (pixels)
     surface_color: vec4<f32>,
@@ -41,6 +42,7 @@ struct SurfaceIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,   // a: opacity of the part
     @location(3) bary: vec3<f32>,
+    @location(4) patch_id: f32,      // -1 for none
 }
 
 struct SurfaceOut {
@@ -49,6 +51,7 @@ struct SurfaceOut {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) bary: vec3<f32>,
+    @location(4) @interpolate(flat) patch_id: f32,
 }
 
 @vertex
@@ -59,6 +62,7 @@ fn surface_vs(in: SurfaceIn) -> SurfaceOut {
     out.normal = in.normal;
     out.color = in.color;
     out.bary = in.bary;
+    out.patch_id = in.patch_id;
     return out;
 }
 
@@ -70,6 +74,10 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     let diffuse = abs(dot(n, v));
 
     var base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
+    // The selected patch, in the colour of selections.
+    if (g.style.z >= 0.0 && in.patch_id >= 0.0 && abs(in.patch_id - g.style.z) < 0.5) {
+        base = mix(base, g.selected_color.rgb, 0.6);
+    }
     if (!front) {
         base = mix(base, g.back_color.rgb, 0.65);
     }

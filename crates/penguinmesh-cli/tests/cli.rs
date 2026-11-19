@@ -707,3 +707,143 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     assert!(error.contains("ends with .pmesh.json"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
+    let dir = workdir("quads");
+    let sample = sample();
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "set", "p.pmesh.json", "--size", "0.1"]);
+    // The bottom of the box by its number, a side by a triangle of the part.
+    let text = run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--patch",
+        "0,box_cylinder:4",
+        "--patch-method",
+        "structured-quads",
+    ]);
+    assert!(
+        text.contains("patch 2 (box_cylinder:4) structured-quads"),
+        "{text}"
+    );
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(
+        saved.contains("\"method\": \"structured_quads\""),
+        "{saved}"
+    );
+    let listed = run(&["ridges", "p.pmesh.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let patches = listed["patches"].as_array().unwrap();
+    assert_eq!(patches[0]["method"], "structured_quads");
+    assert_eq!(patches[2]["part_triangle"], 4);
+    assert_eq!(patches[1]["method"], "triangles");
+    let report = run(&["surface", "p.pmesh.json", "--json", "-o", "mesh.vtk"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    // The bottom is 2 by 1 (20 by 10 cells), the side 1 by 1 (10 by 10).
+    assert_eq!(report["quads"]["quads"], 300);
+    assert_eq!(report["quads"]["not_convex"], 0);
+    assert_eq!(report["self_intersections"], 0);
+    let vtk = std::fs::read(dir.join("mesh.vtk")).unwrap();
+    assert!(String::from_utf8_lossy(&vtk).contains("scaled_jacobian"));
+    // The volume mesh takes the quadrilaterals as two triangles each.
+    let volume = run(&["volume", "mesh.vtk", "--json"]);
+    let volume: serde_json::Value = serde_json::from_str(&volume).unwrap();
+    assert_eq!(volume["surface_triangles_missing"], 0);
+    assert_eq!(patches[0]["can_be_grid"], true);
+    assert_eq!(patches[6]["can_be_grid"], false);
+    // The top of the box has a hole: it cannot be set to a grid, the
+    // reason is given, and the project stays as it is (quad-surface-meshing
+    // 6.1). Patch 1 could be one, but is not set either.
+    let before = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    let error = fails(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--patch",
+            "1,6",
+            "--patch-method",
+            "structured-quads",
+        ],
+        &dir,
+    );
+    assert!(
+        error.contains(
+            "patch 6 cannot be a structured grid: its border is 2 loops with 5 ridges in all"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap(),
+        before
+    );
+    // The conditions can break after a patch was set: a ridge of the
+    // bottom gets another number of segments. The patch stays set, the
+    // change is warned of, the list of ridges says so, and generating
+    // fails with the reason instead of making triangles.
+    let ridge = patches[0]["ridges"][0].as_u64().unwrap().to_string();
+    let text = run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--ridge",
+        &ridge,
+        "--segments",
+        "7",
+    ]);
+    let reason = format!("ridge {ridge} has 7 segments and the opposite ridge");
+    assert!(
+        text.contains("warning: patch 0 is set to structured-quads and cannot be")
+            && text.contains(&reason),
+        "{text}"
+    );
+    let listed = run(&["ridges", "p.pmesh.json"]);
+    assert!(
+        listed.contains("patch 0 cannot be a structured grid: opposite ridges"),
+        "{listed}"
+    );
+    let error = fails(&["surface", "p.pmesh.json"], &dir);
+    assert!(
+        error.contains("patch 0 cannot be a structured grid") && error.contains(&reason),
+        "{error}"
+    );
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--ridge",
+        &ridge,
+        "--auto",
+    ]);
+    run(&["surface", "p.pmesh.json"]);
+    // Back to triangles.
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--patch",
+        "0,2",
+        "--patch-method",
+        "triangles",
+    ]);
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!saved.contains("patch_methods"), "{saved}");
+    let error = fails(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--patch",
+            "0",
+            "--patch-method",
+            "hexagons",
+        ],
+        &dir,
+    );
+    assert!(error.contains("not a way to mesh a patch"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

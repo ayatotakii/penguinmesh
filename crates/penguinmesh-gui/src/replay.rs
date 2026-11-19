@@ -139,6 +139,13 @@ mod tests {
         doc.end_drag();
         doc.set_ridges_locked(&[0], true);
         doc.set_ridge_name(2, "inlet rim").unwrap();
+        // The top of the box has a hole and cannot be a grid of
+        // quadrilaterals: fails, here and when replayed, and the replay
+        // goes on.
+        assert!(
+            doc.set_patch_method(6, penguinmesh_core::surface::PatchMethod::StructuredQuads)
+                .is_err()
+        );
         let ridge = doc.graph.ridges[5].points.clone();
         doc.delete_ridges(&[5]);
         doc.undo();
@@ -183,8 +190,14 @@ mod tests {
             told.iter()
                 .filter(|line| line.starts_with("  failed"))
                 .count(),
-            1
+            2
         );
+        assert!(
+            told.iter()
+                .any(|line| line.starts_with("  failed: patch 6 cannot be a structured grid")),
+            "{told:?}"
+        );
+
         assert_eq!(
             again
                 .generated

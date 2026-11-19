@@ -139,6 +139,71 @@ def naca_wing(points_per_side, span):
     return tris
 
 
+def quarter_cylinder(segments):
+    """A quarter of a solid cylinder of radius 1 and height 1 about the z
+    axis, between the planes x = 0 and y = 0. Its curved face is cut into
+    `segments` long thin strips and has four sides, as have its two flat
+    sides; its top and bottom have three."""
+    arc = [
+        (round(math.cos(0.5 * math.pi * i / segments), 9), round(math.sin(0.5 * math.pi * i / segments), 9))
+        for i in range(segments + 1)
+    ]
+    # Counter-clockwise seen from +z: the axis, then along the arc.
+    loop = [(0.0, 0.0)] + arc
+
+    def at(p, z):
+        return (p[0], p[1], z)
+
+    tris = []
+    n = len(loop)
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        tris.append((at(a, 0.0), at(b, 0.0), at(b, 1.0)))
+        tris.append((at(a, 0.0), at(b, 1.0), at(a, 1.0)))
+    for i in range(segments):
+        tris.append((at(loop[0], 1.0), at(arc[i], 1.0), at(arc[i + 1], 1.0)))
+        tris.append((at(loop[0], 0.0), at(arc[i + 1], 0.0), at(arc[i], 0.0)))
+    return tris
+
+
+def arched_block(segments, height):
+    """A block 2 wide and `height` high whose back wall, from (2, 1) to
+    (0, 1), is an arc bulging 0.3 outwards, in `segments` strips. Its top
+    and bottom have four sides, one of them the arc, and are cut into a fan
+    of triangles from the first point on the arc, as a CAD system may do:
+    most of the triangles have all three corners on the arc."""
+    radius = (1.0 + 0.3 * 0.3) / (2 * 0.3)
+    centre = (1.0, 1.3 - radius)
+    half = math.asin(1.0 / radius)
+    arc = [
+        (
+            centre[0] + radius * math.sin(half - 2 * half * i / segments),
+            centre[1] + radius * math.cos(half - 2 * half * i / segments),
+        )
+        for i in range(1, segments)
+    ]
+    # Counter-clockwise seen from +z.
+    loop = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0)] + arc + [(0.0, 1.0)]
+
+    def at(p, z):
+        return (p[0], p[1], z)
+
+    tris = []
+    n = len(loop)
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        tris.append((at(a, 0.0), at(b, 0.0), at(b, height)))
+        tris.append((at(a, 0.0), at(b, height), at(a, height)))
+    fan = 3
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        if fan in (i, (i + 1) % n):
+            continue
+        tris.append((at(loop[fan], height), at(a, height), at(b, height)))
+        tris.append((at(loop[fan], 0.0), at(b, 0.0), at(a, 0.0)))
+    return tris
+
+
 def normal(a, b, c):
     u = [b[k] - a[k] for k in range(3)]
     v = [c[k] - a[k] for k in range(3)]
@@ -170,6 +235,8 @@ def main():
     write("thin_plate", box(1.0, 1.0, 0.02))
     write("slender_plane", slender_plane(50))
     write("naca_wing", naca_wing(40, 0.5))
+    write("quarter_cylinder", quarter_cylinder(24))
+    write("arched_block", arched_block(8, 0.5))
 
 
 if __name__ == "__main__":

@@ -1,13 +1,17 @@
 //! The test shapes: every shape in `tests/cases/cases.json` is meshed from
 //! end to end and checked against the properties the theory guide requires
-//! (guide 5.2). Run with `--nocapture` to see the measured quality.
+//! (guide 5.2; for the patches listed under `quads`, which are made of
+//! structured grids of quadrilaterals, quad-surface-meshing 5.2). Run with
+//! `--nocapture` to see the measured quality.
 
 use std::path::{Path, PathBuf};
 
 use penguinmesh_core::io::read_surface;
 use penguinmesh_core::ridge::{RidgeOptions, RidgeSet};
 use penguinmesh_core::spacing::distribute_points;
-use penguinmesh_core::surface::{SurfaceOptions, check_surface, generate_surface};
+use penguinmesh_core::surface::{
+    PatchMethod, SurfaceOptions, check_surface, generate_surface, structured_grid_obstacles,
+};
 use penguinmesh_core::volume::{VolumeOptions, check_volume, fill};
 use serde_json::Value;
 
@@ -21,6 +25,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
     let mut failures = Vec::new();
     let mut volumes = Vec::new();
+    let mut quads = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -35,6 +40,44 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         // The faces may have a limit of their own, apart from the ridges.
         let max_size = case["max_size"].as_f64().unwrap_or(size);
         let mut options = SurfaceOptions::new(max_size);
+        if let Some(patches) = case["quads"].as_array() {
+            options.patch_method = vec![PatchMethod::Triangles; graph.patches.len()];
+            for patch in patches {
+                options.patch_method[patch.as_u64().unwrap() as usize] =
+                    PatchMethod::StructuredQuads;
+            }
+        }
+        // A patch that cannot be a structured grid is refused with the
+        // reason, by the generation and when asked beforehand
+        // (quad-surface-meshing 5.2, P2, and 6.1).
+        if let Some(refused) = case.get("refused") {
+            let patch = refused["patch"].as_u64().unwrap() as usize;
+            let reason = refused["reason"].as_str().unwrap();
+            let expected = format!("patch {patch} cannot be a structured grid: {reason}");
+            let mut with_it = options.clone();
+            with_it.patch_method[patch] = PatchMethod::StructuredQuads;
+            match generate_surface(&mesh, &graph, &grid, &with_it) {
+                Ok(_) => failures.push(format!("{name}: patch {patch} was not refused")),
+                Err(error) if !error.to_string().contains(&expected) => {
+                    failures.push(format!("{name}: refused, but with: {error}"))
+                }
+                Err(_) => {}
+            }
+            let obstacles = structured_grid_obstacles(&mesh, &graph, &grid).unwrap();
+            for (at, obstacle) in obstacles.iter().enumerate() {
+                let fine = if at == patch {
+                    obstacle
+                        .as_ref()
+                        .is_some_and(|text| text.starts_with(reason))
+                } else {
+                    // The patches made of grids here have nothing against it.
+                    options.patch_method[at] == PatchMethod::Triangles || obstacle.is_none()
+                };
+                if !fine {
+                    failures.push(format!("{name}: patch {at} is said to be {obstacle:?}"));
+                }
+            }
+        }
         let result = match generate_surface(&mesh, &graph, &grid, &options) {
             Ok(result) => result,
             Err(error) => {
@@ -74,6 +117,44 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 "{name}: edge lengths {:.3} to {:.3} times the target, not within {low} to {high}",
                 check.min_size_ratio, check.max_size_ratio
             ));
+        }
+        // P3 (required), P4 and P8 (measured) of the structured grids.
+        if let Some(limits) = case.get("quad_limits") {
+            match &check.quads {
+                Some(q) => {
+                    quads.push(format!(
+                        "{name:<14} {:>7} {:>9.4} {:>9.4} {:>9.4} {:>9.2} {:>9.2} {:>9.2}",
+                        q.quads,
+                        q.min_scaled_jacobian,
+                        q.min_condition,
+                        q.min_angle_quality,
+                        q.max_angle_deg,
+                        q.max_warp_deg,
+                        q.max_edge_ratio
+                    ));
+                    let jacobian = limits["min_scaled_jacobian"].as_f64().unwrap();
+                    if q.min_scaled_jacobian < jacobian {
+                        failures.push(format!(
+                            "{name}: smallest scaled Jacobian {:.4} is below {jacobian}",
+                            q.min_scaled_jacobian
+                        ));
+                    }
+                    let warp = limits["max_warp_deg"].as_f64().unwrap();
+                    if q.max_warp_deg > warp {
+                        failures.push(format!(
+                            "{name}: largest warp {:.2} degrees is above {warp}",
+                            q.max_warp_deg
+                        ));
+                    }
+                    if q.regular_points != 1.0 {
+                        failures.push(format!(
+                            "{name}: a point inside a structured grid has {} to {} quadrilaterals",
+                            q.min_degree, q.max_degree
+                        ));
+                    }
+                }
+                None => failures.push(format!("{name}: no quadrilaterals were made")),
+            }
         }
         // The volume mesh inside the surface mesh, for closed shapes
         // (volume meshing 5.2).
@@ -139,6 +220,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "volume", "tets", "min dih", "max dih", "ratio", "min L", "max L"
     );
     for line in &volumes {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "quads", "quads", "min q_J", "min q_C", "min eta", "max ang", "max warp", "max L/l"
+    );
+    for line in &quads {
         println!("{line}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

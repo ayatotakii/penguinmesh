@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::vtk::VtkEncoding;
-use penguinmesh_core::io::write_surface;
 use penguinmesh_core::io::write_volume;
+use penguinmesh_core::io::{write_surface, write_surface_mesh};
 use penguinmesh_core::project::{Assembly, Project, SavedView, Source, is_project_path};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
@@ -24,7 +24,8 @@ use penguinmesh_core::spacing::{
 };
 
 use penguinmesh_core::surface::{
-    Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched,
+    PatchMethod, Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface,
+    generate_surface_watched, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -144,6 +145,9 @@ pub struct Document {
     /// Grid points on the ridges, one entry per ridge.
     pub grid: Vec<RidgePoints>,
     pub grid_info: PointsReport,
+    /// For every patch, why it cannot be a structured grid with the
+    /// ridges and grid points as they are; found when first asked for.
+    grid_obstacles: std::cell::OnceCell<Vec<Option<String>>>,
     pub scene: Scene,
     /// Increases whenever `scene` changes, so the view knows when to upload it.
     pub scene_version: u64,
@@ -256,6 +260,7 @@ impl Document {
             info: RidgeReport::default(),
             grid: Vec::new(),
             grid_info: PointsReport::default(),
+            grid_obstacles: std::cell::OnceCell::new(),
             scene: Scene::new(&TriMesh::default(), &RidgeGraph::default(), Vec::new()),
             scene_version: 0,
             net: EdgeNet::new(&assembly.mesh),
@@ -327,6 +332,7 @@ impl Document {
         );
         self.graph = ridges.graph(mesh);
         self.info = describe_ridges(mesh, &self.graph);
+        self.assembly.describe_patches(&self.graph, &mut self.info);
         // The part of every patch, from one of its triangles.
         let mut patch_part = vec![usize::MAX; self.graph.patches.len()];
         for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
@@ -342,6 +348,7 @@ impl Document {
         self.grid = distribute_points_keeping(mesh, ridges, &sizes, &kept)
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
+        self.grid_obstacles = std::cell::OnceCell::new();
         // A surface mesh belongs to the ridges it was made from, and a
         // volume mesh to its surface mesh: from now on they are out of
         // date. What is being generated is given up.
@@ -453,6 +460,8 @@ impl Document {
                 .assembly
                 .patch_max_sizes(&self.graph, self.surface_max_size),
             patch_kept: self.assembly.patches_kept(&self.graph),
+            patch_method: self.assembly.patch_methods(&self.graph),
+            quad_smoothing: 0,
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -489,7 +498,7 @@ impl Document {
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
                 "surface mesh: {} triangles, {} points, min angle {:.2} deg, edge/size {:.3} to {:.3}, \
-                 ridge points kept {}, manifold {}, oriented {}, self-intersections {}, folds {}{}",
+                 ridge points kept {}, manifold {}, oriented {}, self-intersections {}, folds {}{}{}",
                 c.triangles,
                 c.points,
                 c.min_angle_deg,
@@ -500,6 +509,10 @@ impl Document {
                 c.oriented,
                 c.self_intersections,
                 c.folds,
+                c.quads.as_ref().map_or(String::new(), |q| format!(
+                    ", {} quadrilaterals, not convex {}, scaled Jacobian at least {:.3}",
+                    q.quads, q.not_convex, q.min_scaled_jacobian
+                )),
                 if c.required_hold() {
                     ""
                 } else {
@@ -715,7 +728,7 @@ impl Document {
     }
 
     /// Write the generated surface mesh: .vtk with the quality and the
-    /// patch of every triangle, .obj or .stl.
+    /// patch of every triangle and quadrilateral, .obj or .stl.
     pub fn export_surface(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
         self.journal
             .action(&Action::ExportSurface(path.to_path_buf()));
@@ -726,8 +739,7 @@ impl Document {
         if self.surface_stale {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
-        let surface = &generated.surface;
-        write_surface(path, &surface.mesh, Some(&surface.triangle_patch), encoding)
+        write_surface_mesh(path, &generated.surface, encoding)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -823,6 +835,17 @@ impl Document {
             PartKept(part, keep) => self.set_part_kept(self.has_part(*part)?, *keep),
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
+            SetPatchMethod {
+                part,
+                triangle,
+                method,
+            } => {
+                let patch = self
+                    .assembly
+                    .patch_of_key(&self.graph, self.has_part(*part)?, *triangle)
+                    .ok_or_else(|| format!("part {part} has no triangle {triangle}"))?;
+                self.set_patch_method(patch, *method)?;
+            }
             SegmentSize(size) => self.set_segment_size(*size),
             RidgeSegments(ids, count) => self.set_ridge_segments(&self.ridges_at(ids)?, *count),
             RidgeSize(ids, size) => self.set_ridge_size(&self.ridges_at(ids)?, *size),
@@ -1235,6 +1258,57 @@ impl Document {
             .get(patch)
             .copied()
             .filter(|&part| part != usize::MAX)
+    }
+
+    /// How the faces of a patch are made.
+    pub fn patch_method(&self, patch: usize) -> PatchMethod {
+        self.info
+            .patches
+            .get(patch)
+            .map_or(PatchMethod::default(), |info| info.method)
+    }
+
+    /// Why a patch cannot be a structured grid of quadrilaterals with the
+    /// ridges and their division as they are, or `None` if it can
+    /// (quad-surface-meshing 6.1).
+    pub fn grid_obstacle(&self, patch: usize) -> Option<&str> {
+        self.grid_obstacles
+            .get_or_init(|| {
+                structured_grid_obstacles(&self.assembly.mesh, &self.graph, &self.grid)
+                    .unwrap_or_else(|e| vec![Some(e.to_string()); self.graph.patches.len()])
+            })
+            .get(patch)?
+            .as_deref()
+    }
+
+    /// Set how the faces of a patch are made. The setting is kept by a
+    /// triangle of the part's own surface that lies in the patch, so that
+    /// it stays when the ridges change (ADR 0011). This can be undone. A
+    /// patch that cannot be a structured grid as the ridges are is not
+    /// set to one: the reason is given, and nothing changes.
+    pub fn set_patch_method(&mut self, patch: usize, method: PatchMethod) -> Result<(), String> {
+        let (part, triangle) = self
+            .assembly
+            .patch_key(&self.graph, patch)
+            .ok_or_else(|| format!("there is no patch {patch}"))?;
+        self.journal.action(&Action::SetPatchMethod {
+            part,
+            triangle,
+            method,
+        });
+        if method == PatchMethod::StructuredQuads
+            && let Some(reason) = self.grid_obstacle(patch)
+        {
+            return Err(format!(
+                "patch {patch} cannot be a structured grid: {reason}"
+            ));
+        }
+        let mut project = self.state.project.clone();
+        project
+            .set_patch_method(&self.assembly, &self.graph, patch, method)
+            .map_err(|e| e.to_string())?;
+        self.change(None, |state| state.project = project);
+        Ok(())
     }
 
     /// Take the triangles of a part into the surface mesh as they are, or
@@ -1771,5 +1845,99 @@ mod tests {
         assert_eq!(doc.graph.patches.len(), 1);
         assert!(doc.detect());
         assert_eq!(doc.graph.ridges.len(), 14);
+    }
+
+    #[test]
+    fn a_patch_becomes_a_grid_of_quadrilaterals_and_back() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        // The bottom of the box, through the log as the window does it.
+        let action = Action::SetPatchMethod {
+            part: 0,
+            triangle: 0,
+            method: PatchMethod::StructuredQuads,
+        };
+        let line = action.to_string();
+        assert_eq!(line, "patch-method 0 0 structured-quads");
+        doc.apply(&line.parse().unwrap()).unwrap();
+        assert_eq!(doc.patch_method(0), PatchMethod::StructuredQuads);
+        assert_eq!(doc.patch_method(1), PatchMethod::Triangles);
+        doc.start_surface();
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_surface() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        outcome.unwrap();
+        let generated = doc.generated.as_ref().unwrap();
+        assert!(generated.check.required_hold(), "{:?}", generated.check);
+        // 2 by 1 at 0.2: 10 by 5 cells.
+        assert_eq!(generated.check.quads.as_ref().unwrap().quads, 50);
+        // The quadrilaterals are drawn as their two triangles, without the
+        // edge between them.
+        let first = generated.surface.quads.triangles[0][0] as usize;
+        let corners = &generated.scene.surface[3 * first..3 * first + 3];
+        let hidden = (0..3).filter(|&k| corners.iter().all(|v| v.bary[k] == 1.0));
+        assert_eq!(hidden.count(), 1);
+        // Undo takes the setting away again.
+        doc.undo();
+        assert_eq!(doc.patch_method(0), PatchMethod::Triangles);
+        assert!(doc.project().parts[0].patch_methods.is_empty());
+        doc.redo();
+        assert_eq!(doc.patch_method(0), PatchMethod::StructuredQuads);
+        doc.set_patch_method(0, PatchMethod::Triangles).unwrap();
+        assert!(doc.project().parts[0].patch_methods.is_empty());
+        assert!(doc.set_patch_method(99, PatchMethod::Triangles).is_err());
+    }
+
+    // quad-surface-meshing 6.1: a patch that cannot be a structured grid
+    // cannot be set to one; one that was set and cannot be one any more
+    // stays set, and generating fails with the reason.
+    #[test]
+    fn a_patch_that_cannot_be_a_grid_is_not_set_to_one() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        // The top of the box has the hole of the cylinder.
+        assert_eq!(doc.grid_obstacle(0), None);
+        let reason = doc.grid_obstacle(6).unwrap().to_string();
+        assert!(reason.starts_with("its border is 2 loops"), "{reason}");
+        let before = doc.project().clone();
+        let error = doc
+            .set_patch_method(6, PatchMethod::StructuredQuads)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("patch 6 cannot be a structured grid: {reason}")
+        );
+        assert_eq!(doc.project(), &before);
+        assert_eq!(doc.patch_method(6), PatchMethod::Triangles);
+        // The bottom can; then one of its ridges gets another division.
+        doc.set_patch_method(0, PatchMethod::StructuredQuads)
+            .unwrap();
+        let ridge = doc.graph.patches[0].ridges[0] as usize;
+        doc.set_ridge_segments(&[ridge], 7);
+        doc.end_drag();
+        assert_eq!(doc.patch_method(0), PatchMethod::StructuredQuads);
+        let reason = doc.grid_obstacle(0).unwrap().to_string();
+        assert!(reason.contains("has 7 segments"), "{reason}");
+        doc.start_surface();
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_surface() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(
+            outcome.unwrap_err(),
+            format!("patch 0 cannot be a structured grid: {reason}")
+        );
+        assert!(doc.generated.is_none());
+        // It can be set back to triangles, and is a grid again after undo
+        // of the division.
+        doc.undo();
+        assert_eq!(doc.grid_obstacle(0), None);
     }
 }

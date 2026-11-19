@@ -20,7 +20,10 @@ use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
     distribute_points_keeping,
 };
-use penguinmesh_core::surface::{SurfaceCheck, SurfaceOptions, check_surface, generate_surface};
+use penguinmesh_core::surface::{
+    PatchMethod, SurfaceCheck, SurfaceOptions, check_surface, generate_surface,
+    structured_grid_obstacles,
+};
 use penguinmesh_core::volume::{VolumeCheck, VolumeOptions, check_volume, fill};
 
 #[derive(Parser)]
@@ -90,7 +93,8 @@ enum Command {
         vtk: Option<PathBuf>,
     },
     /// Generate a surface mesh: triangles of the target size that keep the
-    /// grid points on the ridges, and a report of its quality.
+    /// grid points on the ridges, or structured grids of quadrilaterals on
+    /// the patches of a project set so, and a report of its quality.
     Surface {
         /// Surface file (.stl or .obj), whose ridges are detected, or project
         /// file (.pmesh.json), whose parts and ridges are used.
@@ -112,6 +116,9 @@ enum Command {
         /// settled.
         #[arg(long, default_value_t = SurfaceOptions::DEFAULT_ITERATIONS, value_name = "COUNT")]
         iterations: u32,
+        /// Rounds of smoothing of the structured grids of quadrilaterals.
+        #[arg(long, default_value_t = 0, value_name = "COUNT")]
+        quad_smoothing: u32,
         /// Threads to use; 0 uses every processor. The result is the same
         /// whatever the number.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
@@ -124,7 +131,8 @@ enum Command {
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
         /// Write the mesh to this file (.vtk with quality and patch as
-        /// cell data, .obj or .stl).
+        /// cell data, .obj with the quadrilaterals as faces of four
+        /// points, or .stl, where they are two triangles each).
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
@@ -428,6 +436,25 @@ enum ProjectAction {
         /// Make the triangles of the parts anew again.
         #[arg(long, requires = "part")]
         remesh: bool,
+        /// Patches that --patch-method applies to: their numbers as
+        /// `pmesh ridges` lists them, or PART:TRIANGLE for the patch that
+        /// holds a triangle of a part's own surface, which stays the same
+        /// when the ridges change.
+        #[arg(
+            long,
+            value_name = "PATCHES",
+            value_delimiter = ',',
+            requires = "patch_method"
+        )]
+        patch: Vec<String>,
+        /// How the faces of the patches are made: triangles, or
+        /// structured-quads for a structured grid of quadrilaterals. A
+        /// grid needs a patch whose border is exactly four ridges, the
+        /// opposite ones with the same number of segments; a patch that
+        /// cannot be a grid as the ridges are is refused with the reason,
+        /// and nothing is changed. `pmesh ridges` tells which patches can.
+        #[arg(long, value_name = "METHOD", requires = "patch")]
+        patch_method: Option<PatchMethod>,
         /// Let the parts follow the sizes of the project again.
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
@@ -531,12 +558,21 @@ fn run(cli: Cli) -> Result<()> {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
-            let Input { mesh, ridges, .. } = read_input(&file, &options)?;
-            let graph = ridges.graph(&mesh);
+            let input = read_input(&file, &options)?;
+            let graph = input.ridges.graph(&input.mesh);
             if let Some(path) = &vtk {
-                write_ridge_lines(path, &mesh, &graph)?;
+                write_ridge_lines(path, &input.mesh, &graph)?;
             }
-            let report = describe_ridges(&mesh, &graph);
+            let mut report = describe_ridges(&input.mesh, &graph);
+            if let Some(parts) = &input.parts {
+                parts.describe_patches(&graph, &mut report);
+            }
+            // Whether a patch can be a structured grid depends on the
+            // numbers of segments, which a project with a size has.
+            if let Some(size) = input.size {
+                let grid = input.grid(size)?;
+                report.set_grid_obstacles(&structured_grid_obstacles(&input.mesh, &graph, &grid)?);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -583,6 +619,7 @@ fn run(cli: Cli) -> Result<()> {
             output,
             ascii,
             json,
+            quad_smoothing,
         } => {
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
@@ -594,6 +631,7 @@ fn run(cli: Cli) -> Result<()> {
                 max_size,
                 growth,
                 iterations,
+                quad_smoothing,
                 threads,
             };
             let (graph, grid, options) = surface_inputs(&input, &settings)?;
@@ -601,12 +639,8 @@ fn run(cli: Cli) -> Result<()> {
             let result = generate_surface(mesh, &graph, &grid, &options)?;
             let check = check_surface(mesh, &graph, &grid, &options, &result);
             if let Some(path) = &output {
-                write_surface_with(
-                    path,
-                    &result.mesh,
-                    Some(&result.triangle_patch),
-                    encoding(ascii),
-                )?;
+                penguinmesh_core::io::write_surface_mesh(path, &result, encoding(ascii))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);
@@ -692,6 +726,7 @@ fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
             max_size: None,
             growth: None,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
+            quad_smoothing: 0,
             threads: 0,
         };
         let (graph, grid, options) = surface_inputs(&input, &settings)?;
@@ -796,6 +831,42 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
         c.min_size_ratio, c.max_size_ratio
     );
     println!("  deviation           {:.3e}", c.deviation);
+    if let Some(q) = &c.quads {
+        println!();
+        println!("quadrilaterals      {}", q.quads);
+        println!("  required");
+        println!(
+            "    all corners convex  {} ({} not)",
+            yes(q.not_convex == 0),
+            q.not_convex
+        );
+        println!("  quality              min      mean");
+        println!(
+            "    scaled Jacobian  {:>7.3}  {:>8.3}",
+            q.min_scaled_jacobian, q.mean_scaled_jacobian
+        );
+        println!(
+            "    condition q_C    {:>7.3}  {:>8.3}",
+            q.min_condition, q.mean_condition
+        );
+        println!(
+            "    angle quality    {:>7.3}  {:>8.3}",
+            q.min_angle_quality, q.mean_angle_quality
+        );
+        println!("    max angle [deg]  {:>7.2}", q.max_angle_deg);
+        println!("    max warp [deg]   {:>7.2}", q.max_warp_deg);
+        println!("    max edge ratio   {:>7.2}", q.max_edge_ratio);
+        println!(
+            "    four-quad points {:>6.1}%  (degree {} to {})",
+            100.0 * q.regular_points,
+            q.min_degree,
+            q.max_degree
+        );
+        println!(
+            "    edge / target    {:.2} to {:.2}  (measured only)",
+            q.min_size_ratio, q.max_size_ratio
+        );
+    }
 }
 
 /// Write a surface; `patch` adds the patch of every triangle to a .vtk file.
@@ -849,6 +920,14 @@ impl Input {
             None => Vec::new(),
         }
     }
+
+    /// How the faces of every patch are made, as the project says.
+    fn patch_methods(&self, graph: &RidgeGraph) -> Vec<PatchMethod> {
+        match &self.parts {
+            Some(parts) => parts.patch_methods(graph),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A project file gives all its parts side by side with their ridges; a
@@ -885,6 +964,7 @@ struct SurfaceSettings {
     max_size: Option<f64>,
     growth: Option<f64>,
     iterations: u32,
+    quad_smoothing: u32,
     threads: usize,
 }
 
@@ -908,6 +988,8 @@ fn surface_inputs(
             .parts
             .as_ref()
             .map_or(Vec::new(), |parts| parts.patches_kept(&graph)),
+        patch_method: input.patch_methods(&graph),
+        quad_smoothing: settings.quad_smoothing,
         gradation: settings
             .growth
             .or(input.growth)
@@ -973,6 +1055,44 @@ fn find_parts(keys: &[String], project: &Project) -> Result<Vec<usize>> {
     parts.sort_unstable();
     parts.dedup();
     Ok(parts)
+}
+
+/// Patches given by their number in the ridge graph of the assembled
+/// surface, or as `PART:TRIANGLE`: the patch that holds that triangle of
+/// the part's own surface.
+fn find_patches(
+    keys: &[String],
+    project: &Project,
+    assembly: &Assembly,
+    graph: &RidgeGraph,
+) -> Result<Vec<usize>> {
+    let mut patches: Vec<usize> = keys
+        .iter()
+        .map(|key| -> Result<usize> {
+            if let Some((part, triangle)) = key.rsplit_once(':') {
+                let part = find_parts(&[part.to_string()], project)?[0];
+                let triangle: u32 = triangle
+                    .parse()
+                    .map_err(|_| format!("'{triangle}' in '{key}' is not a triangle number"))?;
+                return assembly.patch_of_key(graph, part, triangle).ok_or_else(|| {
+                    format!(
+                        "part '{}' has no triangle {triangle}",
+                        project.parts[part].name
+                    )
+                    .into()
+                });
+            }
+            key.parse::<usize>()
+                .ok()
+                .filter(|&patch| patch < graph.patches.len())
+                .ok_or_else(|| {
+                    format!("there is no patch '{key}'; `pmesh ridges` lists them").into()
+                })
+        })
+        .collect::<Result<_>>()?;
+    patches.sort_unstable();
+    patches.dedup();
+    Ok(patches)
 }
 
 /// Three coordinates given as `X,Y,Z`.
@@ -1318,6 +1438,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             no_mesh_size,
             keep_mesh,
             remesh,
+            patch,
+            patch_method,
             surface_max_size,
             surface_growth,
             volume_max_size,
@@ -1433,8 +1555,82 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             } else if lock {
                 return Err("set a segment size with --size before locking ridges".into());
             }
+            // The patches, after the ridges: whether a patch can be a
+            // structured grid depends on their division as it is now
+            // (quad-surface-meshing 6.1).
+            let graph = ridges.graph(mesh);
+            let mut patches_set = Vec::new();
+            let to_set = match patch_method {
+                Some(_) => find_patches(&patch, &project, &assembly, &graph)?,
+                None => Vec::new(),
+            };
+            let grids_before = assembly.patch_methods(&graph);
+            let any_grid = patch_method == Some(PatchMethod::StructuredQuads)
+                || grids_before.contains(&PatchMethod::StructuredQuads);
+            let obstacles = match project.segment_size {
+                Some(size) if any_grid => {
+                    let sizes = assembly.ridge_sizes(&ridges, size);
+                    let kept = assembly.ridges_kept(&ridges);
+                    let grid = distribute_points_keeping(mesh, &ridges, &sizes, &kept)?;
+                    Some(structured_grid_obstacles(mesh, &graph, &grid)?)
+                }
+                _ => None,
+            };
+            if let Some(method) = patch_method {
+                if method == PatchMethod::StructuredQuads {
+                    let Some(obstacles) = &obstacles else {
+                        return Err("set a segment size with --size before making patches \
+                                    structured grids: whether a patch can be one depends on \
+                                    the numbers of segments of its ridges"
+                            .into());
+                    };
+                    let refused: Vec<String> = to_set
+                        .iter()
+                        .filter_map(|&at| {
+                            let reason = obstacles[at].as_ref()?;
+                            Some(format!("patch {at} cannot be a structured grid: {reason}"))
+                        })
+                        .collect();
+                    if !refused.is_empty() {
+                        return Err(format!("{}\nnothing was changed", refused.join("\n")).into());
+                    }
+                }
+                for &at in &to_set {
+                    project.set_patch_method(&assembly, &graph, at, method)?;
+                    let (part, triangle) = assembly
+                        .patch_key(&graph, at)
+                        .expect("a patch found has a key");
+                    patches_set.push(format!(
+                        "patch {at} ({}:{triangle}) {method}",
+                        project.parts[part].name
+                    ));
+                }
+            }
+            // Patches set before that this change leaves unable to be
+            // grids stay set: generating will fail with the same reason.
+            let mut broken = Vec::new();
+            if let Some(obstacles) = &obstacles {
+                for (at, method) in grids_before.iter().enumerate() {
+                    let stays = !(to_set.contains(&at) && patch_method.is_some());
+                    if *method == PatchMethod::StructuredQuads
+                        && stays
+                        && let Some(reason) = &obstacles[at]
+                    {
+                        broken.push(format!(
+                            "warning: patch {at} is set to structured-quads and cannot be a \
+                             structured grid: {reason}"
+                        ));
+                    }
+                }
+            }
             project.take_ridges(&assembly, &ridges)?;
-            let done = format!("set the sizes; {} ridges changed", ridge.len());
+            let mut done = format!("set the sizes; {} ridges changed", ridge.len());
+            if !patches_set.is_empty() {
+                done = format!("{done}; {}", patches_set.join(", "));
+            }
+            for warning in &broken {
+                done = format!("{done}\n{warning}");
+            }
             (path, project, done)
         }
     };
@@ -1602,15 +1798,54 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
     }
 
     println!();
-    println!("patch  triangles        area  ridges");
+    let keyed = r.patches.iter().any(|patch| patch.part.is_some());
+    // Whether the patch can be a structured grid, where it is known.
+    let grids = r.patches.iter().any(|patch| patch.can_be_grid.is_some());
+    let grid_title = if grids { "grid  " } else { "" };
+    if keyed {
+        println!("patch  triangles        area  method            {grid_title}key        ridges");
+    } else {
+        println!("patch  triangles        area  method            {grid_title}ridges");
+    }
     for patch in &r.patches {
-        println!(
-            "{:>5}  {:>9}  {:>10.4}  {}",
-            patch.id,
-            patch.triangles,
-            patch.area,
-            join(&patch.ridges)
-        );
+        let method = match (grids, patch.can_be_grid) {
+            (false, _) => patch.method.to_string(),
+            (true, Some(true)) => format!("{:<16}  yes ", patch.method),
+            (true, Some(false)) => format!("{:<16}  no  ", patch.method),
+            (true, None) => format!("{:<16}  -   ", patch.method),
+        };
+        let key = match (patch.part, patch.part_triangle) {
+            (Some(part), Some(triangle)) => format!("{part}:{triangle}"),
+            _ => String::new(),
+        };
+        if keyed {
+            println!(
+                "{:>5}  {:>9}  {:>10.4}  {:<16}  {:<9}  {}",
+                patch.id,
+                patch.triangles,
+                patch.area,
+                method,
+                key,
+                join(&patch.ridges)
+            );
+        } else {
+            println!(
+                "{:>5}  {:>9}  {:>10.4}  {:<16}  {}",
+                patch.id,
+                patch.triangles,
+                patch.area,
+                method,
+                join(&patch.ridges)
+            );
+        }
+    }
+    // Why, for the patches that are set to be grids and cannot be.
+    for patch in &r.patches {
+        if patch.method == PatchMethod::StructuredQuads
+            && let Some(reason) = &patch.grid_obstacle
+        {
+            println!("patch {} cannot be a structured grid: {reason}", patch.id);
+        }
     }
 }
 

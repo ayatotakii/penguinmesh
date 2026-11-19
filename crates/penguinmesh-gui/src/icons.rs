@@ -180,6 +180,23 @@ pub fn padlock(ui: &mut Ui, locked: &mut bool) -> Response {
     response
 }
 
+/// A warning mark: an amber triangle with an exclamation mark. The font
+/// of the window has no such sign.
+pub fn warning(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let amber = Color32::from_rgb(217, 151, 58);
+    let painter = ui.painter();
+    painter.add(egui::Shape::closed_line(
+        vec![at(0.0, -5.5), at(6.0, 5.0), at(-6.0, 5.0)],
+        Stroke::new(1.3, amber),
+    ));
+    painter.line_segment([at(0.0, -2.0), at(0.0, 1.5)], Stroke::new(1.4, amber));
+    painter.circle_filled(at(0.0, 3.4), 0.8, amber);
+    response
+}
+
 /// A dot that tells the state of a mesh.
 pub fn state_dot(ui: &mut Ui, state: MeshState) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());

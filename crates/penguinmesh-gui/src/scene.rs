@@ -23,6 +23,9 @@ pub struct SurfaceVertex {
     pub color: [f32; 4],
     /// Barycentric coordinate, used to draw the triangle edges.
     pub bary: [f32; 3],
+    /// The patch of the triangle, so that a selected patch can be shown;
+    /// -1 for none (tetrahedra of a volume mesh).
+    pub patch: f32,
 }
 
 /// One segment of a ridge.
@@ -119,12 +122,14 @@ impl Scene {
             } else {
                 &mut surface
             };
+            let patch = graph.triangle_patch[t] as f32;
             for (corner, bary) in corners.iter().zip(BARY) {
                 list.push(SurfaceVertex {
                     position: corner.to_array(),
                     normal: normal.to_array(),
                     color,
                     bary,
+                    patch,
                 });
             }
         }
@@ -224,7 +229,22 @@ impl Scene {
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut transparent = Vec::new();
-        for (tri, &patch) in mesh.triangles.iter().zip(&surface.triangle_patch) {
+        // A quadrilateral is drawn as its two triangles, without the edge
+        // between them: the barycentric coordinate that is zero on that
+        // edge is set to one at all three corners.
+        let quad_of = surface.triangle_quads();
+        let hidden = |t: usize| -> Option<usize> {
+            let q = quad_of[t]? as usize;
+            let [first, second] = surface.quads.triangles[q];
+            let other = mesh.triangles[if first as usize == t { second } else { first } as usize];
+            mesh.triangles[t].iter().position(|v| !other.contains(v))
+        };
+        for (t, (tri, &patch)) in mesh
+            .triangles
+            .iter()
+            .zip(&surface.triangle_patch)
+            .enumerate()
+        {
             let a = patch_opacity.get(patch as usize).copied().unwrap_or(1.0);
             if a <= 0.0 {
                 continue;
@@ -240,12 +260,17 @@ impl Scene {
             } else {
                 &mut triangles
             };
-            for (corner, bary) in corners.iter().zip(BARY) {
+            let diagonal = hidden(t);
+            for (corner, mut bary) in corners.iter().zip(BARY) {
+                if let Some(k) = diagonal {
+                    bary[k] = 1.0;
+                }
                 list.push(SurfaceVertex {
                     position: corner.to_array(),
                     normal: normal.to_array(),
                     color,
                     bary,
+                    patch: patch as f32,
                 });
             }
         }
@@ -361,6 +386,7 @@ impl Scene {
                         normal: normal.to_array(),
                         color: [r, g, b, opacity],
                         bary,
+                        patch: -1.0,
                     });
                 }
             }

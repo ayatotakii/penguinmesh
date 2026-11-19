@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::math::Vec3;
 use crate::primitive::{box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
-use crate::ridge::{RidgeGraph, RidgeLine, RidgeSet};
+use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
+use crate::surface::PatchMethod;
 use crate::{Error, TriMesh};
 
 /// Version of the project file format written by this build. Versions 1
@@ -109,6 +110,21 @@ pub struct Part {
     /// Ridges, as points of this part's surface.
     #[serde(default, skip_serializing_if = "RidgeSet::is_empty")]
     pub ridges: RidgeSet,
+    /// How the faces of patches are made, where it is not with triangles
+    /// (ADR 0011). Sorted by triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_methods: Vec<PatchSetting>,
+}
+
+/// How the faces of a patch are made. Patches are found anew from the
+/// ridges whenever they change, so the setting is kept by a triangle of
+/// the part's own surface, which does not change: it belongs to the patch
+/// that holds the triangle (ADR 0011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchSetting {
+    /// A triangle of the part's surface, numbered as in its file.
+    pub triangle: u32,
+    pub method: PatchMethod,
 }
 
 fn shown() -> bool {
@@ -194,6 +210,8 @@ pub struct Assembly {
     pub mesh_sizes: Vec<Option<f64>>,
     /// For every part, whether its triangles are kept as they are.
     pub kept: Vec<bool>,
+    /// For every part, how the faces of its patches are made.
+    pub patch_settings: Vec<Vec<PatchSetting>>,
 }
 
 impl Assembly {
@@ -244,6 +262,55 @@ impl Assembly {
             }
         }
         kept
+    }
+
+    /// How the faces of every patch of `graph`, a ridge graph of the
+    /// assembled surface, are made. When the triangles of several settings
+    /// fall in one patch, the setting of the first triangle counts.
+    pub fn patch_methods(&self, graph: &RidgeGraph) -> Vec<PatchMethod> {
+        let mut methods: Vec<Option<PatchMethod>> = vec![None; graph.patches.len()];
+        for (part, settings) in self.patch_settings.iter().enumerate() {
+            for setting in settings {
+                let t = self.triangles[part].start + setting.triangle as usize;
+                if let Some(&patch) = graph.triangle_patch.get(t)
+                    && self.triangles[part].contains(&t)
+                {
+                    methods[patch as usize].get_or_insert(setting.method);
+                }
+            }
+        }
+        methods.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// The part of a patch of `graph`, and the patch's first triangle as a
+    /// triangle of the part's own surface: the key of its setting.
+    pub fn patch_key(&self, graph: &RidgeGraph, patch: usize) -> Option<(usize, u32)> {
+        let first = *graph.patches.get(patch)?.triangles.first()? as usize;
+        let part = self.part_of_triangle(first)?;
+        Some((part, (first - self.triangles[part].start) as u32))
+    }
+
+    /// The patch of `graph` that holds a triangle of a part's own surface.
+    pub fn patch_of_key(&self, graph: &RidgeGraph, part: usize, triangle: u32) -> Option<usize> {
+        let range = self.triangles.get(part)?;
+        let t = range.start + triangle as usize;
+        if !range.contains(&t) {
+            return None;
+        }
+        graph.triangle_patch.get(t).map(|&patch| patch as usize)
+    }
+
+    /// Add to a description of `graph` the part, the key and the way of
+    /// meshing of every patch.
+    pub fn describe_patches(&self, graph: &RidgeGraph, report: &mut RidgeReport) {
+        let methods = self.patch_methods(graph);
+        for info in &mut report.patches {
+            info.method = methods[info.id];
+            if let Some((part, triangle)) = self.patch_key(graph, info.id) {
+                info.part = Some(part);
+                info.part_triangle = Some(triangle);
+            }
+        }
     }
 
     fn is_kept_point(&self, point: u32) -> bool {
@@ -358,6 +425,7 @@ impl Project {
             keep_mesh: false,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
+            patch_methods: Vec::new(),
         });
         let part = self.parts.len() - 1;
         self.set_ridges(part, mesh, ridges)?;
@@ -417,6 +485,32 @@ impl Project {
             )));
         }
         self.parts[part].mesh_size = size;
+        Ok(())
+    }
+
+    /// Set how the faces of a patch are made. `assembly` and `graph` are
+    /// the assembled surface of this project and its ridge graph. The
+    /// settings of the triangles in the patch are replaced by one of its
+    /// first triangle; triangles, the default, need none.
+    pub fn set_patch_method(
+        &mut self,
+        assembly: &Assembly,
+        graph: &RidgeGraph,
+        patch: usize,
+        method: PatchMethod,
+    ) -> Result<(), Error> {
+        let (part, triangle) = assembly
+            .patch_key(graph, patch)
+            .ok_or_else(|| Error::InvalidInput(format!("there is no patch {patch}")))?;
+        let start = assembly.triangles[part].start;
+        let settings = &mut self.parts[part].patch_methods;
+        settings.retain(|s| {
+            graph.triangle_patch.get(start + s.triangle as usize) != Some(&(patch as u32))
+        });
+        if method != PatchMethod::default() {
+            let at = settings.partition_point(|s| s.triangle < triangle);
+            settings.insert(at, PatchSetting { triangle, method });
+        }
         Ok(())
     }
 
@@ -486,6 +580,11 @@ impl Project {
             triangles,
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
             kept: self.parts.iter().map(|part| part.keep_mesh).collect(),
+            patch_settings: self
+                .parts
+                .iter()
+                .map(|part| part.patch_methods.clone())
+                .collect(),
         }
     }
 
@@ -701,6 +800,65 @@ mod tests {
         let text = project.to_json();
         assert!(text.contains("\"mesh_size\": 2.0"), "{text}");
         assert_eq!(Project::from_json(&text).unwrap(), project);
+    }
+
+    #[test]
+    fn the_method_of_a_patch_is_kept_by_a_triangle_of_its_part() {
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        assert_eq!(graph.patches.len(), 12);
+        // The first patch of the second box.
+        let patch = 6;
+        let (part, triangle) = assembly.patch_key(&graph, patch).unwrap();
+        assert_eq!(part, 1);
+        assert_eq!(assembly.patch_of_key(&graph, part, triangle), Some(patch));
+        project
+            .set_patch_method(&assembly, &graph, patch, PatchMethod::StructuredQuads)
+            .unwrap();
+        assert_eq!(
+            project.parts[1].patch_methods,
+            [PatchSetting {
+                triangle,
+                method: PatchMethod::StructuredQuads
+            }]
+        );
+        let text = project.to_json();
+        assert!(text.contains("\"method\": \"structured_quads\""), "{text}");
+        let read = Project::from_json(&text).unwrap();
+        assert_eq!(read, project);
+        let assembly = read.assemble(&surfaces);
+        let methods = assembly.patch_methods(&graph);
+        assert_eq!(methods[patch], PatchMethod::StructuredQuads);
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|&&m| m == PatchMethod::Triangles)
+                .count(),
+            11
+        );
+        // The ridges change: the setting stays with the patch of its
+        // triangle. Without ridges the second box is one patch.
+        let mut ridges = assembly.ridges.clone();
+        let theirs: Vec<usize> = (12..24).collect();
+        ridges.remove(&assembly.mesh, &theirs, 0.0);
+        let graph = ridges.graph(&assembly.mesh);
+        assert_eq!(graph.patches.len(), 7);
+        assert_eq!(
+            assembly.patch_methods(&graph)[6],
+            PatchMethod::StructuredQuads
+        );
+        // Back to triangles: no setting is left.
+        project
+            .set_patch_method(&assembly, &graph, 6, PatchMethod::Triangles)
+            .unwrap();
+        assert!(project.parts[1].patch_methods.is_empty());
+        assert!(!project.to_json().contains("patch_methods"));
+        assert!(
+            project
+                .set_patch_method(&assembly, &graph, 7, PatchMethod::Triangles)
+                .is_err()
+        );
     }
 
     #[test]

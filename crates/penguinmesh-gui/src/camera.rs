@@ -96,6 +96,14 @@ impl Camera {
         self.distance = (self.distance * (-amount * 0.0015).exp()).clamp(limits.0, limits.1);
     }
 
+    /// The direction, in the coordinates of the scene, from the eye through
+    /// a pixel of the view.
+    pub fn ray(&self, pixel: Vec2, size: Vec2) -> Vec3 {
+        let ndc = Vec2::new(2.0 * pixel.x / size.x - 1.0, 1.0 - 2.0 * pixel.y / size.y);
+        let point = self.view_proj(size).inverse() * ndc.extend(0.5).extend(1.0);
+        (point.truncate() / point.w - self.eye()).normalize_or_zero()
+    }
+
     /// Pixel position of a point, and its distance in front of the camera.
     /// `None` when the point is behind the near plane.
     pub fn project(&self, point: Vec3, size: Vec2) -> Option<(Vec2, f32)> {

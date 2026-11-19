@@ -4,7 +4,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::quality::triangle_quality;
+use crate::math::{cross, norm, sub};
+use crate::quality::{quad_quality, triangle_min_angle_deg, triangle_quality, triangle_shape};
+use crate::surface::{Face, SurfaceMesh};
 use crate::{Error, TriMesh};
 use vtk::{CellData, VtkEncoding};
 
@@ -29,15 +31,7 @@ pub fn write_surface(
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
     let path = path.as_ref();
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !SURFACE_OUTPUTS.contains(&extension.as_str()) {
-        return Err(Error::InvalidInput(format!(
-            "unsupported output format '.{extension}' (supported: .vtk, .obj, .stl)"
-        )));
-    }
+    let extension = output_extension(path)?;
     let mut w = BufWriter::new(File::create(path)?);
     match extension.as_str() {
         "vtk" => {
@@ -67,6 +61,127 @@ pub fn write_surface(
     }
     w.flush()?;
     Ok(())
+}
+
+/// Write a generated surface mesh, with its quadrilaterals; the format
+/// follows the extension, as for [`write_surface`]. A .vtk file has a cell
+/// for every triangle and quadrilateral, with its patch and its quality:
+/// `min_angle_deg` (the smallest interior angle) and `shape` (for a
+/// triangle its shape, for a quadrilateral `q_C`), and when there are
+/// quadrilaterals also `scaled_jacobian` and `warp_deg` (theory:
+/// quad-surface-meshing 1.3). An .obj file has faces of four points for
+/// the quadrilaterals. An .stl file has triangles only, so a quadrilateral
+/// is written as its two triangles.
+pub fn write_surface_mesh(
+    path: impl AsRef<Path>,
+    surface: &SurfaceMesh,
+    encoding: VtkEncoding,
+) -> Result<(), Error> {
+    let path = path.as_ref();
+    let extension = output_extension(path)?;
+    if surface.quads.corners.is_empty() && extension != "obj" {
+        return write_surface(path, &surface.mesh, Some(&surface.triangle_patch), encoding);
+    }
+    let mesh = &surface.mesh;
+    let faces = surface.faces();
+    let lists: Vec<&[u32]> = faces
+        .iter()
+        .map(|face| match *face {
+            Face::Triangle(t) => mesh.triangles[t as usize].as_slice(),
+            Face::Quad(q) => surface.quads.corners[q as usize].as_slice(),
+        })
+        .collect();
+    let mut w = BufWriter::new(File::create(path)?);
+    match extension.as_str() {
+        "vtk" => {
+            let (mut min_angle, mut shape, mut jacobian, mut warp) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for face in &faces {
+                match *face {
+                    Face::Triangle(t) => {
+                        let p = mesh.corners(t as usize);
+                        min_angle.push(triangle_min_angle_deg(&p));
+                        shape.push(triangle_shape(&p));
+                        jacobian.push(triangle_scaled_jacobian(&p));
+                        warp.push(0.0);
+                    }
+                    Face::Quad(q) => {
+                        let corners = surface.quads.corners[q as usize];
+                        let p = corners.map(|v| mesh.points[v as usize]);
+                        let quality = quad_quality(&p);
+                        min_angle.push(quality.min_angle_deg);
+                        shape.push(quality.condition);
+                        jacobian.push(quality.scaled_jacobian);
+                        warp.push(quality.warp_deg);
+                    }
+                }
+            }
+            let patch: Vec<f64> = surface
+                .face_patches(&faces)
+                .iter()
+                .map(|&p| f64::from(p))
+                .collect();
+            let cell_data = [
+                CellData {
+                    name: "min_angle_deg",
+                    values: &min_angle,
+                },
+                CellData {
+                    name: "shape",
+                    values: &shape,
+                },
+                CellData {
+                    name: "scaled_jacobian",
+                    values: &jacobian,
+                },
+                CellData {
+                    name: "warp_deg",
+                    values: &warp,
+                },
+                CellData {
+                    name: "patch",
+                    values: &patch,
+                },
+            ];
+            vtk::write_vtk_faces(&mut w, &mesh.points, &lists, &cell_data, encoding)?;
+        }
+        "obj" => obj::write_obj_faces(&mut w, &mesh.points, &lists)?,
+        _ => stl::write_stl_binary(&mut w, mesh)?,
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// The scaled Jacobian of a triangle, as Verdict defines it: the smallest
+/// sine of its angles, times `2 / √3` so that an equilateral triangle has 1.
+fn triangle_scaled_jacobian(p: &[crate::math::Vec3; 3]) -> f64 {
+    let mut smallest = f64::INFINITY;
+    for k in 0..3 {
+        let (u, v) = (sub(p[(k + 1) % 3], p[k]), sub(p[(k + 2) % 3], p[k]));
+        let lengths = norm(u) * norm(v);
+        let sine = if lengths > 0.0 {
+            norm(cross(u, v)) / lengths
+        } else {
+            0.0
+        };
+        smallest = smallest.min(sine);
+    }
+    (smallest * 2.0 / 3f64.sqrt()).min(1.0)
+}
+
+/// The extension of a surface file to write, lower case, if it is one
+/// that can be written.
+fn output_extension(path: &Path) -> Result<String, Error> {
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !SURFACE_OUTPUTS.contains(&extension.as_str()) {
+        return Err(Error::InvalidInput(format!(
+            "unsupported output format '.{extension}' (supported: .vtk, .obj, .stl)"
+        )));
+    }
+    Ok(extension)
 }
 
 /// Read a surface file; the format follows the extension (.stl or .obj).

@@ -213,13 +213,34 @@ fn first_visible(
         .map(|(distance, id, _)| (distance, id))
 }
 
-/// Distance along a ray to the nearest triangle it hits (Möller–Trumbore).
-/// Distance along the ray to the nearest triangle of a shown part.
+/// Distance along a ray to the nearest triangle of an opaque part that it
+/// hits: hidden and see-through parts hide nothing.
 fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
-    let mut nearest: Option<f64> = None;
+    first_hit(mesh, origin, direction, |v| scene.opacity(v) >= 1.0).map(|(distance, _)| distance)
+}
+
+/// The triangle of a shown part under the pointer, the nearest to the eye.
+pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
+    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
+    let direction = pointer
+        .camera
+        .ray(pointer.position, pointer.view_size)
+        .as_dvec3();
+    first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0).map(|(_, t)| t)
+}
+
+/// The nearest triangle a ray hits (Möller–Trumbore), with the distance
+/// along the ray, among the triangles whose first point `counts`.
+fn first_hit(
+    mesh: &TriMesh,
+    origin: DVec3,
+    direction: DVec3,
+    counts: impl Fn(u32) -> bool,
+) -> Option<(f64, usize)> {
+    let mut nearest: Option<(f64, usize)> = None;
     for t in 0..mesh.triangles.len() {
-        if scene.opacity(mesh.triangles[t][0]) < 1.0 {
-            continue; // hidden and see-through parts hide nothing
+        if !counts(mesh.triangles[t][0]) {
+            continue;
         }
         let [a, b, c] = mesh.corners(t).map(DVec3::from);
         let (edge1, edge2) = (b - a, c - a);
@@ -236,8 +257,8 @@ fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -
             continue;
         }
         let distance = edge2.dot(q) / determinant;
-        if distance > 0.0 && nearest.is_none_or(|n| distance < n) {
-            nearest = Some(distance);
+        if distance > 0.0 && nearest.is_none_or(|(n, _)| distance < n) {
+            nearest = Some((distance, t));
         }
     }
     nearest
@@ -331,6 +352,29 @@ mod tests {
         );
         assert_eq!(glass.transparent.len(), 12 * 3);
         assert!(glass.surface.is_empty());
+    }
+
+    #[test]
+    fn the_triangle_under_the_pointer_is_picked_on_the_near_face() {
+        let f = Fixture::new();
+        // The default view looks from +x, -y, +z, so the faces x = 1, y = 0
+        // and z = 1 face the camera. Each face is picked at its middle.
+        for (middle, axis, value) in [
+            ([1.0, 0.5, 0.5], 0, 1.0),
+            ([0.5, 0.0, 0.5], 1, 0.0),
+            ([0.5, 0.5, 1.0], 2, 1.0),
+        ] {
+            let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
+            let corners = f.mesh.corners(t);
+            assert!(
+                corners.iter().all(|c| c[axis] == value),
+                "{middle:?}: {corners:?}"
+            );
+        }
+        // Off the cube, nothing.
+        let mut away = f.pointer_at([1.0, 0.0, 1.0]);
+        away.position = Vec2::new(1.0, 1.0);
+        assert_eq!(pick_triangle(&f.mesh, &away), None);
     }
 
     #[test]

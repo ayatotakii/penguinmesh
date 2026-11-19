@@ -28,6 +28,8 @@ pub struct ViewStyle {
     pub grid_points: bool,
     pub mesh_points: bool,
     pub hovered: Option<usize>,
+    /// The patch to show as selected.
+    pub selected_patch: Option<usize>,
     /// Size of one logical pixel in physical pixels, to keep line widths
     /// the same on high-resolution screens.
     pub pixels_per_point: f32,
@@ -44,6 +46,7 @@ impl Default for ViewStyle {
             grid_points: true,
             mesh_points: false,
             hovered: None,
+            selected_patch: None,
             pixels_per_point: 1.0,
         }
     }
@@ -240,7 +243,7 @@ impl Renderer {
             };
 
         let surface_attributes = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x3
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x3, 4 => Float32
         ];
         let line_attributes =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
@@ -347,7 +350,7 @@ impl Renderer {
             style: [
                 flag(style.triangle_edges),
                 flag(style.patch_colors),
-                0.0,
+                index(style.selected_patch),
                 index(style.hovered),
             ],
             sizes: [2.5 * scale, 5.0 * scale, 9.0 * scale, 5.0 * scale],
@@ -421,5 +424,22 @@ impl Renderer {
             }
         }
         queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    /// The shaders are compiled only when a window or a picture is made;
+    /// a mistake in them would otherwise show up only there.
+    #[test]
+    fn the_shaders_parse_and_validate() {
+        let module = eframe::wgpu::naga::front::wgsl::parse_str(include_str!("shader.wgsl"))
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("shader.wgsl"))));
+        eframe::wgpu::naga::valid::Validator::new(
+            eframe::wgpu::naga::valid::ValidationFlags::all(),
+            eframe::wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 }

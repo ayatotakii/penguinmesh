@@ -19,13 +19,20 @@ pub fn read_obj(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
 
 /// Write a surface as OBJ: its points and triangles, nothing else. The
 /// numbers are written so that reading them gives the same values.
-pub fn write_obj(mut w: impl Write, mesh: &TriMesh) -> Result<(), Error> {
+pub fn write_obj(w: impl Write, mesh: &TriMesh) -> Result<(), Error> {
+    let faces: Vec<&[u32]> = mesh.triangles.iter().map(|t| t.as_slice()).collect();
+    write_obj_faces(w, &mesh.points, &faces)
+}
+
+/// Write points and faces of any number of points as OBJ.
+pub fn write_obj_faces(mut w: impl Write, points: &[Vec3], faces: &[&[u32]]) -> Result<(), Error> {
     writeln!(w, "# PenguinMesh surface")?;
-    for [x, y, z] in &mesh.points {
+    for [x, y, z] in points {
         writeln!(w, "v {x} {y} {z}")?;
     }
-    for [a, b, c] in &mesh.triangles {
-        writeln!(w, "f {} {} {}", a + 1, b + 1, c + 1)?;
+    for face in faces {
+        let ids: Vec<String> = face.iter().map(|v| (v + 1).to_string()).collect();
+        writeln!(w, "f {}", ids.join(" "))?;
     }
     Ok(())
 }

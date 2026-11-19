@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::spacing::RidgeRule;
+use crate::surface::PatchMethod;
 use crate::topology::{Side, fold_angle, is_sharp, same_edge, sorted_sides, unit_normals};
 use crate::{BoundingBox, Error, TriMesh};
 
@@ -1114,6 +1115,35 @@ pub struct PatchInfo {
     pub triangles: usize,
     pub area: f64,
     pub ridges: Vec<u32>,
+    /// The first triangle of the patch, in the surface described.
+    pub first_triangle: u32,
+    /// How the faces of the patch are made.
+    pub method: PatchMethod,
+    /// Whether the patch can be a structured grid of quadrilaterals with
+    /// the ridges and their division as they are (quad-surface-meshing
+    /// 6.1), where the division is known, and why not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_be_grid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_obstacle: Option<String>,
+    /// For the surface of a project: the part of the patch, and its first
+    /// triangle as a triangle of the part's own surface, which is what a
+    /// setting of the patch is kept by (ADR 0011).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_triangle: Option<u32>,
+}
+
+impl RidgeReport {
+    /// Add whether each patch can be a structured grid, from
+    /// [`crate::surface::structured_grid_obstacles`].
+    pub fn set_grid_obstacles(&mut self, obstacles: &[Option<String>]) {
+        for (info, obstacle) in self.patches.iter_mut().zip(obstacles) {
+            info.can_be_grid = Some(obstacle.is_none());
+            info.grid_obstacle = obstacle.clone();
+        }
+    }
 }
 
 /// Describe a ridge graph of `mesh`.
@@ -1155,6 +1185,12 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         triangles: p.triangles.len(),
         area: p.area(mesh),
         ridges: ids(&p.ridges),
+        first_triangle: p.triangles.first().copied().unwrap_or(0),
+        method: PatchMethod::default(),
+        can_be_grid: None,
+        grid_obstacle: None,
+        part: None,
+        part_triangle: None,
     });
     RidgeReport {
         corners: corners.collect(),

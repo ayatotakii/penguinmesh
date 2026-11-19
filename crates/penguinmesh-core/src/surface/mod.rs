@@ -3,11 +3,15 @@
 //! This module implements the theory guide `docs/theory/surface-meshing.md`,
 //! chapters 5 and 6 (referred to below as "guide"). The surface is remeshed
 //! patch by patch with four local operations, while the grid points on the
-//! ridges stay exactly where they were put.
+//! ridges stay exactly where they were put. A patch can instead be filled
+//! with a structured grid of quadrilaterals, as the theory guide
+//! `docs/theory/quad-surface-meshing.md`, chapter 6, says (cited by its name
+//! and the section).
 
 mod check;
 mod operations;
 pub(crate) mod size_field;
+mod structured;
 mod working_mesh;
 
 use std::collections::BTreeSet;
@@ -15,20 +19,69 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-pub use check::{SurfaceCheck, check_surface, self_intersections};
+pub use check::{QuadCheck, SurfaceCheck, check_surface, self_intersections};
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,
     split_long_edges,
 };
+use serde::{Deserialize, Serialize};
 use size_field::{SizeField, boundary_edges, size_fields};
-use working_mesh::{Work, key, midpoint};
+use structured::{Grid, Vertex, structured_grid};
+use working_mesh::{EdgeKey, Work, distance, key, midpoint};
 
 use crate::bvh::Bvh;
 use crate::math::Vec3;
 use crate::ridge::RidgeGraph;
 use crate::spacing::RidgePoints;
 use crate::{Error, TriMesh};
+
+/// How the faces of a patch are made (quad-surface-meshing 5.1, input 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchMethod {
+    /// Triangles that follow the size field (guide 6.2).
+    #[default]
+    Triangles,
+    /// A structured grid of quadrilaterals on a patch whose border is
+    /// four ridges (quad-surface-meshing 6).
+    StructuredQuads,
+}
+
+impl PatchMethod {
+    pub const ALL: [PatchMethod; 2] = [PatchMethod::Triangles, PatchMethod::StructuredQuads];
+
+    /// The word for the method on the command line and in logs.
+    pub fn word(self) -> &'static str {
+        match self {
+            PatchMethod::Triangles => "triangles",
+            PatchMethod::StructuredQuads => "structured-quads",
+        }
+    }
+}
+
+impl std::fmt::Display for PatchMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.pad(self.word())
+    }
+}
+
+impl std::str::FromStr for PatchMethod {
+    type Err = Error;
+
+    fn from_str(word: &str) -> Result<Self, Error> {
+        PatchMethod::ALL
+            .into_iter()
+            .find(|method| method.word() == word)
+            .ok_or_else(|| {
+                let words: Vec<&str> = PatchMethod::ALL.iter().map(|m| m.word()).collect();
+                Error::InvalidInput(format!(
+                    "'{word}' is not a way to mesh a patch (one of: {})",
+                    words.join(", ")
+                ))
+            })
+    }
+}
 
 /// Settings of the surface mesh generation (guide 6.2, 6.3).
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +96,11 @@ pub struct SurfaceOptions {
     /// patch must have their own points as grid points
     /// ([`crate::spacing::distribute_points_keeping`]).
     pub patch_kept: Vec<bool>,
+    /// For each patch, in the order of the patches, how its faces are
+    /// made; empty for triangles everywhere (quad-surface-meshing 5.1, input 5).
+    pub patch_method: Vec<PatchMethod>,
+    /// Rounds of smoothing of structured grids, `N_w` (quad-surface-meshing 6.6).
+    pub quad_smoothing: u32,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -62,6 +120,8 @@ impl SurfaceOptions {
             max_size,
             patch_max_size: Vec::new(),
             patch_kept: Vec::new(),
+            patch_method: Vec::new(),
+            quad_smoothing: 0,
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
@@ -71,6 +131,11 @@ impl SurfaceOptions {
     /// Whether the triangles of a patch are kept as they are.
     pub fn is_kept(&self, patch: usize) -> bool {
         self.patch_kept.get(patch).copied().unwrap_or(false)
+    }
+
+    /// How the faces of a patch are made.
+    pub fn method_of(&self, patch: usize) -> PatchMethod {
+        self.patch_method.get(patch).copied().unwrap_or_default()
     }
 
     /// Upper limit of the size field in a patch.
@@ -85,11 +150,75 @@ impl SurfaceOptions {
 /// A generated surface mesh.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceMesh {
+    /// Every face as triangles: a quadrilateral is in it as two triangles
+    /// (see `quads`), so that whatever needs triangles, such as the volume
+    /// mesh, takes this as it is.
     pub mesh: TriMesh,
     /// Patch of every triangle, numbered as in the ridge graph.
     pub triangle_patch: Vec<u32>,
     /// For every ridge, the mesh points that are its grid points, in order.
     pub ridge_points: Vec<Vec<u32>>,
+    /// The quadrilaterals, each made of two triangles of `mesh`.
+    pub quads: Quads,
+}
+
+/// The quadrilaterals of a surface mesh.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Quads {
+    /// The corners, going round as the triangles of the surface do.
+    pub corners: Vec<[u32; 4]>,
+    /// The two triangles of the mesh each one is split into, along its
+    /// shorter diagonal.
+    pub triangles: Vec<[u32; 2]>,
+}
+
+/// A face of a surface mesh: a triangle, or a quadrilateral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    /// A triangle of the mesh that is not half of a quadrilateral.
+    Triangle(u32),
+    /// A quadrilateral, by its place in [`Quads`].
+    Quad(u32),
+}
+
+impl SurfaceMesh {
+    /// For every triangle of `mesh`, the quadrilateral it is half of.
+    pub fn triangle_quads(&self) -> Vec<Option<u32>> {
+        let mut quad = vec![None; self.mesh.triangles.len()];
+        for (q, halves) in self.quads.triangles.iter().enumerate() {
+            for &t in halves {
+                quad[t as usize] = Some(q as u32);
+            }
+        }
+        quad
+    }
+
+    /// The faces, in the order of their first triangle in `mesh`.
+    pub fn faces(&self) -> Vec<Face> {
+        let quads = self.triangle_quads();
+        let mut faces = Vec::with_capacity(self.mesh.triangles.len() - self.quads.corners.len());
+        for (t, quad) in quads.iter().enumerate() {
+            match quad {
+                None => faces.push(Face::Triangle(t as u32)),
+                Some(q) if self.quads.triangles[*q as usize][0] == t as u32 => {
+                    faces.push(Face::Quad(*q))
+                }
+                Some(_) => {}
+            }
+        }
+        faces
+    }
+
+    /// The patch of every face of [`SurfaceMesh::faces`].
+    pub fn face_patches(&self, faces: &[Face]) -> Vec<u32> {
+        faces
+            .iter()
+            .map(|face| match *face {
+                Face::Triangle(t) => self.triangle_patch[t as usize],
+                Face::Quad(q) => self.triangle_patch[self.quads.triangles[q as usize][0] as usize],
+            })
+            .collect()
+    }
 }
 
 /// A round counts as quiet when it splits or collapses at most one edge
@@ -155,6 +284,20 @@ pub fn generate_surface_watched(
             "the ridges and their grid points do not belong to this surface".into(),
         ));
     }
+    let quad_patches: Vec<bool> = (0..graph.patches.len())
+        .map(|patch| options.method_of(patch) == PatchMethod::StructuredQuads)
+        .collect();
+    let both: Vec<String> = (0..graph.patches.len())
+        .filter(|&patch| quad_patches[patch] && options.is_kept(patch))
+        .map(|patch| patch.to_string())
+        .collect();
+    if !both.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "patches {} are to keep their triangles and to be quadrilaterals at once; \
+             take one of the two settings away",
+            both.join(", ")
+        )));
+    }
 
     // Step 0: the original surface, per patch, for projecting points onto it.
     let mut patch_triangles: Vec<Vec<[Vec3; 3]>> = vec![Vec::new(); graph.patches.len()];
@@ -174,6 +317,16 @@ pub fn generate_surface_watched(
             points,
         )?);
     }
+    // quad-surface-meshing 6.3, step 1: the original triangles of the patches that
+    // become structured grids, with the grid points put in.
+    let quad_inputs = if quad_patches.contains(&true) {
+        quad_inputs(mesh, graph, grid, Some(&ridge_points), &quad_patches)?
+    } else {
+        Vec::new()
+    };
+    let quad_input = |patch: usize| quad_inputs.get(patch).and_then(Option::as_ref);
+    let grids: Vec<Mutex<Option<Result<Grid, String>>>> =
+        (0..graph.patches.len()).map(|_| Mutex::new(None)).collect();
     let triangles: Vec<([u32; 3], u32)> = (0..work.triangles.len())
         .filter(|&t| work.alive[t])
         .map(|t| (work.triangles[t], work.patch[t]))
@@ -246,6 +399,17 @@ pub fn generate_surface_watched(
                         .unwrap()
                         .take()
                         .expect("each patch is taken once");
+                    if let Some(input) = quad_input(patch) {
+                        let result =
+                            structured_grid(input, &surface[patch], options.quad_smoothing);
+                        if let Ok(grid) = &result {
+                            counts[patch].store(2 * grid.quads.len(), Ordering::Relaxed);
+                        }
+                        *grids[patch].lock().unwrap() = Some(result);
+                        *jobs[patch].lock().unwrap() = Some(job);
+                        done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     // A patch that is kept as it is needs no work.
                     let finished = options.is_kept(patch)
                         || job.remesh(
@@ -274,6 +438,26 @@ pub fn generate_surface_watched(
         return Err(Error::Cancelled);
     }
     watch(progress());
+    // quad-surface-meshing 5.2, P2, and 6.1: a patch that cannot be a
+    // structured grid gets no mesh, and is not made of triangles instead.
+    // Without the patch the surface would have a hole, so nothing is made
+    // (ADR 0011); every such patch is told of.
+    let mut made: Vec<Option<Grid>> = Vec::with_capacity(grids.len());
+    let mut refused = Vec::new();
+    for slot in grids {
+        match slot.into_inner().unwrap() {
+            Some(Ok(grid)) => made.push(Some(grid)),
+            Some(Err(message)) => {
+                refused.push(message);
+                made.push(None);
+            }
+            None => made.push(None),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(Error::InvalidInput(refused.join("\n")));
+    }
+    let grids = made;
 
     // Put the patches together. Points that were there before the patches
     // were cut out come first, in their old order; they include the points
@@ -285,7 +469,17 @@ pub fn generate_surface_watched(
     // A point that is not fixed is in one patch only and may have moved
     // there; fixed points are the same in every patch.
     let mut used = vec![false; work.points.len()];
-    for patch in &patches {
+    for (patch, grid) in patches.iter().zip(&grids) {
+        if let Some(grid) = grid {
+            // The points of a structured grid on its border are grid
+            // points of ridges; the points the patch had are gone.
+            for v in grid.quads.iter().flatten() {
+                if let Vertex::Shared(global) = v {
+                    used[*global as usize] = true;
+                }
+            }
+            continue;
+        }
         for (local, &global) in patch.global.iter().enumerate() {
             if !patch.work.around[local].is_empty() {
                 used[global as usize] = true;
@@ -302,7 +496,19 @@ pub fn generate_surface_watched(
         }
     }
     let mut triangle_patch = Vec::new();
+    let mut quads = Quads::default();
     for (patch, part) in patches.iter().enumerate() {
+        if let Some(grid) = &grids[patch] {
+            add_grid(
+                &mut out,
+                &mut triangle_patch,
+                &mut quads,
+                grid,
+                &new_index,
+                patch as u32,
+            );
+            continue;
+        }
         let shared = part.global.len();
         let mut index: Vec<u32> = part.global.iter().map(|&g| new_index[g as usize]).collect();
         for local in shared..part.work.points.len() {
@@ -333,7 +539,152 @@ pub fn generate_surface_watched(
         mesh: out,
         triangle_patch,
         ridge_points,
+        quads,
     })
+}
+
+/// Put the structured grid of a patch into the surface mesh: its new
+/// points, and every quadrilateral as two triangles split along its
+/// shorter diagonal, or along the one from its first corner when both are
+/// as long (ADR 0011).
+///
+/// How quadrilaterals join the tetrahedra of a volume mesh is not part of
+/// the theory guide yet; the split along the shorter diagonal keeps the
+/// volume mesher working on triangles for now (ADR 0011).
+fn add_grid(
+    out: &mut TriMesh,
+    triangle_patch: &mut Vec<u32>,
+    quads: &mut Quads,
+    grid: &Grid,
+    new_index: &[u32],
+    patch: u32,
+) {
+    let base = out.points.len() as u32;
+    out.points.extend_from_slice(&grid.points);
+    for quad in &grid.quads {
+        let c = quad.map(|v| match v {
+            Vertex::Shared(global) => new_index[global as usize],
+            Vertex::New(k) => base + k,
+        });
+        let p = c.map(|v| out.points[v as usize]);
+        let halves = if distance(p[0], p[2]) <= distance(p[1], p[3]) {
+            [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
+        } else {
+            [[c[0], c[1], c[3]], [c[1], c[2], c[3]]]
+        };
+        let first = out.triangles.len() as u32;
+        out.triangles.extend(halves);
+        triangle_patch.extend([patch, patch]);
+        quads.corners.push(c);
+        quads.triangles.push([first, first + 1]);
+    }
+}
+
+/// For every patch, why it cannot be a structured grid of quadrilaterals
+/// with these ridges and grid points, or `None` if it can: the conditions
+/// of quad-surface-meshing 6.1, which [`generate_surface`] refuses a patch
+/// by, without making anything. The reason is a clause that goes after
+/// "patch N cannot be a structured grid: ".
+///
+/// The conditions hold or not for the ridges and their division as they
+/// are; they have to be asked again when those change.
+pub fn structured_grid_obstacles(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+) -> Result<Vec<Option<String>>, Error> {
+    if grid.len() != graph.ridges.len() || graph.triangle_patch.len() != mesh.triangles.len() {
+        return Err(Error::InvalidInput(
+            "the ridges and their grid points do not belong to this surface".into(),
+        ));
+    }
+    let all = vec![true; graph.patches.len()];
+    Ok(quad_inputs(mesh, graph, grid, None, &all)?
+        .iter()
+        .map(|input| structured::obstacle(input.as_ref().expect("every patch was asked for")))
+        .collect())
+}
+
+/// quad-surface-meshing 6.3, step 1: for every patch that becomes a structured grid,
+/// its original triangles with the grid points of its ridges put in as
+/// points, by splitting the edges of the ridges where the grid points lie.
+/// `made` are the grid points as points of the mesh being made; without
+/// them, the grid points are numbered as points of the original triangles.
+fn quad_inputs(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    made: Option<&[Vec<u32>]>,
+    quad_patches: &[bool],
+) -> Result<Vec<Option<structured::Input>>, Error> {
+    let mut original = Work::new(mesh, &graph.triangle_patch);
+    // (point of `original`, its number as a grid point)
+    let mut same: Vec<(u32, u32)> = Vec::new();
+    // The edges of `original` on the ridges, with their ridge.
+    let mut ridge_edges: Vec<(EdgeKey, u32)> = Vec::new();
+    for (r, (ridge, points)) in graph.ridges.iter().zip(grid).enumerate() {
+        let (placed, line) = split_at_grid_points(&mut original, ridge.id, &ridge.points, points)?;
+        match made {
+            Some(made) => same.extend(placed.iter().copied().zip(made[r].iter().copied())),
+            None => same.extend(placed.iter().map(|&v| (v, v))),
+        }
+        for pair in line.windows(2) {
+            if pair[0] != pair[1] {
+                ridge_edges.push((key(pair[0], pair[1]), ridge.id));
+            }
+        }
+    }
+    same.sort_unstable();
+    same.dedup();
+    ridge_edges.sort_unstable();
+    ridge_edges.dedup_by_key(|e| e.0);
+    let mut patch_triangles: Vec<Vec<[u32; 3]>> = vec![Vec::new(); graph.patches.len()];
+    for t in 0..original.triangles.len() {
+        let patch = original.patch[t] as usize;
+        if original.alive[t] && quad_patches.get(patch) == Some(&true) {
+            patch_triangles[patch].push(original.triangles[t]);
+        }
+    }
+    let mut inputs = Vec::with_capacity(graph.patches.len());
+    for (patch, triangles) in patch_triangles.into_iter().enumerate() {
+        if quad_patches.get(patch) != Some(&true) {
+            inputs.push(None);
+            continue;
+        }
+        let mut global: Vec<u32> = triangles.iter().flatten().copied().collect();
+        global.sort_unstable();
+        global.dedup();
+        let local = |v: u32| global.binary_search(&v).expect("the point is in the patch") as u32;
+        let shared: Vec<Option<u32>> = global
+            .iter()
+            .map(|&v| {
+                same.binary_search_by_key(&v, |pair| pair.0)
+                    .ok()
+                    .map(|i| same[i].1)
+            })
+            .collect();
+        let mut on_ridges: Vec<(EdgeKey, u32)> = triangles
+            .iter()
+            .flat_map(|&[a, b, c]| [key(a, b), key(b, c), key(c, a)])
+            .filter_map(|edge| {
+                let at = ridge_edges.binary_search_by_key(&edge, |e| e.0).ok()?;
+                Some((key(local(edge.0), local(edge.1)), ridge_edges[at].1))
+            })
+            .collect();
+        on_ridges.sort_unstable();
+        on_ridges.dedup();
+        inputs.push(Some(structured::Input {
+            patch: patch as u32,
+            points: global
+                .iter()
+                .map(|&v| original.points[v as usize])
+                .collect(),
+            triangles: triangles.iter().map(|t| t.map(local)).collect(),
+            shared,
+            ridge_edges: on_ridges,
+        }));
+    }
+    Ok(inputs)
 }
 /// One patch cut out of the whole mesh, to be remeshed by itself.
 struct PatchWork {
@@ -449,15 +800,15 @@ impl PatchWork {
         goes_on(work)
     }
 }
-/// Guide 6.2, step 1: split the edges of a ridge at its grid points, then
-/// take away the ridge points that are not grid points by collapsing them
-/// along the ridge. Returns the mesh points of the grid points.
-fn put_grid_points_on_ridge(
+/// Guide 6.2, step 1, first half: split the edges of a ridge at its grid
+/// points. Returns the mesh points of the grid points, and the points
+/// along the ridge: its own and the new ones, in order.
+fn split_at_grid_points(
     work: &mut Work,
     ridge: u32,
     chain: &[u32],
     grid: &RidgePoints,
-) -> Result<Vec<u32>, Error> {
+) -> Result<(Vec<u32>, Vec<u32>), Error> {
     let failed = |what: &str| Error::InvalidInput(format!("ridge {ridge}: {what}"));
     let last = grid.points.len() - 1;
     let mut inserted: Vec<Vec<u32>> = vec![Vec::new(); chain.len() - 1];
@@ -483,15 +834,28 @@ fn put_grid_points_on_ridge(
         }
         grid_points.push(v);
     }
-
-    let mut kept = grid_points.clone();
-    kept.sort_unstable();
     let mut line = Vec::new();
     for (segment, extra) in inserted.iter().enumerate() {
         line.push(chain[segment]);
         line.extend_from_slice(extra);
     }
     line.push(chain[chain.len() - 1]);
+    Ok((grid_points, line))
+}
+
+/// Guide 6.2, step 1: split the edges of a ridge at its grid points, then
+/// take away the ridge points that are not grid points by collapsing them
+/// along the ridge. Returns the mesh points of the grid points.
+fn put_grid_points_on_ridge(
+    work: &mut Work,
+    ridge: u32,
+    chain: &[u32],
+    grid: &RidgePoints,
+) -> Result<Vec<u32>, Error> {
+    let failed = |what: &str| Error::InvalidInput(format!("ridge {ridge}: {what}"));
+    let (grid_points, line) = split_at_grid_points(work, ridge, chain, grid)?;
+    let mut kept = grid_points.clone();
+    kept.sort_unstable();
 
     // A point next to both ends of the edge, other than the points opposite
     // it, stands in the way of collapsing the edge.
@@ -777,5 +1141,192 @@ mod tests {
         ] {
             assert!(generate_surface(&case.mesh, &case.graph, &case.grid, &options).is_err());
         }
+    }
+
+    /// The options of `case` with the given patches made of quadrilaterals.
+    fn with_quads(case: &mut Case, patches: &[usize]) {
+        let mut methods = vec![PatchMethod::Triangles; case.graph.patches.len()];
+        for &patch in patches {
+            methods[patch] = PatchMethod::StructuredQuads;
+        }
+        case.options.patch_method = methods;
+    }
+
+    // quad-surface-meshing 5.2, P1, P3 to P6 (required), on a closed shape whose
+    // faces are all structured grids.
+    #[test]
+    fn a_cube_of_structured_grids() {
+        let mut case = case(cube(), 0.2);
+        with_quads(&mut case, &[0, 1, 2, 3, 4, 5]);
+        let (result, check) = case.run();
+        assert!(check.required_hold(), "{check:?}");
+        // 5 by 5 cells on each face, no triangle but the halves.
+        assert_eq!(check.triangles, 0);
+        let quads = check.quads.as_ref().unwrap();
+        assert_eq!(quads.quads, 6 * 25);
+        assert_eq!(result.mesh.triangles.len(), 2 * 6 * 25);
+        assert_eq!(quads.not_convex, 0);
+        assert!((quads.min_scaled_jacobian - 1.0).abs() < 1e-9, "{quads:?}");
+        assert!((quads.min_condition - 1.0).abs() < 1e-9, "{quads:?}");
+        assert!(quads.max_warp_deg < 1e-6, "{quads:?}");
+        assert_eq!(quads.regular_points, 1.0);
+        assert_eq!((quads.min_degree, quads.max_degree), (4, 4));
+        // (m + 1)(n + 1) points on every face, shared along the edges:
+        // 6 * 16 inside, 12 * 4 on the edges, 8 corners.
+        assert_eq!(check.points, 6 * 16 + 12 * 4 + 8);
+        assert!(check.deviation < 1e-12, "{check:?}");
+        let faces = result.faces();
+        assert_eq!(faces.len(), 150);
+        assert!(faces.iter().all(|f| matches!(f, Face::Quad(_))));
+        // R6 and P6: the same again, with one thread and with many.
+        let again = |threads: usize| {
+            let options = SurfaceOptions {
+                threads,
+                ..case.options.clone()
+            };
+            generate_surface(&case.mesh, &case.graph, &case.grid, &options).unwrap()
+        };
+        assert_eq!(result, again(1));
+        assert_eq!(result, again(4));
+    }
+
+    // quad-surface-meshing 11 (required): patches made in different ways meet at
+    // the same grid points (P1, P5).
+    #[test]
+    fn quadrilaterals_and_triangles_meet_on_the_ridges() {
+        let mut case = case(cube(), 0.2);
+        with_quads(&mut case, &[0, 2, 4]);
+        let (result, check) = case.run();
+        assert!(check.required_hold(), "{check:?}");
+        assert_eq!(check.quads.as_ref().unwrap().quads, 3 * 25);
+        assert!(check.triangles > 0);
+        assert!(check.min_angle_deg >= 20.0, "{check:?}");
+        let mut patches: Vec<u32> = result.face_patches(&result.faces());
+        patches.sort_unstable();
+        patches.dedup();
+        assert_eq!(patches, [0, 1, 2, 3, 4, 5]);
+    }
+
+    // The volume mesh of a surface with quadrilaterals takes their
+    // triangles, and has the properties it must have.
+    #[test]
+    fn the_volume_mesh_of_a_surface_with_quadrilaterals() {
+        use crate::volume::{VolumeOptions, check_volume, fill};
+        let mut case = case(cube(), 0.25);
+        with_quads(&mut case, &[0, 1, 2, 3, 4, 5]);
+        let (result, _) = case.run();
+        let options = VolumeOptions::default();
+        let volume = fill(&result.mesh, &options).unwrap();
+        let check = check_volume(&result.mesh, &volume, &options);
+        assert!(check.required_hold(), "{check:?}");
+    }
+
+    // quad-surface-meshing 11 (required): a curved patch with four sides, here an
+    // open quarter of a cylinder whose borders are its ridges.
+    #[test]
+    fn a_quarter_of_a_cylinder() {
+        let k = 12;
+        let mut mesh = TriMesh::default();
+        for j in 0..=k {
+            for i in 0..=k {
+                let angle = f64::from(i) / f64::from(k) * std::f64::consts::FRAC_PI_2;
+                mesh.points
+                    .push([angle.cos(), angle.sin(), f64::from(j) / f64::from(k)]);
+            }
+        }
+        let at = |i: u32, j: u32| j * (k + 1) + i;
+        for j in 0..k {
+            for i in 0..k {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        let mut case = case(mesh, 0.1);
+        assert_eq!(case.graph.patches.len(), 1);
+        with_quads(&mut case, &[0]);
+        let (result, check) = case.run();
+        assert!(check.required_hold(), "{check:?}");
+        let quads = check.quads.unwrap();
+        // The arc is π/2 long, 16 segments of about 0.1; the height 10.
+        assert_eq!(quads.quads, 16 * 10);
+        assert_eq!(quads.not_convex, 0);
+        assert!(quads.min_scaled_jacobian > 0.99, "{quads:?}");
+        assert_eq!(quads.regular_points, 1.0);
+        for p in &result.mesh.points {
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!(r > 0.995 && r <= 1.0 + 1e-12, "{p:?}");
+        }
+    }
+
+    // quad-surface-meshing 5.2, P2 (required): a patch that does not meet the
+    // conditions gets no mesh, and the message says why and what would do.
+    #[test]
+    fn patches_that_cannot_be_structured_grids_are_told_of() {
+        let mesh = cube();
+        let mut ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let rule = crate::spacing::RidgeRule {
+            segments: Some(3),
+            ..Default::default()
+        };
+        ridges.set_rule(0, rule);
+        let grid = distribute_points(&mesh, &ridges, 0.2).unwrap();
+        let graph = ridges.graph(&mesh);
+        let quads = |patches: &[usize]| SurfaceOptions {
+            patch_method: (0..graph.patches.len())
+                .map(|p| {
+                    if patches.contains(&p) {
+                        PatchMethod::StructuredQuads
+                    } else {
+                        PatchMethod::Triangles
+                    }
+                })
+                .collect(),
+            ..SurfaceOptions::new(0.2)
+        };
+        let id = graph.ridges[0].id;
+        let unequal: Vec<usize> = graph.ridges[0]
+            .patches
+            .iter()
+            .map(|&p| p as usize)
+            .collect();
+        let error = generate_surface(&mesh, &graph, &grid, &quads(&unequal))
+            .unwrap_err()
+            .to_string();
+        for patch in &unequal {
+            assert!(error.contains(&format!("patch {patch} cannot")), "{error}");
+        }
+        // Ridge 0 has 3 segments, the ridges opposite it 5; which of the
+        // two a message names first depends on where the grid starts.
+        assert!(
+            error.contains(&format!("ridge {id} has 3 segments")),
+            "{error}"
+        );
+        assert!(
+            error.contains("give both the same number, for example 3 or 5")
+                || error.contains("give both the same number, for example 5 or 3"),
+            "{error}"
+        );
+        // The same reasons without generating, and none for the others.
+        let obstacles = structured_grid_obstacles(&mesh, &graph, &grid).unwrap();
+        for (patch, obstacle) in obstacles.iter().enumerate() {
+            assert_eq!(obstacle.is_some(), unequal.contains(&patch), "{patch}");
+            if let Some(reason) = obstacle {
+                assert!(
+                    error.contains(&format!(
+                        "patch {patch} cannot be a structured grid: {reason}"
+                    )),
+                    "{reason}"
+                );
+            }
+        }
+        // The other faces are fine.
+        let others: Vec<usize> = (0..6).filter(|p| !unequal.contains(p)).collect();
+        assert!(generate_surface(&mesh, &graph, &grid, &quads(&others)).is_ok());
+        // Keeping the triangles and making quadrilaterals at once is refused.
+        let mut both = quads(&others);
+        both.patch_kept = vec![true; 6];
+        assert!(generate_surface(&mesh, &graph, &grid, &both).is_err());
     }
 }

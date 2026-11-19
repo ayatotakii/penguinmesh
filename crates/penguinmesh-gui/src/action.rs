@@ -4,12 +4,15 @@
 //!
 //! An action is one line of text: a word for what is done, and what it is
 //! done to. Ridges are given by their numbers, parts by their position in
-//! the list of parts, points by their index in the surface of all parts.
+//! the list of parts, points by their index in the surface of all parts,
+//! patches by a part and a triangle of its own surface that lies in the
+//! patch (ADR 0011).
 
 use std::fmt;
 use std::path::PathBuf;
 
 use penguinmesh_core::project::Source;
+use penguinmesh_core::surface::PatchMethod;
 
 use crate::journal::{quoted, quoted_path};
 
@@ -33,6 +36,12 @@ pub enum Action {
     PartKept(usize, bool),
     PartVisible(usize, bool),
     PartOpacity(usize, f64),
+    /// How the faces of the patch that holds a triangle of a part are made.
+    SetPatchMethod {
+        part: usize,
+        triangle: u32,
+        method: PatchMethod,
+    },
     SegmentSize(f64),
     RidgeSegments(Vec<u32>, u32),
     RidgeSize(Vec<u32>, f64),
@@ -117,6 +126,11 @@ impl fmt::Display for Action {
             PartKept(part, keep) => write!(f, "part-kept {part} {keep}"),
             PartVisible(part, visible) => write!(f, "part-visible {part} {visible}"),
             PartOpacity(part, opacity) => write!(f, "part-opacity {part} {opacity}"),
+            SetPatchMethod {
+                part,
+                triangle,
+                method,
+            } => write!(f, "patch-method {part} {triangle} {method}"),
             SegmentSize(size) => write!(f, "segment-size {size}"),
             RidgeSegments(ridges, count) => write!(f, "ridge-segments {} {count}", list(ridges)),
             RidgeSize(ridges, size) => write!(f, "ridge-size {} {size}", list(ridges)),
@@ -276,6 +290,11 @@ impl std::str::FromStr for Action {
             "part-kept" => PartKept(a.value()?, a.value()?),
             "part-visible" => PartVisible(a.value()?, a.value()?),
             "part-opacity" => PartOpacity(a.value()?, a.value()?),
+            "patch-method" => SetPatchMethod {
+                part: a.value()?,
+                triangle: a.value()?,
+                method: a.value()?,
+            },
             "segment-size" => SegmentSize(a.value()?),
             "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
             "ridge-size" => RidgeSize(a.list()?, a.value()?),
@@ -352,6 +371,16 @@ mod tests {
             PartKept(3, true),
             PartVisible(0, false),
             PartOpacity(1, 0.35),
+            SetPatchMethod {
+                part: 1,
+                triangle: 74,
+                method: penguinmesh_core::surface::PatchMethod::StructuredQuads,
+            },
+            SetPatchMethod {
+                part: 0,
+                triangle: 0,
+                method: penguinmesh_core::surface::PatchMethod::Triangles,
+            },
             SegmentSize(0.09),
             RidgeSegments(vec![3, 14], 12),
             RidgeSize(vec![7], 0.065),
@@ -411,6 +440,7 @@ mod tests {
             "segment-size",
             "segment-size big",
             "name-ridge 2 'rim",
+            "patch-method 0 3 hexagons",
         ] {
             assert!(line.parse::<Action>().is_err(), "{line}");
         }

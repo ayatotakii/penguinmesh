@@ -13,6 +13,7 @@ use glam::Vec2;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::PathCost;
+use penguinmesh_core::surface::PatchMethod;
 
 use crate::action::Action;
 use crate::camera::Camera;
@@ -22,7 +23,7 @@ use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
-use crate::pick::{Pointer, pick_point_or_edge, pick_ridge, pick_ridges_in_rect};
+use crate::pick::{Pointer, pick_point_or_edge, pick_ridge, pick_ridges_in_rect, pick_triangle};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
 use crate::stroke::{PointOrEdge, Stroke, addition};
@@ -126,6 +127,10 @@ pub struct App {
     selected: BTreeSet<usize>,
     /// The part selected in the outliner.
     part: Option<usize>,
+    /// The patch selected in the outliner, given by a triangle of the
+    /// assembled surface in it: patches are numbered again when the
+    /// ridges change, the triangles are not.
+    patch_triangle: Option<u32>,
     /// The name being typed for the selected part, and which part it was
     /// started for.
     part_name: Option<(usize, String)>,
@@ -179,6 +184,7 @@ impl App {
             ascii_vtk: false,
             selected: BTreeSet::new(),
             part: None,
+            patch_triangle: None,
             part_name: None,
             shape: None,
             name_input: None,
@@ -254,6 +260,7 @@ impl App {
         self.path_input = path.display().to_string();
         self.document = Some(document);
         self.part = None;
+        self.patch_triangle = None;
         self.clear_interaction();
         if let Some(view) = &mut self.view {
             view.scene_version = None;
@@ -394,6 +401,8 @@ impl App {
         };
         document.remove_part(part);
         self.part = None;
+        // The triangles of the parts after it are numbered again.
+        self.patch_triangle = None;
         self.part_name = None;
         self.shape = None;
         self.message = format!("Removed {name}");
@@ -424,6 +433,9 @@ impl App {
             } else {
                 document.undo();
             }
+            // Undoing may bring back or take away a part, and with it the
+            // numbers of the triangles after it.
+            self.patch_triangle = None;
             self.clear_interaction();
         }
     }
@@ -745,6 +757,7 @@ impl App {
         let parts = document.project().parts.clone();
         let mut pick_ridge: Option<(usize, bool)> = None;
         let mut lock_ridge: Option<(usize, bool)> = None;
+        let mut patch_method: Option<(usize, PatchMethod)> = None;
         for (i, part) in parts.iter().enumerate() {
             let id = ui.make_persistent_id(("part", i));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
@@ -857,12 +870,92 @@ impl App {
                                 });
                             }
                         });
-                    egui::CollapsingHeader::new(format!("Patches ({})", patches.len()))
+                    // A patch set to a quad grid that cannot be one any more is
+                    // marked; the mark shows on the heading too, and the list
+                    // starts open, so that it is not overlooked.
+                    let marked = patches.iter().any(|&(patch, _)| {
+                        document.patch_method(patch) == PatchMethod::StructuredQuads
+                            && document.grid_obstacle(patch).is_some()
+                    });
+                    let heading = if marked {
+                        format!("Patches ({}, warning)", patches.len())
+                    } else {
+                        format!("Patches ({})", patches.len())
+                    };
+                    egui::CollapsingHeader::new(heading)
                         .id_salt(("patches of part", i))
-                        .default_open(false)
+                        .default_open(marked)
                         .show(ui, |ui| {
                             for (patch, triangles) in patches {
-                                ui.weak(format!("patch {patch}   {triangles} triangles"));
+                                ui.horizontal(|ui| {
+                                    let selected = self.patch_triangle.is_some_and(|t| {
+                                        document.graph.triangle_patch.get(t as usize)
+                                            == Some(&(patch as u32))
+                                    });
+                                    let row = ui
+                                        .selectable_label(selected, format!("patch {patch}"))
+                                        .on_hover_text(format!(
+                                            "Show the patch in the view; click again to take the \
+                                             selection away. {triangles} triangles of the part's surface."
+                                        ));
+                                    if row.clicked() {
+                                        self.patch_triangle = if selected {
+                                            None
+                                        } else {
+                                            document.graph.patches[patch].triangles.first().copied()
+                                        };
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let before = document.patch_method(patch);
+                                        // Why the patch cannot be a grid as the ridges are, if so.
+                                        let obstacle = document.grid_obstacle(patch);
+                                        let mut method = before;
+                                        egui::ComboBox::from_id_salt(("patch method", patch))
+                                            .selected_text(method_label(method))
+                                            .show_ui(ui, |ui| {
+                                                for choice in PatchMethod::ALL {
+                                                    // A grid cannot be chosen where it cannot be made.
+                                                    let refused = obstacle.filter(|_| {
+                                                        choice == PatchMethod::StructuredQuads && choice != before
+                                                    });
+                                                    let response = ui
+                                                        .add_enabled_ui(refused.is_none(), |ui| {
+                                                            ui.selectable_label(method == choice, method_label(choice))
+                                                        })
+                                                        .inner;
+                                                    match refused {
+                                                        Some(reason) => {
+                                                            response.on_disabled_hover_text(format!(
+                                                                "This patch cannot be a quad grid: {reason}"
+                                                            ));
+                                                        }
+                                                        None if response.clicked() => method = choice,
+                                                        None => {}
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "How the faces of the patch are made: triangles, or a structured \
+                                                 grid of quadrilaterals. A grid needs a patch whose border is \
+                                                 exactly four ridges, the opposite ones with the same number of \
+                                                 segments; it cannot be chosen for other patches.",
+                                            );
+                                        // Set to a grid before, and the ridges have changed since.
+                                        if before == PatchMethod::StructuredQuads
+                                            && let Some(reason) = obstacle
+                                        {
+                                            crate::icons::warning(ui).on_hover_text(format!(
+                                                "This patch is set to a quad grid and cannot be one any more: \
+                                                 {reason}. Generating the surface mesh will fail until the ridges \
+                                                 are changed or the patch is set to triangles."
+                                            ));
+                                        }
+                                        if method != before {
+                                            patch_method = Some((patch, method));
+                                        }
+                                    });
+                                });
                             }
                         });
                 });
@@ -879,7 +972,13 @@ impl App {
         let note = match (&document.generated, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(generated), _) => format!("{} triangles", generated.check.triangles),
+            (Some(generated), _) => match &generated.check.quads {
+                Some(quads) => format!(
+                    "{} triangles, {} quads",
+                    generated.check.triangles, quads.quads
+                ),
+                None => format!("{} triangles", generated.check.triangles),
+            },
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -949,6 +1048,12 @@ impl App {
             && let Some(document) = &mut self.document
         {
             document.set_ridges_locked(&[ridge], locked);
+        }
+        if let Some((patch, method)) = patch_method
+            && let Some(document) = &mut self.document
+            && let Err(e) = document.set_patch_method(patch, method)
+        {
+            self.message = e;
         }
         if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
@@ -1468,7 +1573,7 @@ impl App {
             if let Some(generated) = &document.generated {
                 let c = &generated.check;
                 let yes = |ok: bool| if ok { "yes" } else { "NO" }.to_string();
-                let rows = [
+                let mut rows = vec![
                     ("triangles", c.triangles.to_string()),
                     ("points", c.points.to_string()),
                     ("min angle", format!("{:.2} deg", c.min_angle_deg)),
@@ -1486,6 +1591,17 @@ impl App {
                     ("intersections", c.self_intersections.to_string()),
                     ("folds", c.folds.to_string()),
                 ];
+                if let Some(q) = &c.quads {
+                    rows.extend([
+                        ("quads", q.quads.to_string()),
+                        ("all convex", yes(q.not_convex == 0)),
+                        ("min scaled J", format!("{:.3}", q.min_scaled_jacobian)),
+                        ("mean scaled J", format!("{:.3}", q.mean_scaled_jacobian)),
+                        ("max angle", format!("{:.2} deg", q.max_angle_deg)),
+                        ("max warp", format!("{:.2} deg", q.max_warp_deg)),
+                        ("four-quad", format!("{:.1} %", 100.0 * q.regular_points)),
+                    ]);
+                }
                 let problem = (!c.required_hold())
                     .then_some("The mesh does not have the required properties.");
                 let stale = document
@@ -2002,6 +2118,14 @@ impl App {
                         self.hovered = pick_ridge(document.mesh(), &document.graph, pointer);
                     }
                     if response.clicked() {
+                        // Off the ridges, a click selects the patch under the
+                        // pointer, or nothing off the surface.
+                        let patch_triangle = match (self.hovered, &pointer) {
+                            (None, Some(pointer)) => {
+                                pick_triangle(document.mesh(), pointer).map(|t| t as u32)
+                            }
+                            _ => None,
+                        };
                         match (self.hovered, shift) {
                             (Some(ridge), true) => {
                                 if !self.selected.remove(&ridge) {
@@ -2014,6 +2138,13 @@ impl App {
                             }
                             (None, true) => {}
                             (None, false) => self.selected.clear(),
+                        }
+                        if self.hovered.is_none() {
+                            self.patch_triangle = patch_triangle;
+                            if let Some(t) = patch_triangle {
+                                let patch = document.graph.triangle_patch[t as usize];
+                                self.message = format!("Selected patch {patch}");
+                            }
                         }
                     }
                     if let Some(start) = self.box_start
@@ -2153,6 +2284,10 @@ impl App {
             dark: ui.visuals().dark_mode,
             mesh_points: self.mode == Mode::Ridges && self.tool == Tool::Add,
             hovered: self.hovered,
+            selected_patch: self.patch_triangle.and_then(|t| {
+                let graph = &self.document.as_ref()?.graph;
+                graph.triangle_patch.get(t as usize).map(|&p| p as usize)
+            }),
             pixels_per_point,
             // The colours of the volume mesh tell its quality: they are
             // not the colours of faces, which can be switched off.
@@ -2264,9 +2399,15 @@ impl eframe::App for App {
                 match outcome {
                     Ok(()) => {
                         self.show_surface = true;
-                        let triangles =
-                            document.generated.as_ref().map_or(0, |g| g.check.triangles);
-                        self.message = format!("Generated a surface mesh of {triangles} triangles");
+                        let check = document.generated.as_ref().map(|g| &g.check);
+                        let triangles = check.map_or(0, |c| c.triangles);
+                        self.message = match check.and_then(|c| c.quads.as_ref()) {
+                            Some(q) => format!(
+                                "Generated a surface mesh of {triangles} triangles and {} quadrilaterals",
+                                q.quads
+                            ),
+                            None => format!("Generated a surface mesh of {triangles} triangles"),
+                        };
                     }
                     Err(e) => self.message = format!("Surface mesh: {e}"),
                 }
@@ -2543,6 +2684,14 @@ fn draw_marks(
         )
         .collect();
     (lines, points)
+}
+
+/// The name of a way to make the faces of a patch, in the outliner.
+fn method_label(method: PatchMethod) -> &'static str {
+    match method {
+        PatchMethod::Triangles => "Triangles",
+        PatchMethod::StructuredQuads => "Quad grid",
+    }
 }
 
 #[cfg(test)]

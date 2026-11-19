@@ -105,6 +105,16 @@ pmesh project export case.pmesh.json body.obj --part body
 
 The report lists the properties the mesh must have (ridge points kept, a valid surface without self-intersections) and its quality (smallest angle, shape, edge length against the target size).
 
+A patch of a project can instead be filled with a structured grid of quadrilaterals, in rows and columns. This needs a patch whose border is exactly four ridges, each of which becomes one side of the grid, with the same number of segments on opposite ridges; the corners of the grid are where the ridges meet, and no angle is looked at. A patch that does not qualify cannot be set to a grid: `pmesh project set` refuses it with the reason (for example the number of ridges of its border, the numbers of segments of two opposite ridges, or a triangle of the surface with all its corners on one ridge) and changes nothing, and `pmesh ridges` tells for each patch of a project with a segment size whether it can be a grid. If the ridges or their division change afterwards so that a patch set to a grid cannot be one any more, the patch stays set, `pmesh project set` and `pmesh ridges` warn of it, and `pmesh surface` makes no mesh and gives the reason; it never falls back to triangles. Patches are given by their number as `pmesh ridges` lists them, or as `PART:TRIANGLE`, the patch that holds that triangle of the part's own surface, which is also how the project keeps the setting, so that it stays when ridges change:
+
+```
+pmesh project set case.pmesh.json --patch 0,3,box_cylinder:4 --patch-method structured-quads
+pmesh project set case.pmesh.json --patch 3 --patch-method triangles
+pmesh surface case.pmesh.json -o surface.vtk
+```
+
+The report then lists the quadrilaterals too: whether all their corners are convex (required), their scaled Jacobian, angles, warp and edge ratio. A `.vtk` file has them as quadrilateral cells, an `.obj` file as faces of four points; an `.stl` file, and the volume mesh, take each one as two triangles split along its shorter diagonal. In the window, each patch in the outliner has a selector for *Triangles* or *Quad grid*; *Quad grid* cannot be chosen for a patch that cannot be a grid, and the reason shows when the pointer rests on it. A patch that was set to a grid and cannot be one any more has a warning mark with the reason. Clicking a patch's name in the outliner, or the patch itself in the 3D view with the *Select* tool of the Ridges step, shows it in the colour of selections.
+
 In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** writes the project file and nothing else: the settings of the meshes and the view are saved, the meshes are not, and are generated again after opening. **Fit view** shows the whole of the part selected in the outliner, or of everything that is shown if none is; the direction of the view stays. Changing the ridges or their division leaves the generated mesh out of date.
 
 What is done in the window is written to a log, one line for each action, with the results of generating as comments. `pmesh-gui --replay LOG` does the same again, undo and redo included, and shows what it leaves; it prints each line as it does it, and it saves and exports nothing. The log helps to find out afterwards which settings a mesh was made with, and to repeat what led to a failure. There is one file per run, in `~/.local/state/penguinmesh/logs/` on Linux, `~/Library/Logs/PenguinMesh/` on macOS and `%LOCALAPPDATA%\PenguinMesh\logs\` on Windows; the 30 newest are kept. "Copy the path of the log" in the File menu gives the file of the current run. Start with `--no-log`, or set `PENGUINMESH_LOG=off`, to write none. The command line (`pmesh`) writes no log.
@@ -133,6 +143,7 @@ The design documents are in Japanese for now.
 
 - [VISION](docs/VISION.md): goals and principles
 - [Theory guide: surface meshing](docs/theory/surface-meshing.md): the theory and algorithms the meshing code follows
+- [Theory guide: surface meshing with quadrilaterals](docs/theory/quad-surface-meshing.md): structured grids of quadrilaterals on patches
 - [ARCHITECTURE](docs/ARCHITECTURE.md): design
 - [ROADMAP](docs/ROADMAP.md): milestones
 - [CONTRIBUTING](CONTRIBUTING.md): commit, versioning and branch rules
