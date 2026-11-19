@@ -1484,6 +1484,7 @@ impl App {
                     ("manifold", yes(c.manifold)),
                     ("oriented", yes(c.oriented)),
                     ("intersections", c.self_intersections.to_string()),
+                    ("folds", c.folds.to_string()),
                 ];
                 let problem = (!c.required_hold())
                     .then_some("The mesh does not have the required properties.");

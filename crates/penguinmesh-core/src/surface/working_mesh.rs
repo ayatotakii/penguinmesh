@@ -184,6 +184,9 @@ impl Work {
     /// mesh valid (guide 6.2, the conditions of the collapse):
     /// the points next to both ends are exactly the points opposite the
     /// edge, and no triangle turns over.
+    /// Nor may a triangle turn by `θ_f` or more, as for a flip: a turn of
+    /// just under a right angle is not turning over, but later moves can
+    /// fold such a triangle back onto its neighbours.
     pub(super) fn can_collapse(&self, gone: u32, kept: u32) -> bool {
         let shared = self.edge_triangles(gone, kept);
         if shared.is_empty() {
@@ -205,10 +208,10 @@ impl Work {
             .iter()
             .filter(|t| !shared.contains(t))
             .all(|&t| {
-                same_side(
-                    area_normal(self.corners(t)),
-                    area_normal(self.with_point(t, gone, target)),
-                )
+                let before = area_normal(self.corners(t));
+                let after = area_normal(self.with_point(t, gone, target));
+                same_side(before, after)
+                    && dot(before, after) > FLIP_MIN_COS * norm(before) * norm(after)
             })
     }
 

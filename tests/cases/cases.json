@@ -48,6 +48,30 @@
     }
   },
   {
+    "name": "box_cylinder_0.03",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.03,
+    "checks": "a collapse turned a triangle on the cylinder by just under a right angle, and later moves folded it back onto its neighbours: a thin wedge that no tetrahedron fills well",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
+    }
+  },
+  {
+    "name": "box_cylinder_0.035",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.035,
+    "checks": "the same fold went on to a self-intersection, and no surface mesh was made",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
     "name": "fine_faces",
     "file": "../../samples/box_cylinder.stl",
     "size": 0.09,
@@ -105,8 +129,8 @@
     "checks": "a sharp trailing edge, and a face whose curvature changes a lot",
     "limits": {
       "min_angle_deg": 14.0,
-      "size_ratio": [0.25, 1.5],
-      "why": "the end faces end in a corner of 16.5 degrees at the trailing edge, and are much narrower than the target length near it"
+      "size_ratio": [0.25, 1.55],
+      "why": "the end faces end in a corner of 16.5 degrees at the trailing edge, and are much narrower than the target length near it; a short edge there is left when collapsing it would turn a triangle by 60 degrees or more"
     },
     "volume": {
       "dihedral_deg": [8.0, 165.0],

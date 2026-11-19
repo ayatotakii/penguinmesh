@@ -42,11 +42,18 @@ pub struct SurfaceCheck {
     pub oriented: bool,
     /// R5: pairs of triangles without a common point that cut each other.
     pub self_intersections: usize,
+    /// R5: edges inside a patch at which the mesh is folded back, in
+    /// patches where the input surface is not.
+    pub folds: usize,
 }
 impl SurfaceCheck {
     /// Whether the properties that are required hold (guide 5.2).
     pub fn required_hold(&self) -> bool {
-        self.ridge_points_kept && self.manifold && self.oriented && self.self_intersections == 0
+        self.ridge_points_kept
+            && self.manifold
+            && self.oriented
+            && self.self_intersections == 0
+            && self.folds == 0
     }
 }
 /// Measure a mesh made by [`generate_surface`] from the same inputs.
@@ -160,7 +167,58 @@ pub fn check_surface(
         manifold,
         oriented,
         self_intersections: self_intersections(out),
+        folds: {
+            // A patch that is folded in the input may be folded in the
+            // mesh: only the others are looked at (guide 5.2, R5).
+            let input = folds_by_patch(mesh, &graph.triangle_patch, graph.patches.len());
+            folds_by_patch(out, &result.triangle_patch, graph.patches.len())
+                .iter()
+                .zip(&input)
+                .filter(|&(_, &of_input)| of_input == 0)
+                .map(|(&of_mesh, _)| of_mesh)
+                .sum()
+        },
     }
+}
+
+/// For every patch, the number of edges inside it at which the surface is
+/// folded back: the two triangles at the edge, taken in the same sense,
+/// have normals more than a right angle apart (guide 5.2, R5). An edge
+/// between two patches, on a border, or with more than two triangles is
+/// not counted.
+pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) -> Vec<usize> {
+    // The sides of the triangles, sorted so that the two sides at an edge
+    // come together; each with its triangle and its direction.
+    let mut sides: Vec<(EdgeKey, bool, u32)> = Vec::with_capacity(3 * mesh.triangles.len());
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            sides.push((key(a, b), a < b, t as u32));
+        }
+    }
+    sides.sort_unstable();
+    let normal = |t: u32| {
+        let [a, b, c] = mesh.corners(t as usize);
+        cross(sub(b, a), sub(c, a))
+    };
+    let mut folds = vec![0; patches];
+    for pair in sides.chunk_by(|x, y| x.0 == y.0) {
+        let [(_, forward, t), (_, other_forward, u)] = *pair else {
+            continue;
+        };
+        let patch = triangle_patch[t as usize];
+        if patch != triangle_patch[u as usize] {
+            continue;
+        }
+        // Triangles that go round the same way pass their edge in
+        // opposite directions; if these do not, one is taken reversed.
+        let same_sense = forward != other_forward;
+        let along = dot(normal(t), normal(u));
+        if (same_sense && along < 0.0) || (!same_sense && along > 0.0) {
+            folds[patch as usize] += 1;
+        }
+    }
+    folds
 }
 /// Number of pairs of triangles that have no point in common and cut each
 /// other. Triangles are sorted into the cells of a grid by their boxes, and
@@ -295,6 +353,31 @@ mod tests {
         }
         assert!(every > 10);
         assert_eq!(self_intersections(&mesh), every);
+    }
+
+    #[test]
+    fn folds_inside_a_patch_are_counted() {
+        // Two triangles at the edge 0-1, going round the same way; the
+        // far corner of the second is moved to fold it over.
+        let pair = |far: Vec3| TriMesh {
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0], far],
+            triangles: vec![[0, 1, 2], [1, 0, 3]],
+        };
+        let flat = pair([0.5, -1.0, 0.0]);
+        let bent = pair([0.5, -0.1, -1.0]);
+        let folded = pair([0.5, 0.9, -0.1]);
+        assert_eq!(folds_by_patch(&flat, &[0, 0], 1), [0]);
+        // A bend of less than a right angle is no fold.
+        assert_eq!(folds_by_patch(&bent, &[0, 0], 1), [0]);
+        assert_eq!(folds_by_patch(&folded, &[0, 0], 1), [1]);
+        // Not across the border of two patches.
+        assert_eq!(folds_by_patch(&folded, &[0, 1], 2), [0, 0]);
+        // Triangles that go round opposite ways are compared as if one
+        // were turned.
+        let mut turned = folded.clone();
+        turned.triangles[1] = [0, 1, 3];
+        assert_eq!(folds_by_patch(&turned, &[0, 0], 1), [1]);
+        assert_eq!(folds_by_patch(&cube(), &[0; 12], 1), [0]);
     }
 
     #[test]

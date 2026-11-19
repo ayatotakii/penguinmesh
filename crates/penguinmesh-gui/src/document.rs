@@ -489,7 +489,7 @@ impl Document {
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
                 "surface mesh: {} triangles, {} points, min angle {:.2} deg, edge/size {:.3} to {:.3}, \
-                 ridge points kept {}, manifold {}, oriented {}, self-intersections {}{}",
+                 ridge points kept {}, manifold {}, oriented {}, self-intersections {}, folds {}{}",
                 c.triangles,
                 c.points,
                 c.min_angle_deg,
@@ -499,6 +499,7 @@ impl Document {
                 c.manifold,
                 c.oriented,
                 c.self_intersections,
+                c.folds,
                 if c.required_hold() {
                     ""
                 } else {

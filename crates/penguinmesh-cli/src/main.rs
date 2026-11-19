@@ -782,6 +782,7 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
     println!("  manifold            {}", yes(c.manifold));
     println!("  oriented            {}", yes(c.oriented));
     println!("  self-intersections  {}", c.self_intersections);
+    println!("  folds               {}", c.folds);
     println!();
     println!("quality");
     println!(
