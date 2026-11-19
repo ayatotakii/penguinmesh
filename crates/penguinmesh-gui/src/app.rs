@@ -16,7 +16,7 @@ use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
-use crate::icons::{Icon, MeshState, eye, icon, state_dot};
+use crate::icons::{Icon, MeshState, eye, icon, padlock, state_dot};
 use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
@@ -640,7 +640,8 @@ impl App {
         let mut remove = None;
         ui.weak("GEOMETRY");
         let parts = document.project().parts.clone();
-        let mut pick_ridge = None;
+        let mut pick_ridge: Option<(usize, bool)> = None;
+        let mut lock_ridge: Option<(usize, bool)> = None;
         for (i, part) in parts.iter().enumerate() {
             let id = ui.make_persistent_id(("part", i));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
@@ -721,15 +722,36 @@ impl App {
                                     Some(name) => name.clone(),
                                     None => format!("ridge {}", ridge.id),
                                 };
-                                let row = ui
-                                    .selectable_label(self.selected.contains(&at), name)
-                                    .on_hover_text("Select the ridge and go to the Ridges step.");
-                                if row.clicked() {
-                                    pick_ridge = Some(at);
-                                }
-                                if row.hovered() && self.mode == Mode::Ridges {
-                                    self.hovered = Some(at);
-                                }
+                                let segments = document.grid_info.ridges[at].segments;
+                                ui.horizontal(|ui| {
+                                    let row = ui
+                                        .selectable_label(self.selected.contains(&at), name)
+                                        .on_hover_text(
+                                            "Select the ridge and go to the Ridges step. \
+                                             Shift or Ctrl adds it to the selection, or takes it out.",
+                                        );
+                                    if row.clicked() {
+                                        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                                        pick_ridge = Some((at, add));
+                                    }
+                                    if row.hovered() && self.mode == Mode::Ridges {
+                                        self.hovered = Some(at);
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.weak(format!("{segments} seg"));
+                                            let mut locked = document.ridge_rule(at).locked;
+                                            if padlock(ui, &mut locked)
+                                                .on_hover_text(if locked {
+                                                    "Locked: the ridge keeps its segments and growth. Click to unlock."
+                                                } else {
+                                                    "Not locked. Click to lock: the ridge then keeps its segments and growth."
+                                                })
+                                                .changed()
+                                            {
+                                                lock_ridge = Some((at, locked));
+                                            }
+                                    });
+                                });
                             }
                         });
                     egui::CollapsingHeader::new(format!("Faces ({})", faces.len()))
@@ -820,11 +842,22 @@ impl App {
         if let Some(part) = remove {
             self.remove_part(part);
         }
-        if let Some(ridge) = pick_ridge {
+        if let Some((ridge, locked)) = lock_ridge
+            && let Some(document) = &mut self.document
+        {
+            document.set_ridges_locked(&[ridge], locked);
+        }
+        if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
             self.tool = Tool::Select;
-            self.selected.clear();
-            self.selected.insert(ridge);
+            self.stroke.clear();
+            self.preview.clear();
+            if !add {
+                self.selected.clear();
+                self.selected.insert(ridge);
+            } else if !self.selected.remove(&ridge) {
+                self.selected.insert(ridge);
+            }
         }
     }
 
@@ -895,8 +928,36 @@ impl App {
             return false;
         };
         let parts = document.project().parts.clone();
+        ui.strong("Selected");
         if self.part.is_none_or(|i| i >= parts.len()) {
-            ui.weak("Select a part in the outliner to change it.");
+            // Nothing is selected: the settings are shown all the same, to
+            // keep their place.
+            ui.weak("No part selected. Click one in the outliner.");
+            ui.add_enabled_ui(false, |ui| {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        let mut none = String::new();
+                        ui.add(egui::TextEdit::singleline(&mut none).desired_width(140.0));
+                    });
+                    let mut off = false;
+                    ui.checkbox(&mut off, "Use as the surface mesh");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut off, "Mesh size");
+                        let mut size = document.segment_size();
+                        ui.add(egui::DragValue::new(&mut size).max_decimals(6));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Opacity");
+                        let mut opacity = 1.0;
+                        ui.add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).max_decimals(2));
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Export…");
+                        let _ = ui.button("Remove");
+                    });
+                });
+            });
         }
         // The selected part: its name and, for a box or a sphere, its size.
         if let Some(i) = self.part.filter(|&i| i < parts.len() && !changed) {
@@ -1482,28 +1543,9 @@ impl App {
                 ui.weak("Not generated yet.");
             }
         }
-        ui.separator();
-        // What the 3D view draws. Folded, it leaves the room to what follows.
-        egui::CollapsingHeader::new(egui::RichText::new("Show").heading())
-            .default_open(true)
-            .show(ui, |ui| {
-                // Only what the picture in the 3D view has.
-                ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
-                if picture != Picture::VolumeMesh {
-                    ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
-                    ui.checkbox(&mut self.style.ridges, "Ridges");
-                    ui.checkbox(&mut self.style.corners, "Corners");
-                    ui.checkbox(&mut self.style.grid_points, "Grid points");
-                }
-            });
-
         if mode == Mode::Ridges {
             ui.separator();
-            ui.heading(format!(
-                "Ridges ({})   Patches ({})",
-                document.info.ridges.len(),
-                document.info.patches.len()
-            ));
+            ui.strong("Selected");
             // The ridges may just have been replaced by a button above (Detect,
             // Clear): the selection then refers to ridges that no longer exist.
             let chosen = if changed {
@@ -1511,8 +1553,14 @@ impl App {
             } else {
                 existing(&self.selected, document.info.ridges.len())
             };
-            if let Some(&first) = chosen.first() {
-                if let [id] = chosen.as_slice() {
+            let first = chosen.first().copied();
+            // What is selected, in two lines whatever it is.
+            match chosen.as_slice() {
+                [] => {
+                    ui.weak("No ridge selected.");
+                    ui.weak("Click one in the 3D view or in the outliner.");
+                }
+                [id] => {
                     let ridge = &document.info.ridges[*id];
                     let grid = &document.grid_info.ridges[*id];
                     ui.label(format!(
@@ -1528,165 +1576,201 @@ impl App {
                         "{} grid segments, spacing {:.4} to {:.4}",
                         grid.segments, grid.min_spacing, grid.max_spacing
                     ));
-                    // The name field keeps what is typed until Enter or leaving it.
-                    let key = (*id, ridge.id);
-                    let current = ridge.name.clone().unwrap_or_default();
-                    if self.name_input.as_ref().is_none_or(|(k, _)| *k != key) {
-                        self.name_input = Some((key, current.clone()));
-                    }
-                    let typed = &mut self.name_input.as_mut().expect("just set").1;
-                    let field = ui
-                        .horizontal(|ui| {
-                            ui.label("Name");
-                            ui.add(
-                                egui::TextEdit::singleline(typed)
-                                    .hint_text("none")
-                                    .desired_width(150.0),
-                            )
-                        })
-                        .inner
-                        .on_hover_text(
-                            "A name to refer to this ridge by, besides its number. \
-                         Leave it empty for none.",
-                        );
-                    if field.lost_focus() && typed.trim() != current {
-                        rename = Some((*id, typed.clone()));
-                    }
-                } else {
-                    let segments: usize = chosen
+                }
+                many => {
+                    let segments: usize = many
                         .iter()
                         .map(|&id| document.grid_info.ridges[id].segments)
                         .sum();
-                    ui.label(format!(
-                        "{} ridges selected, {segments} grid segments",
-                        chosen.len()
-                    ));
+                    ui.label(format!("{} ridges selected", many.len()));
+                    ui.label(format!("{segments} grid segments in all"));
                 }
-                // The settings show the first selected ridge; a change applies
-                // to all selected ridges that are not locked.
-                let before = document.ridge_rule(first);
-                let shown = document.grid_info.ridges[first].segments as u32;
-                // The size field shows what was asked for if a size is set, and
-                // otherwise the size the count gives. The exact spacing is in
-                // the line above: a size rarely divides a ridge evenly.
-                let shown_size = before
-                    .size
-                    .unwrap_or(document.info.ridges[first].length / f64::from(shown));
-                let (mut count, mut size) = (shown, shown_size);
-                let (mut ratio, mut locked) = (before.ratio, before.locked);
-                let mut reset = false;
-                let smallest = f64::from(document.scene.radius) * 1e-4;
-                ui.add_enabled_ui(!before.locked, |ui| {
+            }
+            // The name, for one ridge. The field keeps what is typed until
+            // Enter or leaving it.
+            if let [id] = chosen.as_slice() {
+                let ridge = &document.info.ridges[*id];
+                let key = (*id, ridge.id);
+                let current = ridge.name.clone().unwrap_or_default();
+                if self.name_input.as_ref().is_none_or(|(k, _)| *k != key) {
+                    self.name_input = Some((key, current.clone()));
+                }
+                let typed = &mut self.name_input.as_mut().expect("just set").1;
+                let field = ui
+                    .horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(
+                            egui::TextEdit::singleline(typed)
+                                .hint_text("none")
+                                .desired_width(150.0),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "A name to refer to this ridge by, besides its number. \
+                         Leave it empty for none.",
+                    );
+                if field.lost_focus() && typed.trim() != current {
+                    rename = Some((*id, typed.clone()));
+                }
+            } else {
+                ui.add_enabled_ui(false, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Segments");
-                        let field = ui
-                            .add(
-                                egui::DragValue::new(&mut count)
-                                    .speed(0.1)
-                                    .range(1..=100_000),
-                            )
-                            .on_hover_text("Number of grid segments of each selected ridge.");
-                        settled |= field.drag_stopped() || field.lost_focus();
-                        ui.label("Size");
-                        let field = ui
-                            .add(
-                                egui::DragValue::new(&mut size)
-                                    .speed(shown_size * 0.01)
-                                    .range(smallest..=f64::INFINITY)
-                                    .max_decimals(6),
-                            )
-                            .on_hover_text(
-                                "Length of a grid segment. Each selected ridge gets the number \
-                             of segments that comes closest to it, so ridges of different \
-                             lengths get different numbers.",
-                            );
-                        settled |= field.drag_stopped() || field.lost_focus();
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Growth");
-                        let field = ui
-                            .add(
-                                egui::DragValue::new(&mut ratio)
-                                    .speed(0.01)
-                                    .range(RATIO_RANGE)
-                                    .max_decimals(3),
-                            )
-                            .on_hover_text(
-                                "Length of the last segment divided by the first. \
-                             1 gives equal segments.",
-                            );
-                        settled |= field.drag_stopped() || field.lost_focus();
-                        if ui
-                            .button("Flip")
-                            .on_hover_text("Grow the other way.")
-                            .clicked()
-                        {
-                            ratio = 1.0 / ratio;
-                        }
-                        reset = ui
-                            .button("Reset")
-                            .on_hover_text("Equal segments of the size set under Grid points.")
-                            .clicked();
+                        ui.label("Name");
+                        let mut none = String::new();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut none)
+                                .hint_text("one ridge at a time")
+                                .desired_width(150.0),
+                        );
                     });
                 });
-                ui.checkbox(&mut locked, "Locked").on_hover_text(
-                    "A locked ridge keeps its segments and growth: changing the size under \
-                 Grid points or the settings of several ridges at once leaves it alone.",
-                );
+            }
+            // The settings show the first selected ridge; a change applies
+            // to all selected ridges that are not locked. With nothing
+            // selected they are shown all the same, to keep their place.
+            let before = first.map(|first| document.ridge_rule(first));
+            let shown = first.map_or(1, |first| document.grid_info.ridges[first].segments as u32);
+            // The size field shows what was asked for if a size is set, and
+            // otherwise the size the count gives. The exact spacing is in
+            // the line above: a size rarely divides a ridge evenly.
+            let shown_size = match (first, &before) {
+                (Some(first), Some(before)) => before
+                    .size
+                    .unwrap_or(document.info.ridges[first].length / f64::from(shown)),
+                _ => document.segment_size(),
+            };
+            let was_ratio = before.as_ref().map_or(1.0, |rule| rule.ratio);
+            // Of several ridges, some may be locked and some not.
+            let locks: Vec<bool> = chosen
+                .iter()
+                .map(|&ridge| document.ridge_rule(ridge).locked)
+                .collect();
+            let all_locked = !locks.is_empty() && locks.iter().all(|&locked| locked);
+            let some_locked = locks.iter().any(|&locked| locked) && !all_locked;
+            let was_locked = all_locked;
+            // Whether the selected ridges differ in a setting: its field
+            // then shows a dash instead of the value of the first one.
+            let differ = |value: &dyn Fn(usize) -> f64| {
+                chosen.iter().any(|&ridge| value(ridge) != value(chosen[0]))
+            };
+            let mixed_count = differ(&|ridge| document.grid_info.ridges[ridge].segments as f64);
+            let mixed_size = differ(&|ridge| document.ridge_size_asked(ridge));
+            let mixed_ratio = differ(&|ridge| document.ridge_rule(ridge).ratio);
+            let (mut count, mut size) = (shown, shown_size);
+            let (mut ratio, mut locked) = (was_ratio, was_locked);
+            let mut reset = false;
+            let smallest = f64::from(document.scene.radius) * 1e-4;
+            // A change leaves the locked ridges alone, so the settings can
+            // be changed as long as one of the selected ridges is not locked.
+            ui.add_enabled_ui(first.is_some() && !all_locked, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Segments");
+                    let field = ui
+                        .add(dash(
+                            egui::DragValue::new(&mut count)
+                                .speed(0.1)
+                                .range(1..=100_000),
+                            mixed_count,
+                        ))
+                        .on_hover_text(
+                            "Number of grid segments of each selected ridge. A dash: the \
+                             selected ridges differ; drag or type to give them all the same.",
+                        );
+                    settled |= field.drag_stopped() || field.lost_focus();
+                    ui.label("Size");
+                    let field = ui
+                        .add(dash(
+                            egui::DragValue::new(&mut size)
+                                .speed(shown_size * 0.01)
+                                .range(smallest..=f64::INFINITY)
+                                .max_decimals(6),
+                            mixed_size,
+                        ))
+                        .on_hover_text(
+                            "Length of a grid segment. Each selected ridge gets the number \
+                             of segments that comes closest to it, so ridges of different \
+                             lengths get different numbers.",
+                        );
+                    settled |= field.drag_stopped() || field.lost_focus();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Growth");
+                    let field = ui
+                        .add(dash(
+                            egui::DragValue::new(&mut ratio)
+                                .speed(0.01)
+                                .range(RATIO_RANGE)
+                                .max_decimals(3),
+                            mixed_ratio,
+                        ))
+                        .on_hover_text(
+                            "Length of the last segment divided by the first. \
+                             1 gives equal segments.",
+                        );
+                    settled |= field.drag_stopped() || field.lost_focus();
+                    if ui
+                        .button("Flip")
+                        .on_hover_text("Grow the other way.")
+                        .clicked()
+                    {
+                        ratio = 1.0 / ratio;
+                    }
+                    reset = ui
+                        .button("Reset")
+                        .on_hover_text("Equal segments of the size set under Grid points.")
+                        .clicked();
+                });
+            });
+            ui.add_enabled_ui(first.is_some(), |ui| {
+                // Neither ticked nor empty when only some of them are locked;
+                // a click then locks them all.
+                ui.add(egui::Checkbox::new(&mut locked, "Locked").indeterminate(some_locked))
+                    .on_hover_text(if some_locked {
+                        "Some of the selected ridges are locked and some are not. \
+                         A click locks them all."
+                    } else {
+                        "A locked ridge keeps its segments and growth: changing the size under \
+                         Grid points or the settings of several ridges at once leaves it alone."
+                    });
+                let label = if chosen.len() > 1 {
+                    format!("Delete {} ridges", chosen.len())
+                } else {
+                    "Delete ridge".to_string()
+                };
+                delete = ui.button(label).clicked();
+            });
+            if first.is_some() {
                 if reset {
                     document.reset_ridge_rules(&chosen);
                 } else if count != shown {
                     document.set_ridge_segments(&chosen, count);
                 } else if size != shown_size {
                     document.set_ridge_size(&chosen, size);
-                } else if ratio != before.ratio {
+                } else if ratio != was_ratio {
                     document.set_ridge_growth(&chosen, ratio);
                 }
-                if locked != before.locked {
+                if locked != was_locked {
                     document.set_ridges_locked(&chosen, locked);
                 }
-                let label = if chosen.len() == 1 {
-                    "Delete ridge".to_string()
-                } else {
-                    format!("Delete {} ridges", chosen.len())
-                };
-                delete = ui.button(label).clicked();
-            } else {
-                ui.label("No ridge selected.");
+                // (With only some locked, a click ticks the box: all are locked.)
             }
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (at, ridge) in document.info.ridges.iter().enumerate() {
-                        let kind = if ridge.closed { "closed" } else { "open" };
-                        let text = format!(
-                            "{:>3}   {:<6}  {:>4} seg   {:.4}  {}",
-                            ridge.id,
-                            kind,
-                            ridge.segments,
-                            ridge.length,
-                            ridge.name.as_deref().unwrap_or("")
-                        );
-                        let label = ui.selectable_label(
-                            self.selected.contains(&at),
-                            egui::RichText::new(text).monospace(),
-                        );
-                        if label.clicked() {
-                            let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
-                            if !add {
-                                self.selected.clear();
-                                self.selected.insert(at);
-                            } else if !self.selected.remove(&at) {
-                                self.selected.insert(at);
-                            }
-                            self.tool = Tool::Select;
-                        }
-                        if label.hovered() {
-                            self.hovered = Some(at);
-                        }
-                    }
-                });
         }
+        ui.separator();
+        // What the 3D view draws.
+        egui::CollapsingHeader::new(egui::RichText::new("Show").heading())
+            .default_open(true)
+            .show(ui, |ui| {
+                // Only what the picture in the 3D view has.
+                ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
+                if picture != Picture::VolumeMesh {
+                    ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
+                    ui.checkbox(&mut self.style.ridges, "Ridges");
+                    ui.checkbox(&mut self.style.corners, "Corners");
+                    ui.checkbox(&mut self.style.grid_points, "Grid points");
+                }
+            });
+
         if settled {
             document.end_drag();
         }
@@ -1932,20 +2016,28 @@ impl App {
                 view.scene_version = Some(scene_key);
                 view.marks = None;
             }
+            // The selected ridges are marked in the Ridges step only: in
+            // the other steps the selection is kept but is not what is
+            // being worked on, and would lie over a mesh it has no part in.
+            let marked = if self.mode == Mode::Ridges {
+                self.selected.clone()
+            } else {
+                BTreeSet::new()
+            };
             let shown = view.marks.as_ref().is_some_and(|(version, selected)| {
-                *version == self.marks_version && *selected == self.selected
+                *version == self.marks_version && *selected == marked
             });
             if !shown {
                 let (lines, points) = draw_marks(
                     document,
-                    &self.selected,
+                    &marked,
                     &self.stroke,
                     &self.preview,
                     self.hovered_point,
                 );
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
-                view.marks = Some((self.marks_version, self.selected.clone()));
+                view.marks = Some((self.marks_version, marked));
             }
         }
 
@@ -2156,6 +2248,17 @@ impl eframe::App for App {
             }
         }
         self.capture_window(ui);
+    }
+}
+
+/// A number field that shows a dash instead of its value when `mixed`:
+/// the things it stands for differ in it. Dragging or typing still sets
+/// the value, for all of them.
+fn dash(field: egui::DragValue<'_>, mixed: bool) -> egui::DragValue<'_> {
+    if mixed {
+        field.custom_formatter(|_, _| "—".to_string())
+    } else {
+        field
     }
 }
 

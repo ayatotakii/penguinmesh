@@ -151,6 +151,9 @@ pub struct Document {
     patch_opacity: Vec<f32>,
     /// The part of each patch.
     patch_part: Vec<usize>,
+    /// The segment length every ridge follows unless it has a rule of its
+    /// own: the size of the project, or the mesh size of its part.
+    ridge_targets: Vec<f64>,
     /// Largest edge length inside the faces of the surface mesh.
     pub surface_max_size: f64,
     /// How fast the edge length of the surface mesh may grow away from
@@ -249,6 +252,7 @@ impl Document {
             search: None,
             patch_opacity: Vec::new(),
             patch_part: Vec::new(),
+            ridge_targets: Vec::new(),
             built: surfaces.clone(),
             assembly,
             state: State { project, surfaces },
@@ -321,6 +325,7 @@ impl Document {
         }
         self.patch_part = patch_part;
         let sizes = self.assembly.ridge_sizes(ridges, size);
+        self.ridge_targets = sizes.clone();
         let kept = self.assembly.ridges_kept(ridges);
         self.grid = distribute_points_keeping(mesh, ridges, &sizes, &kept)
             .expect("the sizes are checked wherever they are set");
@@ -945,6 +950,22 @@ impl Document {
             state.project.remove(part);
             state.surfaces.remove(part);
         })
+    }
+
+    /// The segment length that was asked for on a ridge: the size set for
+    /// it, the size its own number of segments gives, or else the size it
+    /// follows (that of the project or of its part).
+    pub fn ridge_size_asked(&self, ridge: usize) -> f64 {
+        let rule = self.ridge_rule(ridge);
+        match (rule.size, rule.segments) {
+            (Some(size), _) => size,
+            (None, Some(segments)) => self.info.ridges[ridge].length / f64::from(segments.max(1)),
+            (None, None) => self
+                .ridge_targets
+                .get(ridge)
+                .copied()
+                .unwrap_or_else(|| self.segment_size()),
+        }
     }
 
     /// The part a ridge lies on; `ridge` counts the ridges as `graph` has

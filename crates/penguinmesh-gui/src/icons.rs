@@ -1,7 +1,7 @@
 //! Small pictures for the outliner, drawn as shapes: they do not depend on
 //! what the font has.
 
-use eframe::egui::{Color32, Pos2, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{self, Color32, Pos2, Response, Sense, Shape, Stroke, Ui, Vec2};
 
 /// What a row of the outliner is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +129,54 @@ pub fn eye(ui: &mut Ui, on: &mut bool) -> Response {
             stroke,
         );
     }
+    response
+}
+
+/// A padlock that locks and unlocks something. Closed and plain when
+/// `locked`; open and faint when not. Returns the response; `changed` tells
+/// that `locked` was switched.
+pub fn padlock(ui: &mut Ui, locked: &mut bool) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::click());
+    if response.clicked() {
+        *locked = !*locked;
+        response.mark_changed();
+    }
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else if *locked {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.5)
+    };
+    let painter = ui.painter();
+    // The body.
+    let body = egui::Rect::from_min_max(at(-4.5, -0.5), at(4.5, 6.0));
+    if *locked {
+        painter.rect_filled(body, 1.0, color);
+    } else {
+        painter.rect_stroke(body, 1.0, Stroke::new(1.2, color), egui::StrokeKind::Inside);
+    }
+    // The shackle: over the body when locked, swung open when not.
+    let shift = if *locked { 0.0 } else { 3.5 };
+    let lift = if *locked { 0.0 } else { -1.5 };
+    let shackle: Vec<Pos2> = (0..=12)
+        .map(|k| {
+            let t = std::f32::consts::PI * k as f32 / 12.0;
+            at(shift - 3.0 * t.cos(), -0.5 + lift - 4.5 * t.sin())
+        })
+        .collect();
+    let mut shape = shackle;
+    if *locked {
+        // Both ends go into the body.
+        shape.insert(0, at(-3.0, -0.5));
+        shape.push(at(3.0, -0.5));
+    } else {
+        // Only one end does.
+        shape.insert(0, at(shift - 3.0, -0.5));
+    }
+    painter.add(Shape::line(shape, Stroke::new(1.5, color)));
     response
 }
 
