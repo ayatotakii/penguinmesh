@@ -1,4 +1,4 @@
-//! The shape corpus: every shape in `tests/cases/cases.json` is meshed from
+//! The test shapes: every shape in `tests/cases/cases.json` is meshed from
 //! end to end and checked against the properties the theory guide requires
 //! (guide 5.2). Run with `--nocapture` to see the measured quality.
 
@@ -15,7 +15,7 @@ fn cases_dir() -> PathBuf {
 }
 
 #[test]
-fn every_shape_of_the_corpus_is_meshed_with_the_required_properties() {
+fn every_test_shape_is_meshed_with_the_required_properties() {
     let text = std::fs::read_to_string(cases_dir().join("cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
     let mut failures = Vec::new();
@@ -54,7 +54,7 @@ fn every_shape_of_the_corpus_is_meshed_with_the_required_properties() {
                 "{name}: required properties do not hold: {check:?}"
             ));
         }
-        // R3 and R4 (measured): the pass line of the corpus for this shape.
+        // R3 and R4 (measured): the pass line for this shape.
         let limits = &case["limits"];
         let min_angle = limits["min_angle_deg"].as_f64().unwrap();
         let ratio = &limits["size_ratio"];

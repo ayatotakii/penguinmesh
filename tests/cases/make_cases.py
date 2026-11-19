@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Write the input shapes of the test corpus (tests/cases/*.stl).
+"""Write the test shapes (tests/cases/*.stl).
 
 Most shapes imitate what a CAD system exports: points only where the shape
 needs them, so flat faces get a few large triangles and curved faces get
 long thin ones. The cases and what each one checks are listed in
 cases.json. The files are committed; run this again only to change a
-shape, and check the corpus test afterwards.
+shape, and check the shapes test afterwards.
 
 Usage: python3 tests/cases/make_cases.py
 """

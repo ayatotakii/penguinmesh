@@ -531,8 +531,8 @@ $$ h(\mathbf{x}) = \min\Bigl(h_{\max},\ \min_i \bigl( h_i + g\,\lVert \mathbf{x}
 - [Clarkson & Shor 1989] K. L. Clarkson, P. W. Shor, "Applications of random sampling in computational geometry, II," Discrete & Computational Geometry 4, pp. 387–421, 1989. [DOI](https://doi.org/10.1007/BF02187740)
 - [Guibas ほか 1992] L. J. Guibas, D. E. Knuth, M. Sharir, "Randomized incremental construction of Delaunay and Voronoi diagrams," Algorithmica 7, pp. 381–413, 1992. [DOI](https://doi.org/10.1007/BF01758770)
 - [Shewchuk 1997] J. R. Shewchuk, "Adaptive precision floating-point arithmetic and fast robust geometric predicates," Discrete & Computational Geometry 18(3), pp. 305–363, 1997. [DOI](https://doi.org/10.1007/PL00009321)
-- [Shewchuk 2002b] J. R. Shewchuk, "What is a good linear finite element? Interpolation, conditioning, anisotropy, and quality measures," 2002. [著者のページ](https://people.eecs.berkeley.edu/~jrs/papers/elemj.pdf)
-- [Shewchuk 2012] J. R. Shewchuk, "Lecture notes on Delaunay mesh generation," University of California at Berkeley, 2012. [著者のページ](https://people.eecs.berkeley.edu/~jrs/meshpapers/delnotes.pdf)
+- [Shewchuk 2002b] J. R. Shewchuk, "What is a good linear finite element? Interpolation, conditioning, anisotropy, and quality measures," 2002. [PDF](https://people.eecs.berkeley.edu/~jrs/papers/elemj.pdf)
+- [Shewchuk 2012] J. R. Shewchuk, "Lecture notes on Delaunay mesh generation," University of California at Berkeley, 2012. [PDF](https://people.eecs.berkeley.edu/~jrs/meshpapers/delnotes.pdf)
 - [Syrakos ほか 2017] A. Syrakos, S. Varchanis, Y. Dimakopoulos, A. Goulas, J. Tsamopoulos, "A critical analysis of some popular methods for the discretisation of the gradient operator in finite volume methods," Physics of Fluids 29, 127103, 2017. [arXiv:1606.05556](https://arxiv.org/abs/1606.05556)
 
 ### 曲面とサイズ場(3章)
