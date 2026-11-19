@@ -99,7 +99,7 @@ enum Command {
         /// the project has one; replaces the project's if both are given.
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
-        /// Largest edge length inside the faces of parts without a mesh
+        /// Largest edge length inside the patches of parts without a mesh
         /// size of their own. Default: the project's, or the segment size.
         #[arg(long, value_name = "LENGTH")]
         max_size: Option<f64>,
@@ -407,7 +407,7 @@ enum ProjectAction {
         part: Vec<String>,
         /// Target edge length on the parts: the segment length of their
         /// ridges without a division of their own, and the largest edge
-        /// length in their faces.
+        /// length in their patches.
         #[arg(
             long,
             value_name = "LENGTH",
@@ -426,7 +426,7 @@ enum ProjectAction {
         /// Let the parts follow the sizes of the project again.
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
-        /// Largest edge length in the faces of parts without a mesh size
+        /// Largest edge length in the patches of parts without a mesh size
         /// of their own, for `pmesh surface` and the GUI.
         #[arg(long, value_name = "LENGTH")]
         surface_max_size: Option<f64>,

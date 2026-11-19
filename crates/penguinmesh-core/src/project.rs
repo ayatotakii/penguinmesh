@@ -44,7 +44,7 @@ pub struct Project {
     /// own, once it has been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_size: Option<f64>,
-    /// Largest edge length in the faces of parts without a mesh size of
+    /// Largest edge length in the patches of parts without a mesh size of
     /// their own, once it has been set. Without it, the segment size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_max_size: Option<f64>,
@@ -95,7 +95,7 @@ pub struct Part {
     pub opacity: f64,
     /// Target edge length on this part: the segment length of its ridges
     /// that have no division of their own, and the largest edge length in
-    /// its faces. Without it, the part follows the sizes of the project.
+    /// its patches. Without it, the part follows the sizes of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_size: Option<f64>,
     /// Whether the triangles of the part are taken into the surface mesh

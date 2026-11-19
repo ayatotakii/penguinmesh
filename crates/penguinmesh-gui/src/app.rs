@@ -70,7 +70,7 @@ impl Mode {
             Mode::Ridges => {
                 "The ridges: detect, draw and delete them, and divide them into grid segments."
             }
-            Mode::Surface => "The surface mesh: triangles on the faces between the ridges.",
+            Mode::Surface => "The surface mesh: triangles on the patches between the ridges.",
             Mode::Volume => "The volume mesh: tetrahedra in the region the surfaces enclose.",
         }
     }
@@ -801,12 +801,12 @@ impl App {
                     });
                 })
                 .body(|ui| {
-                    // What the part is made of: its ridges, and the faces
-                    // (patches) between them.
+                    // What the part is made of: its ridges, and the patches
+                    // between them.
                     let ridges: Vec<usize> = (0..document.info.ridges.len())
                         .filter(|&at| document.part_of_ridge(at) == Some(i))
                         .collect();
-                    let faces: Vec<(usize, usize)> = document
+                    let patches: Vec<(usize, usize)> = document
                         .info
                         .patches
                         .iter()
@@ -855,12 +855,12 @@ impl App {
                                 });
                             }
                         });
-                    egui::CollapsingHeader::new(format!("Faces ({})", faces.len()))
-                        .id_salt(("faces of part", i))
+                    egui::CollapsingHeader::new(format!("Patches ({})", patches.len()))
+                        .id_salt(("patches of part", i))
                         .default_open(false)
                         .show(ui, |ui| {
-                            for (face, triangles) in faces {
-                                ui.weak(format!("face {face}   {triangles} triangles"));
+                            for (patch, triangles) in patches {
+                                ui.weak(format!("patch {patch}   {triangles} triangles"));
                             }
                         });
                 });
@@ -1098,7 +1098,7 @@ impl App {
                             .checkbox(&mut own, "Mesh size")
                             .on_hover_text(
                                 "Give the part a target edge length of its own: the spacing of \
-                             the grid points on its ridges and the largest edge in its faces. \
+                             the grid points on its ridges and the largest edge in its patches. \
                              Otherwise it follows the sizes of the whole project.",
                             )
                             .changed();
@@ -1312,7 +1312,7 @@ impl App {
                     .suffix("°"),
             )
             .on_hover_text(
-                "An edge becomes a ridge when the faces on its two sides differ in direction \
+                "An edge becomes a ridge when the triangles on its two sides differ in direction \
              by more than this angle.",
             );
             ui.add(
@@ -1397,7 +1397,7 @@ impl App {
                         .max_decimals(6),
                 )
                 .on_hover_text(
-                    "Largest edge length inside the faces. Near the ridges the edges \
+                    "Largest edge length inside the patches. Near the ridges the edges \
                  follow the spacing of the grid points.",
                 );
                 ui.label("Growth");
@@ -1416,7 +1416,7 @@ impl App {
                 let generating = document.is_generating();
                 if primary_button(ui, "Generate", !generating)
                     .on_hover_text(
-                        "Fill the faces with triangles that keep the grid points on the ridges.",
+                        "Fill the patches with triangles that keep the grid points on the ridges.",
                     )
                     .clicked()
                 {
@@ -1456,7 +1456,7 @@ impl App {
             if let Some(progress) = document.surface_progress() {
                 let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
                 ui.add(egui::ProgressBar::new(done).text(format!(
-                    "{} of {} faces done",
+                    "{} of {} patches done",
                     progress.patches_done, progress.patches
                 )));
                 ui.label(format!("{} triangles so far", progress.triangles));
@@ -1593,7 +1593,7 @@ impl App {
                         format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
                     ),
                     ("volume", format!("{:.6e}", c.volume)),
-                    ("lost faces", c.surface_triangles_missing.to_string()),
+                    ("lost triangles", c.surface_triangles_missing.to_string()),
                     ("inverted", c.inverted.to_string()),
                     ("open faces", c.open_faces.to_string()),
                 ];

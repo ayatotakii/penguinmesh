@@ -90,7 +90,7 @@ The report lists, per ridge, the number of segments, the shortest and longest sp
 ### Surface mesh
 
 ```
-# Fill the faces with triangles of about the given size; the grid points on the ridges are kept
+# Fill the patches (the parts of the surface between ridges) with triangles of about the given size; the grid points on the ridges are kept
 pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
 pmesh surface case.pmesh.json --max-size 0.3 --json
 ```
