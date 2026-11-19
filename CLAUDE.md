@@ -28,6 +28,7 @@ GUIの見た目を確認するとき:
 pmesh-gui FILE.stl --screenshot out.png      # ウィンドウなしで3D表示だけをPNGにする
 pmesh-gui FILE.stl --capture-window out.png  # ウィンドウを開き、画面全体をPNGにして終了する
 pmesh-gui FILE.stl --surface --screenshot out.png  # 表面メッシュを生成して、その表示をPNGにする(--capture-window とも併用可)
+pmesh-gui FILE.stl --volume --screenshot out.png   # 表面メッシュと体積メッシュを生成して、体積メッシュの断面をPNGにする(同上)
 ```
 
 ## 守ること

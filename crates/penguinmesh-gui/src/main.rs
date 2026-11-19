@@ -32,6 +32,10 @@ struct Args {
     /// Generate the surface mesh right away and show it.
     #[arg(long, requires = "file")]
     surface: bool,
+    /// Generate the surface mesh and the volume mesh right away and show
+    /// the volume mesh, cut open.
+    #[arg(long, requires = "file")]
+    volume: bool,
     /// Size of the picture in pixels.
     #[arg(long, value_name = "WIDTHxHEIGHT", default_value = "1280x800", value_parser = parse_size)]
     size: (u32, u32),
@@ -65,7 +69,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let mut document = Document::open(file)?;
         let camera = document.scene.fitted_camera();
         let style = ViewStyle::default();
-        if args.surface {
+        if args.surface || args.volume {
             document.start_surface();
             let outcome = loop {
                 if let Some(outcome) = document.poll_surface() {
@@ -75,9 +79,20 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             };
             outcome?;
         }
-        let scene = match &document.generated {
-            Some(generated) => &generated.scene,
-            None => &document.scene,
+        if args.volume {
+            document.start_volume()?;
+            let outcome = loop {
+                if let Some(outcome) = document.poll_volume() {
+                    break outcome;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            outcome?;
+        }
+        let scene = match (&document.volume, &document.generated) {
+            (Some(volume), _) => &volume.scene,
+            (None, Some(generated)) => &generated.scene,
+            (None, None) => &document.scene,
         };
         return headless::render_png(picture, scene, &camera, &style, args.size);
     }
@@ -95,6 +110,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(App::new(
                 args.file,
                 args.surface,
+                args.volume,
                 args.capture_window,
             )))
         }),

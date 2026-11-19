@@ -11,6 +11,7 @@ use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_surface;
+use penguinmesh_core::io::write_volume;
 use penguinmesh_core::kept::{
     forget_surface, keep_surface, kept_surface, meshes_folder, surface_fingerprint,
 };
@@ -27,6 +28,9 @@ use penguinmesh_core::surface::{
     Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched,
 };
 
+use penguinmesh_core::volume::delaunay::neighbors_of;
+use penguinmesh_core::volume::{VolumeCheck, VolumeMesh, VolumeOptions, check_volume, fill};
+
 use crate::scene::Scene;
 
 /// A generated surface mesh with its measurements and its picture.
@@ -37,6 +41,28 @@ pub struct Generated {
     /// Fingerprint of what it was made from, to keep it with the project.
     fingerprint: String,
 }
+
+/// A generated volume mesh with its measurements and its picture.
+pub struct GeneratedVolume {
+    pub mesh: VolumeMesh,
+    pub check: VolumeCheck,
+    /// The tetrahedron across every face, for cutting the mesh open.
+    neighbors: Vec<[u32; 4]>,
+    pub scene: Scene,
+}
+
+/// Where a volume mesh is cut open for looking inside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    /// The axis the cutting plane is normal to: 0, 1 or 2 for x, y, z.
+    pub axis: usize,
+    /// The place of the plane between the two ends of the mesh, 0 to 1.
+    pub position: f64,
+    /// Keep the side with the larger coordinates instead of the smaller.
+    pub flip: bool,
+}
+
+type VolumeResult = Result<(VolumeMesh, VolumeCheck), String>;
 
 type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
 
@@ -118,6 +144,18 @@ pub struct Document {
     /// dropped when the ridges or their division change.
     pub generated: Option<Generated>,
     job: Option<Job>,
+    /// Largest edge length inside the volume mesh; `None` takes the largest
+    /// spacing of the surface mesh.
+    pub volume_max_size: Option<f64>,
+    /// How fast the edge length of the volume mesh may grow away from the
+    /// surface.
+    pub volume_growth: f64,
+    /// The volume mesh made from the generated surface mesh, if any. It is
+    /// dropped with the surface mesh.
+    pub volume: Option<GeneratedVolume>,
+    volume_job: Option<Receiver<VolumeResult>>,
+    /// Where the volume mesh is cut open.
+    cut: Cut,
     undo: Vec<State>,
     redo: Vec<State>,
     /// What the last edit changed, if it was a setting that is dragged:
@@ -191,6 +229,16 @@ impl Document {
             surface_growth: document_growth,
             generated: None,
             job: None,
+            volume_max_size: None,
+            volume_growth: SurfaceOptions::DEFAULT_GRADATION,
+            volume: None,
+            volume_job: None,
+            // The cut faces the view as it is when a model is opened.
+            cut: Cut {
+                axis: 1,
+                position: 0.5,
+                flip: true,
+            },
             undo: Vec::new(),
             redo: Vec::new(),
             dragging: None,
@@ -238,9 +286,12 @@ impl Document {
         self.grid = distribute_points_by(mesh, ridges, &sizes)
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
-        // A surface mesh belongs to the ridges it was made from.
+        // A surface mesh belongs to the ridges it was made from, and a
+        // volume mesh to its surface mesh.
         self.generated = None;
         self.job = None;
+        self.volume = None;
+        self.volume_job = None;
         self.rebuild_scene();
     }
 
@@ -363,6 +414,8 @@ impl Document {
         };
         let check = check_surface(self.mesh(), &self.graph, &self.grid, &options, &surface);
         let scene = self.scene.of_surface(&surface, &self.patch_opacity);
+        self.volume = None;
+        self.volume_job = None;
         self.generated = Some(Generated {
             surface,
             check,
@@ -399,6 +452,8 @@ impl Document {
         let fingerprint = self.job.take().expect("a job").fingerprint.clone();
         Some(outcome.map(|(surface, check)| {
             let scene = self.scene.of_surface(&surface, &self.patch_opacity);
+            self.volume = None;
+            self.volume_job = None;
             self.generated = Some(Generated {
                 surface,
                 check,
@@ -407,6 +462,108 @@ impl Document {
             });
             self.scene_version += 1;
         }))
+    }
+
+    /// Start generating a volume mesh from the generated surface mesh, in
+    /// the background.
+    pub fn start_volume(&mut self) -> Result<(), String> {
+        let generated = self
+            .generated
+            .as_ref()
+            .ok_or("generate the surface mesh first")?;
+        let surface = generated.surface.mesh.clone();
+        let options = VolumeOptions {
+            max_size: self.volume_max_size,
+            gradation: self.volume_growth,
+            ..VolumeOptions::default()
+        };
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let result = fill(&surface, &options)
+                .map(|mesh| {
+                    let check = check_volume(&surface, &mesh);
+                    (mesh, check)
+                })
+                .map_err(|e| e.to_string());
+            // Nobody listens any more if the surface mesh changed meanwhile.
+            let _ = sender.send(result);
+        });
+        self.volume_job = Some(receiver);
+        Ok(())
+    }
+
+    pub fn is_filling(&self) -> bool {
+        self.volume_job.is_some()
+    }
+
+    /// Stop waiting for the volume mesh. What is being computed is thrown
+    /// away when it arrives.
+    pub fn cancel_volume(&mut self) {
+        self.volume_job = None;
+    }
+
+    /// Take over a volume mesh that has finished. Returns the outcome
+    /// once, when it arrives.
+    pub fn poll_volume(&mut self) -> Option<Result<(), String>> {
+        let outcome = match self.volume_job.as_ref()?.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the volume mesh generation stopped".into()),
+        };
+        self.volume_job = None;
+        Some(outcome.map(|(mesh, check)| {
+            let neighbors = neighbors_of(&mesh.tets);
+            let scene = self.volume_scene(&mesh, &neighbors);
+            self.volume = Some(GeneratedVolume {
+                mesh,
+                check,
+                neighbors,
+                scene,
+            });
+            self.scene_version += 1;
+        }))
+    }
+
+    pub fn cut(&self) -> Cut {
+        self.cut
+    }
+
+    /// Cut the volume mesh open somewhere else.
+    pub fn set_cut(&mut self, cut: Cut) {
+        let cut = Cut {
+            axis: cut.axis.min(2),
+            position: cut.position.clamp(0.0, 1.0),
+            flip: cut.flip,
+        };
+        if cut == self.cut {
+            return;
+        }
+        self.cut = cut;
+        if let Some(volume) = self.volume.take() {
+            let scene = self.volume_scene(&volume.mesh, &volume.neighbors);
+            self.volume = Some(GeneratedVolume { scene, ..volume });
+            self.scene_version += 1;
+        }
+    }
+
+    /// The picture of a volume mesh cut open where `cut` says.
+    fn volume_scene(&self, mesh: &VolumeMesh, neighbors: &[[u32; 4]]) -> Scene {
+        let axis = self.cut.axis;
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in &mesh.points {
+            low = low.min(p[axis]);
+            high = high.max(p[axis]);
+        }
+        let value = low + self.cut.position * (high - low);
+        self.scene
+            .of_volume(mesh, neighbors, axis, value, self.cut.flip)
+    }
+
+    /// Write the generated volume mesh as .vtk, with the quality of every
+    /// tetrahedron.
+    pub fn export_volume(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
+        let volume = self.volume.as_ref().ok_or("there is no volume mesh yet")?;
+        write_volume(path, &volume.mesh, encoding).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Write the generated surface mesh: .vtk with the quality and the

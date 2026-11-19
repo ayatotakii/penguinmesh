@@ -104,7 +104,7 @@ The report lists the properties the mesh must have (ridge points kept, a valid s
 
 In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** keeps the mesh with the project. Changing the ridges or their division discards the generated mesh.
 
-`pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
+`pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh, or `--volume` to generate the volume mesh as well and show it cut open.
 
 ### Volume mesh
 
@@ -117,6 +117,8 @@ pmesh volume surface.vtk --max-size 0.3 --growth 0.2 --json
 The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.stl` or `.obj`) or a project file, whose kept surface mesh is used. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`. With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality.
 
 The triangles of the surface are brought into the tetrahedra by swaps and, where these do not suffice, with points added inside; no point is put on the surface. A surface for which this fails is refused with a message.
+
+In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background. The volume mesh is shown cut open along whole tetrahedra: *Cut* chooses the axis and the side, the slider the place. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°). **Export…** saves it as `.vtk`. The volume mesh is not kept with the project yet.
 
 ## Documentation
 

@@ -9,6 +9,8 @@ use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::spacing::RidgePoints;
 use penguinmesh_core::surface::SurfaceMesh;
+use penguinmesh_core::volume::VolumeMesh;
+use penguinmesh_core::volume::quality::tet_dihedral_angles_deg;
 
 use crate::camera::Camera;
 
@@ -297,6 +299,84 @@ impl Scene {
         }
     }
 
+    /// The scene of a volume mesh cut open, in the frame of this scene.
+    ///
+    /// The tetrahedra whose middle lies on the kept side of the plane
+    /// `axis = value` are drawn whole: their faces on the boundary, and the
+    /// faces they show where their neighbours were taken away. With `flip`
+    /// the other side is kept. The colour of a face tells the smallest
+    /// dihedral angle of its tetrahedron.
+    pub fn of_volume(
+        &self,
+        mesh: &VolumeMesh,
+        neighbors: &[[u32; 4]],
+        axis: usize,
+        value: f64,
+        flip: bool,
+    ) -> Scene {
+        const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let kept: Vec<bool> = (0..mesh.tets.len())
+            .map(|t| {
+                let middle = mesh.corners(t).iter().map(|c| c[axis]).sum::<f64>() / 4.0;
+                (middle < value) != flip
+            })
+            .collect();
+        let mut surface = Vec::new();
+        for (t, tet) in mesh.tets.iter().enumerate() {
+            if !kept[t] {
+                continue;
+            }
+            let shown: Vec<usize> = (0..4)
+                .filter(|&slot| {
+                    let n = neighbors[t][slot];
+                    n == u32::MAX || !kept[n as usize]
+                })
+                .collect();
+            if shown.is_empty() {
+                continue;
+            }
+            let angles = tet_dihedral_angles_deg(&mesh.corners(t));
+            let smallest = angles.iter().copied().fold(f64::INFINITY, f64::min);
+            let [r, g, b] = angle_color(smallest as f32);
+            let local = tet.map(|v| self.to_local(mesh.points[v as usize]));
+            for slot in shown {
+                let mut face: Vec<Vec3> = (0..4).filter(|&k| k != slot).map(|k| local[k]).collect();
+                // Seen from outside the tetrahedron, the corners go round
+                // anticlockwise, as those of a surface seen from its front.
+                if (face[1] - face[0])
+                    .cross(face[2] - face[0])
+                    .dot(local[slot] - face[0])
+                    > 0.0
+                {
+                    face.swap(1, 2);
+                }
+                let normal = (face[1] - face[0])
+                    .cross(face[2] - face[0])
+                    .normalize_or_zero();
+                for (corner, bary) in face.iter().zip(BARY) {
+                    surface.push(SurfaceVertex {
+                        position: corner.to_array(),
+                        normal: normal.to_array(),
+                        color: [r, g, b, 1.0],
+                        bary,
+                    });
+                }
+            }
+        }
+        Scene {
+            origin: self.origin,
+            radius: self.radius,
+            surface,
+            transparent: Vec::new(),
+            lines: Vec::new(),
+            corners: Vec::new(),
+            mesh_points: Vec::new(),
+            grid_points: Vec::new(),
+            opacity: Vec::new(),
+            ridge_shown: Vec::new(),
+        }
+    }
+
     /// Set the grid points on the ridges, one entry per ridge. The end
     /// points of open ridges are corners, which are shown as such.
     pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[RidgePoints]) {
@@ -324,6 +404,24 @@ impl Scene {
     pub fn to_local(&self, point: [f64; 3]) -> Vec3 {
         (DVec3::from(point) - self.origin).as_vec3()
     }
+}
+
+/// The colour for a tetrahedron whose smallest dihedral angle is `degrees`:
+/// red at 0, yellow at 30, green from 70 on. Linear RGB.
+pub fn angle_color(degrees: f32) -> [f32; 3] {
+    const STOPS: [(f32, [f32; 3]); 3] = [
+        (0.0, [0.80, 0.15, 0.12]),
+        (30.0, [0.93, 0.80, 0.30]),
+        (70.0, [0.35, 0.72, 0.55]),
+    ];
+    let d = degrees.clamp(0.0, 70.0);
+    let (low, high) = if d < STOPS[1].0 {
+        (STOPS[0], STOPS[1])
+    } else {
+        (STOPS[1], STOPS[2])
+    };
+    let t = (d - low.0) / (high.0 - low.0);
+    std::array::from_fn(|k| srgb_to_linear(low.1[k] + t * (high.1[k] - low.1[k])))
 }
 
 /// A light, distinct colour per patch. Neighbouring indices get hues far
@@ -403,5 +501,54 @@ mod tests {
         assert_eq!(color(0xffffff, 1.0), [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(color(0x000000, 0.5), [0.0, 0.0, 0.0, 0.5]);
         assert!((color(0x808080, 1.0)[0] - 0.2159).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_volume_mesh_is_cut_open_along_whole_tetrahedra() {
+        use penguinmesh_core::volume::delaunay::neighbors_of;
+        // Two tetrahedra side by side along x, sharing the face x = 0.
+        let mesh = VolumeMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [-1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            tets: vec![[0, 1, 2, 3], [0, 2, 1, 4]],
+            depth: vec![1, 1],
+        };
+        let surface = tetrahedron();
+        let graph = extract_ridges(&surface, &RidgeOptions::default());
+        let frame = Scene::new(&surface, &graph, Vec::new());
+        let neighbors = neighbors_of(&mesh.tets);
+        // With the cut beyond the mesh, the boundary is drawn: 6 faces.
+        let whole = frame.of_volume(&mesh, &neighbors, 0, 2.0, false);
+        assert_eq!(whole.surface.len(), 6 * 3);
+        // Cut between the two, the one on the lower side is drawn whole:
+        // its 4 faces, one of them where the other was taken away.
+        let half = frame.of_volume(&mesh, &neighbors, 0, 0.0, false);
+        assert_eq!(half.surface.len(), 4 * 3);
+        let other = frame.of_volume(&mesh, &neighbors, 0, 0.0, true);
+        assert_eq!(other.surface.len(), 4 * 3);
+        // Every face is seen from outside its tetrahedron: its normal
+        // points away from the middle of the tetrahedron it belongs to.
+        let middle = frame.to_local([-0.25, 0.25, 0.25]);
+        for face in half.surface.chunks(3) {
+            let corner = Vec3::from(face[0].position);
+            assert!(Vec3::from(face[0].normal).dot(corner - middle) > 0.0);
+            let turn = (Vec3::from(face[1].position) - corner)
+                .cross(Vec3::from(face[2].position) - corner);
+            assert!(turn.dot(Vec3::from(face[0].normal)) > 0.0);
+        }
+    }
+
+    #[test]
+    fn the_colour_of_an_angle_runs_from_red_to_green() {
+        let [r, g, _] = angle_color(0.0);
+        assert!(r > g);
+        let [r, g, _] = angle_color(70.0);
+        assert!(g > r);
+        assert_eq!(angle_color(70.0), angle_color(120.0));
     }
 }

@@ -37,9 +37,9 @@ struct View {
     target: Option<Target>,
     /// The target's image as an egui texture.
     texture: Option<egui::TextureId>,
-    /// `Document::scene_version` of the uploaded scene, and whether it is
-    /// the generated surface mesh.
-    scene_version: Option<(u64, bool)>,
+    /// `Document::scene_version` of the uploaded scene, and which of the
+    /// pictures it is: the parts, the surface mesh or the volume mesh.
+    scene_version: Option<(u64, u8)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
 }
@@ -54,6 +54,10 @@ pub struct App {
     tool: Tool,
     /// Show the generated surface mesh instead of the original surface.
     show_surface: bool,
+    /// Show the generated volume mesh, cut open, instead of the surfaces.
+    show_volume: bool,
+    /// Generate the volume mesh as soon as the surface mesh is there.
+    volume_wanted: bool,
     /// Export .vtk as text instead of binary.
     ascii_vtk: bool,
     /// The selected ridges.
@@ -87,7 +91,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(file: Option<PathBuf>, surface: bool, capture: Option<PathBuf>) -> Self {
+    pub fn new(
+        file: Option<PathBuf>,
+        surface: bool,
+        volume: bool,
+        capture: Option<PathBuf>,
+    ) -> Self {
         let mut app = App {
             document: None,
             message: "Open a project, or an STL or OBJ file, with the Open button, \
@@ -98,6 +107,8 @@ impl App {
             style: ViewStyle::default(),
             tool: Tool::Select,
             show_surface: false,
+            show_volume: false,
+            volume_wanted: false,
             ascii_vtk: false,
             selected: BTreeSet::new(),
             part: None,
@@ -119,8 +130,9 @@ impl App {
         };
         if let Some(file) = file {
             app.open(&file);
-            if let (true, Some(document)) = (surface, &mut app.document) {
+            if let (true, Some(document)) = (surface || volume, &mut app.document) {
                 document.start_surface();
+                app.volume_wanted = volume;
             }
         }
         app
@@ -717,6 +729,27 @@ impl App {
                 ui.weak("No mesh generated yet.");
             }
         }
+        if let Some(volume) = &document.volume {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_volume, "")
+                    .on_hover_text("Show the volume mesh, cut open, instead of the surfaces.");
+                ui.label(format!(
+                    "Volume mesh  ({} tetrahedra)",
+                    volume.check.tetrahedra
+                ));
+                if ui
+                    .small_button("Export…")
+                    .on_hover_text("Save the volume mesh as .vtk.")
+                    .clicked()
+                    && let Some(path) = export_dialog("Export the volume mesh", "volume")
+                {
+                    self.message = match document.export_volume(&path, encoding) {
+                        Ok(()) => format!("Exported {}", file_name(&path)),
+                        Err(e) => e,
+                    };
+                }
+            });
+        }
         if changed {
             self.clear_interaction();
         }
@@ -956,6 +989,123 @@ impl App {
                 );
             }
         } else if !document.is_generating() {
+            ui.weak("Not generated yet.");
+        }
+
+        ui.separator();
+        ui.heading("Volume mesh");
+        ui.horizontal(|ui| {
+            let mut limited = document.volume_max_size.is_some();
+            ui.checkbox(&mut limited, "Largest edge").on_hover_text(
+                "Limit the edge length inside. Without a limit the inside is as coarse                  as the coarsest part of the surface mesh.",
+            );
+            match (limited, document.volume_max_size) {
+                (true, None) => document.volume_max_size = Some(document.surface_max_size),
+                (false, Some(_)) => document.volume_max_size = None,
+                _ => {}
+            }
+            if let Some(size) = &mut document.volume_max_size {
+                let step = (*size * 0.01).max(1e-9);
+                ui.add(
+                    egui::DragValue::new(size)
+                        .speed(step)
+                        .range(1e-9..=f64::MAX)
+                        .max_decimals(4),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Growth");
+            ui.add(
+                egui::DragValue::new(&mut document.volume_growth)
+                    .speed(0.01)
+                    .range(0.0..=2.0)
+                    .max_decimals(3),
+            )
+            .on_hover_text(
+                "How fast the edge length may grow away from the surface: \
+                 the increase in length per unit of distance.",
+            );
+        });
+        ui.horizontal(|ui| {
+            let filling = document.is_filling();
+            let ready = document.generated.is_some() && !document.is_generating();
+            if ui
+                .add_enabled(ready && !filling, egui::Button::new("Generate"))
+                .on_hover_text("Fill the region enclosed by the surface mesh with tetrahedra.")
+                .on_disabled_hover_text("Generate the surface mesh first.")
+                .clicked()
+            {
+                self.message = match document.start_volume() {
+                    Ok(()) => "Generating the volume mesh…".into(),
+                    Err(e) => e,
+                };
+            }
+            if filling {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("Stop waiting. Nothing is kept.")
+                    .clicked()
+                {
+                    document.cancel_volume();
+                    self.message = "Cancelled the volume mesh generation".into();
+                }
+                ui.spinner();
+            } else if document.volume.is_some()
+                && ui
+                    .button("Export…")
+                    .on_hover_text("Save the volume mesh as .vtk.")
+                    .clicked()
+                && let Some(path) = export_dialog("Export the volume mesh", "volume")
+            {
+                self.message = match document.export_volume(&path, encoding) {
+                    Ok(()) => format!("Exported {}", file_name(&path)),
+                    Err(e) => e,
+                };
+            }
+        });
+        if let Some(volume) = &document.volume {
+            let c = &volume.check;
+            ui.label(format!(
+                "{} tetrahedra, {} points ({} added)",
+                c.tetrahedra, c.points, c.added_points
+            ));
+            ui.label(format!(
+                "dihedral angles {:.1}°–{:.1}°, mean ratio from {:.2}",
+                c.min_dihedral_deg, c.max_dihedral_deg, c.min_mean_ratio
+            ))
+            .on_hover_text(
+                "Smallest and largest angle between two faces of a tetrahedron, and the \
+                 worst shape measure (1 for a regular tetrahedron).",
+            );
+            if c.required_hold() {
+                ui.label("Surface kept, mesh valid.");
+            } else {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!(
+                        "Problem: surface triangles missing {}, inverted {}, open faces {}",
+                        c.surface_triangles_missing, c.inverted, c.open_faces
+                    ),
+                );
+            }
+            let mut cut = document.cut();
+            ui.horizontal(|ui| {
+                ui.label("Cut");
+                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    ui.radio_value(&mut cut.axis, axis, name);
+                }
+                ui.checkbox(&mut cut.flip, "Invert")
+                    .on_hover_text("Keep the tetrahedra on the other side of the cut.");
+            });
+            ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
+                .on_hover_text(
+                    "Where the mesh is cut open. Tetrahedra are shown whole; the colour \
+                     tells their smallest dihedral angle: red near 0°, yellow at 30°, \
+                     green from 70°.",
+                );
+            document.set_cut(cut);
+        } else if !document.is_filling() {
             ui.weak("Not generated yet.");
         }
 
@@ -1370,11 +1520,12 @@ impl App {
         }
 
         if let Some(document) = &self.document {
-            let shown = match &document.generated {
-                Some(generated) if self.show_surface => &generated.scene,
-                _ => &document.scene,
+            let (shown, picture) = match (&document.volume, &document.generated) {
+                (Some(volume), _) if self.show_volume => (&volume.scene, 2),
+                (_, Some(generated)) if self.show_surface => (&generated.scene, 1),
+                _ => (&document.scene, 0),
             };
-            let scene_key = (document.scene_version, self.show_surface);
+            let scene_key = (document.scene_version, picture);
             if view.scene_version != Some(scene_key) {
                 view.renderer.set_scene(&render_state.device, shown);
                 view.scene_version = Some(scene_key);
@@ -1440,7 +1591,8 @@ impl App {
     fn capture_window(&mut self, ui: &egui::Ui) {
         let Some(capture) = &self.capture else { return };
         // Wait for a surface mesh that is still being generated.
-        if self.document.as_ref().is_some_and(|d| d.is_generating()) {
+        let busy = |d: &Document| d.is_generating() || d.is_filling();
+        if self.volume_wanted || self.document.as_ref().is_some_and(busy) {
             ui.ctx().request_repaint();
             return;
         }
@@ -1484,12 +1636,32 @@ impl eframe::App for App {
                     Err(e) => self.message = format!("Surface mesh: {e}"),
                 }
             }
-            if document.is_generating() {
+            if self.volume_wanted && document.generated.is_some() && !document.is_generating() {
+                self.volume_wanted = false;
+                if let Err(e) = document.start_volume() {
+                    self.message = e;
+                }
+            }
+            if let Some(outcome) = document.poll_volume() {
+                match outcome {
+                    Ok(()) => {
+                        self.show_volume = true;
+                        let tetrahedra = document.volume.as_ref().map_or(0, |v| v.check.tetrahedra);
+                        self.message =
+                            format!("Generated a volume mesh of {tetrahedra} tetrahedra");
+                    }
+                    Err(e) => self.message = format!("Volume mesh: {e}"),
+                }
+            }
+            if document.is_generating() || document.is_filling() {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
             if document.generated.is_none() {
                 self.show_surface = false;
+            }
+            if document.volume.is_none() {
+                self.show_volume = false;
             }
         }
         self.shortcuts(ui);
