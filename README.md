@@ -106,6 +106,18 @@ In the window, **Generate** under *Surface mesh* does the same in the background
 
 `pmesh-gui FILE --screenshot out.png` (a project or a surface file) writes a picture of the surface without opening a window; add `--surface` to generate and show the surface mesh.
 
+### Volume mesh
+
+```
+# Fill the region enclosed by a closed surface mesh with tetrahedra; the triangles of the surface stay
+pmesh volume surface.vtk -o volume.vtk
+pmesh volume surface.vtk --max-size 0.3 --growth 0.2 --json
+```
+
+The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.stl` or `.obj`) or a project file, whose kept surface mesh is used. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`. With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality.
+
+Not done yet: surfaces whose edges and triangles cannot be brought into the tetrahedra by swaps alone are refused with a message; this happens with very regular surface meshes.
+
 ## Documentation
 
 The design documents are in Japanese for now.

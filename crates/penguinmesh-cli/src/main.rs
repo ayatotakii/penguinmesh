@@ -21,6 +21,7 @@ use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
 };
 use penguinmesh_core::surface::{SurfaceCheck, SurfaceOptions, check_surface, generate_surface};
+use penguinmesh_core::volume::{VolumeCheck, VolumeOptions, check_volume, fill};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -125,6 +126,39 @@ enum Command {
         /// Write the mesh to this file (.vtk with quality and patch as
         /// cell data, .obj or .stl). With a project, the mesh is also kept next
         /// to it, for the GUI and for later.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Write .vtk as text instead of binary.
+        #[arg(long)]
+        ascii: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a volume mesh: tetrahedra that fill the region enclosed by
+    /// a surface mesh, and a report of its properties. The triangles of the
+    /// surface mesh stay as they are.
+    Volume {
+        /// Closed surface mesh (.vtk as written by `pmesh surface`, .stl or
+        /// .obj), or project file (.pmesh.json), whose kept surface mesh
+        /// is used.
+        file: PathBuf,
+        /// Largest edge length inside. Default: the largest spacing of the
+        /// surface mesh.
+        #[arg(long, value_name = "LENGTH")]
+        max_size: Option<f64>,
+        /// How fast the edge length may grow away from the surface: the
+        /// increase in length per unit of distance.
+        #[arg(long, default_value_t = SurfaceOptions::DEFAULT_GRADATION, value_name = "RATE")]
+        growth: f64,
+        /// Add no points inside: join the points of the surface alone.
+        #[arg(long)]
+        no_points: bool,
+        /// Leave out the improvement of quality that follows the points.
+        #[arg(long)]
+        no_improve: bool,
+        /// Write the mesh to this .vtk file, with the quality of every
+        /// tetrahedron as cell data.
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
@@ -597,6 +631,38 @@ fn run(cli: Cli) -> Result<()> {
                 return Err("the generated mesh does not have the required properties".into());
             }
         }
+        Command::Volume {
+            file,
+            max_size,
+            growth,
+            no_points,
+            no_improve,
+            output,
+            ascii,
+            json,
+        } => {
+            let surface = read_surface_mesh(&file)?;
+            let options = VolumeOptions {
+                max_size,
+                gradation: growth,
+                add_points: !no_points,
+                improve: !no_improve,
+            };
+            let mesh = fill(&surface, &options).map_err(|e| format!("{}: {e}", file.display()))?;
+            let check = check_volume(&surface, &mesh);
+            if let Some(path) = &output {
+                penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                print_volume_check(&file, &check);
+            }
+            if !check.required_hold() {
+                return Err("the generated mesh does not have the required properties".into());
+            }
+        }
         Command::Project { action } => edit_project(action)?,
         Command::Convert {
             input,
@@ -618,6 +684,85 @@ fn run(cli: Cli) -> Result<()> {
 
 fn read_surface(path: &Path) -> Result<TriMesh> {
     penguinmesh_core::io::read_surface(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+/// The surface mesh a volume mesh is made from: a file with the mesh, or
+/// the surface mesh kept with a project.
+fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
+    if is_project_path(file) {
+        let input = read_input(file, &RidgeOptions::default())?;
+        let settings = SurfaceSettings {
+            size: None,
+            max_size: None,
+            growth: None,
+            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
+            threads: 0,
+        };
+        let (graph, grid, options) = surface_inputs(&input, &settings)?;
+        let fingerprint = surface_fingerprint(&input.mesh, &graph, &grid, &options);
+        let folder = meshes_folder(file);
+        let kept = kept_surface(&folder, &fingerprint)
+            .map_err(|e| format!("{}: {e}", folder.display()))?;
+        return match kept {
+            Some(surface) => Ok(surface.mesh),
+            None => Err(format!(
+                "{}: the project has no surface mesh of its present settings; make one with `pmesh surface`",
+                file.display()
+            )
+            .into()),
+        };
+    }
+    let is_vtk = file
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("vtk"));
+    if is_vtk {
+        let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let read = penguinmesh_core::io::vtk::read_vtk(&bytes)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        return Ok(read.mesh);
+    }
+    read_surface(file)
+}
+
+fn print_volume_check(file: &Path, c: &VolumeCheck) {
+    let mark = |ok: bool| if ok { "ok" } else { "FAILED" };
+    println!("{}", file.display());
+    println!("  points       {}", c.points);
+    println!("  tetrahedra   {}", c.tetrahedra);
+    println!();
+    println!("Required");
+    println!(
+        "  V1 surface kept          {} ({} triangles missing, {} points added)",
+        mark(c.surface_triangles_missing == 0),
+        c.surface_triangles_missing,
+        c.added_points
+    );
+    println!(
+        "  V2 none inverted         {} ({})",
+        mark(c.inverted == 0),
+        c.inverted
+    );
+    let scale = c.volume.abs().max(c.boundary_volume.abs());
+    let filled = c.open_faces == 0 && (c.volume - c.boundary_volume).abs() <= 1e-9 * scale;
+    println!(
+        "  V3 no gap, no overlap    {} ({} open faces, volume {:.6e}, inside the boundary {:.6e})",
+        mark(filled),
+        c.open_faces,
+        c.volume,
+        c.boundary_volume
+    );
+    println!(
+        "  V4 regions               {} (depths {:?})",
+        mark(c.depths.iter().all(|d| d % 2 == 1)),
+        c.depths
+    );
+    println!();
+    println!("Quality");
+    println!(
+        "  dihedral angles   {:.2} to {:.2} degrees",
+        c.min_dihedral_deg, c.max_dihedral_deg
+    );
+    println!("  mean ratio        at least {:.4}", c.min_mean_ratio);
 }
 
 fn encoding(ascii: bool) -> VtkEncoding {
