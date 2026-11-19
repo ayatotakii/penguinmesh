@@ -246,6 +246,7 @@ pub fn fill_watched(
         let mut refiner = Refiner {
             first_free: first_free as u32,
             threads: options.threads,
+            mark: Vec::new(),
             watch,
             reported: 0.0,
             mesh: &mut mesh,
@@ -427,37 +428,42 @@ impl VolumeCheck {
 /// Measure a volume mesh against the surface and the options it was made
 /// from (section 6.2 step 7).
 pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOptions) -> VolumeCheck {
-    let mut faces: HashMap<[u32; 3], Vec<(usize, usize)>> = HashMap::new();
+    // Every face of every tetrahedron, sorted by its points: the faces
+    // that two tetrahedra share come next to each other. Going through
+    // them in this order also makes the sums below the same every time.
+    let mut faces: Vec<([u32; 3], usize, usize)> = Vec::with_capacity(4 * mesh.tets.len());
     for (t, tet) in mesh.tets.iter().enumerate() {
         for slot in 0..4 {
-            faces
-                .entry(face_key(*tet, slot))
-                .or_default()
-                .push((t, slot));
+            faces.push((face_key(*tet, slot), t, slot));
         }
     }
-    let mut on_surface: HashMap<[u32; 3], ()> = HashMap::new();
-    let mut surface_triangles_missing = 0;
-    for tri in &surface.triangles {
-        let mut key = *tri;
-        key.sort_unstable();
-        on_surface.insert(key, ());
-        if !faces.contains_key(&key) {
-            surface_triangles_missing += 1;
-        }
-    }
+    faces.sort_unstable();
+    let mut on_surface: Vec<[u32; 3]> = surface
+        .triangles
+        .iter()
+        .map(|tri| {
+            let mut key = *tri;
+            key.sort_unstable();
+            key
+        })
+        .collect();
+    on_surface.sort_unstable();
+    let surface_triangles_missing = on_surface
+        .iter()
+        .filter(|key| faces.binary_search_by(|f| f.0.cmp(key)).is_err())
+        .count();
     let mut open_faces = 0;
     let mut boundary_volume = 0.0;
-    for (key, owners) in &faces {
+    for owners in faces.chunk_by(|a, b| a.0 == b.0) {
         match owners.len() {
             1 => {
-                if !on_surface.contains_key(key) {
+                let (key, t, slot) = owners[0];
+                if on_surface.binary_search(&key).is_err() {
                     open_faces += 1;
                 }
                 // The face as seen from outside its tetrahedron: the volume
                 // inside a closed surface is the sum over its triangles of
                 // the volumes they span with the origin.
-                let (t, slot) = owners[0];
                 let mut q = mesh.corners(t);
                 q[slot] = [0.0; 3];
                 boundary_volume += tet_volume(&q);

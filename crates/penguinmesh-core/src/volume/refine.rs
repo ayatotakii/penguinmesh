@@ -2,7 +2,6 @@
 //! meshing 4.3 and 6.2 step 5).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use super::delaunay::{BOX_CORNERS, NONE};
 use super::fill::{VolumeProgress, VolumeStage};
@@ -38,6 +37,8 @@ pub(super) struct Refiner<'a> {
     pub first_free: u32,
     /// Threads for the work that changes nothing; 0 for every processor.
     pub threads: usize,
+    /// A mark for every tetrahedron, all zero between insertions.
+    pub mark: Vec<u8>,
     /// Told how far the work has come; returns false to stop it.
     pub watch: &'a mut dyn FnMut(VolumeProgress) -> bool,
     /// The largest part of the whole work reported so far.
@@ -129,6 +130,123 @@ impl Look<'_> {
             }
         }
         None
+    }
+
+    /// Look at the face of `tet` opposite `slot` and the other way of
+    /// connecting the points around it. If that way is better, the
+    /// tetrahedra to replace and those to put in their place.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn plan_face(
+        &self,
+        criterion: Criterion,
+        tet: u32,
+        slot: usize,
+    ) -> Option<(Vec<u32>, Vec<[u32; 4]>)> {
+        if self.is_wall(tet, slot) {
+            return None;
+        }
+        let other = self.mesh.neighbors[tet as usize][slot];
+        let t = self.mesh.tets[tet as usize];
+        let face = face_of(t, slot);
+        let p = t[slot];
+        let q = self.mesh.tets[other as usize]
+            .into_iter()
+            .find(|v| !face.contains(v))
+            .expect("a corner off the face");
+        if criterion == Criterion::Sphere {
+            let numbered = |v: u32| (self.mesh.point(v), v);
+            let [a, b, c, d] = t.map(numbered);
+            if in_sphere(a, b, c, d, numbered(q)) != Ordering::Greater {
+                return None;
+            }
+        }
+        let (pp, pq) = (self.mesh.point(p), self.mesh.point(q));
+        let corners = face.map(|v| self.mesh.point(v));
+        let wanted = orient(corners[0], corners[1], corners[2], pp).reverse();
+        let turns: [Ordering; 3] =
+            std::array::from_fn(|k| orient(pp, pq, corners[k], corners[(k + 1) % 3]));
+        let off_count = turns.iter().filter(|&&turn| turn != wanted).count();
+        let first_off = turns.iter().position(|&turn| turn != wanted);
+        let (old, new): (Vec<u32>, Vec<[u32; 4]>) = match off_count {
+            // The edge between the far corners passes through the face:
+            // two tetrahedra become three (2-3).
+            0 => {
+                let [x, y, z] = face;
+                (
+                    vec![tet, other],
+                    vec![[p, q, x, y], [p, q, y, z], [p, q, z, x]],
+                )
+            }
+            1 => {
+                let k = first_off.expect("one corner off");
+                let (x, y, z) = (face[k], face[(k + 1) % 3], face[(k + 2) % 3]);
+                if self.surface.has_edge(x, y) {
+                    return None;
+                }
+                // Only three or four tetrahedra around the edge can be
+                // reconnected; the count is cheaper than the ring itself.
+                let wanted_len = if turns[k] == Ordering::Equal { 4 } else { 3 };
+                if self.mesh.ring_len(tet, x, y) != Some(wanted_len) {
+                    return None;
+                }
+                let (ring, tets) = self.mesh.ring(x, y)?;
+                if turns[k] == Ordering::Equal {
+                    // The far corners and the edge lie in one plane: four
+                    // tetrahedra around the edge become four around the
+                    // edge between the far corners (4-4).
+                    if ring.len() != 4 {
+                        return None;
+                    }
+                    let w = *ring
+                        .iter()
+                        .find(|&&v| v != p && v != q && v != z)
+                        .expect("a fourth point");
+                    let (px, py) = (self.mesh.point(x), self.mesh.point(y));
+                    let (pz, pw) = (self.mesh.point(z), self.mesh.point(w));
+                    // The two edges must cross each other.
+                    let apart = |s: Ordering, t: Ordering| s != Ordering::Equal && s == t.reverse();
+                    if !apart(orient(pp, pq, pz, px), orient(pp, pq, pz, py))
+                        || !apart(orient(px, py, pz, pp), orient(px, py, pz, pq))
+                        || !apart(orient(pp, pq, px, pz), orient(pp, pq, px, pw))
+                    {
+                        return None;
+                    }
+                    (
+                        tets,
+                        vec![[p, q, x, z], [p, q, z, y], [p, q, y, w], [p, q, w, x]],
+                    )
+                } else {
+                    // The edge is turned inwards: three tetrahedra around it
+                    // become two (3-2).
+                    if ring.len() != 3 {
+                        return None;
+                    }
+                    let (px, py) = (self.mesh.point(x), self.mesh.point(y));
+                    if !pierces(px, py, [pp, pq, self.mesh.point(z)]) {
+                        return None;
+                    }
+                    (tets, vec![[p, q, z, x], [p, q, z, y]])
+                }
+            }
+            _ => return None,
+        };
+        let measure: Option<Measure> = match criterion {
+            Criterion::Sphere => None,
+            Criterion::Weight => Some(min_edge_weight),
+            Criterion::Quality => Some(quality),
+        };
+        if let Some(measure) = measure {
+            let worst = |tets: &mut dyn Iterator<Item = [u32; 4]>| {
+                tets.map(|t| measure(&ordered(self.mesh, t)))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let before = worst(&mut old.iter().map(|&t| self.mesh.tets[t as usize]));
+            let after = worst(&mut new.iter().copied());
+            if after <= before {
+                return None;
+            }
+        }
+        Some((old, new))
     }
 
     /// The new point that advances from the finished faces of a
@@ -223,8 +341,10 @@ impl Refiner<'_> {
             }
             let mut changed = Vec::new();
             let mut inserted = 0;
+            // The tetrahedra the candidates lie in, as they were.
+            let serial = self.mesh.serial.clone();
             for (point, size, near) in accepted {
-                if self.insert(point, size, near, &mut changed)? {
+                if self.insert(point, size, serial[near as usize], &mut changed)? {
                     inserted += 1;
                 }
             }
@@ -232,7 +352,12 @@ impl Refiner<'_> {
                 break;
             }
             added += inserted;
-            self.reconnect(changed)?;
+            // Step 5 of the insertion: the cavities left the spheres empty;
+            // the edge weights follow.
+            changed.retain(|&tet| self.mesh.alive[tet as usize]);
+            changed.sort_unstable();
+            changed.dedup();
+            self.reconnect_by(Criterion::Weight, changed)?;
         }
         Ok(added)
     }
@@ -302,10 +427,6 @@ impl Refiner<'_> {
         ordered(self.mesh, tet)
     }
 
-    pub(super) fn is_wall(&self, tet: u32, slot: usize) -> bool {
-        self.look().is_wall(tet, slot)
-    }
-
     /// The new points of one round: made by advancing from faces (item 4),
     /// given their target size (item 5), and thinned out (item 6). Each
     /// comes with a tetrahedron near it.
@@ -326,34 +447,18 @@ impl Refiner<'_> {
         // the smaller target size stays; of equal ones, the earlier.
         let mut order: Vec<usize> = (0..made.len()).collect();
         order.sort_by(|&i, &j| made[i].1.total_cmp(&made[j].1).then(i.cmp(&j)));
-        let Some(reach) = made.iter().map(|m| m.1).reduce(f64::max) else {
-            return Vec::new();
-        };
-        let cell = |p: Vec3| p.map(|x| (x / reach).floor() as i64);
-        let mut kept: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        // Those already kept are not larger, so a new point is too close
+        // to one of them only within its own reach.
+        let positions: Vec<Vec3> = made.iter().map(|m| m.0).collect();
+        let mut kept = super::near::Marked::new(&positions);
         let mut accepted = Vec::new();
         for i in order {
             let (point, size, _) = made[i];
-            let c = cell(point);
-            let mut free = true;
-            'cells: for x in -1..=1 {
-                for y in -1..=1 {
-                    for z in -1..=1 {
-                        for &j in kept
-                            .get(&[c[0] + x, c[1] + y, c[2] + z])
-                            .into_iter()
-                            .flatten()
-                        {
-                            if distance(point, made[j].0) < TOO_CLOSE * size.max(made[j].1) {
-                                free = false;
-                                break 'cells;
-                            }
-                        }
-                    }
-                }
-            }
-            if free {
-                kept.entry(c).or_default().push(i);
+            let crowded = kept.any(point, TOO_CLOSE * size, |j| {
+                distance(point, made[j].0) < TOO_CLOSE * size.max(made[j].1)
+            });
+            if !crowded {
+                kept.mark(i);
                 accepted.push(i);
             }
         }
@@ -361,9 +466,12 @@ impl Refiner<'_> {
         accepted.into_iter().map(|i| made[i]).collect()
     }
 
-    /// Insert a point by dividing what contains it: a tetrahedron, the two
-    /// tetrahedra at a face, or the tetrahedra around an edge (item 7).
-    /// `false` if the point lies on the boundary or can no longer be found.
+    /// Insert a point by a cavity (section 6.2 step 5, in place of items 7
+    /// and the first half of 8 of section 4.3): the tetrahedra whose
+    /// sphere holds the point, reached without crossing the surface, made
+    /// star-shaped as seen from the point, are replaced by the point joined
+    /// to the faces around them. `false` if the point lies on the boundary
+    /// or can no longer be found.
     fn insert(
         &mut self,
         p: Vec3,
@@ -371,77 +479,125 @@ impl Refiner<'_> {
         near: u32,
         changed: &mut Vec<u32>,
     ) -> Result<bool, Error> {
-        let start = if self.mesh.alive[near as usize] {
-            near
-        } else {
-            // The tetrahedron is gone; one of the same number took its
-            // place nearby, or none did.
-            match self.mesh.live().next() {
-                Some(any) => any,
-                None => return Ok(false),
-            }
-        };
-        let Some(tet) = self.look().locate(p, start) else {
+        // The tetrahedron may have gone into an earlier cavity; then one
+        // of those that filled the cavity is near.
+        let Some(start) = self.mesh.now_at(near) else {
             return Ok(false);
         };
-        let t = self.mesh.tets[tet as usize];
-        let corners = self.mesh.corners(tet);
-        // The corners whose opposite face the point lies on.
-        let on: Vec<usize> = (0..4)
-            .filter(|&i| {
-                let mut q = corners;
-                q[i] = p;
-                orient(q[0], q[1], q[2], q[3]) == Ordering::Equal
-            })
-            .collect();
-        let (old, shell): (Vec<u32>, Vec<[u32; 3]>) = match on.len() {
-            0 => (vec![tet], (0..4).map(|slot| face_of(t, slot)).collect()),
-            1 => {
-                let slot = on[0];
-                if self.is_wall(tet, slot) {
-                    return Ok(false);
-                }
-                let other = self.mesh.neighbors[tet as usize][slot];
-                let shared = face_key(t, slot);
-                let mut shell = Vec::new();
-                for (owner, tet) in [(tet, t), (other, self.mesh.tets[other as usize])] {
-                    let _ = owner;
-                    for s in 0..4 {
-                        if face_key(tet, s) != shared {
-                            shell.push(face_of(tet, s));
-                        }
-                    }
-                }
-                (vec![tet, other], shell)
-            }
-            2 => {
-                // On the edge of the two corners that are not in `on`.
-                let ends: Vec<u32> = (0..4).filter(|i| !on.contains(i)).map(|i| t[i]).collect();
-                let (u, v) = (ends[0], ends[1]);
-                if self.surface.has_edge(u, v) {
-                    return Ok(false);
-                }
-                let Some((_, ring)) = self.mesh.ring(u, v) else {
-                    return Ok(false);
-                };
-                let mut shell = Vec::new();
-                for &around in &ring {
-                    let tet = self.mesh.tets[around as usize];
-                    for s in 0..4 {
-                        // The faces that do not have the whole edge.
-                        if tet[s] == u || tet[s] == v {
-                            shell.push(face_of(tet, s));
-                        }
-                    }
-                }
-                (ring, shell)
-            }
-            _ => return Ok(false),
+        let look = self.look();
+        let Some(first) = look.locate(p, start) else {
+            return Ok(false);
         };
-        let number = self.mesh.add_point(p);
+        // The number the point will have: the largest, which decides
+        // points on one sphere (section 2.4).
+        let number = self.mesh.points.len() as u32;
+        // Marks of the tetrahedra looked at: `IN` the cavity, `OUT` of it.
+        const IN: u8 = 1;
+        const OUT: u8 = 2;
+        let mut mark = std::mem::take(&mut self.mark);
+        mark.resize(self.mesh.tets.len(), 0);
+        let look = self.look();
+        let mesh = &*self.mesh;
+        let numbered = |v: u32| (mesh.point(v), v);
+        // Step 1: the tetrahedra whose sphere holds the point.
+        let mut cavity = vec![first];
+        let mut looked_at = vec![first];
+        mark[first as usize] = IN;
+        let mut next = 0;
+        while next < cavity.len() {
+            let tet = cavity[next];
+            next += 1;
+            for slot in 0..4 {
+                if look.is_wall(tet, slot) {
+                    continue;
+                }
+                let n = mesh.neighbors[tet as usize][slot];
+                if mark[n as usize] != 0 {
+                    continue;
+                }
+                looked_at.push(n);
+                let [a, b, c, d] = mesh.tets[n as usize].map(numbered);
+                if in_sphere(a, b, c, d, (p, number)) == Ordering::Greater {
+                    mark[n as usize] = IN;
+                    cavity.push(n);
+                } else {
+                    mark[n as usize] = OUT;
+                }
+            }
+        }
+        // Step 2: every face around the cavity must be seen from the point.
+        let found = loop {
+            let mut faces: Vec<(u32, usize)> = Vec::new();
+            let mut hidden: Vec<u32> = Vec::new();
+            for &tet in &cavity {
+                let mut seen = true;
+                for slot in 0..4 {
+                    let n = mesh.neighbors[tet as usize][slot];
+                    if !look.is_wall(tet, slot) && mark[n as usize] == IN {
+                        continue;
+                    }
+                    let mut corners = mesh.corners(tet);
+                    corners[slot] = p;
+                    if orient(corners[0], corners[1], corners[2], corners[3]) == Ordering::Greater {
+                        faces.push((tet, slot));
+                    } else {
+                        seen = false;
+                    }
+                }
+                if !seen {
+                    hidden.push(tet);
+                }
+            }
+            if hidden.is_empty() {
+                break Some(faces);
+            }
+            // Step 3.
+            if hidden.contains(&first) {
+                break None;
+            }
+            // What is left, as far as it is reached from the first.
+            for &tet in &cavity {
+                mark[tet as usize] = OUT;
+            }
+            let left: Vec<u32> = cavity;
+            const LEFT: u8 = 3;
+            for &tet in &left {
+                mark[tet as usize] = LEFT;
+            }
+            for &tet in &hidden {
+                mark[tet as usize] = OUT;
+            }
+            cavity = vec![first];
+            mark[first as usize] = IN;
+            let mut next = 0;
+            while next < cavity.len() {
+                let tet = cavity[next];
+                next += 1;
+                for (slot, &n) in mesh.neighbors[tet as usize].iter().enumerate() {
+                    if !look.is_wall(tet, slot) && mark[n as usize] == LEFT {
+                        mark[n as usize] = IN;
+                        cavity.push(n);
+                    }
+                }
+            }
+            for &tet in &left {
+                if mark[tet as usize] == LEFT {
+                    mark[tet as usize] = OUT;
+                }
+            }
+        };
+        for &tet in &looked_at {
+            mark[tet as usize] = 0;
+        }
+        self.mark = mark;
+        let Some(faces) = found else {
+            return Ok(false);
+        };
+        // Step 4: the point joined to the faces around the cavity.
+        let added = self.mesh.add_point(p);
+        debug_assert_eq!(added, number);
         self.size.push(size);
-        let new: Vec<[u32; 4]> = shell.iter().map(|f| [f[0], f[1], f[2], number]).collect();
-        changed.extend(self.mesh.replace(&old, &new)?);
+        changed.extend(self.mesh.replace_cavity(&cavity, &faces, number)?);
         Ok(true)
     }
 
@@ -457,9 +613,28 @@ impl Refiner<'_> {
     /// Reconnect by one criterion, starting from the given tetrahedra.
     /// Returns every tetrahedron that was looked at and is left.
     fn reconnect_by(&mut self, criterion: Criterion, start: Vec<u32>) -> Result<Vec<u32>, Error> {
-        let mut stack = start;
+        // Most tetrahedra have no face to reconnect. Which ones have is
+        // found on all threads first, as the mesh is now; only those are
+        // gone through in turn. A tetrahedron made by a reconnection is
+        // looked at in turn as well.
+        let look = self.look();
+        let can = super::parallel::map(&start, self.threads, |&tet| {
+            look.mesh.alive[tet as usize]
+                && (0..4).any(|slot| look.plan_face(criterion, tet, slot).is_some())
+        });
+        let mut seen: Vec<u32> = start
+            .iter()
+            .zip(&can)
+            .filter(|&(_, &can)| !can)
+            .map(|(&tet, _)| tet)
+            .collect();
+        let mut stack: Vec<u32> = start
+            .iter()
+            .zip(&can)
+            .filter(|&(_, &can)| can)
+            .map(|(&tet, _)| tet)
+            .collect();
         stack.reverse();
-        let mut seen = Vec::new();
         while let Some(tet) = stack.pop() {
             if !self.mesh.alive[tet as usize] {
                 continue;
@@ -491,113 +666,10 @@ impl Refiner<'_> {
         tet: u32,
         slot: usize,
     ) -> Result<Option<Vec<u32>>, Error> {
-        if self.is_wall(tet, slot) {
-            return Ok(None);
+        match self.look().plan_face(criterion, tet, slot) {
+            Some((old, new)) => Ok(Some(self.mesh.replace(&old, &new)?)),
+            None => Ok(None),
         }
-        let other = self.mesh.neighbors[tet as usize][slot];
-        let t = self.mesh.tets[tet as usize];
-        let face = face_of(t, slot);
-        let p = t[slot];
-        let q = self.mesh.tets[other as usize]
-            .into_iter()
-            .find(|v| !face.contains(v))
-            .expect("a corner off the face");
-        if criterion == Criterion::Sphere {
-            let numbered = |v: u32| (self.mesh.point(v), v);
-            let [a, b, c, d] = t.map(numbered);
-            if in_sphere(a, b, c, d, numbered(q)) != Ordering::Greater {
-                return Ok(None);
-            }
-        }
-        let (pp, pq) = (self.mesh.point(p), self.mesh.point(q));
-        let corners = face.map(|v| self.mesh.point(v));
-        let wanted = orient(corners[0], corners[1], corners[2], pp).reverse();
-        let turns: [Ordering; 3] =
-            std::array::from_fn(|k| orient(pp, pq, corners[k], corners[(k + 1) % 3]));
-        let off_count = turns.iter().filter(|&&turn| turn != wanted).count();
-        let first_off = turns.iter().position(|&turn| turn != wanted);
-        let (old, new): (Vec<u32>, Vec<[u32; 4]>) = match off_count {
-            // The edge between the far corners passes through the face:
-            // two tetrahedra become three (2-3).
-            0 => {
-                let [x, y, z] = face;
-                (
-                    vec![tet, other],
-                    vec![[p, q, x, y], [p, q, y, z], [p, q, z, x]],
-                )
-            }
-            1 => {
-                let k = first_off.expect("one corner off");
-                let (x, y, z) = (face[k], face[(k + 1) % 3], face[(k + 2) % 3]);
-                if self.surface.has_edge(x, y) {
-                    return Ok(None);
-                }
-                // Only three or four tetrahedra around the edge can be
-                // reconnected; the count is cheaper than the ring itself.
-                let wanted_len = if turns[k] == Ordering::Equal { 4 } else { 3 };
-                if self.mesh.ring_len(tet, x, y) != Some(wanted_len) {
-                    return Ok(None);
-                }
-                let Some((ring, tets)) = self.mesh.ring(x, y) else {
-                    return Ok(None);
-                };
-                if turns[k] == Ordering::Equal {
-                    // The far corners and the edge lie in one plane: four
-                    // tetrahedra around the edge become four around the
-                    // edge between the far corners (4-4).
-                    if ring.len() != 4 {
-                        return Ok(None);
-                    }
-                    let w = *ring
-                        .iter()
-                        .find(|&&v| v != p && v != q && v != z)
-                        .expect("a fourth point");
-                    let (px, py) = (self.mesh.point(x), self.mesh.point(y));
-                    let (pz, pw) = (self.mesh.point(z), self.mesh.point(w));
-                    // The two edges must cross each other.
-                    let apart = |s: Ordering, t: Ordering| s != Ordering::Equal && s == t.reverse();
-                    if !apart(orient(pp, pq, pz, px), orient(pp, pq, pz, py))
-                        || !apart(orient(px, py, pz, pp), orient(px, py, pz, pq))
-                        || !apart(orient(pp, pq, px, pz), orient(pp, pq, px, pw))
-                    {
-                        return Ok(None);
-                    }
-                    (
-                        tets,
-                        vec![[p, q, x, z], [p, q, z, y], [p, q, y, w], [p, q, w, x]],
-                    )
-                } else {
-                    // The edge is turned inwards: three tetrahedra around it
-                    // become two (3-2).
-                    if ring.len() != 3 {
-                        return Ok(None);
-                    }
-                    let (px, py) = (self.mesh.point(x), self.mesh.point(y));
-                    if !pierces(px, py, [pp, pq, self.mesh.point(z)]) {
-                        return Ok(None);
-                    }
-                    (tets, vec![[p, q, z, x], [p, q, z, y]])
-                }
-            }
-            _ => return Ok(None),
-        };
-        let measure: Option<Measure> = match criterion {
-            Criterion::Sphere => None,
-            Criterion::Weight => Some(min_edge_weight),
-            Criterion::Quality => Some(quality),
-        };
-        if let Some(measure) = measure {
-            let worst = |tets: &mut dyn Iterator<Item = [u32; 4]>| {
-                tets.map(|t| measure(&self.ordered(t)))
-                    .fold(f64::INFINITY, f64::min)
-            };
-            let before = worst(&mut old.iter().map(|&t| self.mesh.tets[t as usize]));
-            let after = worst(&mut new.iter().copied());
-            if after <= before {
-                return Ok(None);
-            }
-        }
-        Ok(Some(self.mesh.replace(&old, &new)?))
     }
 }
 

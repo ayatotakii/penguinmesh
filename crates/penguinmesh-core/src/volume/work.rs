@@ -26,6 +26,13 @@ pub struct WorkMesh {
     free: Vec<u32>,
     /// One tetrahedron at every point.
     point_tet: Vec<u32>,
+    /// A number for every tetrahedron ever made, which is never given
+    /// again: the one of the tetrahedron that has each number now.
+    pub serial: Vec<u32>,
+    /// For every tetrahedron ever made, by that number: the number it had
+    /// in the mesh, and one of the tetrahedra that took its place when it
+    /// was removed ([`NONE`] while it is there).
+    history: Vec<(u32, u32)>,
 }
 
 impl WorkMesh {
@@ -44,6 +51,8 @@ impl WorkMesh {
             label: vec![0; start.tets.len()],
             free: Vec::new(),
             point_tet,
+            serial: (0..start.tets.len() as u32).collect(),
+            history: (0..start.tets.len() as u32).map(|t| (t, NONE)).collect(),
         }
     }
 
@@ -100,6 +109,24 @@ impl WorkMesh {
             }
         }
         None
+    }
+
+    /// The tetrahedron made as `serial` (see [`WorkMesh::serial`]) if it
+    /// is still there, or else one of those that took its place in the
+    /// end: a tetrahedron where it was. `None` if it was removed without
+    /// being replaced.
+    pub fn now_at(&self, mut serial: u32) -> Option<u32> {
+        // Each step leads to a tetrahedron made later, so the walk ends.
+        loop {
+            let (tet, next) = *self.history.get(serial as usize)?;
+            if self.alive[tet as usize] && self.serial[tet as usize] == serial {
+                return Some(tet);
+            }
+            if next == NONE {
+                return None;
+            }
+            serial = next;
+        }
     }
 
     /// A tetrahedron with the edge `u`–`v`, if the edge is in the mesh:
@@ -202,14 +229,15 @@ impl WorkMesh {
                 }
             });
         }
-        // The faces of the hole, with the tetrahedron outside each. There
-        // are few, so they are looked up one by one.
-        let mut outside: Vec<([u32; 3], u32)> = Vec::with_capacity(2 * old.len() + 4);
+        // The faces of the hole, with the tetrahedron outside each.
+        let mut sorted_old = old.to_vec();
+        sorted_old.sort_unstable();
+        let mut outside: FaceMap<u32> = FaceMap::new(2 * old.len() + 4);
         for &tet in old {
             for slot in 0..4 {
                 let n = self.neighbors[tet as usize][slot];
-                if n == NONE || !old.contains(&n) {
-                    outside.push((face_key(self.tets[tet as usize], slot), n));
+                if n == NONE || sorted_old.binary_search(&n).is_err() {
+                    outside.insert(face_key(self.tets[tet as usize], slot), n);
                 }
             }
         }
@@ -218,19 +246,23 @@ impl WorkMesh {
         }
         let label = old.first().map_or(0, |&tet| self.label[tet as usize]);
         let ids: Vec<u32> = turned.iter().map(|&tet| self.add(tet, label)).collect();
+        if let Some(&first) = ids.first() {
+            let next = self.serial[first as usize];
+            for &tet in old {
+                self.history[self.serial[tet as usize] as usize].1 = next;
+            }
+        }
         // Tetrahedra of the hole are free only now, so that none of the new
         // ones took the number of one that is still looked at above.
         self.free.extend(old.iter().rev());
-        let mut open: Vec<([u32; 3], (u32, usize))> = Vec::with_capacity(2 * turned.len());
+        let mut open: FaceMap<(u32, usize)> = FaceMap::new(2 * turned.len());
         for (&id, tet) in ids.iter().zip(&turned) {
             for slot in 0..4 {
                 let key = face_key(*tet, slot);
-                if let Some(at) = open.iter().position(|(face, _)| *face == key) {
-                    let (_, (other, other_slot)) = open.swap_remove(at);
+                if let Some((other, other_slot)) = open.remove(&key) {
                     self.neighbors[id as usize][slot] = other;
                     self.neighbors[other as usize][other_slot] = id;
-                } else if let Some(at) = outside.iter().position(|(face, _)| *face == key) {
-                    let (_, n) = outside.swap_remove(at);
+                } else if let Some(n) = outside.remove(&key) {
                     self.neighbors[id as usize][slot] = n;
                     if n != NONE {
                         let back = (0..4)
@@ -239,7 +271,7 @@ impl WorkMesh {
                         self.neighbors[n as usize][back] = id;
                     }
                 } else {
-                    open.push((key, (id, slot)));
+                    open.insert(key, (id, slot));
                 }
             }
             for &v in tet {
@@ -250,6 +282,89 @@ impl WorkMesh {
             return Err(Error::Failed(
                 "tetrahedra were replaced by others that do not fit".into(),
             ));
+        }
+        Ok(ids)
+    }
+
+    /// Replace the tetrahedra of a cavity by the point `apex` joined to
+    /// the faces around it: the same as [`WorkMesh::replace`] with those
+    /// tetrahedra, made faster by what is known of them. Each face is
+    /// given as a tetrahedron of the cavity and the slot of the corner
+    /// opposite the face; the new tetrahedron has `apex` in that slot, and
+    /// the caller has made sure that it is positive. Returns the numbers of
+    /// the new tetrahedra, in the order of the faces.
+    pub fn replace_cavity(
+        &mut self,
+        old: &[u32],
+        faces: &[(u32, usize)],
+        apex: u32,
+    ) -> Result<Vec<u32>, Error> {
+        let new: Vec<[u32; 4]> = faces
+            .iter()
+            .map(|&(tet, slot)| {
+                let mut t = self.tets[tet as usize];
+                t[slot] = apex;
+                t
+            })
+            .collect();
+        let outside: Vec<u32> = faces
+            .iter()
+            .map(|&(tet, slot)| self.neighbors[tet as usize][slot])
+            .collect();
+        for &tet in old {
+            self.alive[tet as usize] = false;
+        }
+        let label = old.first().map_or(0, |&tet| self.label[tet as usize]);
+        let ids: Vec<u32> = new.iter().map(|&tet| self.add(tet, label)).collect();
+        if let Some(&first) = ids.first() {
+            let next = self.serial[first as usize];
+            for &tet in old {
+                self.history[self.serial[tet as usize] as usize].1 = next;
+            }
+        }
+        self.free.extend(old.iter().rev());
+        // The face opposite the apex is the face of the cavity: across it
+        // lies what lay across it before.
+        let mut inner: Vec<((u32, u32), u32, usize)> = Vec::with_capacity(3 * new.len());
+        for (k, (&id, tet)) in ids.iter().zip(&new).enumerate() {
+            let (was, slot) = faces[k];
+            let n = outside[k];
+            self.neighbors[id as usize][slot] = n;
+            if n != NONE {
+                let back = self.neighbors[n as usize]
+                    .iter()
+                    .position(|&m| m == was)
+                    .expect("neighbours know each other");
+                self.neighbors[n as usize][back] = id;
+            }
+            // The other faces have the apex and an edge of the face of the
+            // cavity; two new tetrahedra share each such edge.
+            for s in 0..4 {
+                if s != slot {
+                    let ends: Vec<u32> = (0..4)
+                        .filter(|&i| i != s && i != slot)
+                        .map(|i| tet[i])
+                        .collect();
+                    inner.push(((ends[0].min(ends[1]), ends[0].max(ends[1])), id, s));
+                }
+            }
+            for &v in tet {
+                self.point_tet[v as usize] = id;
+            }
+        }
+        inner.sort_unstable();
+        for pair in inner.chunks(2) {
+            match pair {
+                [(e, a, sa), (f, b, sb)] if e == f => {
+                    self.neighbors[*a as usize][*sa] = *b;
+                    self.neighbors[*b as usize][*sb] = *a;
+                }
+                _ => {
+                    return Err(Error::Failed(
+                        "the faces around a cavity do not close up".into(),
+                    ));
+                }
+            }
         }
         Ok(ids)
     }
@@ -293,6 +408,8 @@ impl WorkMesh {
     fn add(&mut self, tet: [u32; 4], label: u32) -> u32 {
         match self.free.pop() {
             Some(id) => {
+                self.serial[id as usize] = self.history.len() as u32;
+                self.history.push((id, NONE));
                 self.label[id as usize] = label;
                 self.tets[id as usize] = tet;
                 self.neighbors[id as usize] = [NONE; 4];
@@ -301,6 +418,8 @@ impl WorkMesh {
             }
             None => {
                 self.label.push(label);
+                self.serial.push(self.history.len() as u32);
+                self.history.push((self.tets.len() as u32, NONE));
                 self.tets.push(tet);
                 self.neighbors.push([NONE; 4]);
                 self.alive.push(true);
@@ -348,6 +467,56 @@ impl Hasher for QuickHasher {
     }
 }
 
+/// Faces with something for each, to be looked up by their points: in a
+/// list while there are few, in a hash map when there are many. Either
+/// way only looked up, so the choice changes no result.
+enum FaceMap<V> {
+    Few(Vec<([u32; 3], V)>),
+    Many(std::collections::HashMap<[u32; 3], V, BuildHasherDefault<QuickHasher>>),
+}
+
+impl<V> FaceMap<V> {
+    /// Above this many faces, a list is slower than a hash map.
+    const FEW: usize = 24;
+
+    fn new(expected: usize) -> Self {
+        if expected <= Self::FEW {
+            FaceMap::Few(Vec::with_capacity(expected))
+        } else {
+            FaceMap::Many(std::collections::HashMap::with_capacity_and_hasher(
+                expected,
+                BuildHasherDefault::default(),
+            ))
+        }
+    }
+
+    fn insert(&mut self, face: [u32; 3], value: V) {
+        match self {
+            FaceMap::Few(list) => list.push((face, value)),
+            FaceMap::Many(map) => {
+                map.insert(face, value);
+            }
+        }
+    }
+
+    fn remove(&mut self, face: &[u32; 3]) -> Option<V> {
+        match self {
+            FaceMap::Few(list) => {
+                let at = list.iter().position(|(f, _)| f == face)?;
+                Some(list.swap_remove(at).1)
+            }
+            FaceMap::Many(map) => map.remove(face),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            FaceMap::Few(list) => list.is_empty(),
+            FaceMap::Many(map) => map.is_empty(),
+        }
+    }
+}
+
 /// A set of keys made of point numbers, looked up with [`QuickHasher`].
 pub type QuickSet<T> = std::collections::HashSet<T, BuildHasherDefault<QuickHasher>>;
 
@@ -360,4 +529,102 @@ pub fn face_key(tet: [u32; 4], slot: usize) -> [u32; 3] {
     ];
     face.sort_unstable();
     face
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::delaunay::delaunay;
+
+    /// Points in general position, and a mesh of them.
+    fn sample() -> WorkMesh {
+        let points: Vec<Vec3> = (0..60)
+            .map(|i| {
+                let t = f64::from(i);
+                [
+                    (t * 0.71).sin(),
+                    (t * 1.37).cos(),
+                    (t * 0.29).sin() * (t * 0.5).cos(),
+                ]
+            })
+            .collect();
+        WorkMesh::new(&delaunay(&points).unwrap())
+    }
+
+    /// The tetrahedra at a point that do not have it: those around a
+    /// point that is put at a corner's place form a cavity.
+    fn cavity_of(mesh: &WorkMesh, v: u32) -> (Vec<u32>, Vec<(u32, usize)>) {
+        let star = mesh.star(v);
+        let faces = star
+            .iter()
+            .map(|&t| {
+                (
+                    t,
+                    mesh.tets[t as usize].iter().position(|&w| w == v).unwrap(),
+                )
+            })
+            .collect();
+        (star, faces)
+    }
+
+    #[test]
+    fn a_cavity_is_replaced_as_replace_does() {
+        let mesh = sample();
+        // A point a little off a point inside: its star is a cavity seen
+        // from there.
+        let v = (8..60)
+            .find(|&v| {
+                mesh.star(v)
+                    .iter()
+                    .all(|&t| mesh.neighbors[t as usize].iter().all(|&n| n != NONE))
+            })
+            .expect("a point inside");
+        let (old, faces) = cavity_of(&mesh, v);
+        let mut by_cavity = mesh.clone();
+        let mut by_replace = mesh.clone();
+        let apex = by_cavity.add_point(mesh.point(v));
+        by_replace.add_point(mesh.point(v));
+        let new: Vec<[u32; 4]> = faces
+            .iter()
+            .map(|&(t, slot)| {
+                let mut tet = mesh.tets[t as usize];
+                tet[slot] = apex;
+                tet
+            })
+            .collect();
+        let a = by_cavity.replace_cavity(&old, &faces, apex).unwrap();
+        let b = by_replace.replace(&old, &new).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(by_cavity.tets, by_replace.tets);
+        assert_eq!(by_cavity.neighbors, by_replace.neighbors);
+        assert_eq!(by_cavity.alive, by_replace.alive);
+    }
+
+    #[test]
+    fn a_removed_tetrahedron_leads_to_what_took_its_place() {
+        let mut mesh = sample();
+        let v = (8..60)
+            .find(|&v| {
+                mesh.star(v)
+                    .iter()
+                    .all(|&t| mesh.neighbors[t as usize].iter().all(|&n| n != NONE))
+            })
+            .expect("a point inside");
+        let (old, faces) = cavity_of(&mesh, v);
+        let serials: Vec<u32> = old.iter().map(|&t| mesh.serial[t as usize]).collect();
+        // Twice over, so that numbers are given again.
+        let apex = mesh.add_point(mesh.point(v));
+        let new = mesh.replace_cavity(&old, &faces, apex).unwrap();
+        let (again, faces) = cavity_of(&mesh, apex);
+        let second = mesh.add_point(mesh.point(v));
+        let newest = mesh.replace_cavity(&again, &faces, second).unwrap();
+        assert!(
+            new.iter()
+                .all(|t| !mesh.alive[*t as usize] || newest.contains(t))
+        );
+        for serial in serials {
+            let now = mesh.now_at(serial).unwrap();
+            assert!(mesh.alive[now as usize] && newest.contains(&now));
+        }
+    }
 }
