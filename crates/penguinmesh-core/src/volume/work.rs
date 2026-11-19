@@ -2,7 +2,7 @@
 //! others that fill the same space (theory guide, volume meshing 3.3).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::delaunay::{NONE, Tetrahedralization};
 use super::predicates::orient;
@@ -62,12 +62,29 @@ impl WorkMesh {
 
     /// The tetrahedra at a point, the nearest in number of steps first.
     pub fn star(&self, v: u32) -> Vec<u32> {
+        let mut star = Vec::new();
+        self.search_star(v, &mut star, |_| false);
+        star
+    }
+
+    /// Go through the tetrahedra at the point `v` in the order of
+    /// [`WorkMesh::star`], collecting them in `star`, and stop at the
+    /// first for which `wanted` holds.
+    fn search_star(
+        &self,
+        v: u32,
+        star: &mut Vec<u32>,
+        wanted: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
         let first = self.point_tet[v as usize];
         // A point that lost its tetrahedra may still name one.
         if first == NONE || !self.alive[first as usize] || !self.tets[first as usize].contains(&v) {
-            return Vec::new();
+            return None;
         }
-        let mut star = vec![first];
+        star.push(first);
+        if wanted(first) {
+            return Some(first);
+        }
         let mut next = 0;
         while next < star.len() {
             let tet = star[next];
@@ -76,22 +93,26 @@ impl WorkMesh {
                 // The face opposite the point leads away from it.
                 if n != NONE && self.tets[tet as usize][slot] != v && !star.contains(&n) {
                     star.push(n);
+                    if wanted(n) {
+                        return Some(n);
+                    }
                 }
             }
         }
-        star
+        None
     }
 
-    /// A tetrahedron with the edge `u`–`v`, if the edge is in the mesh.
+    /// A tetrahedron with the edge `u`–`v`, if the edge is in the mesh:
+    /// the first in the order of [`WorkMesh::star`] of `u`.
     pub fn tet_with_edge(&self, u: u32, v: u32) -> Option<u32> {
-        self.star(u)
-            .into_iter()
-            .find(|&t| self.tets[t as usize].contains(&v))
+        self.search_star(u, &mut Vec::with_capacity(32), |t| {
+            self.tets[t as usize].contains(&v)
+        })
     }
 
     /// A tetrahedron with the face `a`, `b`, `c`, if the face is in the mesh.
     pub fn tet_with_face(&self, [a, b, c]: [u32; 3]) -> Option<u32> {
-        self.star(a).into_iter().find(|&t| {
+        self.search_star(a, &mut Vec::with_capacity(32), |t| {
             let tet = self.tets[t as usize];
             tet.contains(&b) && tet.contains(&c)
         })
@@ -135,6 +156,37 @@ impl WorkMesh {
         }
     }
 
+    /// The number of tetrahedra around the edge `u`–`v`, counted from the
+    /// tetrahedron `tet`, which has the edge. `None` if the edge lies on
+    /// the outside. It is the length of [`WorkMesh::ring`], found without
+    /// looking for where that begins.
+    pub fn ring_len(&self, tet: u32, u: u32, v: u32) -> Option<usize> {
+        let others = |tet: u32| {
+            let mut rest = self.tets[tet as usize]
+                .into_iter()
+                .filter(|&w| w != u && w != v);
+            (
+                rest.next().expect("four corners"),
+                rest.next().expect("four corners"),
+            )
+        };
+        let (start, mut ahead) = others(tet);
+        let (mut at, mut behind, mut count) = (tet, start, 1);
+        while ahead != start {
+            let slot = self.tets[at as usize].iter().position(|&w| w == behind)?;
+            let next = self.neighbors[at as usize][slot];
+            if next == NONE {
+                return None;
+            }
+            let (p, q) = others(next);
+            behind = ahead;
+            ahead = if p == behind { q } else { p };
+            at = next;
+            count += 1;
+        }
+        Some(count)
+    }
+
     /// Replace the tetrahedra `old` by `new`, which must fill the same
     /// space. The new ones are turned positive; a flat one is refused, and
     /// then nothing is changed. Returns the numbers of the new tetrahedra.
@@ -150,13 +202,14 @@ impl WorkMesh {
                 }
             });
         }
-        // The faces of the hole, with the tetrahedron outside each.
-        let mut outside: HashMap<[u32; 3], u32> = HashMap::new();
+        // The faces of the hole, with the tetrahedron outside each. There
+        // are few, so they are looked up one by one.
+        let mut outside: Vec<([u32; 3], u32)> = Vec::with_capacity(2 * old.len() + 4);
         for &tet in old {
             for slot in 0..4 {
                 let n = self.neighbors[tet as usize][slot];
                 if n == NONE || !old.contains(&n) {
-                    outside.insert(face_key(self.tets[tet as usize], slot), n);
+                    outside.push((face_key(self.tets[tet as usize], slot), n));
                 }
             }
         }
@@ -168,14 +221,16 @@ impl WorkMesh {
         // Tetrahedra of the hole are free only now, so that none of the new
         // ones took the number of one that is still looked at above.
         self.free.extend(old.iter().rev());
-        let mut open: HashMap<[u32; 3], (u32, usize)> = HashMap::new();
+        let mut open: Vec<([u32; 3], (u32, usize))> = Vec::with_capacity(2 * turned.len());
         for (&id, tet) in ids.iter().zip(&turned) {
             for slot in 0..4 {
                 let key = face_key(*tet, slot);
-                if let Some((other, other_slot)) = open.remove(&key) {
+                if let Some(at) = open.iter().position(|(face, _)| *face == key) {
+                    let (_, (other, other_slot)) = open.swap_remove(at);
                     self.neighbors[id as usize][slot] = other;
                     self.neighbors[other as usize][other_slot] = id;
-                } else if let Some(&n) = outside.get(&key) {
+                } else if let Some(at) = outside.iter().position(|(face, _)| *face == key) {
+                    let (_, n) = outside.swap_remove(at);
                     self.neighbors[id as usize][slot] = n;
                     if n != NONE {
                         let back = (0..4)
@@ -183,9 +238,8 @@ impl WorkMesh {
                             .expect("neighbours share a face");
                         self.neighbors[n as usize][back] = id;
                     }
-                    outside.remove(&key);
                 } else {
-                    open.insert(key, (id, slot));
+                    open.push((key, (id, slot)));
                 }
             }
             for &v in tet {
@@ -255,6 +309,47 @@ impl WorkMesh {
         }
     }
 }
+
+/// A quick hash for keys made of point numbers (the FxHash of the Rust
+/// compiler). It is used for looking keys up only, never for going
+/// through a set in order, so it cannot change a result.
+#[derive(Default, Clone, Copy)]
+pub struct QuickHasher(u64);
+
+impl QuickHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for QuickHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A set of keys made of point numbers, looked up with [`QuickHasher`].
+pub type QuickSet<T> = std::collections::HashSet<T, BuildHasherDefault<QuickHasher>>;
 
 /// The corners of the face opposite a corner, smallest first.
 pub fn face_key(tet: [u32; 4], slot: usize) -> [u32; 3] {

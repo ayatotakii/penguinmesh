@@ -6,11 +6,11 @@
 //! it cannot recover is reported for the later stages.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::delaunay::NONE;
 use super::predicates::orient;
-use super::work::{WorkMesh, face_key};
+use super::work::{QuickSet, WorkMesh, face_key};
 use crate::Error;
 use crate::math::Vec3;
 
@@ -309,8 +309,11 @@ fn add_point_inside(mesh: &mut WorkMesh, tets: &[u32]) -> Result<bool, Error> {
 
 /// The edges and triangles that swaps must leave alone.
 pub(super) struct Surface {
-    edges: HashSet<(u32, u32)>,
-    pub(super) faces: HashSet<[u32; 3]>,
+    edges: QuickSet<(u32, u32)>,
+    faces: QuickSet<[u32; 3]>,
+    /// One more than the largest number of a point of the surface: an
+    /// edge or face with a point from here on is not of the surface.
+    bound: u32,
     /// The edges, each once, in the order of their points.
     edge_list: Vec<[u32; 2]>,
 }
@@ -318,7 +321,7 @@ pub(super) struct Surface {
 impl Surface {
     pub(super) fn new(triangles: &[[u32; 3]]) -> Self {
         let mut edge_list = BTreeSet::new();
-        let mut faces = HashSet::new();
+        let mut faces = QuickSet::default();
         for t in triangles {
             let mut key = *t;
             key.sort_unstable();
@@ -331,12 +334,19 @@ impl Surface {
         Surface {
             edges: edge_list.iter().map(|e| (e[0], e[1])).collect(),
             faces,
+            bound: triangles.iter().flatten().max().map_or(0, |&v| v + 1),
             edge_list: edge_list.into_iter().collect(),
         }
     }
 
     pub(super) fn has_edge(&self, u: u32, v: u32) -> bool {
-        self.edges.contains(&(u.min(v), u.max(v)))
+        u < self.bound && v < self.bound && self.edges.contains(&(u.min(v), u.max(v)))
+    }
+
+    /// Whether a face, its points smallest first, is a triangle of the
+    /// surface.
+    pub(super) fn has_face(&self, face: &[u32; 3]) -> bool {
+        face.iter().all(|&v| v < self.bound) && self.faces.contains(face)
     }
 }
 
@@ -605,7 +615,7 @@ impl Edit<'_> {
     /// face stands in the way, that edge is removed first, as long as
     /// `depth` allows.
     fn remove_face(&mut self, face: [u32; 3], depth: usize) -> Result<bool, Error> {
-        if self.surface.faces.contains(&face) {
+        if self.surface.has_face(&face) {
             return Ok(false);
         }
         let mark = self.log.len();
@@ -722,7 +732,7 @@ impl Edit<'_> {
         depth: usize,
         fewer: Better,
     ) -> Result<bool, Error> {
-        if self.surface.faces.contains(&face) {
+        if self.surface.has_face(&face) {
             return Ok(false);
         }
         let Some(first) = self.mesh.tet_with_face(face) else {

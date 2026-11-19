@@ -36,6 +36,8 @@ pub(super) struct Refiner<'a> {
     /// The first point that may be moved or removed: the points before it
     /// are those of the surface and the corners of the box.
     pub first_free: u32,
+    /// Threads for the work that changes nothing; 0 for every processor.
+    pub threads: usize,
     /// Told how far the work has come; returns false to stop it.
     pub watch: &'a mut dyn FnMut(VolumeProgress) -> bool,
     /// The largest part of the whole work reported so far.
@@ -60,102 +62,21 @@ pub(super) enum Criterion {
     Quality,
 }
 
-impl Refiner<'_> {
-    /// Add points and reconnect until no new point is accepted (section
-    /// 4.3, items 3 to 9). Returns the number of points added.
-    pub fn run(&mut self) -> Result<usize, Error> {
-        let all: Vec<u32> = self.mesh.live().collect();
-        self.reconnect(all)?;
-        let mut added = 0;
-        for _ in 0..MAX_ROUNDS {
-            self.report(VolumeStage::AddingPoints, self.points_done())?;
-            let accepted = self.candidates();
-            if accepted.is_empty() {
-                break;
-            }
-            let mut changed = Vec::new();
-            let mut inserted = 0;
-            for (point, size, near) in accepted {
-                if self.insert(point, size, near, &mut changed)? {
-                    inserted += 1;
-                }
-            }
-            if inserted == 0 {
-                break;
-            }
-            added += inserted;
-            self.reconnect(changed)?;
-        }
-        Ok(added)
-    }
+/// What the work that only looks at the mesh needs, to be shared among
+/// threads.
+#[derive(Clone, Copy)]
+pub(super) struct Look<'b> {
+    pub mesh: &'b WorkMesh,
+    pub surface: &'b Surface,
+    pub size: &'b [f64],
+}
 
-    /// About how much of the adding of points is done: the tetrahedra that
-    /// are finished, as a share of the number there will be. That number
-    /// is not known; it is taken as the finished ones plus, for each
-    /// unfinished one, the number of regular tetrahedra of its target size
-    /// that fit into it. The estimate is rough while the unfinished ones
-    /// are large, and gets better as they are divided.
-    fn points_done(&self) -> f64 {
-        let (mut done, mut to_come) = (0.0, 0.0);
-        for tet in self.mesh.live() {
-            if self.is_done(tet) {
-                done += 1.0;
-            } else {
-                let h = self.mesh.tets[tet as usize]
-                    .iter()
-                    .map(|&v| self.size[v as usize])
-                    .sum::<f64>()
-                    / 4.0;
-                let regular = h * h * h / (6.0 * std::f64::consts::SQRT_2);
-                // At least itself.
-                to_come += (tet_volume(&self.mesh.corners(tet)).abs() / regular).max(1.0);
-            }
-        }
-        if done + to_come > 0.0 {
-            done / (done + to_come)
-        } else {
-            1.0
-        }
-    }
-
-    /// Tell the watcher where the work is, and stop if it says so.
-    /// `within` tells how much of the stage is done, from 0 to 1.
-    pub(super) fn report(&mut self, stage: VolumeStage, within: f64) -> Result<(), Error> {
-        // What was reported is not taken back.
-        self.reported = self.reported.max(stage.fraction(within));
-        let progress = VolumeProgress {
-            stage,
-            fraction: self.reported,
-            points: self.mesh.points.len() - BOX_CORNERS,
-            tetrahedra: self.mesh.live().count(),
-        };
-        if (self.watch)(progress) {
-            Ok(())
-        } else {
-            Err(Error::Cancelled)
-        }
-    }
-
-    /// The corners of a tetrahedron in an order that depends on its points
-    /// alone, not on how it is written down. A quality computed from them
-    /// is the same number whenever the same tetrahedron is looked at, so
-    /// two ways of connecting points that are equally good are never each
-    /// taken for the better one.
-    pub(super) fn ordered(&self, mut tet: [u32; 4]) -> [Vec3; 4] {
-        tet.sort_unstable();
-        let mut corners = tet.map(|v| self.mesh.point(v));
-        if tet_volume(&corners) < 0.0 {
-            corners.swap(0, 1);
-        }
-        corners
-    }
-
+impl Look<'_> {
     pub(super) fn is_wall(&self, tet: u32, slot: usize) -> bool {
         self.mesh.neighbors[tet as usize][slot] == NONE
             || self
                 .surface
-                .faces
-                .contains(&face_key(self.mesh.tets[tet as usize], slot))
+                .has_face(&face_key(self.mesh.tets[tet as usize], slot))
     }
 
     /// Whether every edge of a tetrahedron is short enough for the target
@@ -168,108 +89,6 @@ impl Refiner<'_> {
                 distance(self.mesh.point(t[i]), self.mesh.point(t[j])) < DONE_RATIO * target
             })
         })
-    }
-
-    /// The new points of one round: made by advancing from faces (item 4),
-    /// given their target size (item 5), and thinned out (item 6). Each
-    /// comes with a tetrahedron near it.
-    fn candidates(&self) -> Vec<(Vec3, f64, u32)> {
-        let done: Vec<bool> = (0..self.mesh.tets.len() as u32)
-            .map(|t| self.mesh.alive[t as usize] && self.is_done(t))
-            .collect();
-        let mut made: Vec<(Vec3, f64, u32)> = Vec::new();
-        for tet in self.mesh.live() {
-            if done[tet as usize] {
-                continue;
-            }
-            let from: Vec<usize> = (0..4)
-                .filter(|&slot| {
-                    self.is_wall(tet, slot)
-                        || done[self.mesh.neighbors[tet as usize][slot] as usize]
-                })
-                .collect();
-            if from.is_empty() || from.len() > 2 {
-                continue;
-            }
-            let corners = self.mesh.corners(tet);
-            let t = self.mesh.tets[tet as usize];
-            let mut sum = [0.0; 3];
-            for &slot in &from {
-                let face: Vec<usize> = (0..4).filter(|&k| k != slot).collect();
-                let [a, b, c] = [corners[face[0]], corners[face[1]], corners[face[2]]];
-                let mut normal = cross(sub(b, a), sub(c, a));
-                if dot(normal, sub(corners[slot], a)) < 0.0 {
-                    normal = normal.map(|x| -x);
-                }
-                let length = norm(normal);
-                let edges = (distance(a, b) + distance(b, c) + distance(c, a)) / 3.0;
-                let target = face.iter().map(|&k| self.size[t[k] as usize]).sum::<f64>() / 3.0;
-                // The height of a regular tetrahedron of this edge.
-                let advance = target.min(ADVANCE_LIMIT * edges) * (2.0f64 / 3.0).sqrt();
-                for k in 0..3 {
-                    sum[k] += (a[k] + b[k] + c[k]) / 3.0 + normal[k] / length * advance;
-                }
-            }
-            let point = sum.map(|x| x / from.len() as f64);
-            let Some(inside) = self.locate(point, tet) else {
-                continue;
-            };
-            let size = self.field.at(point);
-            // Too close to a point of the tetrahedron it lies in or of one
-            // next to it.
-            let mut near = vec![inside];
-            near.extend(
-                self.mesh.neighbors[inside as usize]
-                    .into_iter()
-                    .filter(|&n| n != NONE),
-            );
-            let crowded = near.iter().any(|&n| {
-                self.mesh.tets[n as usize].iter().any(|&v| {
-                    distance(point, self.mesh.point(v))
-                        < TOO_CLOSE * size.max(self.size[v as usize])
-                })
-            });
-            if !crowded {
-                made.push((point, size, inside));
-            }
-        }
-        // Among new points that are too close to each other, the one with
-        // the smaller target size stays; of equal ones, the earlier.
-        let mut order: Vec<usize> = (0..made.len()).collect();
-        order.sort_by(|&i, &j| made[i].1.total_cmp(&made[j].1).then(i.cmp(&j)));
-        let Some(reach) = made.iter().map(|m| m.1).reduce(f64::max) else {
-            return Vec::new();
-        };
-        let cell = |p: Vec3| p.map(|x| (x / reach).floor() as i64);
-        let mut kept: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
-        let mut accepted = Vec::new();
-        for i in order {
-            let (point, size, _) = made[i];
-            let c = cell(point);
-            let mut free = true;
-            'cells: for x in -1..=1 {
-                for y in -1..=1 {
-                    for z in -1..=1 {
-                        for &j in kept
-                            .get(&[c[0] + x, c[1] + y, c[2] + z])
-                            .into_iter()
-                            .flatten()
-                        {
-                            if distance(point, made[j].0) < TOO_CLOSE * size.max(made[j].1) {
-                                free = false;
-                                break 'cells;
-                            }
-                        }
-                    }
-                }
-            }
-            if free {
-                kept.entry(c).or_default().push(i);
-                accepted.push(i);
-            }
-        }
-        accepted.sort_unstable();
-        accepted.into_iter().map(|i| made[i]).collect()
     }
 
     /// The tetrahedron that contains `p`, found by walking from `start`
@@ -312,6 +131,236 @@ impl Refiner<'_> {
         None
     }
 
+    /// The new point that advances from the finished faces of a
+    /// tetrahedron that is not done (item 4), with its target size (item
+    /// 5) and the tetrahedron it lies in; `None` if there is none, or if
+    /// it is too close to the points around it (item 6).
+    fn candidate(&self, field: &SizeField, done: &[bool], tet: u32) -> Option<(Vec3, f64, u32)> {
+        if done[tet as usize] {
+            return None;
+        }
+        let from: Vec<usize> = (0..4)
+            .filter(|&slot| {
+                self.is_wall(tet, slot) || done[self.mesh.neighbors[tet as usize][slot] as usize]
+            })
+            .collect();
+        if from.is_empty() || from.len() > 2 {
+            return None;
+        }
+        let corners = self.mesh.corners(tet);
+        let t = self.mesh.tets[tet as usize];
+        let mut sum = [0.0; 3];
+        for &slot in &from {
+            let face: Vec<usize> = (0..4).filter(|&k| k != slot).collect();
+            let [a, b, c] = [corners[face[0]], corners[face[1]], corners[face[2]]];
+            let mut normal = cross(sub(b, a), sub(c, a));
+            if dot(normal, sub(corners[slot], a)) < 0.0 {
+                normal = normal.map(|x| -x);
+            }
+            let length = norm(normal);
+            let edges = (distance(a, b) + distance(b, c) + distance(c, a)) / 3.0;
+            let target = face.iter().map(|&k| self.size[t[k] as usize]).sum::<f64>() / 3.0;
+            // The height of a regular tetrahedron of this edge.
+            let advance = target.min(ADVANCE_LIMIT * edges) * (2.0f64 / 3.0).sqrt();
+            for k in 0..3 {
+                sum[k] += (a[k] + b[k] + c[k]) / 3.0 + normal[k] / length * advance;
+            }
+        }
+        let point = sum.map(|x| x / from.len() as f64);
+        let inside = self.locate(point, tet)?;
+        let size = field.at(point);
+        // Too close to a point of the tetrahedron it lies in or of one
+        // next to it.
+        let mut near = vec![inside];
+        near.extend(
+            self.mesh.neighbors[inside as usize]
+                .into_iter()
+                .filter(|&n| n != NONE),
+        );
+        let crowded = near.iter().any(|&n| {
+            self.mesh.tets[n as usize].iter().any(|&v| {
+                distance(point, self.mesh.point(v)) < TOO_CLOSE * size.max(self.size[v as usize])
+            })
+        });
+        (!crowded).then_some((point, size, inside))
+    }
+}
+
+/// The corners of a tetrahedron in an order that depends on its points
+/// alone, not on how it is written down. A quality computed from them is
+/// the same number whenever the same tetrahedron is looked at, so two ways
+/// of connecting points that are equally good are never each taken for
+/// the better one.
+pub(super) fn ordered(mesh: &WorkMesh, mut tet: [u32; 4]) -> [Vec3; 4] {
+    tet.sort_unstable();
+    let mut corners = tet.map(|v| mesh.point(v));
+    if tet_volume(&corners) < 0.0 {
+        corners.swap(0, 1);
+    }
+    corners
+}
+
+impl Refiner<'_> {
+    pub(super) fn look(&self) -> Look<'_> {
+        Look {
+            mesh: self.mesh,
+            surface: self.surface,
+            size: &self.size,
+        }
+    }
+
+    /// Add points and reconnect until no new point is accepted (section
+    /// 4.3, items 3 to 9). Returns the number of points added.
+    pub fn run(&mut self) -> Result<usize, Error> {
+        let all: Vec<u32> = self.mesh.live().collect();
+        self.reconnect(all)?;
+        let mut added = 0;
+        for _ in 0..MAX_ROUNDS {
+            self.report(VolumeStage::AddingPoints, self.points_done())?;
+            let accepted = self.candidates();
+            if accepted.is_empty() {
+                break;
+            }
+            let mut changed = Vec::new();
+            let mut inserted = 0;
+            for (point, size, near) in accepted {
+                if self.insert(point, size, near, &mut changed)? {
+                    inserted += 1;
+                }
+            }
+            if inserted == 0 {
+                break;
+            }
+            added += inserted;
+            self.reconnect(changed)?;
+        }
+        Ok(added)
+    }
+
+    /// About how much of the adding of points is done: the tetrahedra that
+    /// are finished, as a share of the number there will be. That number
+    /// is not known; it is taken as the finished ones plus, for each
+    /// unfinished one, the number of regular tetrahedra of its target size
+    /// that fit into it. The estimate is rough while the unfinished ones
+    /// are large, and gets better as they are divided.
+    fn points_done(&self) -> f64 {
+        let look = self.look();
+        let live: Vec<u32> = self.mesh.live().collect();
+        // For each tetrahedron: finished, or how many will come of it.
+        let shares = super::parallel::map(&live, self.threads, |&tet| {
+            if look.is_done(tet) {
+                None
+            } else {
+                let h = look.mesh.tets[tet as usize]
+                    .iter()
+                    .map(|&v| look.size[v as usize])
+                    .sum::<f64>()
+                    / 4.0;
+                let regular = h * h * h / (6.0 * std::f64::consts::SQRT_2);
+                // At least itself.
+                Some((tet_volume(&look.mesh.corners(tet)).abs() / regular).max(1.0))
+            }
+        });
+        let (mut done, mut to_come) = (0.0, 0.0);
+        for share in shares {
+            match share {
+                None => done += 1.0,
+                Some(count) => to_come += count,
+            }
+        }
+        if done + to_come > 0.0 {
+            done / (done + to_come)
+        } else {
+            1.0
+        }
+    }
+
+    /// Tell the watcher where the work is, and stop if it says so.
+    /// `within` tells how much of the stage is done, from 0 to 1.
+    pub(super) fn report(&mut self, stage: VolumeStage, within: f64) -> Result<(), Error> {
+        // What was reported is not taken back.
+        self.reported = self.reported.max(stage.fraction(within));
+        let progress = VolumeProgress {
+            stage,
+            fraction: self.reported,
+            points: self.mesh.points.len() - BOX_CORNERS,
+            tetrahedra: self.mesh.live().count(),
+        };
+        if (self.watch)(progress) {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
+
+    /// The corners of a tetrahedron in an order that depends on its points
+    /// alone, not on how it is written down. A quality computed from them
+    /// is the same number whenever the same tetrahedron is looked at, so
+    /// two ways of connecting points that are equally good are never each
+    /// taken for the better one.
+    pub(super) fn ordered(&self, tet: [u32; 4]) -> [Vec3; 4] {
+        ordered(self.mesh, tet)
+    }
+
+    pub(super) fn is_wall(&self, tet: u32, slot: usize) -> bool {
+        self.look().is_wall(tet, slot)
+    }
+
+    /// The new points of one round: made by advancing from faces (item 4),
+    /// given their target size (item 5), and thinned out (item 6). Each
+    /// comes with a tetrahedron near it.
+    fn candidates(&self) -> Vec<(Vec3, f64, u32)> {
+        let look = self.look();
+        let all: Vec<u32> = (0..self.mesh.tets.len() as u32).collect();
+        let done = super::parallel::map(&all, self.threads, |&t| {
+            self.mesh.alive[t as usize] && look.is_done(t)
+        });
+        let live: Vec<u32> = self.mesh.live().collect();
+        let made: Vec<(Vec3, f64, u32)> = super::parallel::map(&live, self.threads, |&tet| {
+            look.candidate(self.field, &done, tet)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        // Among new points that are too close to each other, the one with
+        // the smaller target size stays; of equal ones, the earlier.
+        let mut order: Vec<usize> = (0..made.len()).collect();
+        order.sort_by(|&i, &j| made[i].1.total_cmp(&made[j].1).then(i.cmp(&j)));
+        let Some(reach) = made.iter().map(|m| m.1).reduce(f64::max) else {
+            return Vec::new();
+        };
+        let cell = |p: Vec3| p.map(|x| (x / reach).floor() as i64);
+        let mut kept: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        let mut accepted = Vec::new();
+        for i in order {
+            let (point, size, _) = made[i];
+            let c = cell(point);
+            let mut free = true;
+            'cells: for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        for &j in kept
+                            .get(&[c[0] + x, c[1] + y, c[2] + z])
+                            .into_iter()
+                            .flatten()
+                        {
+                            if distance(point, made[j].0) < TOO_CLOSE * size.max(made[j].1) {
+                                free = false;
+                                break 'cells;
+                            }
+                        }
+                    }
+                }
+            }
+            if free {
+                kept.entry(c).or_default().push(i);
+                accepted.push(i);
+            }
+        }
+        accepted.sort_unstable();
+        accepted.into_iter().map(|i| made[i]).collect()
+    }
+
     /// Insert a point by dividing what contains it: a tetrahedron, the two
     /// tetrahedra at a face, or the tetrahedra around an edge (item 7).
     /// `false` if the point lies on the boundary or can no longer be found.
@@ -332,7 +381,7 @@ impl Refiner<'_> {
                 None => return Ok(false),
             }
         };
-        let Some(tet) = self.locate(p, start) else {
+        let Some(tet) = self.look().locate(p, start) else {
             return Ok(false);
         };
         let t = self.mesh.tets[tet as usize];
@@ -463,11 +512,11 @@ impl Refiner<'_> {
         let (pp, pq) = (self.mesh.point(p), self.mesh.point(q));
         let corners = face.map(|v| self.mesh.point(v));
         let wanted = orient(corners[0], corners[1], corners[2], pp).reverse();
-        let turns: Vec<Ordering> = (0..3)
-            .map(|k| orient(pp, pq, corners[k], corners[(k + 1) % 3]))
-            .collect();
-        let off: Vec<usize> = (0..3).filter(|&k| turns[k] != wanted).collect();
-        let (old, new): (Vec<u32>, Vec<[u32; 4]>) = match off.len() {
+        let turns: [Ordering; 3] =
+            std::array::from_fn(|k| orient(pp, pq, corners[k], corners[(k + 1) % 3]));
+        let off_count = turns.iter().filter(|&&turn| turn != wanted).count();
+        let first_off = turns.iter().position(|&turn| turn != wanted);
+        let (old, new): (Vec<u32>, Vec<[u32; 4]>) = match off_count {
             // The edge between the far corners passes through the face:
             // two tetrahedra become three (2-3).
             0 => {
@@ -478,9 +527,15 @@ impl Refiner<'_> {
                 )
             }
             1 => {
-                let k = off[0];
+                let k = first_off.expect("one corner off");
                 let (x, y, z) = (face[k], face[(k + 1) % 3], face[(k + 2) % 3]);
                 if self.surface.has_edge(x, y) {
+                    return Ok(None);
+                }
+                // Only three or four tetrahedra around the edge can be
+                // reconnected; the count is cheaper than the ring itself.
+                let wanted_len = if turns[k] == Ordering::Equal { 4 } else { 3 };
+                if self.mesh.ring_len(tet, x, y) != Some(wanted_len) {
                     return Ok(None);
                 }
                 let Some((ring, tets)) = self.mesh.ring(x, y) else {
@@ -571,17 +626,15 @@ pub(super) fn min_edge_weight(p: &[Vec3; 4]) -> f64 {
         return f64::NEG_INFINITY;
     }
     // Area vector of the face opposite each corner, pointing outwards.
-    let area: Vec<Vec3> = (0..4)
-        .map(|i| {
-            let f: Vec<Vec3> = (0..4).filter(|&k| k != i).map(|k| p[k]).collect();
-            let n = cross(sub(f[1], f[0]), sub(f[2], f[0]));
-            if dot(n, sub(p[i], f[0])) > 0.0 {
-                n.map(|x| -x)
-            } else {
-                n
-            }
-        })
-        .collect();
+    let area: [Vec3; 4] = std::array::from_fn(|i| {
+        let f = face_of([0, 1, 2, 3], i).map(|k| p[k as usize]);
+        let n = cross(sub(f[1], f[0]), sub(f[2], f[0]));
+        if dot(n, sub(p[i], f[0])) > 0.0 {
+            n.map(|x| -x)
+        } else {
+            n
+        }
+    });
     let mut least = f64::INFINITY;
     for i in 0..4 {
         for j in i + 1..4 {

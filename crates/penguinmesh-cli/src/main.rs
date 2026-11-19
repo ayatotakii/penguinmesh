@@ -157,6 +157,10 @@ enum Command {
         /// Leave out the improvement of quality that follows the points.
         #[arg(long)]
         no_improve: bool,
+        /// Threads to use; 0 uses every processor. The result is the same
+        /// whatever the number.
+        #[arg(long, default_value_t = 0, value_name = "COUNT")]
+        threads: usize,
         /// Write the mesh to this .vtk file, with the quality of every
         /// tetrahedron as cell data.
         #[arg(long, short, value_name = "FILE")]
@@ -614,6 +618,7 @@ fn run(cli: Cli) -> Result<()> {
             growth,
             no_points,
             no_improve,
+            threads,
             output,
             ascii,
             json,
@@ -632,6 +637,7 @@ fn run(cli: Cli) -> Result<()> {
                     .unwrap_or(SurfaceOptions::DEFAULT_GRADATION),
                 add_points: !no_points,
                 improve: !no_improve,
+                threads,
             };
             let mesh = fill(&surface, &options).map_err(|e| format!("{}: {e}", file.display()))?;
             let check = check_volume(&surface, &mesh, &options);

@@ -6,7 +6,8 @@ use std::cmp::Ordering;
 use super::fill::VolumeStage;
 use super::predicates::orient;
 use super::recover::removal_options;
-use super::refine::{Criterion, Refiner, distance, quality};
+use super::refine::{Criterion, Refiner, distance, ordered, quality};
+use super::work::WorkMesh;
 use crate::Error;
 use crate::math::{Vec3, cross, dot, norm, sub};
 
@@ -44,12 +45,14 @@ impl Refiner<'_> {
         let bad = BAD_ANGLE_DEG.to_radians().sin();
         let mut at_first = None;
         for _ in 0..MAX_SWEEPS {
-            let mut list: Vec<(f64, u32)> = self
-                .mesh
-                .live()
-                .map(|t| (self.quality_of(t), t))
-                .filter(|&(q, _)| q < bad)
-                .collect();
+            let live: Vec<u32> = self.mesh.live().collect();
+            let mesh: &WorkMesh = self.mesh;
+            let mut list: Vec<(f64, u32)> = super::parallel::map(&live, self.threads, |&t| {
+                (quality(&ordered(mesh, mesh.tets[t as usize])), t)
+            })
+            .into_iter()
+            .filter(|&(q, _)| q < bad)
+            .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let first = *at_first.get_or_insert(list.len().max(1));
             self.report(

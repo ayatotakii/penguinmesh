@@ -4,6 +4,7 @@
 pub mod delaunay;
 pub mod fill;
 mod improve;
+mod parallel;
 pub mod predicates;
 pub mod quality;
 pub mod recover;

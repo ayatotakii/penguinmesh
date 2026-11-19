@@ -52,6 +52,9 @@ pub struct VolumeOptions {
     pub add_points: bool,
     /// Whether the mesh is improved after the points are added.
     pub improve: bool,
+    /// Threads to use; 0 for one on every processor. The result is the
+    /// same whatever the number.
+    pub threads: usize,
 }
 
 impl Default for VolumeOptions {
@@ -61,6 +64,7 @@ impl Default for VolumeOptions {
             gradation: crate::surface::SurfaceOptions::DEFAULT_GRADATION,
             add_points: true,
             improve: true,
+            threads: 0,
         }
     }
 }
@@ -241,6 +245,7 @@ pub fn fill_watched(
         let constraints = Surface::new(&surface.triangles);
         let mut refiner = Refiner {
             first_free: first_free as u32,
+            threads: options.threads,
             watch,
             reported: 0.0,
             mesh: &mut mesh,
