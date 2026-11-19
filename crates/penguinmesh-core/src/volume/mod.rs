@@ -1,0 +1,14 @@
+//! Volume meshing: filling the region enclosed by surfaces with tetrahedra
+//! (theory guide "体積メッシュ生成").
+
+pub mod delaunay;
+pub mod fill;
+mod improve;
+pub mod predicates;
+pub mod quality;
+pub mod recover;
+mod refine;
+pub mod work;
+
+pub use delaunay::{Tetrahedralization, delaunay};
+pub use fill::{VolumeCheck, VolumeMesh, VolumeOptions, check_volume, fill};

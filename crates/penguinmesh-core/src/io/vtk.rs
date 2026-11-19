@@ -87,6 +87,72 @@ pub fn write_vtk(
     Ok(())
 }
 
+/// Cell type of a tetrahedron in VTK.
+const VTK_TETRA: i32 = 10;
+
+/// Write tetrahedra as a legacy VTK unstructured grid.
+pub fn write_vtk_tets(
+    mut w: impl Write,
+    points: &[Vec3],
+    tets: &[[u32; 4]],
+    cell_data: &[CellData],
+    encoding: VtkEncoding,
+) -> Result<(), Error> {
+    let cells = tets.len();
+    check_cell_data(cell_data, cells)?;
+    let binary = encoding == VtkEncoding::Binary;
+    writeln!(w, "# vtk DataFile Version 3.0")?;
+    writeln!(w, "PenguinMesh volume")?;
+    writeln!(w, "{}", if binary { "BINARY" } else { "ASCII" })?;
+    writeln!(w, "DATASET UNSTRUCTURED_GRID")?;
+    writeln!(w, "POINTS {} double", points.len())?;
+    if binary {
+        let values: Vec<f64> = points.iter().flatten().copied().collect();
+        write_f64(&mut w, &values)?;
+    } else {
+        for [x, y, z] in points {
+            writeln!(w, "{x} {y} {z}")?;
+        }
+    }
+    // VTK counts the corners of a tetrahedron the other way round.
+    writeln!(w, "CELLS {} {}", cells, cells * 5)?;
+    if binary {
+        let mut values = Vec::with_capacity(cells * 5);
+        for [a, b, c, d] in tets {
+            values.extend([4, *b as i32, *a as i32, *c as i32, *d as i32]);
+        }
+        write_i32(&mut w, &values)?;
+    } else {
+        for [a, b, c, d] in tets {
+            writeln!(w, "4 {b} {a} {c} {d}")?;
+        }
+    }
+    writeln!(w, "CELL_TYPES {cells}")?;
+    if binary {
+        write_i32(&mut w, &vec![VTK_TETRA; cells])?;
+    } else {
+        for _ in 0..cells {
+            writeln!(w, "{VTK_TETRA}")?;
+        }
+    }
+    if cell_data.is_empty() {
+        return Ok(());
+    }
+    writeln!(w, "CELL_DATA {cells}")?;
+    for data in cell_data {
+        writeln!(w, "SCALARS {} double 1", data.name)?;
+        writeln!(w, "LOOKUP_TABLE default")?;
+        if binary {
+            write_f64(&mut w, data.values)?;
+        } else {
+            for v in data.values {
+                writeln!(w, "{v}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Binary numbers followed by a line end, as legacy VTK expects.
 fn write_f64(w: &mut impl Write, values: &[f64]) -> Result<(), Error> {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();

@@ -1,0 +1,554 @@
+//! Filling the region enclosed by a surface mesh with tetrahedra (theory
+//! guide, volume meshing 6).
+//!
+//! Done so far: steps 1 to 5 and 7 of section 6.1, with the first stage of
+//! boundary recovery only.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Serialize;
+
+use super::delaunay::{NONE, delaunay};
+use super::predicates::orient;
+use super::quality::{tet_dihedral_angles_deg, tet_mean_ratio, tet_volume};
+use super::recover::{Surface, recover_by_swaps};
+use super::refine::Refiner;
+use super::work::{WorkMesh, face_key};
+use crate::math::{Vec3, norm, sub};
+use crate::surface::size_field::SizeField;
+use crate::{Error, TriMesh};
+
+/// Tetrahedra that fill a region. Every tetrahedron is positive (see
+/// [`orient`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeMesh {
+    /// The points of the surface, in their order, followed by any added.
+    pub points: Vec<Vec3>,
+    pub tets: Vec<[u32; 4]>,
+    /// How many surfaces lie between each tetrahedron and the outside
+    /// (section 6.2 step 4).
+    pub depth: Vec<u32>,
+}
+
+impl VolumeMesh {
+    pub fn corners(&self, tet: usize) -> [Vec3; 4] {
+        self.tets[tet].map(|v| self.points[v as usize])
+    }
+}
+
+/// How a volume mesh is made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeOptions {
+    /// Largest target edge length (`h_max`). `None`: the largest spacing
+    /// of the points of the surface, so that the inside is no coarser than
+    /// the surface.
+    pub max_size: Option<f64>,
+    /// How fast the target edge length may grow away from the surface: the
+    /// increase in length per unit of distance (`g`).
+    pub gradation: f64,
+    /// Whether points are added inside. Without them the tetrahedra join
+    /// the points of the surface alone.
+    pub add_points: bool,
+    /// Whether the mesh is improved after the points are added.
+    pub improve: bool,
+}
+
+impl Default for VolumeOptions {
+    fn default() -> Self {
+        VolumeOptions {
+            max_size: None,
+            gradation: crate::surface::SurfaceOptions::DEFAULT_GRADATION,
+            add_points: true,
+            improve: true,
+        }
+    }
+}
+
+/// The spacing of the surface at each of its points: the mean length of
+/// the edges of the surface at the point (section 6.2 step 5).
+fn spacing(surface: &TriMesh) -> Vec<f64> {
+    let mut edges: Vec<(u32, u32)> = surface
+        .triangles
+        .iter()
+        .flat_map(|t| (0..3).map(move |k| (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]))))
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut total = vec![0.0; surface.points.len()];
+    let mut count = vec![0u32; surface.points.len()];
+    for (u, v) in edges {
+        let length = norm(sub(surface.points[u as usize], surface.points[v as usize]));
+        for w in [u, v] {
+            total[w as usize] += length;
+            count[w as usize] += 1;
+        }
+    }
+    total
+        .iter()
+        .zip(&count)
+        .map(|(&t, &c)| if c > 0 { t / f64::from(c) } else { 0.0 })
+        .collect()
+}
+
+/// Fill the region enclosed by `surface` with tetrahedra: the regions an
+/// odd number of surfaces away from the outside (section 6.2).
+pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Error> {
+    check_input(surface)?;
+    let positive = |x: f64| x > 0.0 && x.is_finite();
+    if options.gradation < 0.0
+        || options.gradation.is_nan()
+        || options.max_size.is_some_and(|h| !positive(h))
+    {
+        return Err(Error::InvalidInput(
+            "the sizes of the volume mesh must be positive".into(),
+        ));
+    }
+    // Step 2: the tetrahedra of the points of the surface.
+    let mut mesh = WorkMesh::new(&delaunay(&surface.points)?);
+    // Step 3: the edges and triangles of the surface.
+    let missing = recover_by_swaps(&mut mesh, &surface.triangles)?;
+    if !missing.is_empty() {
+        return Err(Error::Failed(format!(
+            "{} edges and {} triangles of the surface could not be recovered by swaps alone \
+             (first: {}); recovery with added points is not implemented yet",
+            missing.edges.len(),
+            missing.triangles.len(),
+            match (missing.edges.first(), missing.triangles.first()) {
+                (Some([a, b]), _) => format!("the edge between the points {a} and {b}"),
+                (None, Some([a, b, c])) => format!("the triangle of the points {a}, {b} and {c}"),
+                (None, None) => unreachable!("something is missing"),
+            }
+        )));
+    }
+    // Step 4: the regions. Only the ones to fill stay.
+    let depth = depths(&mesh, surface);
+    let outside: Vec<u32> = mesh
+        .live()
+        .filter(|&t| depth[t as usize].is_multiple_of(2))
+        .collect();
+    for tet in mesh.live().collect::<Vec<_>>() {
+        mesh.label[tet as usize] = depth[tet as usize];
+    }
+    mesh.remove(&outside);
+    // Step 5: points inside.
+    if options.add_points {
+        let given = spacing(surface);
+        let max_size = options
+            .max_size
+            .unwrap_or_else(|| given.iter().copied().fold(0.0, f64::max));
+        let border: Vec<(Vec3, f64)> = surface
+            .points
+            .iter()
+            .copied()
+            .zip(given.iter().copied())
+            .collect();
+        let field = SizeField::new(border, options.gradation, max_size);
+        let mut size = given;
+        // The corners of the box are points of no tetrahedron any more.
+        size.resize(mesh.points.len(), max_size);
+        let constraints = Surface::new(&surface.triangles);
+        let mut refiner = Refiner {
+            first_free: mesh.points.len() as u32,
+            mesh: &mut mesh,
+            surface: &constraints,
+            size,
+            field: &field,
+        };
+        refiner.run()?;
+        // Step 6: quality.
+        if options.improve {
+            refiner.improve()?;
+        }
+    }
+    // The corners of the box go, and the points that were added and taken
+    // away again; the points that stay move up.
+    let first_corner = surface.points.len();
+    let after_corners = first_corner + super::delaunay::BOX_CORNERS;
+    let mut used = vec![false; mesh.points.len()];
+    for tet in mesh.live() {
+        for v in mesh.tets[tet as usize] {
+            used[v as usize] = true;
+        }
+    }
+    let mut points = surface.points.clone();
+    let mut number = vec![u32::MAX; mesh.points.len()];
+    for (v, number) in number.iter_mut().enumerate().take(first_corner) {
+        *number = v as u32;
+    }
+    for v in after_corners..mesh.points.len() {
+        if used[v] {
+            number[v] = points.len() as u32;
+            points.push(mesh.points[v]);
+        }
+    }
+    let mut result = VolumeMesh {
+        points,
+        tets: Vec::new(),
+        depth: Vec::new(),
+    };
+    for tet in mesh.live() {
+        result
+            .tets
+            .push(mesh.tets[tet as usize].map(|v| number[v as usize]));
+        result.depth.push(mesh.label[tet as usize]);
+    }
+    Ok(result)
+}
+
+/// Step 1: every edge of the surface belongs to exactly two triangles, and
+/// no triangle has a point twice.
+fn check_input(surface: &TriMesh) -> Result<(), Error> {
+    if surface.triangles.is_empty() {
+        return Err(Error::InvalidInput("the surface has no triangles".into()));
+    }
+    let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for (t, tri) in surface.triangles.iter().enumerate() {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+            return Err(Error::InvalidInput(format!(
+                "triangle {t} has a point twice"
+            )));
+        }
+        for k in 0..3 {
+            let (u, v) = (tri[k], tri[(k + 1) % 3]);
+            *edges.entry((u.min(v), u.max(v))).or_default() += 1;
+        }
+    }
+    let open = edges.values().filter(|&&n| n == 1).count();
+    let branching = edges.values().filter(|&&n| n > 2).count();
+    if open > 0 || branching > 0 {
+        let ((u, v), _) = edges
+            .iter()
+            .find(|&(_, &n)| n != 2)
+            .expect("an edge that is wrong");
+        return Err(Error::InvalidInput(format!(
+            "the surface is not closed: {open} edges belong to one triangle only and {branching} \
+             to more than two (first: the edge between the points {u} and {v})"
+        )));
+    }
+    Ok(())
+}
+
+/// For every tetrahedron, the number of surfaces between it and the outside
+/// of the box (section 6.2 step 4).
+fn depths(mesh: &WorkMesh, surface: &TriMesh) -> Vec<u32> {
+    let on_surface: HashMap<[u32; 3], ()> = surface
+        .triangles
+        .iter()
+        .map(|t| {
+            let mut key = *t;
+            key.sort_unstable();
+            (key, ())
+        })
+        .collect();
+    let first_corner = surface.points.len() as u32;
+    let mut depth = vec![u32::MAX; mesh.tets.len()];
+    // Depth 0: the tetrahedra at the corners of the box.
+    let mut level: Vec<u32> = mesh
+        .live()
+        .filter(|&t| mesh.tets[t as usize].iter().any(|&v| v >= first_corner))
+        .collect();
+    let mut d = 0;
+    while !level.is_empty() {
+        for &t in &level {
+            depth[t as usize] = d;
+        }
+        let mut deeper = Vec::new();
+        let mut next = 0;
+        while next < level.len() {
+            let t = level[next];
+            next += 1;
+            for slot in 0..4 {
+                let n = mesh.neighbors[t as usize][slot];
+                if n == NONE || depth[n as usize] != u32::MAX {
+                    continue;
+                }
+                if on_surface.contains_key(&face_key(mesh.tets[t as usize], slot)) {
+                    deeper.push(n);
+                } else {
+                    depth[n as usize] = d;
+                    level.push(n);
+                }
+            }
+        }
+        // What was reached at this depth after all is not deeper.
+        deeper.retain(|&t| depth[t as usize] == u32::MAX);
+        deeper.sort_unstable();
+        deeper.dedup();
+        level = deeper;
+        d += 1;
+    }
+    depth
+}
+
+/// What was measured on a volume mesh (section 5.2). The first four must
+/// hold; the rest is quality.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VolumeCheck {
+    pub points: usize,
+    pub tetrahedra: usize,
+    /// V1: triangles of the surface that are not a face of the mesh, or
+    /// not of the right number of tetrahedra.
+    pub surface_triangles_missing: usize,
+    /// V1: points that are not points of the surface.
+    pub added_points: usize,
+    /// V2: tetrahedra that are not positive.
+    pub inverted: usize,
+    /// V3: faces that neither join two tetrahedra nor lie on the surface.
+    pub open_faces: usize,
+    /// V3: the volume of the tetrahedra and the volume inside their
+    /// boundary, which must agree.
+    pub volume: f64,
+    pub boundary_volume: f64,
+    /// V4: the depths of the regions that were filled.
+    pub depths: Vec<u32>,
+    /// V5.
+    pub min_dihedral_deg: f64,
+    pub max_dihedral_deg: f64,
+    pub min_mean_ratio: f64,
+}
+
+impl VolumeCheck {
+    /// Whether the properties that must hold do (V1 to V4).
+    pub fn required_hold(&self) -> bool {
+        let scale = self.volume.abs().max(self.boundary_volume.abs());
+        self.surface_triangles_missing == 0
+            && self.inverted == 0
+            && self.open_faces == 0
+            && (self.volume - self.boundary_volume).abs() <= 1e-9 * scale
+            && self.depths.iter().all(|d| d % 2 == 1)
+    }
+}
+
+/// Measure a volume mesh against the surface it was made from (section 6.2
+/// step 7).
+pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh) -> VolumeCheck {
+    let mut faces: HashMap<[u32; 3], Vec<(usize, usize)>> = HashMap::new();
+    for (t, tet) in mesh.tets.iter().enumerate() {
+        for slot in 0..4 {
+            faces
+                .entry(face_key(*tet, slot))
+                .or_default()
+                .push((t, slot));
+        }
+    }
+    let mut on_surface: HashMap<[u32; 3], ()> = HashMap::new();
+    let mut surface_triangles_missing = 0;
+    for tri in &surface.triangles {
+        let mut key = *tri;
+        key.sort_unstable();
+        on_surface.insert(key, ());
+        if !faces.contains_key(&key) {
+            surface_triangles_missing += 1;
+        }
+    }
+    let mut open_faces = 0;
+    let mut boundary_volume = 0.0;
+    for (key, owners) in &faces {
+        match owners.len() {
+            1 => {
+                if !on_surface.contains_key(key) {
+                    open_faces += 1;
+                }
+                // The face as seen from outside its tetrahedron: the volume
+                // inside a closed surface is the sum over its triangles of
+                // the volumes they span with the origin.
+                let (t, slot) = owners[0];
+                let mut q = mesh.corners(t);
+                q[slot] = [0.0; 3];
+                boundary_volume += tet_volume(&q);
+            }
+            2 => {}
+            _ => open_faces += 1,
+        }
+    }
+    let inverted = (0..mesh.tets.len())
+        .filter(|&t| {
+            let [a, b, c, d] = mesh.corners(t);
+            orient(a, b, c, d) != Ordering::Greater
+        })
+        .count();
+    let mut depths = mesh.depth.clone();
+    depths.sort_unstable();
+    depths.dedup();
+    let (mut min_angle, mut max_angle, mut min_ratio) = (f64::INFINITY, 0.0f64, f64::INFINITY);
+    for t in 0..mesh.tets.len() {
+        let corners = mesh.corners(t);
+        for angle in tet_dihedral_angles_deg(&corners) {
+            min_angle = min_angle.min(angle);
+            max_angle = max_angle.max(angle);
+        }
+        min_ratio = min_ratio.min(tet_mean_ratio(&corners));
+    }
+    VolumeCheck {
+        points: mesh.points.len(),
+        tetrahedra: mesh.tets.len(),
+        surface_triangles_missing,
+        added_points: mesh.points.len().saturating_sub(surface.points.len()),
+        inverted,
+        open_faces,
+        volume: (0..mesh.tets.len())
+            .map(|t| tet_volume(&mesh.corners(t)))
+            .sum(),
+        boundary_volume,
+        depths,
+        min_dihedral_deg: min_angle,
+        max_dihedral_deg: max_angle,
+        min_mean_ratio: min_ratio,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::{box_surface, sphere_surface};
+    use crate::testutil::cube;
+
+    /// Two surfaces as one, the points of the second numbered after the
+    /// first.
+    fn together(a: &TriMesh, b: &TriMesh) -> TriMesh {
+        let shift = a.points.len() as u32;
+        let mut points = a.points.clone();
+        points.extend(&b.points);
+        let mut triangles = a.triangles.clone();
+        triangles.extend(b.triangles.iter().map(|t| t.map(|v| v + shift)));
+        TriMesh { points, triangles }
+    }
+
+    /// Without points inside.
+    fn plain() -> VolumeOptions {
+        VolumeOptions {
+            add_points: false,
+            ..VolumeOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_cube_is_filled() {
+        let surface = cube();
+        let mesh = fill(&surface, &plain()).unwrap();
+        let check = check_volume(&surface, &mesh);
+        assert!(check.required_hold(), "{check:?}");
+        assert_eq!(check.tetrahedra, 6);
+        assert!((check.volume - 1.0).abs() < 1e-12);
+        assert_eq!(check.depths, [1]);
+        assert_eq!(check.added_points, 0);
+    }
+
+    #[test]
+    fn the_space_between_a_box_and_a_sphere_is_filled() {
+        let outer = box_surface([-3.0, -3.0, -3.0], [3.0, 3.0, 3.0]).unwrap();
+        let inner = sphere_surface([0.0; 3], 1.0).unwrap();
+        let surface = together(&outer, &inner);
+        let mesh = fill(&surface, &plain()).unwrap();
+        let check = check_volume(&surface, &mesh);
+        assert!(check.required_hold(), "{check:?}");
+        // The sphere itself is two surfaces away from the outside and stays
+        // empty: the volume is that of the box less that of the sphere.
+        assert_eq!(check.depths, [1]);
+        let sphere = 4.0 / 3.0 * std::f64::consts::PI;
+        assert!(check.volume < 216.0 - 0.99 * sphere && check.volume > 216.0 - sphere);
+    }
+
+    /// The surface of the unit box as a grid of `n` squares a side, each
+    /// cut in two the same way.
+    fn grid_box(n: usize) -> TriMesh {
+        let mut surface = TriMesh {
+            points: Vec::new(),
+            triangles: Vec::new(),
+        };
+        let mut number = std::collections::BTreeMap::new();
+        for axis in 0..3 {
+            for side in [0, n] {
+                for i in 0..n {
+                    for j in 0..n {
+                        let at = |di: usize, dj: usize| {
+                            let mut c = [0; 3];
+                            c[axis] = side;
+                            c[(axis + 1) % 3] = i + di;
+                            c[(axis + 2) % 3] = j + dj;
+                            c
+                        };
+                        let q = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)].map(|c: [usize; 3]| {
+                            *number.entry(c).or_insert_with(|| {
+                                surface.points.push(c.map(|x| x as f64 / n as f64));
+                                (surface.points.len() - 1) as u32
+                            })
+                        });
+                        surface.triangles.push([q[0], q[1], q[2]]);
+                        surface.triangles.push([q[0], q[2], q[3]]);
+                    }
+                }
+            }
+        }
+        surface
+    }
+
+    #[test]
+    fn points_are_added_inside_at_the_spacing_of_the_surface() {
+        // The surface mesh of a cube, of edge length about 0.25.
+        use crate::ridge::{RidgeOptions, RidgeSet};
+        use crate::spacing::distribute_points;
+        use crate::surface::{SurfaceOptions, generate_surface};
+        let shape = cube();
+        let ridges = RidgeSet::detect(&shape, &RidgeOptions::default());
+        let grid = distribute_points(&shape, &ridges, 0.25).unwrap();
+        let made = generate_surface(
+            &shape,
+            &ridges.graph(&shape),
+            &grid,
+            &SurfaceOptions::new(0.25),
+        )
+        .unwrap();
+        let surface = made.mesh;
+
+        let mesh = fill(&surface, &VolumeOptions::default()).unwrap();
+        let check = check_volume(&surface, &mesh);
+        assert!(check.required_hold(), "{check:?}");
+        assert!((check.volume - 1.0).abs() < 1e-9);
+        // About 3 x 3 x 3 points fit inside at this spacing.
+        assert!(
+            (10..=80).contains(&check.added_points),
+            "{} points added",
+            check.added_points
+        );
+        // The points of the surface are the first points, unchanged.
+        assert_eq!(mesh.points[..surface.points.len()], surface.points[..]);
+        // The same again.
+        assert_eq!(fill(&surface, &VolumeOptions::default()).unwrap(), mesh);
+    }
+
+    #[test]
+    fn a_surface_that_swaps_cannot_recover_is_reported() {
+        // The exact grid has very many points on common planes and spheres.
+        // Swaps alone do not recover all of it; the later stages of
+        // section 3.6 will, and then this test is to expect a mesh.
+        match fill(&grid_box(4), &VolumeOptions::default()) {
+            Err(Error::Failed(message)) => {
+                assert!(message.contains("could not be recovered"), "{message}")
+            }
+            other => panic!("{:?}", other.map(|m| m.tets.len())),
+        }
+    }
+
+    #[test]
+    fn the_same_surface_gives_the_same_mesh() {
+        let surface = sphere_surface([0.0; 3], 1.0).unwrap();
+        assert_eq!(
+            fill(&surface, &plain()).unwrap(),
+            fill(&surface, &plain()).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_open_surface_is_reported() {
+        let mut surface = cube();
+        surface.triangles.pop();
+        match fill(&surface, &plain()) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.contains("not closed"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -1,0 +1,338 @@
+//! Quality improvement of a volume mesh (theory guide, volume meshing 4.5
+//! and 6.2 step 6).
+
+use std::cmp::Ordering;
+
+use super::predicates::orient;
+use super::recover::removal_options;
+use super::refine::{Criterion, Refiner, distance, quality, quality_any};
+use crate::Error;
+use crate::math::{Vec3, cross, dot, norm, sub};
+
+/// Passes of smoothing and reconnection (section 4.3, item 10).
+const PASSES: usize = 3;
+/// Tetrahedra with a dihedral angle below this many degrees, or above 180
+/// less this many, are improved one by one (`θ_v` of section 6.4).
+const BAD_ANGLE_DEG: f64 = 30.0;
+/// Most sweeps over the bad tetrahedra.
+const MAX_SWEEPS: usize = 30;
+/// How often the step of a move is halved before the move is given up.
+const HALVINGS: usize = 6;
+
+impl Refiner<'_> {
+    /// Whether a point may be moved or removed: the points of the surface
+    /// may not.
+    fn is_free(&self, v: u32) -> bool {
+        v >= self.first_free
+    }
+
+    /// Improve the mesh (section 6.2 step 6).
+    pub fn improve(&mut self) -> Result<(), Error> {
+        // Smoothing and reconnection, the first pass without smoothing.
+        for pass in 0..PASSES {
+            if pass > 0 {
+                self.smooth_all();
+            }
+            let all: Vec<u32> = self.mesh.live().collect();
+            self.reconnect(all)?;
+        }
+        // The bad tetrahedra, the worst first.
+        let bad = BAD_ANGLE_DEG.to_radians().sin();
+        for _ in 0..MAX_SWEEPS {
+            let mut list: Vec<(f64, u32)> = self
+                .mesh
+                .live()
+                .map(|t| (quality(&self.mesh.corners(t)), t))
+                .filter(|&(q, _)| q < bad)
+                .collect();
+            list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut changed = false;
+            for (was, tet) in list {
+                // Skip what an earlier change has already replaced.
+                if !self.mesh.alive[tet as usize] || quality(&self.mesh.corners(tet)) != was {
+                    continue;
+                }
+                if self.improve_tet(tet)? {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move every free point towards the mean of the centres of the
+    /// tetrahedra around it (section 4.3, item 10): half the way, or a
+    /// quarter for a point next to the boundary, and less if a tetrahedron
+    /// would turn over.
+    fn smooth_all(&mut self) {
+        for v in self.first_free..self.mesh.points.len() as u32 {
+            let star = self.mesh.star(v);
+            if star.is_empty() {
+                continue;
+            }
+            let mut mean = [0.0; 3];
+            let mut at_boundary = false;
+            for &t in &star {
+                let tet = self.mesh.tets[t as usize];
+                at_boundary |= tet.iter().any(|&w| !self.is_free(w));
+                for c in self.mesh.corners(t) {
+                    for k in 0..3 {
+                        mean[k] += c[k] / (4.0 * star.len() as f64);
+                    }
+                }
+            }
+            let here = self.mesh.point(v);
+            let mut step = if at_boundary { 0.25 } else { 0.5 };
+            for _ in 0..HALVINGS {
+                let there: Vec3 = std::array::from_fn(|k| here[k] + step * (mean[k] - here[k]));
+                if self.stays_valid(v, &star, there) {
+                    self.mesh.points[v as usize] = there;
+                    break;
+                }
+                step *= 0.5;
+            }
+        }
+    }
+
+    /// Whether every tetrahedron at the point `v` stays positive with the
+    /// point at `there`.
+    fn stays_valid(&self, v: u32, star: &[u32], there: Vec3) -> bool {
+        star.iter().all(|&t| {
+            let tet = self.mesh.tets[t as usize];
+            let [a, b, c, d] = tet.map(|w| if w == v { there } else { self.mesh.point(w) });
+            orient(a, b, c, d) == Ordering::Greater
+        })
+    }
+
+    fn worst(&self, tets: &[u32]) -> f64 {
+        tets.iter()
+            .map(|&t| quality(&self.mesh.corners(t)))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Try the operations on one bad tetrahedron, in turn, until one makes
+    /// the worst tetrahedron it touches better (section 4.5).
+    fn improve_tet(&mut self, tet: u32) -> Result<bool, Error> {
+        let t = self.mesh.tets[tet as usize];
+        for v in t {
+            if self.is_free(v) && self.smooth_point(v) {
+                return Ok(true);
+            }
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                if self.remove_edge_for_quality(t[i], t[j])? {
+                    return Ok(true);
+                }
+            }
+        }
+        for slot in 0..4 {
+            if self
+                .reconnect_face(Criterion::Quality, tet, slot)?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                if self.collapse_edge(t[i], t[j])? || self.collapse_edge(t[j], t[i])? {
+                    return Ok(true);
+                }
+            }
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                if self.split_edge(t[i], t[j])? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Move a free point so that the worst tetrahedron at it gets better:
+    /// away from the face opposite it in that tetrahedron, or towards the
+    /// middle of the points around it, by the step that helps most.
+    fn smooth_point(&mut self, v: u32) -> bool {
+        let star = self.mesh.star(v);
+        if star.is_empty() {
+            return false;
+        }
+        let here = self.mesh.point(v);
+        let before = self.worst(&star);
+        let (mut best, mut best_at) = (before, here);
+        for _ in 0..4 {
+            // The worst tetrahedron at the point, as things are.
+            let from = best_at;
+            let at = |t: u32, p: Vec3| {
+                self.mesh.tets[t as usize].map(|w| if w == v { p } else { self.mesh.point(w) })
+            };
+            let worst = star
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    quality(&at(a, from))
+                        .total_cmp(&quality(&at(b, from)))
+                        .then(a.cmp(&b))
+                })
+                .expect("a tetrahedron at the point");
+            let corners = at(worst, from);
+            let slot = self.mesh.tets[worst as usize]
+                .iter()
+                .position(|&w| w == v)
+                .expect("the point");
+            let face: Vec<Vec3> = (0..4).filter(|&k| k != slot).map(|k| corners[k]).collect();
+            let mut away = cross(sub(face[1], face[0]), sub(face[2], face[0]));
+            if dot(away, sub(from, face[0])) < 0.0 {
+                away = away.map(|x| -x);
+            }
+            let length = norm(away);
+            let reach = self.size[v as usize];
+            let mut middle = [0.0; 3];
+            let mut count = 0.0;
+            for &t in &star {
+                for w in self.mesh.tets[t as usize] {
+                    if w != v {
+                        let p = self.mesh.point(w);
+                        for k in 0..3 {
+                            middle[k] += p[k];
+                        }
+                        count += 1.0;
+                    }
+                }
+            }
+            let mut directions = vec![std::array::from_fn(|k| middle[k] / count - from[k])];
+            if length > 0.0 {
+                directions.push(away.map(|x| x / length * reach));
+            }
+            let mut moved = false;
+            for direction in directions {
+                let mut step = 1.0;
+                for _ in 0..HALVINGS {
+                    let there: Vec3 = std::array::from_fn(|k| from[k] + step * direction[k]);
+                    if self.stays_valid(v, &star, there) {
+                        let q = star
+                            .iter()
+                            .map(|&t| quality(&at(t, there)))
+                            .fold(f64::INFINITY, f64::min);
+                        if q > best {
+                            best = q;
+                            best_at = there;
+                            moved = true;
+                        }
+                    }
+                    step *= 0.5;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        if best > before {
+            self.mesh.points[v as usize] = best_at;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove an edge by the triangulation of the points around it that
+    /// leaves the best worst tetrahedron, if that is better than now.
+    fn remove_edge_for_quality(&mut self, u: u32, v: u32) -> Result<bool, Error> {
+        if self.surface.has_edge(u, v) {
+            return Ok(false);
+        }
+        let Some((old, options)) = removal_options(self.mesh, u, v) else {
+            return Ok(false);
+        };
+        let before = self.worst(&old);
+        let mut best: Option<(f64, &Vec<[u32; 4]>)> = None;
+        for new in &options {
+            let q = new
+                .iter()
+                .map(|t| quality_any(&t.map(|w| self.mesh.point(w))))
+                .fold(f64::INFINITY, f64::min);
+            if q > before && best.is_none_or(|(b, _)| q > b) {
+                best = Some((q, new));
+            }
+        }
+        match best {
+            Some((_, new)) => {
+                self.mesh.replace(&old, new)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Remove the free point `u` by moving it onto its neighbour `v`, if
+    /// the tetrahedra that stay are valid and their worst is better than
+    /// the worst now.
+    fn collapse_edge(&mut self, u: u32, v: u32) -> Result<bool, Error> {
+        if !self.is_free(u) {
+            return Ok(false);
+        }
+        let star = self.mesh.star(u);
+        let before = self.worst(&star);
+        let target = self.mesh.point(v);
+        let mut new = Vec::new();
+        for &t in &star {
+            let tet = self.mesh.tets[t as usize];
+            if tet.contains(&v) {
+                continue;
+            }
+            let moved = tet.map(|w| if w == u { v } else { w });
+            let [a, b, c, d] = tet.map(|w| if w == u { target } else { self.mesh.point(w) });
+            if orient(a, b, c, d) != Ordering::Greater || quality(&[a, b, c, d]) <= before {
+                return Ok(false);
+            }
+            new.push(moved);
+        }
+        if new.is_empty() {
+            return Ok(false);
+        }
+        // The tetrahedra with both points go; the others close the gap.
+        self.mesh.replace(&star, &new)?;
+        Ok(true)
+    }
+
+    /// Divide an edge inside the region at its middle and move the new
+    /// point to where it helps; keep that if the worst tetrahedron is
+    /// better than before.
+    fn split_edge(&mut self, u: u32, v: u32) -> Result<bool, Error> {
+        if self.surface.has_edge(u, v) {
+            return Ok(false);
+        }
+        let Some((_, ring)) = self.mesh.ring(u, v) else {
+            return Ok(false);
+        };
+        let before = self.worst(&ring);
+        let (pu, pv) = (self.mesh.point(u), self.mesh.point(v));
+        let middle: Vec3 = std::array::from_fn(|k| 0.5 * (pu[k] + pv[k]));
+        // A point too close to others would only make short edges.
+        if distance(pu, pv) < self.field.at(middle) {
+            return Ok(false);
+        }
+        let before_tets: Vec<[u32; 4]> = ring.iter().map(|&t| self.mesh.tets[t as usize]).collect();
+        let number = self.mesh.add_point(middle);
+        self.size.push(self.field.at(middle));
+        let mut new = Vec::new();
+        for tet in &before_tets {
+            new.push(tet.map(|w| if w == u { number } else { w }));
+            new.push(tet.map(|w| if w == v { number } else { w }));
+        }
+        let ids = self.mesh.replace(&ring, &new)?;
+        self.smooth_point(number);
+        if self.worst(&self.mesh.star(number)) > before {
+            return Ok(true);
+        }
+        // Not better: put the tetrahedra back. The point stays unused.
+        self.mesh.points[number as usize] = middle;
+        self.mesh.replace(&ids, &before_tets)?;
+        Ok(false)
+    }
+}

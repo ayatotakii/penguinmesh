@@ -85,6 +85,57 @@ pub fn read_surface(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
     }
 }
 
+/// Write a volume mesh to a `.vtk` file, with the quality of every
+/// tetrahedron and the depth of its region as cell data.
+pub fn write_volume(
+    path: impl AsRef<Path>,
+    mesh: &crate::volume::VolumeMesh,
+    encoding: vtk::VtkEncoding,
+) -> Result<(), Error> {
+    use crate::volume::quality::{tet_dihedral_angles_deg, tet_mean_ratio};
+    let path = path.as_ref();
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension != "vtk" {
+        return Err(Error::InvalidInput(format!(
+            "unsupported volume format '.{extension}' (supported: .vtk)"
+        )));
+    }
+    let (mut min_angle, mut max_angle, mut ratio) = (Vec::new(), Vec::new(), Vec::new());
+    for t in 0..mesh.tets.len() {
+        let corners = mesh.corners(t);
+        let angles = tet_dihedral_angles_deg(&corners);
+        min_angle.push(angles.iter().copied().fold(f64::INFINITY, f64::min));
+        max_angle.push(angles.iter().copied().fold(0.0, f64::max));
+        ratio.push(tet_mean_ratio(&corners));
+    }
+    let depth: Vec<f64> = mesh.depth.iter().map(|&d| f64::from(d)).collect();
+    let cell_data = [
+        vtk::CellData {
+            name: "min_dihedral_deg",
+            values: &min_angle,
+        },
+        vtk::CellData {
+            name: "max_dihedral_deg",
+            values: &max_angle,
+        },
+        vtk::CellData {
+            name: "mean_ratio",
+            values: &ratio,
+        },
+        vtk::CellData {
+            name: "depth",
+            values: &depth,
+        },
+    ];
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    vtk::write_vtk_tets(&mut w, &mesh.points, &mesh.tets, &cell_data, encoding)?;
+    std::io::Write::flush(&mut w)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

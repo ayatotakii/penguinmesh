@@ -7,7 +7,7 @@
 
 mod check;
 mod operations;
-mod size_field;
+pub(crate) mod size_field;
 mod working_mesh;
 
 use std::collections::BTreeSet;

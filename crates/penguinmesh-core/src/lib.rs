@@ -17,6 +17,7 @@ pub mod ridge;
 pub mod spacing;
 pub mod surface;
 pub mod topology;
+pub mod volume;
 
 pub use mesh::{BoundingBox, TriMesh};
 
@@ -33,13 +34,15 @@ pub enum Error {
     InvalidInput(String),
     /// The caller asked a long computation to stop.
     Cancelled,
+    /// A computation could not reach a correct result and stopped.
+    Failed(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "{e}"),
-            Error::Format(msg) | Error::InvalidInput(msg) => f.write_str(msg),
+            Error::Format(msg) | Error::InvalidInput(msg) | Error::Failed(msg) => f.write_str(msg),
             Error::Cancelled => f.write_str("cancelled"),
         }
     }
@@ -49,7 +52,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
-            Error::Format(_) | Error::InvalidInput(_) | Error::Cancelled => None,
+            Error::Format(_) | Error::InvalidInput(_) | Error::Cancelled | Error::Failed(_) => None,
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::math::Vec3;
 /// The size field of a patch (guide 6.3): the target edge length at a
 /// point follows from the spacing of the fixed points on the border of the
 /// patch and grows away from them at the rate `gradation`.
-pub(super) struct SizeField {
+pub(crate) struct SizeField {
     /// Position and spacing of the points on the border.
     pub(super) border: Vec<(Vec3, f64)>,
     pub(super) gradation: f64,
@@ -105,7 +105,7 @@ impl Grid {
     }
 }
 impl SizeField {
-    pub(super) fn new(border: Vec<(Vec3, f64)>, gradation: f64, max_size: f64) -> Self {
+    pub(crate) fn new(border: Vec<(Vec3, f64)>, gradation: f64, max_size: f64) -> Self {
         let smallest = border.iter().map(|b| b.1).fold(f64::INFINITY, f64::min);
         let reach = (max_size - smallest) / gradation;
         let lowering: Vec<(u32, Vec3)> = border
@@ -130,7 +130,7 @@ impl SizeField {
         }
     }
 
-    pub(super) fn at(&self, x: Vec3) -> f64 {
+    pub(crate) fn at(&self, x: Vec3) -> f64 {
         let Some(grid) = &self.grid else {
             return self.far;
         };
