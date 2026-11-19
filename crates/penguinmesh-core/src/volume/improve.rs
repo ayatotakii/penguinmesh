@@ -30,8 +30,10 @@ impl Refiner<'_> {
     /// Improve the mesh (section 6.2 step 6).
     pub fn improve(&mut self) -> Result<(), Error> {
         // Smoothing and reconnection, the first pass without smoothing.
+        // The passes take about the first half of the stage; after them
+        // the progress is the share of the bad tetrahedra that are gone.
         for pass in 0..PASSES {
-            self.report(VolumeStage::Improving)?;
+            self.report(VolumeStage::Improving, 0.5 * pass as f64 / PASSES as f64)?;
             if pass > 0 {
                 self.smooth_all();
             }
@@ -40,8 +42,8 @@ impl Refiner<'_> {
         }
         // The bad tetrahedra, the worst first.
         let bad = BAD_ANGLE_DEG.to_radians().sin();
+        let mut at_first = None;
         for _ in 0..MAX_SWEEPS {
-            self.report(VolumeStage::Improving)?;
             let mut list: Vec<(f64, u32)> = self
                 .mesh
                 .live()
@@ -49,6 +51,11 @@ impl Refiner<'_> {
                 .filter(|&(q, _)| q < bad)
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let first = *at_first.get_or_insert(list.len().max(1));
+            self.report(
+                VolumeStage::Improving,
+                0.5 + 0.5 * (1.0 - list.len() as f64 / first as f64),
+            )?;
             let mut changed = false;
             for (was, tet) in list {
                 // Skip what an earlier change has already replaced.

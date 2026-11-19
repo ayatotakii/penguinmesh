@@ -38,6 +38,8 @@ pub(super) struct Refiner<'a> {
     pub first_free: u32,
     /// Told how far the work has come; returns false to stop it.
     pub watch: &'a mut dyn FnMut(VolumeProgress) -> bool,
+    /// The largest part of the whole work reported so far.
+    pub reported: f32,
 }
 
 pub(super) fn distance(a: Vec3, b: Vec3) -> f64 {
@@ -66,7 +68,7 @@ impl Refiner<'_> {
         self.reconnect(all)?;
         let mut added = 0;
         for _ in 0..MAX_ROUNDS {
-            self.report(VolumeStage::AddingPoints)?;
+            self.report(VolumeStage::AddingPoints, self.points_done())?;
             let accepted = self.candidates();
             if accepted.is_empty() {
                 break;
@@ -87,10 +89,43 @@ impl Refiner<'_> {
         Ok(added)
     }
 
+    /// About how much of the adding of points is done: the tetrahedra that
+    /// are finished, as a share of the number there will be. That number
+    /// is not known; it is taken as the finished ones plus, for each
+    /// unfinished one, the number of regular tetrahedra of its target size
+    /// that fit into it. The estimate is rough while the unfinished ones
+    /// are large, and gets better as they are divided.
+    fn points_done(&self) -> f64 {
+        let (mut done, mut to_come) = (0.0, 0.0);
+        for tet in self.mesh.live() {
+            if self.is_done(tet) {
+                done += 1.0;
+            } else {
+                let h = self.mesh.tets[tet as usize]
+                    .iter()
+                    .map(|&v| self.size[v as usize])
+                    .sum::<f64>()
+                    / 4.0;
+                let regular = h * h * h / (6.0 * std::f64::consts::SQRT_2);
+                // At least itself.
+                to_come += (tet_volume(&self.mesh.corners(tet)).abs() / regular).max(1.0);
+            }
+        }
+        if done + to_come > 0.0 {
+            done / (done + to_come)
+        } else {
+            1.0
+        }
+    }
+
     /// Tell the watcher where the work is, and stop if it says so.
-    pub(super) fn report(&mut self, stage: VolumeStage) -> Result<(), Error> {
+    /// `within` tells how much of the stage is done, from 0 to 1.
+    pub(super) fn report(&mut self, stage: VolumeStage, within: f64) -> Result<(), Error> {
+        // What was reported is not taken back.
+        self.reported = self.reported.max(stage.fraction(within));
         let progress = VolumeProgress {
             stage,
+            fraction: self.reported,
             points: self.mesh.points.len() - BOX_CORNERS,
             tetrahedra: self.mesh.live().count(),
         };

@@ -121,10 +121,36 @@ pub enum VolumeStage {
     Improving,
 }
 
+impl VolumeStage {
+    /// The share of the whole time that is over when this stage begins,
+    /// and the share the stage takes. Measured on the test shapes; the
+    /// shares differ somewhat from mesh to mesh.
+    fn share(self) -> (f32, f32) {
+        match self {
+            VolumeStage::Triangulating => (0.0, 0.02),
+            VolumeStage::Recovering => (0.02, 0.03),
+            VolumeStage::AddingPoints => (0.05, 0.60),
+            VolumeStage::Improving => (0.65, 0.35),
+        }
+    }
+
+    /// The part of the whole work that is done when `within` of this stage
+    /// is, both from 0 to 1.
+    pub(super) fn fraction(self, within: f64) -> f32 {
+        let (before, share) = self.share();
+        before + share * within.clamp(0.0, 1.0) as f32
+    }
+}
+
 /// How far the generation of a volume mesh has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VolumeProgress {
     pub stage: VolumeStage,
+    /// About how much of the whole work is done, from 0 to 1. It is an
+    /// estimate: how many points will be needed and how long the worst
+    /// tetrahedra take to improve is not known beforehand. It never goes
+    /// back.
+    pub fraction: f32,
     /// Points and tetrahedra at this moment. Until the regions are told
     /// apart, the tetrahedra outside the region are counted too.
     pub points: usize,
@@ -155,21 +181,30 @@ pub fn fill_watched(
         ));
     }
     // Step 2: the tetrahedra of the points of the surface.
+    let all = surface.points.len().max(1);
     let start = delaunay_watched(&surface.points, &mut |points, tetrahedra| {
         watch(VolumeProgress {
             stage: VolumeStage::Triangulating,
+            fraction: VolumeStage::Triangulating.fraction(points as f64 / all as f64),
             points,
             tetrahedra,
         })
     })?;
     let mut mesh = WorkMesh::new(&start);
     // Step 3: the edges and triangles of the surface.
-    let at_recovery = VolumeProgress {
-        stage: VolumeStage::Recovering,
-        points: surface.points.len(),
-        tetrahedra: start.tets.len(),
-    };
-    let (missing, _) = recover(&mut mesh, &surface.triangles, &mut || watch(at_recovery))?;
+    // Every edge and every triangle of the surface is looked at once, and
+    // the few that swaps do not recover again.
+    let to_recover = (5 * surface.triangles.len() / 2).max(1);
+    let mut looked_at = 0usize;
+    let (missing, _) = recover(&mut mesh, &surface.triangles, &mut || {
+        looked_at += 1;
+        watch(VolumeProgress {
+            stage: VolumeStage::Recovering,
+            fraction: VolumeStage::Recovering.fraction(looked_at as f64 / to_recover as f64),
+            points: surface.points.len(),
+            tetrahedra: start.tets.len(),
+        })
+    })?;
     if !missing.is_empty() {
         return Err(Error::Failed(format!(
             "{} edges and {} triangles of the surface could not be recovered without points on the \
@@ -207,6 +242,7 @@ pub fn fill_watched(
         let mut refiner = Refiner {
             first_free: first_free as u32,
             watch,
+            reported: 0.0,
             mesh: &mut mesh,
             surface: &constraints,
             size,
@@ -657,6 +693,19 @@ mod tests {
                 VolumeStage::AddingPoints,
                 VolumeStage::Improving
             ]
+        );
+        // The part that is done never goes back and stays within 0 and 1.
+        let mut fractions = Vec::new();
+        fill_watched(&surface, &options, &mut |progress| {
+            fractions.push(progress.fraction);
+            true
+        })
+        .unwrap();
+        assert!(fractions.windows(2).all(|w| w[0] <= w[1]), "{fractions:?}");
+        assert!(fractions.iter().all(|f| (0.0..=1.0).contains(f)));
+        assert!(
+            *fractions.last().unwrap() > 0.65,
+            "the last stage was reached"
         );
         // Watching changes nothing.
         assert_eq!(mesh, fill(&surface, &options).unwrap());
