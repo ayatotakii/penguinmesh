@@ -38,6 +38,11 @@ pub struct SurfaceOptions {
     /// Upper limit of the size field for each patch, in the order of the
     /// patches; empty for `max_size` everywhere (guide 6.3).
     pub patch_max_size: Vec<f64>,
+    /// For each patch, in the order of the patches, whether its triangles
+    /// are kept as they are; empty for none. The ridges around such a
+    /// patch must have their own points as grid points
+    /// ([`crate::spacing::distribute_points_keeping`]).
+    pub patch_kept: Vec<bool>,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -56,10 +61,16 @@ impl SurfaceOptions {
         SurfaceOptions {
             max_size,
             patch_max_size: Vec::new(),
+            patch_kept: Vec::new(),
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
         }
+    }
+
+    /// Whether the triangles of a patch are kept as they are.
+    pub fn is_kept(&self, patch: usize) -> bool {
+        self.patch_kept.get(patch).copied().unwrap_or(false)
     }
 
     /// Upper limit of the size field in a patch.
@@ -235,13 +246,15 @@ pub fn generate_surface_watched(
                         .unwrap()
                         .take()
                         .expect("each patch is taken once");
-                    let finished = job.remesh(
-                        &sizes[patch],
-                        &surface[patch],
-                        options,
-                        &stop,
-                        &counts[patch],
-                    );
+                    // A patch that is kept as it is needs no work.
+                    let finished = options.is_kept(patch)
+                        || job.remesh(
+                            &sizes[patch],
+                            &surface[patch],
+                            options,
+                            &stop,
+                            &counts[patch],
+                        );
                     if finished {
                         *jobs[patch].lock().unwrap() = Some(job);
                     }
@@ -711,6 +724,44 @@ mod tests {
         let one = run(1);
         assert_eq!(one, run(4));
         assert_eq!(one, run(0));
+    }
+
+    #[test]
+    fn a_patch_that_is_kept_comes_out_as_it_went_in() {
+        use crate::spacing::distribute_points_keeping;
+        let mesh = cube();
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let graph = ridges.graph(&mesh);
+        let sizes = vec![0.25; ridges.len()];
+        // Every ridge keeps its own points, and no patch is made anew.
+        let grid =
+            distribute_points_keeping(&mesh, &ridges, &sizes, &vec![true; ridges.len()]).unwrap();
+        let options = SurfaceOptions {
+            patch_kept: vec![true; graph.patches.len()],
+            ..SurfaceOptions::new(0.25)
+        };
+        let result = generate_surface(&mesh, &graph, &grid, &options).unwrap();
+        assert_eq!(result.mesh.points, mesh.points);
+        let mut made: Vec<[u32; 3]> = result.mesh.triangles.clone();
+        let mut given = mesh.triangles.clone();
+        for t in made.iter_mut().chain(&mut given) {
+            // The same triangle may start at another corner.
+            let first = (0..3).min_by_key(|&k| t[k]).unwrap();
+            t.rotate_left(first);
+        }
+        made.sort_unstable();
+        given.sort_unstable();
+        assert_eq!(made, given);
+        assert!(check_surface(&mesh, &graph, &grid, &options, &result).required_hold());
+        // Without the setting the cube is meshed at the size asked for.
+        let anew = generate_surface(
+            &mesh,
+            &graph,
+            &distribute_points(&mesh, &ridges, 0.25).unwrap(),
+            &SurfaceOptions::new(0.25),
+        )
+        .unwrap();
+        assert!(anew.mesh.triangles.len() > 10 * mesh.triangles.len());
     }
 
     #[test]

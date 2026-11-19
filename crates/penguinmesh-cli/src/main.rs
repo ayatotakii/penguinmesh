@@ -18,6 +18,7 @@ use penguinmesh_core::ridge::{
 };
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
+    distribute_points_keeping,
 };
 use penguinmesh_core::surface::{SurfaceCheck, SurfaceOptions, check_surface, generate_surface};
 use penguinmesh_core::volume::{VolumeCheck, VolumeOptions, check_volume, fill};
@@ -410,6 +411,14 @@ enum ProjectAction {
             conflicts_with = "no_mesh_size"
         )]
         mesh_size: Option<f64>,
+        /// Take the triangles of the parts into the surface mesh as they
+        /// are, instead of making them anew: for parts that are surface
+        /// meshes already.
+        #[arg(long, requires = "part", conflicts_with = "remesh")]
+        keep_mesh: bool,
+        /// Make the triangles of the parts anew again.
+        #[arg(long, requires = "part")]
+        remesh: bool,
         /// Let the parts follow the sizes of the project again.
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
@@ -808,7 +817,16 @@ impl Input {
             Some(parts) => parts.ridge_sizes(&self.ridges, size),
             None => vec![size; self.ridges.len()],
         };
-        Ok(distribute_points_by(&self.mesh, &self.ridges, &sizes)?)
+        let kept = match &self.parts {
+            Some(parts) => parts.ridges_kept(&self.ridges),
+            None => Vec::new(),
+        };
+        Ok(distribute_points_keeping(
+            &self.mesh,
+            &self.ridges,
+            &sizes,
+            &kept,
+        )?)
     }
 
     /// The largest edge length in every patch: `max_size`, or the mesh
@@ -874,6 +892,10 @@ fn surface_inputs(
     let options = SurfaceOptions {
         max_size,
         patch_max_size: input.patch_max_sizes(&graph, max_size),
+        patch_kept: input
+            .parts
+            .as_ref()
+            .map_or(Vec::new(), |parts| parts.patches_kept(&graph)),
         gradation: settings
             .growth
             .or(input.growth)
@@ -1276,6 +1298,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             part,
             mesh_size,
             no_mesh_size,
+            keep_mesh,
+            remesh,
             surface_max_size,
             surface_growth,
             volume_max_size,
@@ -1290,12 +1314,22 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             unlock,
         } => {
             let (mut project, mut assembly) = open_project(&path)?;
-            if !part.is_empty() && mesh_size.is_none() && !no_mesh_size {
-                return Err("give --mesh-size or --no-mesh-size for the parts".into());
+            let sized = mesh_size.is_some() || no_mesh_size;
+            if !part.is_empty() && !sized && !keep_mesh && !remesh {
+                return Err(
+                    "give --mesh-size, --no-mesh-size, --keep-mesh or --remesh for the parts"
+                        .into(),
+                );
             }
             for part in find_parts(&part, &project)? {
-                project.set_mesh_size(part, mesh_size)?;
-                assembly.mesh_sizes[part] = mesh_size;
+                if sized {
+                    project.set_mesh_size(part, mesh_size)?;
+                    assembly.mesh_sizes[part] = mesh_size;
+                }
+                if keep_mesh || remesh {
+                    project.parts[part].keep_mesh = keep_mesh;
+                    assembly.kept[part] = keep_mesh;
+                }
             }
             if let Some(size) = surface_max_size {
                 if !(size.is_finite() && size > 0.0) {

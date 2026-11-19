@@ -603,6 +603,28 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
     assert!(text.contains("\"volume_max_size\": 0.8"), "{text}");
     assert!(text.contains("\"volume_growth\": 0.2"), "{text}");
+    // A part can be taken into the surface mesh as it is, and made anew
+    // again.
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--part",
+        "body",
+        "--keep-mesh",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"keep_mesh\": true"), "{text}");
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--part",
+        "body",
+        "--remesh",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!text.contains("keep_mesh"), "{text}");
     run(&["project", "set", "p.pmesh.json", "--no-volume-max-size"]);
     let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
     assert!(!text.contains("volume_max_size"), "{text}");

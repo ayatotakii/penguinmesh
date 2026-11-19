@@ -88,6 +88,36 @@ pub fn distribute_points(
     distribute_points_by(mesh, ridges, &vec![size; ridges.len()])
 }
 
+/// Like [`distribute_points_by`], for ridges some of which belong to a
+/// surface that is kept as it is (`kept`, in the order of the ridges; empty
+/// for none): the grid points of such a ridge are the points it has, so
+/// that nothing on it changes.
+pub fn distribute_points_keeping(
+    mesh: &TriMesh,
+    ridges: &RidgeSet,
+    sizes: &[f64],
+    kept: &[bool],
+) -> Result<Vec<RidgePoints>, Error> {
+    let mut all = distribute_points_by(mesh, ridges, sizes)?;
+    for ((points, line), _) in all
+        .iter_mut()
+        .zip(ridges.lines())
+        .zip(kept)
+        .filter(|&(_, &kept)| kept)
+    {
+        let last = line.points.len().saturating_sub(2);
+        *points = RidgePoints {
+            points: line
+                .points
+                .iter()
+                .map(|&i| mesh.points[i as usize])
+                .collect(),
+            segments: (0..line.points.len()).map(|k| k.min(last)).collect(),
+        };
+    }
+    Ok(all)
+}
+
 /// Like [`distribute_points`], with a target segment length of its own for
 /// every ridge, in the order of the ridges: for ridges of different parts.
 pub fn distribute_points_by(
