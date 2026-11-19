@@ -16,7 +16,9 @@ use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
-use crate::icons::{Icon, MeshState, eye, icon, padlock, state_dot};
+use crate::icons::{
+    Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
+};
 use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
@@ -524,7 +526,11 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        // Everything in the bar sits on one line through its middle, the
+        // small buttons too: the steps are taller than they are.
+        let size = egui::vec2(ui.available_width(), 30.0);
+        let middle = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, middle, |ui| {
             let has_document = self.document.is_some();
             ui.menu_button("File", |ui| {
                 if ui
@@ -583,13 +589,33 @@ impl App {
             ui.separator();
 
             ui.add_enabled_ui(has_document, |ui| {
-                // The steps of the work, in their order.
+                // The steps of the work, in their order. A step that makes
+                // a mesh tells whether the mesh is there.
+                let states = self.document.as_ref().map(|document| {
+                    let surface = match (&document.generated, document.is_generating()) {
+                        (_, true) => MeshState::Generating,
+                        (None, false) => MeshState::None,
+                        (Some(_), false) if document.surface_is_stale() => MeshState::OutOfDate,
+                        (Some(_), false) => MeshState::UpToDate,
+                    };
+                    let volume = match (&document.volume, document.is_filling()) {
+                        (_, true) => MeshState::Generating,
+                        (None, false) => MeshState::None,
+                        (Some(_), false) if document.volume_is_stale() => MeshState::OutOfDate,
+                        (Some(_), false) => MeshState::UpToDate,
+                    };
+                    (surface, volume)
+                });
                 for (i, mode) in Mode::ALL.into_iter().enumerate() {
                     if i > 0 {
                         ui.weak("›");
                     }
-                    if ui
-                        .selectable_label(self.mode == mode, mode.name())
+                    let state = match mode {
+                        Mode::Surface => states.map(|s| s.0),
+                        Mode::Volume => states.map(|s| s.1),
+                        Mode::Geometry | Mode::Ridges => None,
+                    };
+                    if step(ui, i + 1, mode.name(), self.mode == mode, state)
                         .on_hover_text(mode.hint())
                         .clicked()
                     {
@@ -602,14 +628,14 @@ impl App {
                     .document
                     .as_ref()
                     .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
-                if ui
-                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                if turn_button(ui, false, can_undo)
+                    .on_hover_text("Undo (Ctrl+Z)")
                     .clicked()
                 {
                     self.undo(false);
                 }
-                if ui
-                    .add_enabled(can_redo, egui::Button::new("Redo"))
+                if turn_button(ui, true, can_redo)
+                    .on_hover_text("Redo (Ctrl+Shift+Z or Ctrl+Y)")
                     .clicked()
                 {
                     self.undo(true);
@@ -1204,7 +1230,7 @@ impl App {
                 }
             });
             ui.separator();
-            ui.heading("Detect ridges");
+            ui.strong("Detect ridges");
             ui.add(
                 egui::Slider::new(&mut document.feature_angle, 1.0..=120.0)
                     .text("feature angle")
@@ -1213,6 +1239,16 @@ impl App {
             .on_hover_text(
                 "An edge becomes a ridge when the faces on its two sides differ in direction \
              by more than this angle.",
+            );
+            ui.add(
+                egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
+                    .text("corner angle")
+                    .suffix("°"),
+            )
+            .on_hover_text(
+                "Detect ends a ridge where it turns by more than this angle. \
+             After deleting a ridge, two ridges left end to end are joined \
+             if they turn by less.",
             );
             ui.horizontal(|ui| {
                 if ui
@@ -1236,21 +1272,11 @@ impl App {
                     self.message = "Removed all ridges".into();
                 }
             });
-            ui.add(
-                egui::Slider::new(&mut document.corner_angle, 1.0..=180.0)
-                    .text("corner angle")
-                    .suffix("°"),
-            )
-            .on_hover_text(
-                "Detect ends a ridge where it turns by more than this angle. \
-             After deleting a ridge, two ridges left end to end are joined \
-             if they turn by less.",
-            );
         }
         let mut settled = false;
         if mode == Mode::Ridges {
             ui.separator();
-            ui.heading("Grid points");
+            ui.strong("Grid points");
             let mut size = document.segment_size();
             let speed = size * 0.01;
             let field = ui
@@ -1313,8 +1339,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 let generating = document.is_generating();
-                if ui
-                    .add_enabled(!generating, egui::Button::new("Generate"))
+                if primary_button(ui, "Generate", !generating)
                     .on_hover_text(
                         "Fill the faces with triangles that keep the grid points on the ridges.",
                     )
@@ -1428,8 +1453,7 @@ impl App {
             ui.horizontal(|ui| {
                 let filling = document.is_filling();
                 let ready = document.generated.is_some() && !document.is_generating();
-                if ui
-                    .add_enabled(ready && !filling, egui::Button::new("Generate"))
+                if primary_button(ui, "Generate", ready && !filling)
                     .on_hover_text("Fill the region enclosed by the surface mesh with tetrahedra.")
                     .on_disabled_hover_text("Generate the surface mesh first.")
                     .clicked()
@@ -1758,7 +1782,7 @@ impl App {
         }
         ui.separator();
         // What the 3D view draws.
-        egui::CollapsingHeader::new(egui::RichText::new("Show").heading())
+        egui::CollapsingHeader::new(egui::RichText::new("Show").strong())
             .default_open(true)
             .show(ui, |ui| {
                 // Only what the picture in the 3D view has.

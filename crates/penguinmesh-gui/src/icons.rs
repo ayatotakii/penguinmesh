@@ -212,3 +212,141 @@ pub fn state_dot(ui: &mut Ui, state: MeshState) -> Response {
         }
     })
 }
+
+/// A button with an arrow that turns back (undo) or forward (redo).
+pub fn turn_button(ui: &mut Ui, forward: bool, enabled: bool) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), sense);
+    let visuals = ui.style().interact(&response);
+    let painter = ui.painter();
+    if enabled {
+        painter.rect_filled(rect, 4.0, visuals.weak_bg_fill);
+    }
+    let color = if enabled {
+        visuals.fg_stroke.color
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.5)
+    };
+    let c = rect.center() + Vec2::new(0.0, 1.0);
+    // Mirrored for the arrow forward.
+    let side = if forward { -1.0 } else { 1.0 };
+    let radius = 5.5;
+    // Three quarters of a circle, from the lower right over the top to
+    // the left, where the head of the arrow points down.
+    let arc: Vec<Pos2> = (0..=18)
+        .map(|k| {
+            let t = (60.0 - 240.0 * k as f32 / 18.0).to_radians();
+            Pos2::new(c.x + side * radius * t.cos(), c.y + radius * t.sin())
+        })
+        .collect();
+    painter.add(Shape::line(arc, Stroke::new(1.6, color)));
+    let tip = Pos2::new(c.x - side * radius, c.y + 4.5);
+    let head = vec![
+        tip,
+        Pos2::new(c.x - side * (radius + 3.6), c.y - 0.5),
+        Pos2::new(c.x - side * (radius - 3.6), c.y - 0.5),
+    ];
+    painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+    response
+}
+
+/// One step of the work in the bar at the top: its number in a circle and
+/// its name, filled when it is the step that is open. A mesh that belongs
+/// to the step shows its state as a dot.
+pub fn step(
+    ui: &mut Ui,
+    number: usize,
+    name: &str,
+    open: bool,
+    state: Option<MeshState>,
+) -> Response {
+    let font = egui::FontId::proportional(14.0);
+    let text_color = if open {
+        Color32::WHITE
+    } else {
+        ui.visuals().text_color()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(name.to_string(), font.clone(), text_color);
+    let dot = if state.is_some() { 14.0 } else { 0.0 };
+    let size = Vec2::new(10.0 + 18.0 + 6.0 + galley.size().x + dot + 12.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let accent = ui.visuals().selection.bg_fill;
+    let fill = if open {
+        accent
+    } else if response.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        ui.visuals().widgets.inactive.weak_bg_fill
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 14.0, fill);
+    // The number.
+    let centre = Pos2::new(rect.left() + 10.0 + 9.0, rect.center().y);
+    let ring = if open {
+        Color32::WHITE
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    painter.circle_stroke(centre, 9.0, Stroke::new(1.2, ring));
+    painter.text(
+        centre,
+        egui::Align2::CENTER_CENTER,
+        number.to_string(),
+        egui::FontId::proportional(12.0),
+        ring,
+    );
+    // The name.
+    painter.galley(
+        Pos2::new(
+            centre.x + 9.0 + 6.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley.clone(),
+        text_color,
+    );
+    // The state of its mesh.
+    if let Some(state) = state {
+        let at = Pos2::new(rect.right() - 14.0, rect.center().y);
+        let (green, amber) = (
+            Color32::from_rgb(120, 214, 140),
+            Color32::from_rgb(236, 170, 76),
+        );
+        match state {
+            MeshState::None => {
+                painter.circle_stroke(at, 3.4, Stroke::new(1.1, ring));
+            }
+            MeshState::Generating => {
+                painter.circle_stroke(at, 3.4, Stroke::new(1.5, green));
+            }
+            MeshState::UpToDate => {
+                painter.circle_filled(at, 3.8, green);
+            }
+            MeshState::OutOfDate => {
+                painter.circle_filled(at, 3.8, amber);
+            }
+        }
+    }
+    response
+}
+
+/// The button of a step that makes its result: larger than the others and
+/// in the colour of what is selected, so that it is found at once.
+pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let fill = ui.visuals().selection.bg_fill;
+    let label = egui::RichText::new(text)
+        .strong()
+        .size(15.0)
+        .color(Color32::WHITE);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(label)
+            .fill(fill)
+            .min_size(Vec2::new(132.0, 30.0)),
+    )
+}
