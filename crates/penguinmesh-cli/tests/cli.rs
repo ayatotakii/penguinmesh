@@ -589,31 +589,35 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     ]);
     let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
     assert!(text.contains("\"surface_max_size\": 0.6"), "{text}");
-    // Made with settings that are not the project's, a mesh is not kept.
-    let text = run(&["surface", "p.pmesh.json", "--size", "0.5"]);
-    assert!(text.contains("not kept"), "{text}");
-    assert!(!dir.join("p.meshes").exists());
+    // The sizes of the volume mesh are saved too, and the limit can be
+    // taken away again.
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--volume-max-size",
+        "0.8",
+        "--volume-growth",
+        "0.2",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"volume_max_size\": 0.8"), "{text}");
+    assert!(text.contains("\"volume_growth\": 0.2"), "{text}");
+    run(&["project", "set", "p.pmesh.json", "--no-volume-max-size"]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!text.contains("volume_max_size"), "{text}");
     run(&["project", "set", "p.pmesh.json", "--size", "0.5"]);
-    let report = run(&["surface", "p.pmesh.json", "--json"]);
+    let report = run(&["surface", "p.pmesh.json", "--json", "-o", "mesh.obj"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["manifold"], true);
     assert_eq!(report["self_intersections"], 0);
-    // The mesh of a project is kept next to it, and can be written out.
-    assert!(dir.join("p.meshes/surface.vtk").exists());
-    assert!(dir.join("p.meshes/surface.json").exists());
-    let text = run(&[
-        "project",
-        "export",
-        "p.pmesh.json",
-        "mesh.obj",
-        "--surface-mesh",
-    ]);
-    assert!(text.contains("the surface mesh"), "{text}");
+    // The mesh is written where it was asked for, and nowhere else.
     assert!(
         std::fs::read_to_string(dir.join("mesh.obj"))
             .unwrap()
             .contains("\nf ")
     );
+    assert!(!dir.join("p.meshes").exists());
     let text = run(&[
         "project",
         "export",
@@ -626,20 +630,6 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
     let back = run(&["info", "far.stl", "--json"]);
     let back: serde_json::Value = serde_json::from_str(&back).unwrap();
     assert_eq!(back["triangles"], 12);
-    // Once the ridges change, the kept mesh no longer belongs to the project.
-    run(&["project", "remove-ridge", "p.pmesh.json", "--ridge", "6"]);
-    let error = fails(
-        &[
-            "project",
-            "export",
-            "p.pmesh.json",
-            "m.vtk",
-            "--surface-mesh",
-        ],
-        &dir,
-    );
-    assert!(error.contains("no surface mesh is kept"), "{error}");
-
     let error = fails(
         &["project", "rename", "p.pmesh.json", "body", "farfield"],
         &dir,

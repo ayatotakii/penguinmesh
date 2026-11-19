@@ -9,7 +9,6 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
-use penguinmesh_core::kept::{keep_surface, kept_surface, meshes_folder, surface_fingerprint};
 use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
@@ -124,8 +123,7 @@ enum Command {
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
         /// Write the mesh to this file (.vtk with quality and patch as
-        /// cell data, .obj or .stl). With a project, the mesh is also kept next
-        /// to it, for the GUI and for later.
+        /// cell data, .obj or .stl).
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
@@ -140,17 +138,18 @@ enum Command {
     /// surface mesh stay as they are.
     Volume {
         /// Closed surface mesh (.vtk as written by `pmesh surface`, .stl or
-        /// .obj), or project file (.pmesh.json), whose kept surface mesh
-        /// is used.
+        /// .obj), or project file (.pmesh.json), whose surface mesh is made
+        /// first, from its settings.
         file: PathBuf,
-        /// Largest edge length inside. Default: the largest spacing of the
-        /// surface mesh.
+        /// Largest edge length inside. Default: the project's, or the
+        /// largest spacing of the surface mesh.
         #[arg(long, value_name = "LENGTH")]
         max_size: Option<f64>,
         /// How fast the edge length may grow away from the surface: the
-        /// increase in length per unit of distance.
-        #[arg(long, default_value_t = SurfaceOptions::DEFAULT_GRADATION, value_name = "RATE")]
-        growth: f64,
+        /// increase in length per unit of distance. Default: the project's,
+        /// or 0.25.
+        #[arg(long, value_name = "RATE")]
+        growth: Option<f64>,
         /// Add no points inside: join the points of the surface alone.
         #[arg(long)]
         no_points: bool,
@@ -320,24 +319,16 @@ enum ProjectAction {
         #[arg(required = true)]
         parts: Vec<String>,
     },
-    /// Write a part, or the surface mesh kept with the project, to a file:
-    /// .vtk (with triangle quality as cell data), .obj or .stl.
+    /// Write a part to a file: .vtk (with triangle quality as cell data),
+    /// .obj or .stl. (A generated mesh is written with `-o` when it is made.)
     Export {
         /// Project file (.pmesh.json).
         project: PathBuf,
         /// Output file (.vtk, .obj or .stl).
         output: PathBuf,
         /// Name or number of the part to write.
-        #[arg(
-            long,
-            required_unless_present = "surface_mesh",
-            conflicts_with = "surface_mesh"
-        )]
-        part: Option<String>,
-        /// Write the surface mesh kept with the project by `pmesh surface`
-        /// or the GUI. It must still belong to the project as it is.
         #[arg(long)]
-        surface_mesh: bool,
+        part: String,
         /// Write .vtk as text instead of binary.
         #[arg(long)]
         ascii: bool,
@@ -430,6 +421,18 @@ enum ProjectAction {
         /// the ridges.
         #[arg(long, value_name = "RATE")]
         surface_growth: Option<f64>,
+        /// Largest edge length inside the volume mesh, for `pmesh volume`
+        /// and the GUI.
+        #[arg(long, value_name = "LENGTH", conflicts_with = "no_volume_max_size")]
+        volume_max_size: Option<f64>,
+        /// Let the inside of the volume mesh be as coarse as the coarsest
+        /// part of the surface mesh again.
+        #[arg(long)]
+        no_volume_max_size: bool,
+        /// How fast the edge length of the volume mesh may grow away from
+        /// the surface.
+        #[arg(long, value_name = "RATE")]
+        volume_growth: Option<f64>,
         /// Numbers or names of the ridges that --segments, --auto and
         /// --growth apply to.
         #[arg(long, value_name = "RIDGES", value_delimiter = ',')]
@@ -587,45 +590,10 @@ fn run(cli: Cli) -> Result<()> {
                     encoding(ascii),
                 )?;
             }
-            // A valid mesh made with the project's own settings is kept
-            // with it. One made with other settings would not belong to it.
-            let mut note = None;
-            if is_project_path(&file) && check.required_hold() {
-                let own = SurfaceSettings {
-                    size: None,
-                    max_size: None,
-                    growth: None,
-                    ..settings
-                };
-                let fingerprint = surface_fingerprint(mesh, &graph, &grid, &options);
-                let own_fingerprint =
-                    surface_inputs(&input, &own)
-                        .ok()
-                        .map(|(graph, grid, options)| {
-                            surface_fingerprint(mesh, &graph, &grid, &options)
-                        });
-                if own_fingerprint.as_ref() == Some(&fingerprint) {
-                    let folder = meshes_folder(&file);
-                    keep_surface(&folder, &result, &fingerprint)
-                        .map_err(|e| format!("{}: {e}", folder.display()))?;
-                } else {
-                    note = Some(
-                        "the mesh is not kept with the project: it was made with settings \
-                         that are not the project's (save them with `pmesh project set`)",
-                    );
-                }
-            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);
             } else {
                 print_surface_check(&file, &check);
-            }
-            if let Some(note) = note {
-                if json {
-                    eprintln!("note: {note}");
-                } else {
-                    println!("\nnote: {note}");
-                }
             }
             if !check.required_hold() {
                 return Err("the generated mesh does not have the required properties".into());
@@ -642,9 +610,17 @@ fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             let surface = read_surface_mesh(&file)?;
+            // What is not given comes from the project, if there is one.
+            let saved = if is_project_path(&file) {
+                Some(read_project(&file)?)
+            } else {
+                None
+            };
             let options = VolumeOptions {
-                max_size,
-                gradation: growth,
+                max_size: max_size.or(saved.as_ref().and_then(|p| p.volume_max_size)),
+                gradation: growth
+                    .or(saved.as_ref().and_then(|p| p.volume_growth))
+                    .unwrap_or(SurfaceOptions::DEFAULT_GRADATION),
                 add_points: !no_points,
                 improve: !no_improve,
             };
@@ -687,7 +663,7 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
 }
 
 /// The surface mesh a volume mesh is made from: a file with the mesh, or
-/// the surface mesh kept with a project.
+/// the surface mesh of a project, which is made here from its settings.
 fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
@@ -699,18 +675,16 @@ fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
             threads: 0,
         };
         let (graph, grid, options) = surface_inputs(&input, &settings)?;
-        let fingerprint = surface_fingerprint(&input.mesh, &graph, &grid, &options);
-        let folder = meshes_folder(file);
-        let kept = kept_surface(&folder, &fingerprint)
-            .map_err(|e| format!("{}: {e}", folder.display()))?;
-        return match kept {
-            Some(surface) => Ok(surface.mesh),
-            None => Err(format!(
-                "{}: the project has no surface mesh of its present settings; make one with `pmesh surface`",
+        let surface = generate_surface(&input.mesh, &graph, &grid, &options)?;
+        let check = check_surface(&input.mesh, &graph, &grid, &options, &surface);
+        if !check.required_hold() {
+            return Err(format!(
+                "{}: the surface mesh of the project does not have the required properties; see `pmesh surface`",
                 file.display()
             )
-            .into()),
-        };
+            .into());
+        }
+        return Ok(surface.mesh);
     }
     let is_vtk = file
         .extension()
@@ -1173,62 +1147,25 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project: path,
             output,
             part,
-            surface_mesh,
             ascii,
         } => {
             let (project, assembly) = open_project(&path)?;
-            let written = if surface_mesh {
-                let input = Input {
-                    mesh: assembly.mesh.clone(),
-                    ridges: assembly.ridges.clone(),
-                    size: project.segment_size,
-                    max_size: project.surface_max_size,
-                    growth: project.surface_growth,
-                    parts: Some(assembly),
-                };
-                let settings = SurfaceSettings {
-                    size: None,
-                    max_size: None,
-                    growth: None,
-                    iterations: SurfaceOptions::DEFAULT_ITERATIONS,
-                    threads: 0,
-                };
-                let (graph, grid, options) = surface_inputs(&input, &settings)?;
-                let fingerprint = surface_fingerprint(&input.mesh, &graph, &grid, &options);
-                let surface = kept_surface(&meshes_folder(&path), &fingerprint)?.ok_or(
-                    "no surface mesh is kept for the project as it is now; \
-                     make one with `pmesh surface`",
-                )?;
-                write_surface_with(
-                    &output,
-                    &surface.mesh,
-                    Some(&surface.triangle_patch),
-                    encoding(ascii),
-                )?;
-                format!(
-                    "the surface mesh ({} triangles)",
-                    surface.mesh.triangles.len()
-                )
-            } else {
-                let key = part.expect("clap asks for --part or --surface-mesh");
-                let at = find_parts(std::slice::from_ref(&key), &project)?[0];
-                let range = assembly.triangles[at].clone();
-                let points = assembly.points[at].clone();
-                let mesh = TriMesh {
-                    points: assembly.mesh.points[points.start as usize..points.end as usize]
-                        .to_vec(),
-                    triangles: assembly.mesh.triangles[range]
-                        .iter()
-                        .map(|t| t.map(|v| v - points.start))
-                        .collect(),
-                };
-                write_surface_with(&output, &mesh, None, encoding(ascii))?;
-                format!(
-                    "part '{}' ({} triangles)",
-                    project.parts[at].name,
-                    mesh.triangles.len()
-                )
+            let at = find_parts(std::slice::from_ref(&part), &project)?[0];
+            let range = assembly.triangles[at].clone();
+            let points = assembly.points[at].clone();
+            let mesh = TriMesh {
+                points: assembly.mesh.points[points.start as usize..points.end as usize].to_vec(),
+                triangles: assembly.mesh.triangles[range]
+                    .iter()
+                    .map(|t| t.map(|v| v - points.start))
+                    .collect(),
             };
+            write_surface_with(&output, &mesh, None, encoding(ascii))?;
+            let written = format!(
+                "part '{}' ({} triangles)",
+                project.parts[at].name,
+                mesh.triangles.len()
+            );
             println!("wrote {}: {written}", output.display());
             return Ok(());
         }
@@ -1341,6 +1278,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             no_mesh_size,
             surface_max_size,
             surface_growth,
+            volume_max_size,
+            no_volume_max_size,
+            volume_growth,
             ridge,
             segments,
             ridge_size,
@@ -1370,6 +1310,23 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     return Err(format!("the growth must not be negative, not {growth}").into());
                 }
                 project.surface_growth = Some(growth);
+            }
+            if let Some(size) = volume_max_size {
+                if !(size > 0.0 && size.is_finite()) {
+                    return Err(
+                        "the largest edge length of the volume mesh must be positive".into(),
+                    );
+                }
+                project.volume_max_size = Some(size);
+            }
+            if no_volume_max_size {
+                project.volume_max_size = None;
+            }
+            if let Some(growth) = volume_growth {
+                if !(growth >= 0.0 && growth.is_finite()) {
+                    return Err("the growth of the volume mesh must not be negative".into());
+                }
+                project.volume_growth = Some(growth);
             }
             let mesh = &assembly.mesh;
             let mut ridges = assembly.ridges.clone();

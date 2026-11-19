@@ -52,6 +52,14 @@ pub struct Project {
     /// been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_growth: Option<f64>,
+    /// Largest edge length inside the volume mesh, once it has been set.
+    /// Without it, the largest spacing of the surface mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_max_size: Option<f64>,
+    /// How fast the edge length of the volume mesh may grow away from the
+    /// surface, once it has been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_growth: Option<f64>,
     #[serde(default)]
     pub parts: Vec<Part>,
 }
@@ -214,6 +222,8 @@ impl Project {
             segment_size: None,
             surface_max_size: None,
             surface_growth: None,
+            volume_max_size: None,
+            volume_growth: None,
             parts: Vec::new(),
         }
     }

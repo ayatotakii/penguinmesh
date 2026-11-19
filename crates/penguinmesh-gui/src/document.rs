@@ -12,9 +12,6 @@ use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_surface;
 use penguinmesh_core::io::write_volume;
-use penguinmesh_core::kept::{
-    forget_surface, keep_surface, kept_surface, meshes_folder, surface_fingerprint,
-};
 use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
@@ -38,8 +35,6 @@ pub struct Generated {
     pub surface: SurfaceMesh,
     pub check: SurfaceCheck,
     pub scene: Scene,
-    /// Fingerprint of what it was made from, to keep it with the project.
-    fingerprint: String,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -69,7 +64,6 @@ type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
 /// A surface mesh being generated in the background.
 struct Job {
     result: Receiver<SurfaceResult>,
-    fingerprint: String,
     progress: Arc<Mutex<Progress>>,
     /// Set to ask the generation to stop.
     cancel: Arc<AtomicBool>,
@@ -204,6 +198,10 @@ impl Document {
         };
         project.segment_size = Some(size);
         let document_max_size = project.surface_max_size.unwrap_or(size);
+        let volume_max_size = project.volume_max_size;
+        let volume_growth = project
+            .volume_growth
+            .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
         let document_growth = project
             .surface_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
@@ -229,8 +227,8 @@ impl Document {
             surface_growth: document_growth,
             generated: None,
             job: None,
-            volume_max_size: None,
-            volume_growth: SurfaceOptions::DEFAULT_GRADATION,
+            volume_max_size,
+            volume_growth,
             volume: None,
             volume_job: None,
             // The cut faces the view as it is when a model is opened.
@@ -247,7 +245,6 @@ impl Document {
         distribute_points(&document.assembly.mesh, &document.assembly.ridges, size)
             .map_err(|e| e.to_string())?;
         document.rebuild();
-        document.take_kept_surface();
         Ok(document)
     }
 
@@ -356,7 +353,6 @@ impl Document {
     /// background: large meshes take a while.
     pub fn start_surface(&mut self) {
         let options = self.surface_options();
-        let fingerprint = surface_fingerprint(self.mesh(), &self.graph, &self.grid, &options);
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(Progress::default()));
@@ -380,7 +376,6 @@ impl Document {
         });
         self.job = Some(Job {
             result: receiver,
-            fingerprint,
             progress,
             cancel,
         });
@@ -397,33 +392,6 @@ impl Document {
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
         }
-    }
-
-    /// Show the surface mesh kept with the project, if it was made from
-    /// the parts, ridges and settings as they are now. Returns whether
-    /// there was one.
-    fn take_kept_surface(&mut self) -> bool {
-        let Some(path) = &self.path else {
-            return false;
-        };
-        let options = self.surface_options();
-        let fingerprint = surface_fingerprint(self.mesh(), &self.graph, &self.grid, &options);
-        // A kept mesh that cannot be read is made again on request.
-        let Ok(Some(surface)) = kept_surface(&meshes_folder(path), &fingerprint) else {
-            return false;
-        };
-        let check = check_surface(self.mesh(), &self.graph, &self.grid, &options, &surface);
-        let scene = self.scene.of_surface(&surface, &self.patch_opacity);
-        self.volume = None;
-        self.volume_job = None;
-        self.generated = Some(Generated {
-            surface,
-            check,
-            scene,
-            fingerprint,
-        });
-        self.scene_version += 1;
-        true
     }
 
     /// How far the surface mesh being generated has come.
@@ -449,7 +417,7 @@ impl Document {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
-        let fingerprint = self.job.take().expect("a job").fingerprint.clone();
+        self.job = None;
         Some(outcome.map(|(surface, check)| {
             let scene = self.scene.of_surface(&surface, &self.patch_opacity);
             self.volume = None;
@@ -458,7 +426,6 @@ impl Document {
                 surface,
                 check,
                 scene,
-                fingerprint,
             });
             self.scene_version += 1;
         }))
@@ -789,17 +756,12 @@ impl Document {
         let mut project = self.state.project.clone();
         project.surface_max_size = Some(self.surface_max_size);
         project.surface_growth = Some(self.surface_growth);
+        project.volume_max_size = self.volume_max_size;
+        project.volume_growth = Some(self.volume_growth);
         project
             .files_relative_to(folder_of(path))
             .map_err(|e| context(&e))?;
         project.write(path).map_err(|e| context(&e))?;
-        // The mesh goes with the project; one made from other inputs does not.
-        let folder = meshes_folder(path);
-        match &self.generated {
-            Some(generated) => keep_surface(&folder, &generated.surface, &generated.fingerprint),
-            None => forget_surface(&folder),
-        }
-        .map_err(|e| format!("{}: {e}", folder.display()))?;
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -1302,27 +1264,30 @@ mod tests {
                 .is_err()
         );
 
-        // Saved with the project, the mesh is there again when it is opened.
-        let folder = std::env::temp_dir().join(format!("pmesh-gui-kept-{}", std::process::id()));
+        // Saving writes the project file and nothing else: a generated
+        // mesh is written only where the user exports it. The settings of
+        // the meshes are saved.
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-save-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let project = folder.join("case.pmesh.json");
+        doc.volume_max_size = Some(0.4);
+        doc.volume_growth = 0.1;
         doc.save(&project).unwrap();
-        assert!(folder.join("case.meshes/surface.vtk").exists());
+        let written: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(written, ["case.pmesh.json"]);
         let opened = Document::open(&project).unwrap();
-        let kept = opened.generated.as_ref().expect("the kept mesh");
-        assert_eq!(kept.surface, doc.generated.as_ref().unwrap().surface);
-        assert!(kept.check.required_hold());
-        // Other settings: the kept mesh is out of date and not shown.
-        let mut text = std::fs::read_to_string(&project).unwrap();
-        text = text.replace("\"surface_max_size\": 0.2", "\"surface_max_size\": 0.3");
-        std::fs::write(&project, text).unwrap();
-        assert!(Document::open(&project).unwrap().generated.is_none());
+        assert!(opened.generated.is_none());
+        assert_eq!(opened.surface_max_size, 0.2);
+        assert_eq!(
+            (opened.volume_max_size, opened.volume_growth),
+            (Some(0.4), 0.1)
+        );
 
         doc.delete_ridges(&[0]);
         assert!(doc.generated.is_none());
-        // Saving without a mesh forgets the one kept before.
-        doc.save(&project).unwrap();
-        assert!(!folder.join("case.meshes").exists());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

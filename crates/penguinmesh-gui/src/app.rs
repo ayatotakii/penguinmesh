@@ -142,13 +142,8 @@ impl App {
         match Document::open(path) {
             Ok(document) => {
                 self.camera = document.scene.fitted_camera();
-                let kept = if document.generated.is_some() {
-                    ", with the surface mesh kept with it"
-                } else {
-                    ""
-                };
                 self.message = format!(
-                    "Opened {}: {} parts, {} ridges{kept}",
+                    "Opened {}: {} parts, {} ridges",
                     file_name(path),
                     document.project().parts.len(),
                     document.graph.ridges.len()

@@ -5,7 +5,6 @@
 
 pub mod bvh;
 pub mod io;
-pub mod kept;
 pub mod math;
 pub mod mesh;
 pub mod primitive;
