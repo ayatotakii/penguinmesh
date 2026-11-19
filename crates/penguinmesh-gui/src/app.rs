@@ -1078,6 +1078,11 @@ impl App {
                 "Smallest and largest angle between two faces of a tetrahedron, and the \
                  worst shape measure (1 for a regular tetrahedron).",
             );
+            ui.label(format!(
+                "edge/size {:.2}–{:.2}",
+                c.min_size_ratio, c.max_size_ratio
+            ))
+            .on_hover_text("Shortest and longest edge, as multiples of the target size there.");
             if c.required_hold() {
                 ui.label("Surface kept, mesh valid.");
             } else {

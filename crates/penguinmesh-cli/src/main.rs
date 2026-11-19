@@ -649,7 +649,7 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
             };
             let mesh = fill(&surface, &options).map_err(|e| format!("{}: {e}", file.display()))?;
-            let check = check_volume(&surface, &mesh);
+            let check = check_volume(&surface, &mesh, &options);
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -763,6 +763,10 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         c.min_dihedral_deg, c.max_dihedral_deg
     );
     println!("  mean ratio        at least {:.4}", c.min_mean_ratio);
+    println!(
+        "  edge / target     {:.3} to {:.3}",
+        c.min_size_ratio, c.max_size_ratio
+    );
 }
 
 fn encoding(ascii: bool) -> VtkEncoding {

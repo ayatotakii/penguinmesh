@@ -27,6 +27,10 @@
     "limits": {
       "min_angle_deg": 25.0,
       "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
     }
   },
   {
@@ -37,6 +41,10 @@
     "limits": {
       "min_angle_deg": 25.0,
       "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
     }
   },
   {
@@ -47,6 +55,10 @@
     "limits": {
       "min_angle_deg": 25.0,
       "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
     }
   },
   {
@@ -58,6 +70,10 @@
       "min_angle_deg": 20.0,
       "size_ratio": [0.35, 1.5],
       "why": "the side faces are 0.02 high, 0.4 times the target length, so their triangles cannot be better than atan(0.4) = 21.8 degrees"
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
     }
   },
   {
@@ -79,6 +95,11 @@
       "min_angle_deg": 14.0,
       "size_ratio": [0.25, 1.5],
       "why": "the end faces end in a corner of 16.5 degrees at the trailing edge, and are much narrower than the target length near it"
+    },
+    "volume": {
+      "dihedral_deg": [8.0, 165.0],
+      "size_ratio": [0.2, 3.0],
+      "why": "the inside of the wing ends in the wedge of 16.5 degrees at the trailing edge, and the triangles of the surface there cannot be changed"
     }
   }
 ]

@@ -8,6 +8,7 @@ use penguinmesh_core::io::read_surface;
 use penguinmesh_core::ridge::{RidgeOptions, RidgeSet};
 use penguinmesh_core::spacing::distribute_points;
 use penguinmesh_core::surface::{SurfaceOptions, check_surface, generate_surface};
+use penguinmesh_core::volume::{VolumeOptions, check_volume, fill};
 use serde_json::Value;
 
 fn cases_dir() -> PathBuf {
@@ -19,6 +20,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let text = std::fs::read_to_string(cases_dir().join("cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
     let mut failures = Vec::new();
+    let mut volumes = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -71,6 +73,55 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 check.min_size_ratio, check.max_size_ratio
             ));
         }
+        // The volume mesh inside the surface mesh, for closed shapes
+        // (volume meshing 5.2).
+        let volume_limits = &case["volume"];
+        if !volume_limits.is_null() {
+            let surface = &result.mesh;
+            let volume_options = VolumeOptions::default();
+            match fill(surface, &volume_options) {
+                Ok(volume) => {
+                    let check = check_volume(surface, &volume, &volume_options);
+                    volumes.push(format!(
+                        "{name:<14} {:>7} {:>9.2} {:>9.2} {:>9.3} {:>9.3} {:>9.3}",
+                        check.tetrahedra,
+                        check.min_dihedral_deg,
+                        check.max_dihedral_deg,
+                        check.min_mean_ratio,
+                        check.min_size_ratio,
+                        check.max_size_ratio
+                    ));
+                    // V1 to V4 (required).
+                    if !check.required_hold() {
+                        failures.push(format!(
+                            "{name}: required properties of the volume mesh do not hold: {check:?}"
+                        ));
+                    }
+                    // V5 and V6 (measured): the pass line for this shape.
+                    let angles = &volume_limits["dihedral_deg"];
+                    let (low, high) = (angles[0].as_f64().unwrap(), angles[1].as_f64().unwrap());
+                    if check.min_dihedral_deg < low || check.max_dihedral_deg > high {
+                        failures.push(format!(
+                            "{name}: dihedral angles {:.2} to {:.2}, not within {low} to {high}",
+                            check.min_dihedral_deg, check.max_dihedral_deg
+                        ));
+                    }
+                    let ratio = &volume_limits["size_ratio"];
+                    let (low, high) = (ratio[0].as_f64().unwrap(), ratio[1].as_f64().unwrap());
+                    if check.min_size_ratio < low || check.max_size_ratio > high {
+                        failures.push(format!(
+                            "{name}: edges of the volume mesh {:.3} to {:.3} times the target, not within {low} to {high}",
+                            check.min_size_ratio, check.max_size_ratio
+                        ));
+                    }
+                    // V7 (required): the same result again.
+                    if fill(surface, &volume_options).ok().as_ref() != Some(&volume) {
+                        failures.push(format!("{name}: a second run gave a different volume mesh"));
+                    }
+                }
+                Err(error) => failures.push(format!("{name}: volume mesh: {error}")),
+            }
+        }
         // R6 (required): the same result again, also with one thread.
         options.threads = 1;
         if generate_surface(&mesh, &graph, &grid, &options)
@@ -80,6 +131,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         {
             failures.push(format!("{name}: a second run gave a different mesh"));
         }
+    }
+    println!(
+        "\n{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "volume", "tets", "min dih", "max dih", "ratio", "min L", "max L"
+    );
+    for line in &volumes {
+        println!("{line}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

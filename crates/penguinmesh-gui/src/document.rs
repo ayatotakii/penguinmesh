@@ -481,7 +481,7 @@ impl Document {
         std::thread::spawn(move || {
             let result = fill(&surface, &options)
                 .map(|mesh| {
-                    let check = check_volume(&surface, &mesh);
+                    let check = check_volume(&surface, &mesh, &options);
                     (mesh, check)
                 })
                 .map_err(|e| e.to_string());

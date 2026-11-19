@@ -13,7 +13,7 @@ pub(crate) struct SizeField {
     /// Position and spacing of the points on the border.
     pub(super) border: Vec<(Vec3, f64)>,
     pub(super) gradation: f64,
-    pub(super) max_size: f64,
+    pub(crate) max_size: f64,
     /// The size where no border point reaches: `max_size`, or with no
     /// growth the smallest spacing if that is smaller.
     pub(super) far: f64,

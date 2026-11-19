@@ -91,6 +91,22 @@ fn spacing(surface: &TriMesh) -> Vec<f64> {
         .collect()
 }
 
+/// The target size everywhere (section 6.2 step 5): the size field of the
+/// surface, and the spacing at each of its points.
+fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeField, Vec<f64>) {
+    let given = spacing(surface);
+    let max_size = options
+        .max_size
+        .unwrap_or_else(|| given.iter().copied().fold(0.0, f64::max));
+    let border: Vec<(Vec3, f64)> = surface
+        .points
+        .iter()
+        .copied()
+        .zip(given.iter().copied())
+        .collect();
+    (SizeField::new(border, options.gradation, max_size), given)
+}
+
 /// Fill the region enclosed by `surface` with tetrahedra: the regions an
 /// odd number of surfaces away from the outside (section 6.2).
 pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Error> {
@@ -133,17 +149,8 @@ pub fn fill(surface: &TriMesh, options: &VolumeOptions) -> Result<VolumeMesh, Er
     mesh.remove(&outside);
     // Step 5: points inside.
     if options.add_points {
-        let given = spacing(surface);
-        let max_size = options
-            .max_size
-            .unwrap_or_else(|| given.iter().copied().fold(0.0, f64::max));
-        let border: Vec<(Vec3, f64)> = surface
-            .points
-            .iter()
-            .copied()
-            .zip(given.iter().copied())
-            .collect();
-        let field = SizeField::new(border, options.gradation, max_size);
+        let (field, given) = target_sizes(surface, options);
+        let max_size = field.max_size;
         // The corners of the box are points of no tetrahedron any more; the
         // points after them were added for the recovery.
         let first_free = surface.points.len() + super::delaunay::BOX_CORNERS;
@@ -307,6 +314,10 @@ pub struct VolumeCheck {
     pub boundary_volume: f64,
     /// V4: the depths of the regions that were filled.
     pub depths: Vec<u32>,
+    /// V6: the shortest and the longest edge, as multiples of the target
+    /// size at the edge (the mean of the target sizes at its ends).
+    pub min_size_ratio: f64,
+    pub max_size_ratio: f64,
     /// V5.
     pub min_dihedral_deg: f64,
     pub max_dihedral_deg: f64,
@@ -325,9 +336,9 @@ impl VolumeCheck {
     }
 }
 
-/// Measure a volume mesh against the surface it was made from (section 6.2
-/// step 7).
-pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh) -> VolumeCheck {
+/// Measure a volume mesh against the surface and the options it was made
+/// from (section 6.2 step 7).
+pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOptions) -> VolumeCheck {
     let mut faces: HashMap<[u32; 3], Vec<(usize, usize)>> = HashMap::new();
     for (t, tet) in mesh.tets.iter().enumerate() {
         for slot in 0..4 {
@@ -385,7 +396,34 @@ pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh) -> VolumeCheck {
         }
         min_ratio = min_ratio.min(tet_mean_ratio(&corners));
     }
+    // V6: every edge once, against the target size at its ends.
+    let (field, given) = target_sizes(surface, options);
+    let size: Vec<f64> = mesh
+        .points
+        .iter()
+        .enumerate()
+        .map(|(v, &p)| given.get(v).copied().unwrap_or_else(|| field.at(p)))
+        .collect();
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(6 * mesh.tets.len());
+    for tet in &mesh.tets {
+        for i in 0..4 {
+            for j in i + 1..4 {
+                edges.push((tet[i].min(tet[j]), tet[i].max(tet[j])));
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let (mut min_ratio_size, mut max_ratio_size) = (f64::INFINITY, 0.0f64);
+    for (u, v) in edges {
+        let length = norm(sub(mesh.points[u as usize], mesh.points[v as usize]));
+        let ratio = length / (0.5 * (size[u as usize] + size[v as usize]));
+        min_ratio_size = min_ratio_size.min(ratio);
+        max_ratio_size = max_ratio_size.max(ratio);
+    }
     VolumeCheck {
+        min_size_ratio: min_ratio_size,
+        max_size_ratio: max_ratio_size,
         points: mesh.points.len(),
         tetrahedra: mesh.tets.len(),
         surface_triangles_missing,
@@ -432,7 +470,7 @@ mod tests {
     fn a_cube_is_filled() {
         let surface = cube();
         let mesh = fill(&surface, &plain()).unwrap();
-        let check = check_volume(&surface, &mesh);
+        let check = check_volume(&surface, &mesh, &VolumeOptions::default());
         assert!(check.required_hold(), "{check:?}");
         assert_eq!(check.tetrahedra, 6);
         assert!((check.volume - 1.0).abs() < 1e-12);
@@ -446,7 +484,7 @@ mod tests {
         let inner = sphere_surface([0.0; 3], 1.0).unwrap();
         let surface = together(&outer, &inner);
         let mesh = fill(&surface, &plain()).unwrap();
-        let check = check_volume(&surface, &mesh);
+        let check = check_volume(&surface, &mesh, &VolumeOptions::default());
         assert!(check.required_hold(), "{check:?}");
         // The sphere itself is two surfaces away from the outside and stays
         // empty: the volume is that of the box less that of the sphere.
@@ -508,7 +546,7 @@ mod tests {
         let surface = made.mesh;
 
         let mesh = fill(&surface, &VolumeOptions::default()).unwrap();
-        let check = check_volume(&surface, &mesh);
+        let check = check_volume(&surface, &mesh, &VolumeOptions::default());
         assert!(check.required_hold(), "{check:?}");
         assert!((check.volume - 1.0).abs() < 1e-9);
         // About 3 x 3 x 3 points fit inside at this spacing.
@@ -531,7 +569,7 @@ mod tests {
         for n in [2, 3, 4, 6] {
             let surface = grid_box(n);
             let mesh = fill(&surface, &VolumeOptions::default()).unwrap();
-            let check = check_volume(&surface, &mesh);
+            let check = check_volume(&surface, &mesh, &VolumeOptions::default());
             assert!(check.required_hold(), "{n}: {check:?}");
             assert!((check.volume - 1.0).abs() < 1e-12);
             // The points of the surface are the first points, unchanged.
