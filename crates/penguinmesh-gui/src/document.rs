@@ -18,7 +18,8 @@ use penguinmesh_core::ridge::{
     EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
 };
 use penguinmesh_core::spacing::{
-    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points, distribute_points_by,
+    PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
+    distribute_points_keeping,
 };
 
 use penguinmesh_core::surface::{
@@ -148,6 +149,8 @@ pub struct Document {
     search: Option<PathSearch>,
     /// The opacity of the part of each patch, 0 for a hidden part.
     patch_opacity: Vec<f32>,
+    /// The part of each patch.
+    patch_part: Vec<usize>,
     /// Largest edge length inside the faces of the surface mesh.
     pub surface_max_size: f64,
     /// How fast the edge length of the surface mesh may grow away from
@@ -245,6 +248,7 @@ impl Document {
             net: EdgeNet::new(&assembly.mesh),
             search: None,
             patch_opacity: Vec::new(),
+            patch_part: Vec::new(),
             built: surfaces.clone(),
             assembly,
             state: State { project, surfaces },
@@ -307,8 +311,18 @@ impl Document {
         );
         self.graph = ridges.graph(mesh);
         self.info = describe_ridges(mesh, &self.graph);
+        // The part of every patch, from one of its triangles.
+        let mut patch_part = vec![usize::MAX; self.graph.patches.len()];
+        for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
+            if patch_part[patch as usize] == usize::MAX {
+                patch_part[patch as usize] =
+                    self.assembly.part_of_triangle(t).unwrap_or(usize::MAX);
+            }
+        }
+        self.patch_part = patch_part;
         let sizes = self.assembly.ridge_sizes(ridges, size);
-        self.grid = distribute_points_by(mesh, ridges, &sizes)
+        let kept = self.assembly.ridges_kept(ridges);
+        self.grid = distribute_points_keeping(mesh, ridges, &sizes, &kept)
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         // A surface mesh belongs to the ridges it was made from, and a
@@ -417,6 +431,7 @@ impl Document {
             patch_max_size: self
                 .assembly
                 .patch_max_sizes(&self.graph, self.surface_max_size),
+            patch_kept: self.assembly.patches_kept(&self.graph),
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -579,15 +594,29 @@ impl Document {
         }
     }
 
-    /// The picture of a volume mesh cut open where `cut` says.
-    fn volume_scene(&self, mesh: &VolumeMesh, neighbors: &[[u32; 4]]) -> Scene {
+    /// The coordinate of the cutting plane along its axis.
+    fn cut_value(&self, mesh: &VolumeMesh) -> f64 {
         let axis = self.cut.axis;
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         for p in &mesh.points {
             low = low.min(p[axis]);
             high = high.max(p[axis]);
         }
-        let value = low + self.cut.position * (high - low);
+        low + self.cut.position * (high - low)
+    }
+
+    /// The coordinate of the plane the volume mesh is cut open at, along
+    /// the axis of the cut.
+    pub fn cut_coordinate(&self) -> Option<f64> {
+        self.volume
+            .as_ref()
+            .map(|volume| self.cut_value(&volume.mesh))
+    }
+
+    /// The picture of a volume mesh cut open where `cut` says.
+    fn volume_scene(&self, mesh: &VolumeMesh, neighbors: &[[u32; 4]]) -> Scene {
+        let axis = self.cut.axis;
+        let value = self.cut_value(mesh);
         self.scene.of_volume(
             mesh,
             neighbors,
@@ -916,6 +945,27 @@ impl Document {
             state.project.remove(part);
             state.surfaces.remove(part);
         })
+    }
+
+    /// The part a ridge lies on; `ridge` counts the ridges as `graph` has
+    /// them.
+    pub fn part_of_ridge(&self, ridge: usize) -> Option<usize> {
+        let first = *self.graph.ridges.get(ridge)?.points.first()?;
+        self.assembly.part_of_point(first)
+    }
+
+    /// The part a patch belongs to.
+    pub fn part_of_patch(&self, patch: usize) -> Option<usize> {
+        self.patch_part
+            .get(patch)
+            .copied()
+            .filter(|&part| part != usize::MAX)
+    }
+
+    /// Take the triangles of a part into the surface mesh as they are, or
+    /// make them anew. This can be undone.
+    pub fn set_part_kept(&mut self, part: usize, keep: bool) {
+        self.change(None, |state| state.project.parts[part].keep_mesh = keep);
     }
 
     /// Give a part a mesh size of its own, or let it follow the sizes of

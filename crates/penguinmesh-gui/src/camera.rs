@@ -64,6 +64,17 @@ impl Camera {
         perspective(FOV_Y, size.x / size.y.max(1.0), near, far) * look_at(self.eye(), self.target)
     }
 
+    /// Where the three axes of the model point on the screen: for each of
+    /// x, y and z, how far it goes to the right, how far up, and how far
+    /// towards the viewer, for a unit length.
+    pub fn axes_on_screen(&self) -> [Vec3; 3] {
+        let towards = (self.eye() - self.target).normalize();
+        let right = Vec3::Z.cross(towards).normalize();
+        let up = towards.cross(right);
+        [Vec3::X, Vec3::Y, Vec3::Z]
+            .map(|axis| Vec3::new(axis.dot(right), axis.dot(up), axis.dot(towards)))
+    }
+
     /// Rotate around the target by a pointer movement in pixels.
     pub fn orbit(&mut self, delta: Vec2) {
         self.yaw -= delta.x * 0.008;

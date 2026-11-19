@@ -640,57 +640,107 @@ impl App {
         let mut remove = None;
         ui.weak("GEOMETRY");
         let parts = document.project().parts.clone();
+        let mut pick_ridge = None;
         for (i, part) in parts.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let mut visible = part.visible;
-                if eye(ui, &mut visible)
-                    .on_hover_text("Show the part. Hidden parts are meshed all the same.")
-                    .changed()
-                {
-                    document.set_part_visible(i, visible);
-                }
-                let (kind, what) = match part.source {
-                    Source::File(_) => (Icon::File, "Read from a file."),
-                    Source::Box { .. } => (Icon::Box, "A box made here."),
-                    Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
-                };
-                icon(ui, kind).on_hover_text(what);
-                let row = ui
-                    .selectable_label(self.part == Some(i), &part.name)
-                    .on_hover_text(
-                        "Select the part; its settings are in the Geometry step. \
-                         Right-click for more.",
-                    );
-                if row.clicked() {
-                    self.part = (self.part != Some(i)).then_some(i);
-                    self.part_name = None;
-                    self.shape = None;
-                }
-                row.context_menu(|ui| {
-                    if ui
-                        .button("Settings")
-                        .on_hover_text("Go to the Geometry step, to this part.")
-                        .clicked()
+            let id = ui.make_persistent_id(("part", i));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                .show_header(ui, |ui| {
+                    let mut visible = part.visible;
+                    if eye(ui, &mut visible)
+                        .on_hover_text("Show the part. Hidden parts are meshed all the same.")
+                        .changed()
                     {
-                        ui.close();
-                        self.part = Some(i);
+                        document.set_part_visible(i, visible);
+                    }
+                    let (kind, what) = match part.source {
+                        _ if part.keep_mesh => (
+                            Icon::SurfaceMesh,
+                            "Used as the surface mesh as it is: its triangles are not made anew.",
+                        ),
+                        Source::File(_) => (Icon::File, "Read from a file."),
+                        Source::Box { .. } => (Icon::Box, "A box made here."),
+                        Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
+                    };
+                    icon(ui, kind).on_hover_text(what);
+                    let row = ui
+                        .selectable_label(self.part == Some(i), &part.name)
+                        .on_hover_text(
+                            "Select the part; its settings are in the Geometry step. \
+                         Right-click for more.",
+                        );
+                    if row.clicked() {
+                        self.part = (self.part != Some(i)).then_some(i);
                         self.part_name = None;
                         self.shape = None;
-                        go_to = Some(Mode::Geometry);
                     }
-                    if ui
-                        .button("Remove")
-                        .on_hover_text("Remove the part with its ridges. Undo brings it back.")
-                        .clicked()
-                    {
-                        ui.close();
-                        remove = Some(i);
-                    }
+                    row.context_menu(|ui| {
+                        if ui
+                            .button("Settings")
+                            .on_hover_text("Go to the Geometry step, to this part.")
+                            .clicked()
+                        {
+                            ui.close();
+                            self.part = Some(i);
+                            self.part_name = None;
+                            self.shape = None;
+                            go_to = Some(Mode::Geometry);
+                        }
+                        if ui
+                            .button("Remove")
+                            .on_hover_text("Remove the part with its ridges. Undo brings it back.")
+                            .clicked()
+                        {
+                            ui.close();
+                            remove = Some(i);
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(format!("{} ridges", part.ridges.len()));
+                    });
+                })
+                .body(|ui| {
+                    // What the part is made of: its ridges, and the faces
+                    // (patches) between them.
+                    let ridges: Vec<usize> = (0..document.info.ridges.len())
+                        .filter(|&at| document.part_of_ridge(at) == Some(i))
+                        .collect();
+                    let faces: Vec<(usize, usize)> = document
+                        .info
+                        .patches
+                        .iter()
+                        .filter(|patch| document.part_of_patch(patch.id) == Some(i))
+                        .map(|patch| (patch.id, patch.triangles))
+                        .collect();
+                    egui::CollapsingHeader::new(format!("Ridges ({})", ridges.len()))
+                        .id_salt(("ridges of part", i))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for at in ridges {
+                                let ridge = &document.info.ridges[at];
+                                let name = match &ridge.name {
+                                    Some(name) => name.clone(),
+                                    None => format!("ridge {}", ridge.id),
+                                };
+                                let row = ui
+                                    .selectable_label(self.selected.contains(&at), name)
+                                    .on_hover_text("Select the ridge and go to the Ridges step.");
+                                if row.clicked() {
+                                    pick_ridge = Some(at);
+                                }
+                                if row.hovered() && self.mode == Mode::Ridges {
+                                    self.hovered = Some(at);
+                                }
+                            }
+                        });
+                    egui::CollapsingHeader::new(format!("Faces ({})", faces.len()))
+                        .id_salt(("faces of part", i))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (face, triangles) in faces {
+                                ui.weak(format!("face {face}   {triangles} triangles"));
+                            }
+                        });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("{} ridges", part.ridges.len()));
-                });
-            });
         }
         ui.add_space(8.0);
         ui.weak("MESHES");
@@ -769,6 +819,12 @@ impl App {
         }
         if let Some(part) = remove {
             self.remove_part(part);
+        }
+        if let Some(ridge) = pick_ridge {
+            self.set_mode(Mode::Ridges);
+            self.tool = Tool::Select;
+            self.selected.clear();
+            self.selected.insert(ridge);
         }
     }
 
@@ -860,31 +916,46 @@ impl App {
                         changed = true;
                     }
                 });
-                ui.horizontal(|ui| {
-                    let mut own = part.mesh_size.is_some();
-                    let toggled = ui
-                        .checkbox(&mut own, "Mesh size")
-                        .on_hover_text(
-                            "Give the part a target edge length of its own: the spacing of \
+                let mut keep = part.keep_mesh;
+                if ui
+                    .checkbox(&mut keep, "Use as the surface mesh")
+                    .on_hover_text(
+                        "Take the triangles of this part into the surface mesh as they are, \
+                         instead of making them anew: for a part that is a surface mesh \
+                         already. Its ridges and sizes are not used then.",
+                    )
+                    .changed()
+                {
+                    document.set_part_kept(i, keep);
+                    changed = true;
+                }
+                ui.add_enabled_ui(!part.keep_mesh, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut own = part.mesh_size.is_some();
+                        let toggled = ui
+                            .checkbox(&mut own, "Mesh size")
+                            .on_hover_text(
+                                "Give the part a target edge length of its own: the spacing of \
                              the grid points on its ridges and the largest edge in its faces. \
                              Otherwise it follows the sizes of the whole project.",
-                        )
-                        .changed();
-                    let mut size = part.mesh_size.unwrap_or_else(|| document.segment_size());
-                    let speed = size * 0.01;
-                    let dragged = ui
-                        .add_enabled(
-                            own,
-                            egui::DragValue::new(&mut size)
-                                .speed(speed)
-                                .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
-                                .max_decimals(6),
-                        )
-                        .changed();
-                    if toggled || dragged {
-                        document.set_part_mesh_size(i, own.then_some(size));
-                        changed = true;
-                    }
+                            )
+                            .changed();
+                        let mut size = part.mesh_size.unwrap_or_else(|| document.segment_size());
+                        let speed = size * 0.01;
+                        let dragged = ui
+                            .add_enabled(
+                                own,
+                                egui::DragValue::new(&mut size)
+                                    .speed(speed)
+                                    .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
+                                    .max_decimals(6),
+                            )
+                            .changed();
+                        if toggled || dragged {
+                            document.set_part_mesh_size(i, own.then_some(size));
+                            changed = true;
+                        }
+                    });
                 });
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
@@ -1373,7 +1444,7 @@ impl App {
                     .then_some("Out of date: the surface mesh has changed since.");
                 result_box(ui, "volume result", &rows, problem.or(stale));
                 ui.separator();
-                ui.strong("Cut");
+                ui.strong("Clip");
                 let mut cut = document.cut();
                 ui.horizontal(|ui| {
                     ui.label("Axis");
@@ -1381,14 +1452,21 @@ impl App {
                         ui.radio_value(&mut cut.axis, axis, name);
                     }
                     ui.checkbox(&mut cut.flip, "Invert")
-                        .on_hover_text("Keep the tetrahedra on the other side of the cut.");
+                        .on_hover_text("Keep the tetrahedra on the other side of the plane.");
                 });
-                ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
-                    .on_hover_text(
-                        "Where the mesh is cut open. Tetrahedra are shown whole; the colour \
-                     tells their smallest dihedral angle: red near 0°, yellow at 30°, \
-                     green from 70°.",
-                    );
+                // The slider takes the whole width: the place is easier to set.
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = ui.available_width();
+                    ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
+                        .on_hover_text(
+                            "Where the mesh is clipped. Tetrahedra are shown whole; the colour \
+                             tells their smallest dihedral angle: red near 0°, yellow at 30°, \
+                             green from 70°.",
+                        );
+                });
+                if let Some(at) = document.cut_coordinate() {
+                    ui.weak(format!("{} = {at:.4}", ["x", "y", "z"][cut.axis.min(2)]));
+                }
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
                     ui.add(
@@ -1894,6 +1972,37 @@ impl App {
         let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         ui.painter()
             .image(texture, rect, whole, egui::Color32::WHITE);
+
+        // The axes of the model, in the corner: which way x, y and z point.
+        {
+            let centre = egui::pos2(rect.left() + 46.0, rect.bottom() - 46.0);
+            let length = 30.0;
+            let colors = [
+                egui::Color32::from_rgb(224, 86, 86),
+                egui::Color32::from_rgb(96, 186, 96),
+                egui::Color32::from_rgb(92, 140, 236),
+            ];
+            let mut axes: Vec<(usize, glam::Vec3)> = self
+                .camera
+                .axes_on_screen()
+                .into_iter()
+                .enumerate()
+                .collect();
+            // The one pointing away is drawn first, so that the others lie over it.
+            axes.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
+            let painter = ui.painter();
+            for (axis, on_screen) in axes {
+                let tip = centre + egui::vec2(on_screen.x, -on_screen.y) * length;
+                painter.line_segment([centre, tip], egui::Stroke::new(2.0, colors[axis]));
+                painter.text(
+                    centre + egui::vec2(on_screen.x, -on_screen.y) * (length + 9.0),
+                    egui::Align2::CENTER_CENTER,
+                    ["x", "y", "z"][axis],
+                    egui::FontId::proportional(13.0),
+                    colors[axis],
+                );
+            }
+        }
 
         // The selection rectangle being dragged.
         if let (Some(start), Some(now)) = (self.box_start, response.interact_pointer_pos()) {
