@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 290" width="680" height="290" role="img" aria-label="2-3 入れ替え" font-family="sans-serif" font-size="13">
+<rect width="680" height="290" fill="#ffffff"/>
+<polygon points="95.0,160.0 217.8,185.8 214.0,136.7" fill="#d6336c" fill-opacity="0.25" stroke="#d6336c" stroke-width="1.5" stroke-linejoin="round"/>
+<line x1="95.0" y1="160.0" x2="217.8" y2="185.8" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="217.8" y1="185.8" x2="214.0" y2="136.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="214.0" y1="136.7" x2="95.0" y2="160.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="178.3" y1="47.9" x2="95.0" y2="160.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="178.3" y1="47.9" x2="217.8" y2="185.8" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="178.3" y1="47.9" x2="214.0" y2="136.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="181.5" y1="260.3" x2="95.0" y2="160.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="181.5" y1="260.3" x2="217.8" y2="185.8" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="181.5" y1="260.3" x2="214.0" y2="136.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="95.0" cy="160.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="107.0" y="154.0" text-anchor="start" fill="#1f2933" font-weight="normal">a</text>
+<circle cx="217.8" cy="185.8" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="229.8" y="179.8" text-anchor="start" fill="#1f2933" font-weight="normal">b</text>
+<circle cx="214.0" cy="136.7" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="226.0" y="130.7" text-anchor="start" fill="#1f2933" font-weight="normal">c</text>
+<circle cx="178.3" cy="47.9" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="190.3" y="41.9" text-anchor="start" fill="#1f2933" font-weight="normal">d</text>
+<circle cx="181.5" cy="260.3" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="193.5" y="254.3" text-anchor="start" fill="#1f2933" font-weight="normal">e</text>
+<text x="165.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold">入れ替える前: 面 abc を共有する 2 つ</text>
+<line x1="420.0" y1="160.0" x2="542.8" y2="185.8" stroke="#8a96a3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 3"/>
+<line x1="542.8" y1="185.8" x2="539.0" y2="136.7" stroke="#8a96a3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 3"/>
+<line x1="539.0" y1="136.7" x2="420.0" y2="160.0" stroke="#8a96a3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 3"/>
+<line x1="503.3" y1="47.9" x2="420.0" y2="160.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="503.3" y1="47.9" x2="542.8" y2="185.8" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="503.3" y1="47.9" x2="539.0" y2="136.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="506.5" y1="260.3" x2="420.0" y2="160.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="506.5" y1="260.3" x2="542.8" y2="185.8" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="506.5" y1="260.3" x2="539.0" y2="136.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="503.3" y1="47.9" x2="506.5" y2="260.3" stroke="#d6336c" stroke-width="2.5" stroke-linecap="round"/>
+<circle cx="420.0" cy="160.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="432.0" y="154.0" text-anchor="start" fill="#1f2933" font-weight="normal">a</text>
+<circle cx="542.8" cy="185.8" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="554.8" y="179.8" text-anchor="start" fill="#1f2933" font-weight="normal">b</text>
+<circle cx="539.0" cy="136.7" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="551.0" y="130.7" text-anchor="start" fill="#1f2933" font-weight="normal">c</text>
+<circle cx="503.3" cy="47.9" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="515.3" y="41.9" text-anchor="start" fill="#1f2933" font-weight="normal">d</text>
+<circle cx="506.5" cy="260.3" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="518.5" y="254.3" text-anchor="start" fill="#1f2933" font-weight="normal">e</text>
+<text x="490.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold">入れ替えた後: 辺 de のまわりの 3 つ</text>
+<text x="340.0" y="278.0" text-anchor="middle" fill="#1f2933" font-weight="normal">同じ領域を埋めたまま、つなぎ方だけが変わる。逆向きが 3-2 入れ替え</text>
+</svg>

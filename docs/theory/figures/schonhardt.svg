@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 285" width="620" height="285" role="img" aria-label="三角柱と、ねじった三角柱" font-family="sans-serif" font-size="13">
+<rect width="620" height="285" fill="#ffffff"/>
+<polygon points="218.2,131.6 152.1,89.9 79.7,130.4" fill="#e8eef7" fill-opacity="0.6" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<line x1="218.2" y1="229.3" x2="152.1" y2="187.6" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="218.2" y1="229.3" x2="218.2" y2="131.6" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="152.1" y1="187.6" x2="79.7" y2="228.1" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="152.1" y1="187.6" x2="152.1" y2="89.9" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="79.7" y1="228.1" x2="218.2" y2="229.3" stroke="#8a96a3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 3"/>
+<line x1="79.7" y1="228.1" x2="79.7" y2="130.4" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="218.2" cy="229.3" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="152.1" cy="187.6" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="79.7" cy="228.1" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="218.2" cy="131.6" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="152.1" cy="89.9" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="79.7" cy="130.4" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="150.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold">三角柱</text>
+<polygon points="540.0,118.0 421.8,93.2 418.2,140.7" fill="#e8eef7" fill-opacity="0.6" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<line x1="528.2" y1="229.3" x2="462.1" y2="187.6" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="528.2" y1="229.3" x2="540.0" y2="118.0" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="528.2" y1="229.3" x2="421.8" y2="93.2" stroke="#d6336c" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="5 4"/>
+<line x1="462.1" y1="187.6" x2="389.7" y2="228.1" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="462.1" y1="187.6" x2="421.8" y2="93.2" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="462.1" y1="187.6" x2="418.2" y2="140.7" stroke="#d6336c" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="5 4"/>
+<line x1="389.7" y1="228.1" x2="528.2" y2="229.3" stroke="#8a96a3" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="4 3"/>
+<line x1="389.7" y1="228.1" x2="418.2" y2="140.7" stroke="#1f2933" stroke-width="1.5" stroke-linecap="round"/>
+<line x1="389.7" y1="228.1" x2="540.0" y2="118.0" stroke="#d6336c" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="5 4"/>
+<circle cx="528.2" cy="229.3" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="462.1" cy="187.6" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="389.7" cy="228.1" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="540.0" cy="118.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="421.8" cy="93.2" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="418.2" cy="140.7" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="460.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold">上面をねじる</text>
+<text x="310.0" y="250.0" text-anchor="middle" fill="#d6336c" font-weight="normal">側面は破線の対角線で内側に折れる</text>
+<text x="310.0" y="268.0" text-anchor="middle" fill="#d6336c" font-weight="normal">この 6 頂点だけでは、四面体に分けられない</text>
+</svg>
