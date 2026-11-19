@@ -5,10 +5,11 @@
 
 use glam::{DVec3, Vec2};
 use penguinmesh_core::TriMesh;
-use penguinmesh_core::ridge::RidgeGraph;
+use penguinmesh_core::ridge::{Edge, RidgeGraph};
 
 use crate::camera::Camera;
 use crate::scene::Scene;
+use crate::stroke::PointOrEdge;
 
 /// How close, in pixels, the pointer must be to a ridge or a point.
 pub const REACH: f32 = 9.0;
@@ -42,6 +43,18 @@ impl Pointer<'_> {
     }
 }
 
+/// Where on the segment from `a` to `b` the pointer is nearest, as a share
+/// of the way from `a`, and how far it is from there in pixels.
+fn nearest_on_segment(position: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
+    let along = b - a;
+    let t = if along.length_squared() > 0.0 {
+        ((position - a).dot(along) / along.length_squared()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (t, position.distance(a + t * along))
+}
+
 /// The visible ridge nearest to the pointer, within reach.
 pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Option<usize> {
     let mut candidates = Vec::new();
@@ -57,24 +70,68 @@ pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Opti
             let (Some(pa), Some(pb)) = (pointer.project(a), pointer.project(b)) else {
                 continue;
             };
-            let along = pb - pa;
-            let t = if along.length_squared() > 0.0 {
-                ((pointer.position - pa).dot(along) / along.length_squared()).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let distance = pointer.position.distance(pa + t * along);
+            let (t, distance) = nearest_on_segment(pointer.position, pa, pb);
             if distance <= REACH {
                 let nearest = DVec3::from(a).lerp(DVec3::from(b), f64::from(t));
                 candidates.push((distance, id, nearest));
             }
         }
     }
-    first_visible(mesh, pointer, candidates)
+    first_visible(mesh, pointer, candidates).map(|(_, id)| id)
 }
 
-/// The visible mesh point nearest to the pointer, within reach.
-pub fn pick_point(mesh: &TriMesh, pointer: &Pointer) -> Option<u32> {
+/// What the draw tool points at: a visible mesh point or mesh edge within
+/// reach. A point wins when the pointer is within `REACH / 2` of it, about
+/// the size of its dot, so that the ends of edges can still be clicked;
+/// farther off, the nearest edge wins, and a point only when no edge is
+/// within reach.
+pub fn pick_point_or_edge(
+    mesh: &TriMesh,
+    edges: impl IntoIterator<Item = Edge>,
+    pointer: &Pointer,
+) -> Option<PointOrEdge> {
+    let point = nearest_point(mesh, pointer);
+    if let Some((distance, point)) = point
+        && distance <= REACH / 2.0
+    {
+        return Some(PointOrEdge::Point(point));
+    }
+    pick_edge(mesh, edges, pointer).or(point.map(|(_, point)| PointOrEdge::Point(point)))
+}
+
+/// The visible mesh edge nearest to the pointer, within reach, with its
+/// end nearer to the pointer first.
+fn pick_edge(
+    mesh: &TriMesh,
+    edges: impl IntoIterator<Item = Edge>,
+    pointer: &Pointer,
+) -> Option<PointOrEdge> {
+    let mut candidates = Vec::new();
+    let mut ends = Vec::new();
+    for (a, b) in edges {
+        if !pointer.scene.is_shown(a) {
+            continue;
+        }
+        let (pa, pb) = (mesh.points[a as usize], mesh.points[b as usize]);
+        let (Some(sa), Some(sb)) = (pointer.project(pa), pointer.project(pb)) else {
+            continue;
+        };
+        let (t, distance) = nearest_on_segment(pointer.position, sa, sb);
+        if distance <= REACH {
+            let nearest = DVec3::from(pa).lerp(DVec3::from(pb), f64::from(t));
+            candidates.push((distance, ends.len(), nearest));
+            ends.push(if t <= 0.5 { (a, b) } else { (b, a) });
+        }
+    }
+    first_visible(mesh, pointer, candidates).map(|(_, i)| {
+        let (near, far) = ends[i];
+        PointOrEdge::Edge { near, far }
+    })
+}
+
+/// The visible mesh point nearest to the pointer within reach, with its
+/// distance in pixels.
+fn nearest_point(mesh: &TriMesh, pointer: &Pointer) -> Option<(f32, u32)> {
     let mut candidates = Vec::new();
     for (id, &point) in mesh.points.iter().enumerate() {
         if !pointer.scene.is_shown(id as u32) {
@@ -87,7 +144,7 @@ pub fn pick_point(mesh: &TriMesh, pointer: &Pointer) -> Option<u32> {
             }
         }
     }
-    first_visible(mesh, pointer, candidates).map(|id| id as u32)
+    first_visible(mesh, pointer, candidates).map(|(distance, id)| (distance, id as u32))
 }
 
 /// The ridges that have any part inside a rectangle of the view, given by
@@ -141,17 +198,19 @@ fn segment_meets_rect(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
     enter <= leave
 }
 
+/// The candidate nearest to the pointer that is not hidden behind the
+/// surface, as its distance and number.
 fn first_visible(
     mesh: &TriMesh,
     pointer: &Pointer,
     mut candidates: Vec<(f32, usize, DVec3)>,
-) -> Option<usize> {
+) -> Option<(f32, usize)> {
     candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
     candidates
         .into_iter()
         .take(MAX_CANDIDATES)
         .find(|&(_, _, point)| pointer.sees(mesh, point))
-        .map(|(_, id, _)| id)
+        .map(|(distance, id, _)| (distance, id))
 }
 
 /// Distance along a ray to the nearest triangle it hits (Möller–Trumbore).
@@ -279,8 +338,9 @@ mod tests {
         let f = Fixture::new();
         // The default view looks from +x, -y, +z: point 5 = (1, 0, 1) faces
         // the camera and point 2 = (0, 1, 0) is behind the cube.
-        assert_eq!(pick_point(&f.mesh, &f.pointer_at([1.0, 0.0, 1.0])), Some(5));
-        assert_eq!(pick_point(&f.mesh, &f.pointer_at([0.0, 1.0, 0.0])), None);
+        let point = |p| nearest_point(&f.mesh, &f.pointer_at(p)).map(|(_, id)| id);
+        assert_eq!(point([1.0, 0.0, 1.0]), Some(5));
+        assert_eq!(point([0.0, 1.0, 0.0]), None);
     }
 
     #[test]
@@ -324,11 +384,64 @@ mod tests {
         assert_eq!(all.len(), 12);
     }
 
+    fn edges(mesh: &TriMesh) -> Vec<Edge> {
+        penguinmesh_core::ridge::EdgeNet::new(mesh)
+            .edges()
+            .collect()
+    }
+
+    #[test]
+    fn draw_tool_points_at_points_first_then_at_edges() {
+        let f = Fixture::new();
+        let edges = edges(&f.mesh);
+        let target =
+            |point| pick_point_or_edge(&f.mesh, edges.iter().copied(), &f.pointer_at(point));
+        assert_eq!(target([1.0, 0.0, 1.0]), Some(PointOrEdge::Point(5)));
+        // A quarter of the way along the edge from point 1 to point 5.
+        assert_eq!(
+            target([1.0, 0.0, 0.25]),
+            Some(PointOrEdge::Edge { near: 1, far: 5 })
+        );
+        assert_eq!(
+            target([1.0, 0.0, 0.75]),
+            Some(PointOrEdge::Edge { near: 5, far: 1 })
+        );
+        // The middle of a face is on the diagonal from point 1 to point 7.
+        let Some(PointOrEdge::Edge { near, far }) = target([1.0, 0.5, 0.5]) else {
+            panic!("no edge");
+        };
+        assert_eq!((near.min(far), near.max(far)), (1, 7));
+    }
+
+    #[test]
+    fn edges_behind_the_surface_or_of_hidden_parts_are_not_pointed_at() {
+        let f = Fixture::new();
+        let edges = edges(&f.mesh);
+        // The edge from point 2 = (0, 1, 0) to point 6 = (0, 1, 1) is at
+        // the back of the cube.
+        let behind = pick_point_or_edge(
+            &f.mesh,
+            edges.iter().copied(),
+            &f.pointer_at([0.0, 1.0, 0.25]),
+        );
+        assert!(
+            !matches!(behind, Some(PointOrEdge::Edge { near, far }) if near.min(far) == 2 && near.max(far) == 6),
+            "{behind:?}"
+        );
+        let hidden = Scene::new(&f.mesh, &f.graph, vec![0.0; 8]);
+        let mut pointer = f.pointer_at([1.0, 0.0, 0.25]);
+        pointer.scene = &hidden;
+        assert_eq!(
+            pick_point_or_edge(&f.mesh, edges.iter().copied(), &pointer),
+            None
+        );
+    }
+
     #[test]
     fn nothing_is_picked_on_a_flat_face_away_from_ridges() {
         let f = Fixture::new();
         let pointer = f.pointer_at([1.0, 0.5, 0.5]);
         assert_eq!(pick_ridge(&f.mesh, &f.graph, &pointer), None);
-        assert_eq!(pick_point(&f.mesh, &pointer), None);
+        assert_eq!(nearest_point(&f.mesh, &pointer), None);
     }
 }

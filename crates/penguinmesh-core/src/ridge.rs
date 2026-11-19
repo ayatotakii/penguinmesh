@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::spacing::RidgeRule;
-use crate::topology::{Side, is_sharp, same_edge, sorted_sides, unit_normals};
+use crate::topology::{Side, fold_angle, is_sharp, same_edge, sorted_sides, unit_normals};
 use crate::{BoundingBox, Error, TriMesh};
 
 /// Thresholds for ridge extraction.
@@ -824,42 +824,114 @@ impl<'a> Tracer<'a> {
     }
 }
 
+/// What a path along mesh edges makes as short as possible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathCost {
+    /// The length, with edges where the surface folds counted shorter, so
+    /// that a path between two points on a crease follows the crease, like
+    /// a magnetic lasso follows an outline in a picture. See
+    /// [`magnet_factor`].
+    #[default]
+    Magnet,
+    /// The length alone.
+    Shortest,
+}
+
+/// How much of its length an edge counts for in [`PathCost::Magnet`]:
+/// `1 - min(fold, 90°) / 180°`, where the fold is the angle between the
+/// normals of the edge's two triangles.
+///
+/// A flat edge counts for its whole length, an edge folded by a right angle
+/// or more, such as the edge of a box, for half of it, and the share falls
+/// linearly with the angle in between. Edges on the border of the surface
+/// and edges of three or more triangles bound the surface as sharply as a
+/// fold can, and count for half too; an edge next to a degenerate triangle
+/// has no fold and counts in full.
+///
+/// Because no edge counts for less than half its length, a magnet path is
+/// never more than twice as long as the shortest path: the pull of a
+/// crease can make a path go around, but not wander off. The right angle
+/// is the one constant: folds beyond it are as clear a crease as can be,
+/// so they need not pull harder.
+pub fn magnet_factor(fold: Option<f64>) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    fold.map_or(1.0, |angle| 1.0 - angle.clamp(0.0, FRAC_PI_2) / PI)
+}
+
 /// The edges of a mesh as a graph, for finding paths between points.
 pub struct EdgeNet {
     /// Both directions of every edge, sorted: the neighbours of a point are
     /// a contiguous run.
-    links: Vec<(u32, u32)>,
+    links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Link {
+    from: u32,
+    to: u32,
+    /// Share of the length the edge counts for in [`PathCost::Magnet`].
+    magnet: f64,
 }
 
 impl EdgeNet {
     pub fn new(mesh: &TriMesh) -> Self {
+        let normals = unit_normals(mesh);
         let mut links: Vec<_> = sorted_sides(mesh)
             .chunk_by(same_edge)
             .flat_map(|sides| {
                 let (a, b) = (sides[0].0, sides[0].1);
-                [(a, b), (b, a)]
+                let magnet = match sides {
+                    [s, t] => magnet_factor(fold_angle(s, t, &normals)),
+                    // A border or a non-manifold edge: as sharp as a fold counts.
+                    _ => magnet_factor(Some(std::f64::consts::FRAC_PI_2)),
+                };
+                [
+                    Link {
+                        from: a,
+                        to: b,
+                        magnet,
+                    },
+                    Link {
+                        from: b,
+                        to: a,
+                        magnet,
+                    },
+                ]
             })
             .collect();
-        links.sort_unstable();
+        links.sort_unstable_by_key(|l| (l.from, l.to));
         EdgeNet { links }
     }
 
-    fn neighbors(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
-        let start = self.links.partition_point(|l| l.0 < v);
-        self.links[start..]
+    /// The links from a point to its neighbours.
+    fn links_from(&self, v: u32) -> impl Iterator<Item = &Link> + '_ {
+        let start = self.links.partition_point(|l| l.from < v);
+        self.links[start..].iter().take_while(move |l| l.from == v)
+    }
+
+    /// Every edge once, as its two points with the smaller first, sorted.
+    pub fn edges(&self) -> impl Iterator<Item = Edge> + '_ {
+        self.links
             .iter()
-            .take_while(move |l| l.0 == v)
-            .map(|l| l.1)
+            .filter(|l| l.from < l.to)
+            .map(|l| (l.from, l.to))
     }
 
     /// Shortest path from one point to another along mesh edges, including
     /// both ends. `None` when the points are not connected.
     pub fn shortest_path(&self, mesh: &TriMesh, from: u32, to: u32) -> Option<Vec<u32>> {
-        PathSearch::new(mesh, from).path_to(self, mesh, to)
+        self.path(mesh, from, to, PathCost::Shortest)
+    }
+
+    /// The path from one point to another along mesh edges that costs
+    /// least, including both ends. `None` when the points are not connected.
+    pub fn path(&self, mesh: &TriMesh, from: u32, to: u32, cost: PathCost) -> Option<Vec<u32>> {
+        PathSearch::new(mesh, from, cost).path_to(self, mesh, to)
     }
 }
 
-/// Shortest paths along mesh edges from one point to any other (Dijkstra).
+/// Paths along mesh edges that cost least from one point to any other
+/// (Dijkstra).
 ///
 /// The search only goes as far as the targets asked for and continues from
 /// where it stopped, so asking for many targets from the same start, as
@@ -867,17 +939,19 @@ impl EdgeNet {
 /// are the same whatever the order of the questions.
 pub struct PathSearch {
     from: u32,
+    cost: PathCost,
     distance: Vec<f64>,
     previous: Vec<u32>,
-    /// Points whose shortest path is final.
+    /// Points whose path is final.
     settled: Vec<bool>,
     queue: BinaryHeap<Reached>,
 }
 
 impl PathSearch {
-    pub fn new(mesh: &TriMesh, from: u32) -> Self {
+    pub fn new(mesh: &TriMesh, from: u32, cost: PathCost) -> Self {
         let mut search = PathSearch {
             from,
+            cost,
             distance: vec![f64::INFINITY; mesh.points.len()],
             previous: vec![u32::MAX; mesh.points.len()],
             settled: vec![false; mesh.points.len()],
@@ -896,17 +970,46 @@ impl PathSearch {
         self.from
     }
 
-    /// Shortest path to `to`, including both ends. `None` when `to` cannot
-    /// be reached. `net` and `mesh` must be those the search was made for.
+    /// What the paths make as short as possible.
+    pub fn cost(&self) -> PathCost {
+        self.cost
+    }
+
+    /// Path to `to` that costs least, including both ends. `None` when `to`
+    /// cannot be reached. `net` and `mesh` must be those the search was
+    /// made for.
     pub fn path_to(&mut self, net: &EdgeNet, mesh: &TriMesh, to: u32) -> Option<Vec<u32>> {
+        self.settle(net, mesh, to)?;
+        let mut path = vec![to];
+        while *path.last().unwrap() != self.from {
+            path.push(self.previous[*path.last().unwrap() as usize]);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// What the path to `to` costs: its length in [`PathCost::Shortest`].
+    /// `None` when `to` cannot be reached.
+    pub fn cost_to(&mut self, net: &EdgeNet, mesh: &TriMesh, to: u32) -> Option<f64> {
+        self.settle(net, mesh, to)?;
+        Some(self.distance[to as usize])
+    }
+
+    /// Run the search until the path to `to` is final.
+    fn settle(&mut self, net: &EdgeNet, mesh: &TriMesh, to: u32) -> Option<()> {
         while !self.settled[to as usize] {
             let Reached { distance: d, point } = self.queue.pop()?;
             if self.settled[point as usize] {
                 continue; // an outdated queue entry
             }
             self.settled[point as usize] = true;
-            for next in net.neighbors(point) {
-                let step = norm(sub(mesh.points[next as usize], mesh.points[point as usize]));
+            for link in net.links_from(point) {
+                let next = link.to;
+                let length = norm(sub(mesh.points[next as usize], mesh.points[point as usize]));
+                let step = match self.cost {
+                    PathCost::Magnet => length * link.magnet,
+                    PathCost::Shortest => length,
+                };
                 if d + step < self.distance[next as usize] {
                     self.distance[next as usize] = d + step;
                     self.previous[next as usize] = point;
@@ -917,12 +1020,7 @@ impl PathSearch {
                 }
             }
         }
-        let mut path = vec![to];
-        while *path.last().unwrap() != self.from {
-            path.push(self.previous[*path.last().unwrap() as usize]);
-        }
-        path.reverse();
-        Some(path)
+        Some(())
     }
 }
 
@@ -1404,7 +1502,7 @@ mod tests {
     fn path_search_answers_many_targets_like_separate_searches() {
         let mesh = grid();
         let net = EdgeNet::new(&mesh);
-        let mut search = PathSearch::new(&mesh, 0);
+        let mut search = PathSearch::new(&mesh, 0, PathCost::Shortest);
         // Far target first, then nearer ones that are already settled.
         for to in [8, 4, 0, 6, 2, 8] {
             assert_eq!(
@@ -1412,6 +1510,217 @@ mod tests {
                 net.shortest_path(&mesh, 0, to)
             );
         }
+    }
+
+    /// Dijkstra by length as it was before paths could follow creases,
+    /// to check that the shortest path has stayed the same.
+    fn reference_shortest_path(mesh: &TriMesh, from: u32, to: u32) -> Option<Vec<u32>> {
+        let mut neighbors = BTreeMap::<u32, BTreeSet<u32>>::new();
+        for t in &mesh.triangles {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                neighbors.entry(a).or_default().insert(b);
+                neighbors.entry(b).or_default().insert(a);
+            }
+        }
+        let n = mesh.points.len();
+        let (mut distance, mut previous) = (vec![f64::INFINITY; n], vec![u32::MAX; n]);
+        let mut settled = vec![false; n];
+        let mut queue = BinaryHeap::new();
+        distance[from as usize] = 0.0;
+        queue.push(Reached {
+            distance: 0.0,
+            point: from,
+        });
+        while !settled[to as usize] {
+            let Reached { distance: d, point } = queue.pop()?;
+            if std::mem::replace(&mut settled[point as usize], true) {
+                continue;
+            }
+            for &next in neighbors.get(&point).into_iter().flatten() {
+                let step = norm(sub(mesh.points[next as usize], mesh.points[point as usize]));
+                if d + step < distance[next as usize] {
+                    distance[next as usize] = d + step;
+                    previous[next as usize] = point;
+                    queue.push(Reached {
+                        distance: d + step,
+                        point: next,
+                    });
+                }
+            }
+        }
+        let mut path = vec![to];
+        while *path.last().unwrap() != from {
+            path.push(previous[*path.last().unwrap() as usize]);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    #[test]
+    fn shortest_paths_are_what_they_were() {
+        for mesh in [grid(), cube()] {
+            let net = EdgeNet::new(&mesh);
+            let n = mesh.points.len() as u32;
+            for from in 0..n {
+                for to in 0..n {
+                    assert_eq!(
+                        net.path(&mesh, from, to, PathCost::Shortest),
+                        reference_shortest_path(&mesh, from, to),
+                        "{from} to {to}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn length(mesh: &TriMesh, path: &[u32]) -> f64 {
+        path.windows(2)
+            .map(|w| norm(sub(mesh.points[w[1] as usize], mesh.points[w[0] as usize])))
+            .sum()
+    }
+
+    #[test]
+    fn magnet_path_follows_the_edges_of_a_box() {
+        // Points 0 = (0, 0, 0) and 3 = (1, 1, 0) are joined by the diagonal
+        // of the bottom face, and by two edges of the box around it.
+        let mesh = cube();
+        let net = EdgeNet::new(&mesh);
+        assert_eq!(net.path(&mesh, 0, 3, PathCost::Shortest), Some(vec![0, 3]));
+        let magnet = net.path(&mesh, 0, 3, PathCost::Magnet).unwrap();
+        // Of the two ways around, equally good, the one through the lower
+        // point number is taken.
+        assert_eq!(magnet, [0, 1, 3]);
+        // Along an edge of the box, both are the same.
+        assert_eq!(net.path(&mesh, 0, 1, PathCost::Magnet), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn magnet_path_follows_the_creases_of_the_sample() {
+        let mesh = crate::io::read_surface(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/box_cylinder.stl"
+        ))
+        .unwrap();
+        let net = EdgeNet::new(&mesh);
+        let at = |p: Vec3| {
+            let found = mesh.points.iter().position(|&q| norm(sub(p, q)) < 1e-6);
+            found.expect("a point of the sample") as u32
+        };
+        let height = |path: &[u32]| -> Vec<f64> {
+            path.iter().map(|&i| mesh.points[i as usize][2]).collect()
+        };
+        // Opposite corners of the bottom of the box, joined by the diagonal
+        // of its two triangles: the magnet path goes along two edges of
+        // the box instead.
+        let (from, to) = (at([0.0, 0.0, 0.0]), at([2.0, 1.0, 0.0]));
+        assert_eq!(
+            net.path(&mesh, from, to, PathCost::Shortest),
+            Some(vec![from, to])
+        );
+        let magnet = net.path(&mesh, from, to, PathCost::Magnet).unwrap();
+        assert_eq!(magnet.len(), 3);
+        assert_eq!(height(&magnet), [0.0; 3]);
+        assert!(
+            [at([2.0, 0.0, 0.0]), at([0.0, 1.0, 0.0])].contains(&magnet[1]),
+            "{magnet:?}"
+        );
+
+        // Two points a half turn apart on the rim of the top of the
+        // cylinder: the shortest path cuts across the top through the
+        // point its triangles fan from; the magnet path follows the rim.
+        let rim = |angle: f64| {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            at([1.0 + 0.3 * cos, 0.5 + 0.3 * sin, 1.7].map(|x| (x * 1e9).round() / 1e9))
+        };
+        let (from, to) = (rim(90.0), rim(270.0));
+        let shortest = net.path(&mesh, from, to, PathCost::Shortest).unwrap();
+        assert_eq!(shortest, [from, rim(0.0), to]);
+        let magnet = net.path(&mesh, from, to, PathCost::Magnet).unwrap();
+        // Half of the 32 sides of the rim.
+        assert_eq!(magnet.len(), 17);
+        assert_eq!(height(&magnet), [1.7; 17]);
+        let radius = |&i: &u32| {
+            let p = mesh.points[i as usize];
+            ((p[0] - 1.0).powi(2) + (p[1] - 0.5).powi(2)).sqrt()
+        };
+        assert!(magnet.iter().all(|i| (radius(i) - 0.3).abs() < 1e-6));
+    }
+
+    #[test]
+    fn magnet_path_follows_the_border_of_a_sheet() {
+        // Corner to corner of a flat grid: across by the diagonals, or
+        // around along the border, which bounds the surface like a crease.
+        let mesh = grid();
+        let net = EdgeNet::new(&mesh);
+        assert_eq!(
+            net.path(&mesh, 0, 8, PathCost::Shortest),
+            Some(vec![0, 4, 8])
+        );
+        assert_eq!(
+            net.path(&mesh, 0, 8, PathCost::Magnet),
+            Some(vec![0, 1, 2, 5, 8])
+        );
+    }
+
+    #[test]
+    fn magnet_paths_are_at_most_twice_as_long_as_shortest_paths() {
+        for mesh in [grid(), cube()] {
+            let net = EdgeNet::new(&mesh);
+            let n = mesh.points.len() as u32;
+            for from in 0..n {
+                for to in 0..n {
+                    let shortest = net.path(&mesh, from, to, PathCost::Shortest).unwrap();
+                    let magnet = net.path(&mesh, from, to, PathCost::Magnet).unwrap();
+                    assert!(length(&mesh, &magnet) <= 2.0 * length(&mesh, &shortest) + 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnet_factor_falls_with_the_fold() {
+        use std::f64::consts::PI;
+        assert_eq!(magnet_factor(Some(0.0)), 1.0);
+        assert_eq!(magnet_factor(Some(PI / 4.0)), 0.75);
+        assert_eq!(magnet_factor(Some(PI / 2.0)), 0.5);
+        assert_eq!(magnet_factor(Some(PI)), 0.5);
+        assert_eq!(magnet_factor(None), 1.0);
+    }
+
+    #[test]
+    fn resumed_searches_answer_like_fresh_ones_in_both_costs() {
+        for mesh in [grid(), cube()] {
+            let net = EdgeNet::new(&mesh);
+            let n = mesh.points.len() as u32;
+            for cost in [PathCost::Magnet, PathCost::Shortest] {
+                for from in 0..n {
+                    let mut search = PathSearch::new(&mesh, from, cost);
+                    assert_eq!(search.cost(), cost);
+                    // Far targets first, then nearer ones already settled.
+                    for to in (0..n).rev().chain(0..n) {
+                        assert_eq!(
+                            search.path_to(&net, &mesh, to),
+                            net.path(&mesh, from, to, cost)
+                        );
+                        let path = search.path_to(&net, &mesh, to).unwrap();
+                        let cost_to = search.cost_to(&net, &mesh, to).unwrap();
+                        if cost == PathCost::Shortest {
+                            assert!((cost_to - length(&mesh, &path)).abs() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edges_are_listed_once() {
+        let net = EdgeNet::new(&cube());
+        let edges: Vec<Edge> = net.edges().collect();
+        assert_eq!(edges.len(), 18);
+        assert!(edges.windows(2).all(|w| w[0] < w[1]));
+        assert!(edges.iter().all(|e| e.0 < e.1));
     }
 
     #[test]

@@ -462,6 +462,50 @@ fn ridge_commands_edit_the_project_step_by_step() {
 }
 
 #[test]
+fn added_ridges_keep_to_creases_unless_the_shortest_path_is_asked_for() {
+    let dir = workdir("add-ridge-cost");
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&["project", "import", "r.pmesh.json", &sample()]);
+    let listed = run(&["ridges", "r.pmesh.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let ids: Vec<String> = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].to_string())
+        .collect();
+    run(&[
+        "project",
+        "remove-ridge",
+        "r.pmesh.json",
+        "--ridge",
+        &ids.join(","),
+    ]);
+    // Points 0 = (0, 0, 0) and 2 = (2, 1, 0) are opposite corners of the
+    // bottom of the box, joined by the diagonal of its two triangles.
+    let add = |extra: &[&str]| {
+        let mut args = vec![
+            "project",
+            "add-ridge",
+            "r.pmesh.json",
+            "--part",
+            "box_cylinder",
+            "--through",
+            "0,2",
+        ];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    // By default the line goes along two edges of the box ...
+    let text = add(&[]);
+    assert!(text.contains("through 3 points"), "{text}");
+    // ... and across the diagonal when the shortest path is asked for.
+    let text = add(&["--shortest"]);
+    assert!(text.contains("through 2 points"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn parts_are_added_listed_renamed_hidden_and_removed() {
     let dir = workdir("parts");
     let run = |args: &[&str]| ok(args, &dir);

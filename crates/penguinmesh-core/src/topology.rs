@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::TriMesh;
-use crate::math::{Vec3, dot};
+use crate::math::{Vec3, cross, dot, norm};
 
 /// Edge-based health report of a triangle surface.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -74,6 +74,15 @@ pub(crate) fn is_sharp(s: &Side, t: &Side, normals: &[Option<Vec3>], cos_feature
         dot(n, m)
     };
     cos < cos_feature
+}
+
+/// Angle in radians between the normals of the two triangles at an edge,
+/// taking their orientation into account: 0 where the surface is flat, a
+/// right angle at the edge of a box. `None` when a triangle is degenerate.
+pub(crate) fn fold_angle(s: &Side, t: &Side, normals: &[Option<Vec3>]) -> Option<f64> {
+    let (n, m) = (normals[s.2]?, normals[t.2]?);
+    let m = if misoriented(s, t) { m.map(|x| -x) } else { m };
+    Some(norm(cross(n, m)).atan2(dot(n, m)))
 }
 
 /// Analyse the edges of a surface mesh.

@@ -12,6 +12,7 @@ use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
+use penguinmesh_core::ridge::PathCost;
 
 use crate::action::Action;
 use crate::camera::Camera;
@@ -21,10 +22,10 @@ use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
-use crate::pick::{Pointer, pick_point, pick_ridge, pick_ridges_in_rect};
+use crate::pick::{Pointer, pick_point_or_edge, pick_ridge, pick_ridges_in_rect};
 use crate::renderer::{Renderer, Target, ViewStyle};
 use crate::scene::{LineInstance, PointInstance};
-use crate::stroke::Stroke;
+use crate::stroke::{PointOrEdge, Stroke, addition};
 
 /// What a click in the 3D view does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +139,11 @@ pub struct App {
     hovered: Option<usize>,
     /// Add tool: the line laid so far. It becomes a ridge when finished.
     stroke: Stroke,
-    /// Add tool: the mesh point under the pointer.
-    hovered_point: Option<u32>,
-    /// Add tool: the path from the end of the line to the hovered point,
-    /// which a click would add.
+    /// Add tool: the mesh point or edge under the pointer, and the cost the
+    /// preview was found by.
+    hovered_target: Option<(PointOrEdge, PathCost)>,
+    /// Add tool: what a click on the hovered point or edge would add,
+    /// starting at the end of the line; empty when it cannot be reached.
     preview: Vec<u32>,
     /// Increases whenever the draw tool's marks change.
     marks_version: u64,
@@ -183,7 +185,7 @@ impl App {
             box_start: None,
             hovered: None,
             stroke: Stroke::default(),
-            hovered_point: None,
+            hovered_target: None,
             preview: Vec::new(),
             marks_version: 0,
             view: None,
@@ -353,7 +355,7 @@ impl App {
     /// Drop the line being drawn.
     fn cancel_stroke(&mut self) {
         self.stroke.clear();
-        self.hovered_point = None;
+        self.hovered_target = None;
         self.preview.clear();
         self.marks_version += 1;
     }
@@ -361,7 +363,7 @@ impl App {
     /// Take back the last click of the line being drawn.
     fn step_back_stroke(&mut self) {
         self.stroke.step_back();
-        self.hovered_point = None; // the preview is recomputed from the new end
+        self.hovered_target = None; // the preview is recomputed from the new end
         self.preview.clear();
         self.marks_version += 1;
     }
@@ -561,7 +563,7 @@ impl App {
         self.mode = mode;
         self.cancel_stroke();
         self.hovered = None;
-        self.hovered_point = None;
+        self.hovered_target = None;
         self.box_start = None;
         if mode != Mode::Ridges {
             self.tool = Tool::Select;
@@ -1294,9 +1296,11 @@ impl App {
                 if ui
                     .selectable_label(self.tool == Tool::Add, "Draw")
                     .on_hover_text(
-                        "Click mesh points one after another to lay a line along mesh edges. \
-                         Double-click, Enter or right-click makes it a ridge. \
-                         Backspace takes back the last point, Esc drops the line.",
+                        "Click mesh points or mesh edges one after another to lay a line \
+                         along mesh edges; a clicked edge becomes part of the line. Between \
+                         clicks the line keeps to the creases of the surface; hold Alt for \
+                         the plain shortest path. Double-click, Enter or right-click makes \
+                         it a ridge. Backspace takes back the last click, Esc drops the line.",
                     )
                     .clicked()
                 {
@@ -1895,8 +1899,8 @@ impl App {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
                     (Mode::Ridges, Tool::Add) => {
-                        "Click points: lay line · Double-click / Enter: add ridge · \
-                         Backspace: back · Esc: cancel · "
+                        "Click points or edges: lay line · Alt: shortest path · \
+                         Double-click / Enter: add ridge · Backspace: back · Esc: cancel · "
                     }
                     _ => "",
                 };
@@ -1949,7 +1953,8 @@ impl App {
         // does dragging with the left button while Ctrl is held. Dragging
         // with the wheel pressed moves the view. A plain left drag in the
         // select tool draws a selection rectangle.
-        let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        let (shift, ctrl, alt) =
+            ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
         if response.drag_started_by(egui::PointerButton::Primary)
             && self.mode == Mode::Ridges
             && self.tool == Tool::Select
@@ -1988,10 +1993,10 @@ impl App {
             match tool {
                 None => {
                     self.hovered = None;
-                    self.hovered_point = None;
+                    self.hovered_target = None;
                 }
                 Some(Tool::Select) => {
-                    self.hovered_point = None;
+                    self.hovered_target = None;
                     if let Some(pointer) = &pointer {
                         self.hovered = pick_ridge(document.mesh(), &document.graph, pointer);
                     }
@@ -2041,34 +2046,37 @@ impl App {
                 }
                 Some(Tool::Add) => {
                     self.hovered = None;
+                    // Alt asks for the plain shortest path instead of one
+                    // that keeps to the creases.
+                    let cost = if alt {
+                        PathCost::Shortest
+                    } else {
+                        PathCost::Magnet
+                    };
                     // While the view is being dragged the pointer is not
                     // pointing at anything; keep what was hovered.
                     if let Some(pointer) = &pointer {
-                        let hovered = pick_point(document.mesh(), pointer);
-                        if hovered != self.hovered_point {
-                            self.hovered_point = hovered;
-                            self.preview = match (self.stroke.last(), hovered) {
-                                (Some(from), Some(to)) if from != to => {
-                                    document.path(from, to).unwrap_or_default()
-                                }
-                                _ => Vec::new(),
-                            };
+                        let target = pick_point_or_edge(document.mesh(), document.edges(), pointer)
+                            .map(|target| (target, cost));
+                        if target != self.hovered_target {
+                            self.hovered_target = target;
+                            self.preview = target
+                                .map(|(target, cost)| preview(document, &self.stroke, target, cost))
+                                .unwrap_or_default();
                             self.marks_version += 1;
                         }
                     }
                     if response.clicked()
-                        && let Some(point) = self.hovered_point
+                        && let Some((target, cost)) = self.hovered_target
                     {
-                        match self.stroke.last() {
-                            None => self.stroke.start(point),
-                            Some(last) if last == point => {}
-                            Some(_) if self.preview.is_empty() => {
-                                self.message =
-                                    "These two points are not connected by mesh edges.".into();
-                            }
-                            Some(_) => self.stroke.extend(&self.preview),
+                        if self.preview.is_empty() {
+                            self.message =
+                                "This is not connected to the line by mesh edges.".into();
+                        } else {
+                            self.stroke.add(&self.preview);
                         }
-                        self.preview.clear();
+                        // The same target seen from the new end of the line.
+                        self.preview = preview(document, &self.stroke, target, cost);
                         self.marks_version += 1;
                     }
                     // A double click is two clicks: the first one has added
@@ -2132,7 +2140,7 @@ impl App {
                     &marked,
                     &self.stroke,
                     &self.preview,
-                    self.hovered_point,
+                    self.hovered_target.map(|(target, _)| target),
                 );
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
@@ -2472,15 +2480,27 @@ fn show_target(
     }
 }
 
+/// What a click on `target` adds to the line being drawn, found by `cost`;
+/// empty when it cannot be reached.
+fn preview(
+    document: &mut Document,
+    stroke: &Stroke,
+    target: PointOrEdge,
+    cost: PathCost,
+) -> Vec<u32> {
+    let end = stroke.last();
+    addition(stroke.points(), target, |to| document.path(end?, to, cost)).unwrap_or_default()
+}
+
 /// Marks drawn over the scene: the selected ridges, and for the draw tool
-/// the line laid so far with its clicked points, the point under the
-/// pointer, and the path a click would add.
+/// the line laid so far with its clicked points, the point or edge under
+/// the pointer, and the path a click would add.
 fn draw_marks(
     document: &Document,
     selected: &BTreeSet<usize>,
     stroke: &Stroke,
     preview: &[u32],
-    hovered: Option<u32>,
+    hovered: Option<PointOrEdge>,
 ) -> (Vec<LineInstance>, Vec<PointInstance>) {
     let local = |point: u32| {
         document
@@ -2490,7 +2510,7 @@ fn draw_marks(
     };
     let points = stroke
         .clicked()
-        .chain(hovered)
+        .chain(hovered.into_iter().flat_map(PointOrEdge::points))
         .map(|point| PointInstance {
             position: local(point),
             kind: PointInstance::MARKER,
@@ -2500,6 +2520,12 @@ fn draw_marks(
         a: local(segment[0]),
         b: local(segment[1]),
         ridge,
+    };
+    // A hovered edge is drawn like the preview even when the preview is
+    // empty because the edge cannot be reached from the line.
+    let edge = match hovered {
+        Some(PointOrEdge::Edge { near, far }) => Some([near, far]),
+        _ => None,
     };
     let lines = selected
         .iter()
@@ -2511,6 +2537,7 @@ fn draw_marks(
                 .points()
                 .windows(2)
                 .chain(preview.windows(2))
+                .chain(edge.as_ref().map(|edge| edge.as_slice()))
                 .map(|segment| line(segment, LineInstance::PREVIEW)),
         )
         .collect();

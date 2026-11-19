@@ -44,7 +44,7 @@ In the Ridges step, the tools are **Select** and **Draw**:
 
 - **Detect** finds ridges from the feature angle; **Clear** removes them all.
 - **Select** tool: click a ridge to select it, or drag a rectangle to select every ridge it touches (also hidden ones). Hold Shift to add to the selection; Shift-click removes a selected ridge; Ctrl+A selects all. Delete removes the selected ridges.
-- **Draw** tool: click mesh points one after another to lay a line along mesh edges; the path to the point under the pointer is shown as you move. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last point, Esc drops the line. The view can be turned while adding.
+- **Draw** tool: click mesh points or mesh edges one after another to lay a line along mesh edges; what a click would add is shown as you move. A clicked edge becomes part of the line: the line goes to the end of the edge it reaches first, then along the edge. Between clicks the line keeps to the creases of the surface (edges where it folds, and its borders, count as shorter, up to half their length for a right angle or more); hold Alt for the plain shortest path. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last click, Esc drops the line. The view can be turned while adding.
 - **Size for all ridges** divides every ridge into grid points about that far apart.
 - With ridges selected, **Segments** gives each of them that number of segments, and **Size** gives each the number of segments that comes closest to that length, so ridges of different lengths get different numbers. **Growth** makes the segments grow from one end to the other.
 - Changing **Size for all ridges** replaces the segments and sizes set for single ridges. **Locked** protects a ridge from that, and from settings applied to several ridges at once.
@@ -71,6 +71,8 @@ pmesh project name-ridge   case.pmesh.json --ridge 12 --name rim
 pmesh project set          case.pmesh.json --ridge rim --segments 24
 pmesh ridges case.pmesh.json
 ```
+
+`add-ridge` joins points that are not neighbours as the Draw tool does, keeping to the creases of the surface; with `--shortest` it takes the plain shortest path along mesh edges.
 
 Recipes saved by earlier versions are taken over with `pmesh project import case.pmesh.json part.stl --recipe part.recipe.json`.
 

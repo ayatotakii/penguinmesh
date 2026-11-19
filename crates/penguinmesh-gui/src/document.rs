@@ -15,7 +15,8 @@ use penguinmesh_core::io::write_volume;
 use penguinmesh_core::project::{Assembly, Project, SavedView, Source, is_project_path};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
-    EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
+    Edge, EdgeNet, PathCost, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
+    describe_ridges,
 };
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
@@ -147,7 +148,8 @@ pub struct Document {
     /// Increases whenever `scene` changes, so the view knows when to upload it.
     pub scene_version: u64,
     net: EdgeNet,
-    /// Shortest paths from the point the pointer's path last started at.
+    /// Paths from the point the pointer's path last started at, by the
+    /// cost last asked for.
     search: Option<PathSearch>,
     /// The opacity of the part of each patch, 0 for a hidden part.
     patch_opacity: Vec<f32>,
@@ -1008,14 +1010,22 @@ impl Document {
         self.change_ridges(None, |all| *all = left)
     }
 
-    /// The path along mesh edges that drawing from one point to another adds.
-    /// Asking again from the same point is cheap: the search is kept.
-    pub fn path(&mut self, from: u32, to: u32) -> Option<Vec<u32>> {
+    /// The path along mesh edges that drawing from one point to another
+    /// adds, with what it costs. Asking again from the same point with the
+    /// same cost is cheap: the search is kept.
+    pub fn path(&mut self, from: u32, to: u32, cost: PathCost) -> Option<(Vec<u32>, f64)> {
         let search = match &mut self.search {
-            Some(search) if search.from() == from => search,
-            slot => slot.insert(PathSearch::new(&self.assembly.mesh, from)),
+            Some(search) if search.from() == from && search.cost() == cost => search,
+            slot => slot.insert(PathSearch::new(&self.assembly.mesh, from, cost)),
         };
-        search.path_to(&self.net, &self.assembly.mesh, to)
+        let mesh = &self.assembly.mesh;
+        let path = search.path_to(&self.net, mesh, to)?;
+        Some((path, search.cost_to(&self.net, mesh, to)?))
+    }
+
+    /// Every edge of the mesh once, with the smaller point first.
+    pub fn edges(&self) -> impl Iterator<Item = Edge> + '_ {
+        self.net.edges()
     }
 
     /// Make a path of mesh points a ridge.
@@ -1390,7 +1400,9 @@ mod tests {
         assert_eq!(doc.graph.patches.len(), 7);
 
         // Drawing between the ends of the deleted ridge brings it back.
-        let path = doc.path(ridge[0], *ridge.last().unwrap()).unwrap();
+        let (path, _) = doc
+            .path(ridge[0], *ridge.last().unwrap(), PathCost::Magnet)
+            .unwrap();
         assert_eq!(path, ridge);
         assert!(doc.add_ridge(&path));
         assert_eq!(doc.graph.ridges.len(), 14);
@@ -1403,6 +1415,24 @@ mod tests {
         doc.redo();
         assert_eq!(doc.graph.ridges.len(), 13);
         assert!(doc.can_redo());
+    }
+
+    #[test]
+    fn a_search_is_kept_for_one_start_and_one_cost() {
+        let mut doc = sample();
+        // Points 0 and 2 are opposite corners of the bottom of the box,
+        // joined by the diagonal of its two triangles.
+        assert_eq!(doc.mesh().points[0], [0.0, 0.0, 0.0]);
+        assert_eq!(doc.mesh().points[2], [2.0, 1.0, 0.0]);
+        let shortest = doc.path(0, 2, PathCost::Shortest).unwrap().0;
+        let magnet = doc.path(0, 2, PathCost::Magnet).unwrap().0;
+        assert_eq!(shortest, [0, 2]);
+        assert_eq!(magnet.len(), 3);
+        // Switching back and forth gives each cost its own paths.
+        for _ in 0..2 {
+            assert_eq!(doc.path(0, 2, PathCost::Shortest).unwrap().0, shortest);
+            assert_eq!(doc.path(0, 2, PathCost::Magnet).unwrap().0, magnet);
+        }
     }
 
     #[test]

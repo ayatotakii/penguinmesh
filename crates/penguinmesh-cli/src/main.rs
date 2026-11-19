@@ -14,7 +14,7 @@ use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
-    EdgeNet, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
+    EdgeNet, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
 };
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
@@ -354,7 +354,8 @@ enum ProjectAction {
         corner_angle: f64,
     },
     /// Add a ridge through points of a part. Points that are not neighbours
-    /// are joined by the shortest path along mesh edges.
+    /// are joined by a path along mesh edges that keeps to the creases of
+    /// the surface, as the draw tool of the window does.
     AddRidge {
         /// Project file to change.
         project: PathBuf,
@@ -364,6 +365,10 @@ enum ProjectAction {
         /// Indices of the points of the part to pass, in order.
         #[arg(long, value_name = "POINTS", value_delimiter = ',', required = true)]
         through: Vec<u32>,
+        /// Join the points by the shortest path along mesh edges instead,
+        /// whatever the creases.
+        #[arg(long)]
+        shortest: bool,
     },
     /// Remove ridges, given by number or name as listed by `pmesh ridges`.
     RemoveRidge {
@@ -1229,6 +1234,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project: path,
             part,
             through,
+            shortest,
         } => {
             let (mut project, assembly) = open_project(&path)?;
             let part = find_parts(std::slice::from_ref(&part), &project)?[0];
@@ -1242,9 +1248,14 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let through: Vec<u32> = through.iter().map(|&p| p + range.start).collect();
             let mesh = &assembly.mesh;
             let net = EdgeNet::new(mesh);
+            let cost = if shortest {
+                PathCost::Shortest
+            } else {
+                PathCost::Magnet
+            };
             let mut line = vec![through[0]];
             for pair in through.windows(2) {
-                let piece = net.shortest_path(mesh, pair[0], pair[1]).ok_or_else(|| {
+                let piece = net.path(mesh, pair[0], pair[1], cost).ok_or_else(|| {
                     format!(
                         "points {} and {} are not connected by mesh edges",
                         pair[0] - range.start,
