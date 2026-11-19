@@ -11,7 +11,7 @@ use eframe::wgpu;
 use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
-use penguinmesh_core::project::{PROJECT_EXTENSION, Source, is_project_path};
+use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
@@ -220,6 +220,17 @@ impl App {
     /// Show a document that was opened from `path`.
     fn adopt(&mut self, path: &Path, document: Document) {
         self.camera = document.scene.fitted_camera();
+        // A project that was saved with a view opens with that view.
+        if let Some(view) = document.view
+            && view.distance.is_finite()
+            && view.distance > 0.0
+        {
+            let target = glam::DVec3::from(view.target) - document.scene.origin;
+            self.camera.target = target.as_vec3();
+            self.camera.distance = view.distance as f32;
+            self.camera.yaw = (view.yaw_deg as f32).to_radians();
+            self.camera.pitch = (view.pitch_deg as f32).to_radians().clamp(-1.55, 1.55);
+        }
         self.message = format!(
             "Opened {}: {} parts, {} ridges",
             file_name(path),
@@ -298,6 +309,15 @@ impl App {
             }
         };
         if let Some(path) = path {
+            // The view goes with the project, to go on from where it was.
+            let origin = document.scene.origin;
+            let target = self.camera.target.as_dvec3() + origin;
+            document.view = Some(SavedView {
+                target: target.to_array(),
+                distance: f64::from(self.camera.distance),
+                yaw_deg: f64::from(self.camera.yaw.to_degrees()),
+                pitch_deg: f64::from(self.camera.pitch.to_degrees()),
+            });
             self.message = match document.save(&path) {
                 Ok(()) => format!("Saved {}", file_name(&path)),
                 Err(e) => e,
@@ -500,6 +520,30 @@ impl App {
         }
     }
 
+    /// Turn the view to the part that is selected in the outliner, or to
+    /// everything that is shown. The direction of the view stays.
+    fn fit_view(&mut self) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
+        let part = self.part.and_then(|part| document.part_sphere(part));
+        self.camera = match part {
+            Some((middle, radius)) => {
+                let scene = &document.scene;
+                let middle = (glam::DVec3::from(middle) - scene.origin).as_vec3();
+                Camera::fit_to(
+                    scene.radius,
+                    middle,
+                    (radius as f32).max(1e-6 * scene.radius),
+                )
+            }
+            None => document.scene.fitted_camera(),
+        };
+        self.camera.yaw = yaw;
+        self.camera.pitch = pitch;
+    }
+
     /// Go to another step of the work, and show what belongs to it.
     fn set_mode(&mut self, mode: Mode) {
         if mode == self.mode {
@@ -642,10 +686,15 @@ impl App {
                 }
                 ui.separator();
 
-                if ui.button("Fit view").clicked()
-                    && let Some(document) = &self.document
+                if ui
+                    .button("Fit view")
+                    .on_hover_text(
+                        "Show the whole of the selected part, or of everything that is \
+                         shown if no part is selected. The direction of the view stays.",
+                    )
+                    .clicked()
                 {
-                    self.camera = document.scene.fitted_camera();
+                    self.fit_view();
                 }
             });
             if let Some(path) = self.document.as_ref().and_then(|d| d.path.as_ref()) {

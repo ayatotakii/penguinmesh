@@ -60,8 +60,25 @@ pub struct Project {
     /// surface, once it has been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_growth: Option<f64>,
+    /// From where the parts were last looked at in the window, so that the
+    /// work goes on with the same view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<SavedView>,
     #[serde(default)]
     pub parts: Vec<Part>,
+}
+
+/// A view of the parts: the point looked at, and from where.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedView {
+    /// The point in the middle of the view, in the coordinates of the parts.
+    pub target: [f64; 3],
+    /// How far the eye is from that point.
+    pub distance: f64,
+    /// The direction from the point to the eye: the angle around the z
+    /// axis, from the x axis, and the angle above the xy plane, in degrees.
+    pub yaw_deg: f64,
+    pub pitch_deg: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,6 +279,7 @@ impl Project {
             surface_growth: None,
             volume_max_size: None,
             volume_growth: None,
+            view: None,
             parts: Vec::new(),
         }
     }

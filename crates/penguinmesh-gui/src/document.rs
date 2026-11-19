@@ -12,7 +12,7 @@ use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_surface;
 use penguinmesh_core::io::write_volume;
-use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
+use penguinmesh_core::project::{Assembly, Project, SavedView, Source, is_project_path};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     EdgeNet, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
@@ -181,6 +181,8 @@ pub struct Document {
     volume_stale: bool,
     /// Where the volume mesh is cut open.
     cut: Cut,
+    /// The view the project was saved with, and the view to save it with.
+    pub view: Option<SavedView>,
     undo: Vec<State>,
     redo: Vec<State>,
     /// What the last edit changed, if it was a setting that is dragged:
@@ -229,6 +231,8 @@ impl Document {
         };
         project.segment_size = Some(size);
         let document_max_size = project.surface_max_size.unwrap_or(size);
+        // The view is not part of what undo restores.
+        let view = project.view.take();
         let volume_max_size = project.volume_max_size;
         let volume_growth = project
             .volume_growth
@@ -266,6 +270,7 @@ impl Document {
             volume_job: None,
             surface_stale: false,
             volume_stale: false,
+            view,
             // The cut faces the view as it is when a model is opened.
             cut: Cut {
                 axis: 1,
@@ -868,6 +873,7 @@ impl Document {
         let mut project = self.state.project.clone();
         project.surface_max_size = Some(self.surface_max_size);
         project.surface_growth = Some(self.surface_growth);
+        project.view = self.view;
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
         project
@@ -966,6 +972,27 @@ impl Document {
                 .copied()
                 .unwrap_or_else(|| self.segment_size()),
         }
+    }
+
+    /// The middle of a part and the radius of a sphere around it that
+    /// holds it, in the coordinates of the parts.
+    pub fn part_sphere(&self, part: usize) -> Option<([f64; 3], f64)> {
+        let range = self.assembly.points.get(part)?.clone();
+        let points = &self.assembly.mesh.points[range.start as usize..range.end as usize];
+        let first = *points.first()?;
+        let (min, max) = points.iter().fold((first, first), |(min, max), p| {
+            (
+                std::array::from_fn(|k| min[k].min(p[k])),
+                std::array::from_fn(|k| max[k].max(p[k])),
+            )
+        });
+        let middle = std::array::from_fn(|k| 0.5 * (min[k] + max[k]));
+        let radius = 0.5
+            * (0..3)
+                .map(|k| (max[k] - min[k]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+        Some((middle, radius))
     }
 
     /// The part a ridge lies on; `ridge` counts the ridges as `graph` has
@@ -1419,6 +1446,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("pmesh-gui-save-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let project = folder.join("case.pmesh.json");
+        doc.view = Some(SavedView {
+            target: [0.5, 0.25, 0.0],
+            distance: 3.0,
+            yaw_deg: -40.0,
+            pitch_deg: 15.0,
+        });
         doc.volume_max_size = Some(0.4);
         doc.volume_growth = 0.1;
         doc.save(&project).unwrap();
@@ -1429,6 +1462,7 @@ mod tests {
         assert_eq!(written, ["case.pmesh.json"]);
         let opened = Document::open(&project).unwrap();
         assert!(opened.generated.is_none());
+        assert_eq!(opened.view, doc.view);
         assert_eq!(opened.surface_max_size, 0.2);
         assert_eq!(
             (opened.volume_max_size, opened.volume_growth),
