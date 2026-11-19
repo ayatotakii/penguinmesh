@@ -48,6 +48,18 @@
     }
   },
   {
+    "name": "fine_faces",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.09,
+    "max_size": 0.02,
+    "checks": "faces that are to be much finer than the grid points on their ridges are apart: the size falls from the border to the limit, and no point of a face comes to lie on a ridge",
+    "limits": {
+      "min_angle_deg": 20.0,
+      "size_ratio": [0.4, 2.0],
+      "why": "the triangles next to a ridge have one edge of the ridge, 0.09 long, while the size falls away from it at the rate 0.25; their other edges are shorter than that one"
+    }
+  },
+  {
     "name": "sphere",
     "file": "sphere.stl",
     "size": 0.1,

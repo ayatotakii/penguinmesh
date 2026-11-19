@@ -32,7 +32,9 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         let grid = distribute_points(&mesh, &ridges, size).unwrap();
         let graph = ridges.graph(&mesh);
-        let mut options = SurfaceOptions::new(size);
+        // The faces may have a limit of their own, apart from the ridges.
+        let max_size = case["max_size"].as_f64().unwrap_or(size);
+        let mut options = SurfaceOptions::new(max_size);
         let result = match generate_surface(&mesh, &graph, &grid, &options) {
             Ok(result) => result,
             Err(error) => {
