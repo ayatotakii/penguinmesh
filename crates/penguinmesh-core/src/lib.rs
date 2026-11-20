@@ -17,6 +17,7 @@ pub mod ridge;
 pub mod spacing;
 pub mod surface;
 pub mod topology;
+pub mod transform;
 pub mod volume;
 
 pub use mesh::{BoundingBox, TriMesh};

@@ -56,6 +56,8 @@ A project (`.pmesh.json`) is a list of parts. A part is a surface file (STL, OBJ
 
 In the window, the **Outliner** lists the parts and the generated meshes. Parts are added in the Geometry step, with **Add**: **Files…** (or dropping files on the window) adds surface files as parts; **Box** and **Sphere** add an outer boundary around the parts, whose dimensions can be changed. The settings of the part selected in the outliner are shown there too. A part is removed with **Remove** there, from the menu that a right-click on its row opens, or, in the Geometry step, with the Delete key; Undo brings it back. A part can be hidden or made see-through; hidden parts are meshed all the same. A part can have a **mesh size** of its own, the target edge length on its ridges and in its faces; a new box or sphere gets one of a fifteenth of its size, so that an outer boundary comes out much coarser than the body. A part that is a surface mesh already can be **used as the surface mesh** as it is: its triangles go into the surface mesh unchanged, and its ridges and sizes are not used (`pmesh project set --part NAME --keep-mesh`, back with `--remesh`). In the outliner, a part opens to show its ridges and the faces between them; clicking a ridge there selects it in the Ridges step.
 
+A part can be placed with **Scale**, **Mirror**, **Rotate** and **Move** under its settings: it is scaled, then rotated about the x, y and z axes, then moved, all about the origin. The surface file is not changed; the project keeps the transform, and the ridges and patch settings stay with the part. Mesh sizes are not scaled with it: they are meant for the part as placed. **Duplicate** adds a copy of the part with its ridges and settings, at the same place, to be moved from there (`pmesh project transform` and `pmesh project duplicate`).
+
 The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
 ```
@@ -63,6 +65,8 @@ pmesh project import  case.pmesh.json samples/box_cylinder.stl
 pmesh project add-box case.pmesh.json --min -2,-2,-1 --max 4,3,3 --name farfield
 pmesh project list    case.pmesh.json
 pmesh project hide    case.pmesh.json farfield
+pmesh project duplicate case.pmesh.json box_cylinder
+pmesh project transform case.pmesh.json box_cylinder_2 --scale 0.5 --rotate 0,0,45 --translate 3,0,0
 pmesh project set     case.pmesh.json --part farfield --mesh-size 0.5
 pmesh project remove-ridge case.pmesh.json --ridge 0,3
 pmesh project add-ridge    case.pmesh.json --part box_cylinder --through 12,40,7

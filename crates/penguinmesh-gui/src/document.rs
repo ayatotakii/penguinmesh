@@ -23,6 +23,8 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 
+use penguinmesh_core::transform::Transform;
+
 use penguinmesh_core::surface::{
     PatchMethod, Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface,
     generate_surface_watched, structured_grid_obstacles,
@@ -132,8 +134,9 @@ pub struct Document {
     pub path: Option<PathBuf>,
     /// The surfaces of all parts side by side, with their ridges.
     assembly: Assembly,
-    /// The surfaces `assembly` was made from.
+    /// The surfaces `assembly` was made from, and how they were placed.
     built: Vec<Arc<TriMesh>>,
+    built_transforms: Vec<Transform>,
     pub report: SurfaceReport,
     /// Angle used by the next automatic detection.
     pub feature_angle: f64,
@@ -207,6 +210,8 @@ pub struct Document {
 enum Setting {
     Size,
     Rule,
+    /// Where a part is placed.
+    Transform(usize),
 }
 
 impl Document {
@@ -275,6 +280,7 @@ impl Document {
             patch_part: Vec::new(),
             ridge_targets: Vec::new(),
             built: surfaces.clone(),
+            built_transforms: project.parts.iter().map(|part| part.transform).collect(),
             assembly,
             state: State { project, surfaces },
             surface_max_size: document_max_size,
@@ -325,12 +331,21 @@ impl Document {
     /// Recompute everything that follows from the parts and the ridges.
     fn rebuild(&mut self) {
         self.assembly = self.state.project.assemble(&self.state.surfaces);
-        if !same_surfaces(&self.built, &self.state.surfaces) {
+        let transforms: Vec<Transform> = self
+            .state
+            .project
+            .parts
+            .iter()
+            .map(|part| part.transform)
+            .collect();
+        if !same_surfaces(&self.built, &self.state.surfaces) || self.built_transforms != transforms
+        {
             let mesh = &self.assembly.mesh;
             self.net = EdgeNet::new(mesh);
             self.search = None;
             self.report = inspect_surface(mesh, self.feature_angle);
             self.built = self.state.surfaces.clone();
+            self.built_transforms = transforms;
         }
         let (mesh, ridges, size) = (
             &self.assembly.mesh,
@@ -766,8 +781,8 @@ impl Document {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Write the surface of a part as it was read or made: .vtk with the
-    /// quality of every triangle, .obj or .stl.
+    /// Write the surface of a part as it is placed (ADR 0012): .vtk with
+    /// the quality of every triangle, .obj or .stl.
     pub fn export_part(
         &self,
         part: usize,
@@ -776,8 +791,10 @@ impl Document {
     ) -> Result<(), String> {
         self.journal
             .action(&Action::ExportPart(part, path.to_path_buf()));
-        write_surface(path, &self.state.surfaces[part], None, encoding)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        let placed = self.state.project.parts[part]
+            .transform
+            .apply(&self.state.surfaces[part]);
+        write_surface(path, &placed, None, encoding).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Target length of a segment on ridges without a count of their own.
@@ -858,6 +875,12 @@ impl Document {
             PartKept(part, keep) => self.set_part_kept(self.has_part(*part)?, *keep),
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
+            PartTransform(part, transform) => {
+                self.set_part_transform(self.has_part(*part)?, *transform)?
+            }
+            DuplicatePart(part) => {
+                self.duplicate_part(self.has_part(*part)?)?;
+            }
             SetPatchMethod {
                 part,
                 triangle,
@@ -1225,7 +1248,10 @@ impl Document {
             return Err("only boxes and spheres can be changed".into());
         }
         let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
-        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        // Ridges are found on the shape as it is placed: scaling
+        // differently along the axes changes the angles.
+        let placed = self.state.project.parts[part].transform.apply(&mesh);
+        let ridges = RidgeSet::detect(&placed, &RidgeOptions::default());
         let mut state = self.state.clone();
         let entry = &mut state.project.parts[part];
         entry.source = source;
@@ -1416,6 +1442,38 @@ impl Document {
         if project.set_mesh_size(part, size).is_ok() {
             self.change(Some(Setting::Size), |state| state.project = project);
         }
+    }
+
+    /// Move, turn, scale or mirror a part (ADR 0012). This can be undone;
+    /// dragging a value is one undo step.
+    pub fn set_part_transform(&mut self, part: usize, transform: Transform) -> Result<(), String> {
+        self.journal.setting(
+            &format!("transform {part}"),
+            &Action::PartTransform(part, transform),
+        );
+        let mut project = self.state.project.clone();
+        project
+            .set_transform(part, transform)
+            .map_err(|e| e.to_string())?;
+        self.change(Some(Setting::Transform(part)), |state| {
+            state.project = project
+        });
+        Ok(())
+    }
+
+    /// Add a copy of a part with its ridges and settings, at the same
+    /// place (ADR 0012). This can be undone. Returns the position of the
+    /// copy.
+    pub fn duplicate_part(&mut self, part: usize) -> Result<usize, String> {
+        self.journal.action(&Action::DuplicatePart(part));
+        let mut state = self.state.clone();
+        let copy = state
+            .project
+            .duplicate(part, None)
+            .map_err(|e| e.to_string())?;
+        state.surfaces.push(state.surfaces[part].clone());
+        self.change(None, |current| *current = state);
+        Ok(copy)
     }
 
     pub fn rename_part(&mut self, part: usize, name: &str) -> Result<(), String> {
@@ -1789,6 +1847,55 @@ mod tests {
         assert!(doc.remove_part(0));
         assert_eq!(doc.project().parts[0].name, "farfield");
         assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    #[test]
+    fn parts_are_placed_and_duplicated_with_undo() {
+        let mut doc = sample();
+        let points = doc.mesh().points.clone();
+        let ridges = doc.graph.ridges.len();
+        let moved = Transform {
+            scale: [-1.0, 1.0, 1.0],
+            rotate: [0.0, 0.0, 90.0],
+            translate: [5.0, 0.0, 0.0],
+        };
+        doc.set_part_transform(0, moved).unwrap();
+        assert_eq!(doc.mesh().points[3], moved.point(points[3]));
+        // The ridges stay, and so do their grid points in number.
+        assert_eq!(doc.graph.ridges.len(), ridges);
+        // A path search follows the moved surface.
+        let (path, _) = doc.path(0, 3, PathCost::Magnet).unwrap();
+        assert!(!path.is_empty());
+        let bad = Transform {
+            scale: [1.0, 0.0, 1.0],
+            ..Transform::IDENTITY
+        };
+        assert!(doc.set_part_transform(0, bad).is_err());
+        // Values set one after another while dragging are one step.
+        let further = Transform {
+            translate: [6.0, 0.0, 0.0],
+            ..moved
+        };
+        doc.set_part_transform(0, further).unwrap();
+        doc.set_part_transform(0, moved).unwrap();
+        doc.end_drag();
+        doc.undo();
+        assert_eq!(doc.mesh().points, points);
+        doc.redo();
+
+        let copy = doc.duplicate_part(0).unwrap();
+        assert_eq!(copy, 1);
+        assert_eq!(doc.project().parts[1].transform, moved);
+        assert_eq!(doc.graph.ridges.len(), 2 * ridges);
+        assert_eq!(doc.mesh().points.len(), 2 * points.len());
+        // The copy is placed on its own.
+        doc.set_part_transform(1, Transform::IDENTITY).unwrap();
+        doc.end_drag();
+        assert_eq!(doc.mesh().points[points.len() + 3], points[3]);
+        assert_eq!(doc.mesh().points[3], moved.point(points[3]));
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.project().parts.len(), 1);
     }
 
     #[test]

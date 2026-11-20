@@ -24,6 +24,7 @@ use penguinmesh_core::surface::{
     PatchMethod, Quads, SurfaceCheck, SurfaceOptions, check_surface, generate_surface,
     structured_grid_obstacles,
 };
+use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
     VolumeCheck, VolumeOptions, check_volume_with_quads, fill_with_quads,
 };
@@ -337,6 +338,61 @@ enum ProjectAction {
         /// Names or numbers of the parts.
         #[arg(required = true)]
         parts: Vec<String>,
+    },
+    /// Move, turn, scale or mirror parts. The surface files stay as they
+    /// are: the project keeps the transform and applies it whenever the
+    /// parts are read. It scales, then turns about the x, y and z axes in
+    /// this order, then moves; scaling and turning are about the origin.
+    /// Only what is given changes. Ridges and patch settings stay; mesh
+    /// sizes are not scaled.
+    Transform {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts.
+        #[arg(required = true)]
+        parts: Vec<String>,
+        /// Factor along x, y and z, or one factor for all three. A
+        /// negative factor mirrors along that axis.
+        #[arg(
+            long,
+            value_name = "S|SX,SY,SZ",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            conflicts_with = "reset"
+        )]
+        scale: Vec<f64>,
+        /// Angles in degrees about the x, y and z axes.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            conflicts_with = "reset"
+        )]
+        rotate: Vec<f64>,
+        /// How far to move along x, y and z.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            conflicts_with = "reset"
+        )]
+        translate: Vec<f64>,
+        /// Put the parts back where their sources have them.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Add a copy of a part, with its ridges, patch settings, sizes and
+    /// transform, at the same place. Move it with `pmesh project transform`.
+    Duplicate {
+        /// Project file to change.
+        project: PathBuf,
+        /// Name or number of the part to copy.
+        part: String,
+        /// Name of the copy. Default: the name with the first free number.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Remove parts, with their ridges.
     Remove {
@@ -1183,6 +1239,7 @@ struct PartListing<'a> {
     source: &'a Source,
     visible: bool,
     mesh_size: Option<f64>,
+    transform: &'a Transform,
     points: usize,
     triangles: usize,
     ridges: usize,
@@ -1284,6 +1341,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     source: &part.source,
                     visible: part.visible,
                     mesh_size: part.mesh_size,
+                    transform: &part.transform,
                     points: part.geometry.points,
                     triangles: part.geometry.triangles,
                     ridges: part.ridges.len(),
@@ -1299,6 +1357,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                             "source": part.source,
                             "visible": part.visible,
                             "mesh_size": part.mesh_size,
+                            "transform": part.transform,
                             "points": part.points,
                             "triangles": part.triangles,
                             "ridges": part.ridges,
@@ -1321,6 +1380,60 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let old = project.parts[at].name.clone();
             project.rename(at, &name)?;
             (path, project, format!("part '{old}' is now named '{name}'"))
+        }
+        ProjectAction::Transform {
+            project: path,
+            parts,
+            scale,
+            rotate,
+            translate,
+            reset,
+        } => {
+            let mut project = read_project(&path)?;
+            let at = find_parts(&parts, &project)?;
+            if !reset && scale.is_empty() && rotate.is_empty() && translate.is_empty() {
+                return Err("give --scale, --rotate, --translate or --reset".into());
+            }
+            let scale = match scale.as_slice() {
+                [] => None,
+                &[s] => Some([s; 3]),
+                &[x, y, z] => Some([x, y, z]),
+                _ => return Err("--scale takes one factor or three".into()),
+            };
+            let rotate = three("--rotate", &rotate)?;
+            let translate = three("--translate", &translate)?;
+            for &part in &at {
+                let mut transform = if reset {
+                    Transform::IDENTITY
+                } else {
+                    project.parts[part].transform
+                };
+                transform.scale = scale.unwrap_or(transform.scale);
+                transform.rotate = rotate.unwrap_or(transform.rotate);
+                transform.translate = translate.unwrap_or(transform.translate);
+                project.set_transform(part, transform)?;
+            }
+            let names = part_names(&project, &at);
+            let done = if reset {
+                format!("put back {names}")
+            } else {
+                format!("transformed {names}")
+            };
+            (path, project, done)
+        }
+        ProjectAction::Duplicate {
+            project: path,
+            part,
+            name,
+        } => {
+            let mut project = read_project(&path)?;
+            let at = find_parts(std::slice::from_ref(&part), &project)?[0];
+            let copy = project.duplicate(at, name.as_deref())?;
+            let done = format!(
+                "added part {copy} '{}', a copy of '{}'",
+                project.parts[copy].name, project.parts[at].name
+            );
+            (path, project, done)
         }
         ProjectAction::Show {
             project: path,
@@ -1413,7 +1526,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             };
             let mut count = 0;
             for &part in &parts {
-                let ridges = RidgeSet::detect(&surfaces[part], &options);
+                // Ridges are found on the part as it is placed: scaling
+                // differently along the axes changes the angles.
+                let placed = project.parts[part].transform.apply(&surfaces[part]);
+                let ridges = RidgeSet::detect(&placed, &options);
                 count += ridges.len();
                 project.set_ridges(part, &surfaces[part], ridges)?;
             }
@@ -1763,6 +1879,15 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
         let size = part
             .mesh_size
             .map_or_else(|| "project".to_string(), |size| size.to_string());
+        let t = part.transform;
+        let source = if t.is_identity() {
+            source
+        } else {
+            format!(
+                "{source}, scaled {:?}, turned {:?} degrees, moved {:?}",
+                t.scale, t.rotate, t.translate
+            )
+        };
         println!(
             "{:>4}  {:<16}  {:>9}  {:>6}  {:<5}  {size:<9}  {source}",
             part.number,
@@ -1772,6 +1897,24 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
             if part.visible { "yes" } else { "no" }
         );
     }
+}
+
+/// Three numbers given as X,Y,Z, if any.
+fn three(option: &str, values: &[f64]) -> Result<Option<[f64; 3]>> {
+    match values {
+        [] => Ok(None),
+        &[x, y, z] => Ok(Some([x, y, z])),
+        _ => Err(format!("{option} takes three numbers, X,Y,Z").into()),
+    }
+}
+
+/// The names of parts, quoted, for a message.
+fn part_names(project: &Project, parts: &[usize]) -> String {
+    let names: Vec<String> = parts
+        .iter()
+        .map(|&part| format!("'{}'", project.parts[part].name))
+        .collect();
+    names.join(", ")
 }
 
 /// Positions in the ridge list of the ridges given by number or name.

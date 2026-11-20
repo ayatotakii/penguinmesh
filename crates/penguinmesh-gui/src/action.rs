@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use penguinmesh_core::project::Source;
 use penguinmesh_core::surface::PatchMethod;
+use penguinmesh_core::transform::Transform;
 
 use crate::journal::{quoted, quoted_path};
 
@@ -36,6 +37,10 @@ pub enum Action {
     PartKept(usize, bool),
     PartVisible(usize, bool),
     PartOpacity(usize, f64),
+    /// Move, turn, scale or mirror a part (ADR 0012).
+    PartTransform(usize, Transform),
+    /// Add a copy of a part at the same place.
+    DuplicatePart(usize),
     /// How the faces of the patch that holds a triangle of a part are made.
     SetPatchMethod {
         part: usize,
@@ -134,6 +139,14 @@ impl fmt::Display for Action {
             PartKept(part, keep) => write!(f, "part-kept {part} {keep}"),
             PartVisible(part, visible) => write!(f, "part-visible {part} {visible}"),
             PartOpacity(part, opacity) => write!(f, "part-opacity {part} {opacity}"),
+            PartTransform(part, t) => write!(
+                f,
+                "part-transform {part} {} {} {}",
+                list(&t.scale),
+                list(&t.rotate),
+                list(&t.translate)
+            ),
+            DuplicatePart(part) => write!(f, "duplicate-part {part}"),
             SetPatchMethod {
                 part,
                 triangle,
@@ -309,6 +322,15 @@ impl std::str::FromStr for Action {
             "part-kept" => PartKept(a.value()?, a.value()?),
             "part-visible" => PartVisible(a.value()?, a.value()?),
             "part-opacity" => PartOpacity(a.value()?, a.value()?),
+            "part-transform" => PartTransform(
+                a.value()?,
+                Transform {
+                    scale: a.triple()?,
+                    rotate: a.triple()?,
+                    translate: a.triple()?,
+                },
+            ),
+            "duplicate-part" => DuplicatePart(a.value()?),
             "patch-method" => SetPatchMethod {
                 part: a.value()?,
                 triangle: a.value()?,
@@ -418,6 +440,15 @@ mod tests {
             PartKept(3, true),
             PartVisible(0, false),
             PartOpacity(1, 0.35),
+            PartTransform(
+                1,
+                Transform {
+                    scale: [-0.001, 0.001, 0.001],
+                    rotate: [0.0, 12.5, -90.0],
+                    translate: [1.0, 0.0, -2.25],
+                },
+            ),
+            DuplicatePart(2),
             SetPatchMethod {
                 part: 1,
                 triangle: 74,

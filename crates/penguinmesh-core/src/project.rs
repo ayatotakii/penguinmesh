@@ -22,6 +22,7 @@ use crate::primitive::{box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
 use crate::surface::PatchMethod;
+use crate::transform::Transform;
 use crate::{Error, TriMesh};
 
 /// Version of the project file format written by this build. Versions 1
@@ -108,6 +109,10 @@ pub struct Part {
     /// surface mesh already.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_mesh: bool,
+    /// How the surface is moved, turned, scaled or mirrored from where its
+    /// source puts it (ADR 0012).
+    #[serde(default, skip_serializing_if = "Transform::is_identity")]
+    pub transform: Transform,
     /// Size of the surface when the part was made: ridges refer to its
     /// points by number, so a file that changed since is detected.
     pub geometry: GeometrySize,
@@ -428,6 +433,7 @@ impl Project {
             opacity: 1.0,
             mesh_size: None,
             keep_mesh: false,
+            transform: Transform::IDENTITY,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),
@@ -519,6 +525,62 @@ impl Project {
         Ok(())
     }
 
+    /// Move, turn, scale or mirror a part (ADR 0012). Its ridges and patch
+    /// settings stay, as they are kept by numbers of points and triangles.
+    pub fn set_transform(&mut self, part: usize, transform: Transform) -> Result<(), Error> {
+        transform.check()?;
+        self.parts[part].transform = transform;
+        Ok(())
+    }
+
+    /// Add a copy of a part after the last one, with all its settings and
+    /// ridges (ADR 0012). Without a name, it is named after the part with
+    /// the first free number. The ridges get numbers, and their names
+    /// numbers too, that no other ridge has. Returns the position of the
+    /// copy.
+    pub fn duplicate(&mut self, part: usize, name: Option<&str>) -> Result<usize, Error> {
+        let name = match name {
+            Some(name) => {
+                self.check_new_name(name, None)?;
+                name.to_string()
+            }
+            None => self.free_name(numbered_from(&self.parts[part].name)),
+        };
+        let mut copy = self.parts[part].clone();
+        copy.name = name;
+        let mut taken: Vec<String> = self
+            .parts
+            .iter()
+            .flat_map(|part| part.ridges.lines())
+            .filter_map(|line| line.name.clone())
+            .collect();
+        let lines = copy
+            .ridges
+            .lines()
+            .iter()
+            .zip(self.next_ridge_id()..)
+            .map(|(line, id)| {
+                let name = line.name.as_deref().map(|name| {
+                    let base = numbered_from(name);
+                    let free = (2..)
+                        .map(|i| format!("{base}_{i}"))
+                        .find(|candidate| !taken.contains(candidate))
+                        .expect("some number is free");
+                    taken.push(free.clone());
+                    free
+                });
+                RidgeLine {
+                    id,
+                    name,
+                    ..line.clone()
+                }
+            })
+            .collect();
+        copy.ridges = RidgeSet::from_lines(lines);
+        self.parts.push(copy);
+        Ok(self.parts.len() - 1)
+    }
+
     pub fn rename(&mut self, part: usize, name: &str) -> Result<(), Error> {
         self.check_new_name(name, Some(part))?;
         self.parts[part].name = name.to_string();
@@ -558,8 +620,9 @@ impl Project {
     }
 
     /// Put the surfaces of the parts (as given by [`Project::surfaces`])
-    /// side by side into one surface. Points are not joined, so the parts
-    /// stay apart even where they touch.
+    /// side by side into one surface, each moved by the transform of its
+    /// part. Points are not joined, so the parts stay apart even where they
+    /// touch.
     pub fn assemble<M: Borrow<TriMesh>>(&self, surfaces: &[M]) -> Assembly {
         assert_eq!(surfaces.len(), self.parts.len(), "one surface per part");
         let mut mesh = TriMesh::default();
@@ -567,10 +630,16 @@ impl Project {
         for (part, surface) in self.parts.iter().zip(surfaces) {
             let surface: &TriMesh = surface.borrow();
             let offset = mesh.points.len() as u32;
-            mesh.points.extend_from_slice(&surface.points);
+            let transform = &part.transform;
+            mesh.points
+                .extend(surface.points.iter().map(|&p| transform.point(p)));
             let first = mesh.triangles.len();
-            mesh.triangles
-                .extend(surface.triangles.iter().map(|t| t.map(|v| v + offset)));
+            mesh.triangles.extend(
+                transform
+                    .triangles(&surface.triangles)
+                    .into_iter()
+                    .map(|t| t.map(|v| v + offset)),
+            );
             points.push(offset..mesh.points.len() as u32);
             triangles.push(first..mesh.triangles.len());
             lines.extend(part.ridges.lines().iter().map(|line| RidgeLine {
@@ -679,6 +748,21 @@ impl Project {
             )));
         }
         Ok(())
+    }
+}
+
+/// The name that `name` is a numbered copy of: `fin` for `fin_3`, and
+/// `name` itself if it ends in no number.
+fn numbered_from(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        Some((base, number))
+            if !base.is_empty()
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
     }
 }
 
@@ -864,6 +948,82 @@ mod tests {
                 .set_patch_method(&assembly, &graph, 7, PatchMethod::Triangles)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_transformed_part_is_assembled_moved_and_kept_in_the_file() {
+        let (mut project, surfaces) = two_boxes();
+        let before = project.assemble(&surfaces);
+        let transform = Transform {
+            scale: [-2.0, 1.0, 1.0],
+            rotate: [0.0, 0.0, 90.0],
+            translate: [0.0, 0.0, 3.0],
+        };
+        project.set_transform(0, transform).unwrap();
+        let after = project.assemble(&surfaces);
+        // The points of the part move; the other part stays.
+        let range = after.points[0].clone();
+        for v in range.clone() {
+            let p = before.mesh.points[v as usize];
+            assert_eq!(after.mesh.points[v as usize], transform.point(p));
+        }
+        let rest = after.points[1].clone();
+        assert_eq!(
+            after.mesh.points[rest.start as usize..],
+            before.mesh.points[rest.start as usize..]
+        );
+        // It mirrors, so its triangles turn over and still face out.
+        let t = after.triangles[0].start;
+        let [a, b, c] = before.mesh.triangles[t];
+        assert_eq!(after.mesh.triangles[t], [a, c, b]);
+        let volume: f64 = after.triangles[0]
+            .clone()
+            .map(|t| {
+                let [a, b, c] = after.mesh.triangles[t].map(|v| after.mesh.points[v as usize]);
+                a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0])
+            })
+            .sum();
+        assert!(volume > 0.0, "the mirrored box encloses {volume}");
+        // Ridges and the file keep everything.
+        assert_eq!(after.ridges, before.ridges);
+        let read = Project::from_json(&project.to_json()).unwrap();
+        assert_eq!(read, project);
+        assert!(project.to_json().contains("\"transform\""));
+        let bad = Transform {
+            scale: [0.0, 1.0, 1.0],
+            ..Transform::IDENTITY
+        };
+        assert!(project.set_transform(0, bad).is_err());
+        assert_eq!(project.parts[0].transform, transform);
+    }
+
+    #[test]
+    fn a_duplicate_has_everything_but_new_numbers_and_names() {
+        let (mut project, _) = two_boxes();
+        project.parts[0].ridges.set_name(0, Some("rim")).unwrap();
+        project.parts[0].mesh_size = Some(0.25);
+        let copy = project.duplicate(0, None).unwrap();
+        let again = project.duplicate(copy, None).unwrap();
+        assert_eq!(project.parts[copy].name, "box_3");
+        assert_eq!(project.parts[again].name, "box_4");
+        let (original, duplicate) = (&project.parts[0], &project.parts[copy]);
+        assert_eq!(duplicate.source, original.source);
+        assert_eq!(duplicate.mesh_size, Some(0.25));
+        assert_eq!(duplicate.ridges.len(), original.ridges.len());
+        for (a, b) in original.ridges.lines().iter().zip(duplicate.ridges.lines()) {
+            assert_eq!(a.points, b.points);
+            assert_eq!(a.rule, b.rule);
+        }
+        assert_eq!(duplicate.ridges.lines()[0].name.as_deref(), Some("rim_2"));
+        assert_eq!(
+            project.parts[again].ridges.lines()[0].name.as_deref(),
+            Some("rim_3")
+        );
+        // The file is still valid: names and ridge numbers are unique.
+        assert!(Project::from_json(&project.to_json()).is_ok());
+        assert!(project.duplicate(0, Some("box")).is_err());
+        assert_eq!(project.duplicate(0, Some("fin")).unwrap(), 4);
     }
 
     #[test]

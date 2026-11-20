@@ -14,6 +14,7 @@ use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::PatchMethod;
+use penguinmesh_core::transform::Transform;
 
 use crate::action::Action;
 use crate::camera::Camera;
@@ -145,6 +146,8 @@ pub struct App {
     part_name: Option<(usize, String)>,
     /// The dimensions being typed for the selected box or sphere.
     shape: Option<(usize, Source)>,
+    /// One scale factor for x, y and z.
+    uniform_scale: bool,
     /// The name being typed for the selected ridge, and which ridge
     /// (by position and number) it was started for.
     name_input: Option<((usize, u32), String)>,
@@ -198,6 +201,7 @@ impl App {
             select_patches: false,
             part_name: None,
             shape: None,
+            uniform_scale: true,
             name_input: None,
             box_start: None,
             hovered: None,
@@ -1150,6 +1154,7 @@ impl App {
         };
         let mut changed = false;
         let mut remove = None;
+        let mut duplicate = None;
         let mut import = false;
         ui.menu_button("Add", |ui| {
             if ui
@@ -1234,8 +1239,12 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         let _ = ui.button("Export…");
+                        let _ = ui.button("Duplicate");
                         let _ = ui.button("Remove");
                     });
+                    ui.separator();
+                    let mut none = Transform::IDENTITY;
+                    transform_rows(ui, &mut none, true, 1.0);
                 });
             });
         }
@@ -1334,6 +1343,16 @@ impl App {
                         };
                     }
                     if ui
+                        .button("Duplicate")
+                        .on_hover_text(
+                            "Add a copy of the part with its ridges and settings, at the \
+                             same place. Move it below.",
+                        )
+                        .clicked()
+                    {
+                        duplicate = Some(i);
+                    }
+                    if ui
                         .button("Remove")
                         .on_hover_text("Remove the part with its ridges.")
                         .clicked()
@@ -1386,7 +1405,51 @@ impl App {
                         changed = true;
                     }
                 }
+                // Where the part is placed (ADR 0012). The part follows a
+                // value while it is dragged.
+                ui.separator();
+                let mut t = part.transform;
+                let speed = f64::from(document.scene.radius) * 0.005;
+                transform_rows(ui, &mut t, self.uniform_scale, speed);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.uniform_scale, "One factor")
+                        .on_hover_text("Scale by the same factor along x, y and z.");
+                    let mut reset = false;
+                    ui.add_enabled_ui(!t.is_identity(), |ui| {
+                        reset = ui
+                            .button("Reset")
+                            .on_hover_text("Put the part back where its source has it.")
+                            .clicked();
+                    });
+                    if reset {
+                        t = Transform::IDENTITY;
+                    }
+                    if t != part.transform {
+                        self.message = match document.set_part_transform(i, t) {
+                            Ok(()) => format!("Placed {}", part.name),
+                            Err(e) => e,
+                        };
+                        changed = true;
+                    }
+                });
             });
+        }
+
+        if let Some(part) = duplicate {
+            let Some(document) = &mut self.document else {
+                return false;
+            };
+            self.message = match document.duplicate_part(part) {
+                Ok(copy) => {
+                    self.part = Some(copy);
+                    self.part_name = None;
+                    self.shape = None;
+                    format!("Added {}", document.project().parts[copy].name)
+                }
+                Err(e) => e,
+            };
+            self.clear_interaction();
+            return true;
         }
 
         if let Some(part) = remove {
@@ -3040,6 +3103,65 @@ fn click_select(
         chosen = BTreeSet::from([clicked]);
     }
     (chosen, Some(clicked))
+}
+
+/// The rows that place a part: scale, mirror, rotate and move, in the
+/// order they are applied.
+fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f64) {
+    fn value<'a>(v: &'a mut f64, speed: f64, suffix: &'static str) -> egui::DragValue<'a> {
+        egui::DragValue::new(v)
+            .speed(speed)
+            .max_decimals(6)
+            .suffix(suffix)
+            .update_while_editing(false)
+    }
+    ui.horizontal(|ui| {
+        ui.label("Scale").on_hover_text(
+            "Factors along x, y and z, about the origin. The part is scaled, then \
+             rotated, then moved. Mesh sizes are not scaled.",
+        );
+        if uniform {
+            let mut factor = t.scale[0].abs();
+            if ui
+                .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
+                .changed()
+            {
+                t.scale = t.scale.map(|s| factor.copysign(s));
+            }
+        } else {
+            for s in &mut t.scale {
+                let mut factor = s.abs();
+                if ui
+                    .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
+                    .changed()
+                {
+                    *s = factor.copysign(*s);
+                }
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Mirror")
+            .on_hover_text("Mirror the part along these axes, through the origin.");
+        for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+            if ui.selectable_label(t.scale[k] < 0.0, axis).clicked() {
+                t.scale[k] = -t.scale[k];
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Rotate")
+            .on_hover_text("Degrees about the x, y and z axes through the origin, in this order.");
+        for a in &mut t.rotate {
+            ui.add(value(a, 0.5, "°"));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Move");
+        for x in &mut t.translate {
+            ui.add(value(x, speed, ""));
+        }
+    });
 }
 
 /// The selected patches in the panel on the right, under "Selected": which

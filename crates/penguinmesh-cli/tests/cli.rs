@@ -505,6 +505,115 @@ fn added_ridges_keep_to_creases_unless_the_shortest_path_is_asked_for() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The points of an .obj file.
+fn obj_points(path: &PathBuf) -> Vec<[f64; 3]> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("v "))
+        .map(|rest| {
+            let v: Vec<f64> = rest
+                .split_whitespace()
+                .map(|w| w.parse().unwrap())
+                .collect();
+            [v[0], v[1], v[2]]
+        })
+        .collect()
+}
+
+#[test]
+fn parts_are_transformed_and_duplicated() {
+    let dir = workdir("transform");
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&[
+        "project",
+        "import",
+        "p.pmesh.json",
+        "tetra.stl",
+        "--name",
+        "body",
+    ]);
+    fails(&["project", "transform", "p.pmesh.json", "body"], &dir);
+    fails(
+        &[
+            "project",
+            "transform",
+            "p.pmesh.json",
+            "body",
+            "--scale",
+            "1,2",
+        ],
+        &dir,
+    );
+    fails(
+        &[
+            "project",
+            "transform",
+            "p.pmesh.json",
+            "body",
+            "--scale",
+            "0",
+        ],
+        &dir,
+    );
+    let text = run(&[
+        "project",
+        "transform",
+        "p.pmesh.json",
+        "body",
+        "--scale",
+        "2",
+        "--rotate",
+        "0,0,90",
+        "--translate",
+        "10,0,0",
+    ]);
+    assert!(text.contains("transformed 'body'"), "{text}");
+    // Only what is given changes.
+    run(&[
+        "project",
+        "transform",
+        "p.pmesh.json",
+        "body",
+        "--translate",
+        "10,0,-1",
+    ]);
+    run(&[
+        "project",
+        "export",
+        "p.pmesh.json",
+        "body.obj",
+        "--part",
+        "body",
+    ]);
+    let points = obj_points(&dir.join("body.obj"));
+    // (1, 0, 0) is scaled to (2, 0, 0), turned to (0, 2, 0), moved.
+    assert!(points.contains(&[10.0, 2.0, -1.0]), "{points:?}");
+    assert!(points.contains(&[10.0, 0.0, -1.0]), "{points:?}");
+    assert!(std::fs::read_to_string(dir.join("tetra.stl")).unwrap() == TETRAHEDRON);
+
+    let text = run(&["project", "duplicate", "p.pmesh.json", "body"]);
+    assert!(text.contains("'body_2', a copy of 'body'"), "{text}");
+    run(&["project", "transform", "p.pmesh.json", "body_2", "--reset"]);
+    let list = run(&["project", "list", "p.pmesh.json", "--json"]);
+    let parts: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(
+        parts[0]["transform"]["scale"],
+        serde_json::json!([2.0, 2.0, 2.0])
+    );
+    assert_eq!(
+        parts[1]["transform"]["scale"],
+        serde_json::json!([1.0, 1.0, 1.0])
+    );
+    assert_eq!(parts[0]["ridges"], parts[1]["ridges"]);
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert_eq!(saved.matches("\"transform\"").count(), 1, "{saved}");
+    // Both parts are meshed, each where it is.
+    run(&["surface", "p.pmesh.json", "--size", "0.5", "-o", "s.obj"]);
+    let points = obj_points(&dir.join("s.obj"));
+    assert!(points.contains(&[10.0, 2.0, -1.0]) && points.contains(&[1.0, 0.0, 0.0]));
+}
+
 #[test]
 fn parts_are_added_listed_renamed_hidden_and_removed() {
     let dir = workdir("parts");
