@@ -7,7 +7,7 @@ struct Globals {
     eye: vec4<f32>,            // xyz: camera position
     viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
     style: vec4<f32>,          // x: draw triangle edges; y: colour by patch;
-                               // z: selected patch (-1: none);
+                               // z: patches are selected (see `selected`);
                                // w: hovered ridge (-1: none)
     sizes: vec4<f32>,          // x: ridge width; y: highlighted ridge width;
                                // z: corner size; w: mesh point size (pixels)
@@ -22,6 +22,20 @@ struct Globals {
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;
+// One bit for every patch, set for the selected ones.
+@group(0) @binding(1) var<storage, read> selected: array<u32>;
+
+fn is_selected(patch_id: f32) -> bool {
+    if (patch_id < 0.0) {
+        return false;
+    }
+    let i = u32(patch_id + 0.5);
+    let word = i / 32u;
+    if (word >= arrayLength(&selected)) {
+        return false;
+    }
+    return ((selected[word] >> (i % 32u)) & 1u) == 1u;
+}
 
 // Lines and points lie exactly on the surface. Pulling them slightly towards
 // the camera keeps them from flickering against it.
@@ -74,9 +88,11 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     let diffuse = abs(dot(n, v));
 
     var base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
-    // The selected patch, in the colour of selections.
-    if (g.style.z >= 0.0 && in.patch_id >= 0.0 && abs(in.patch_id - g.style.z) < 0.5) {
-        base = mix(base, g.selected_color.rgb, 0.6);
+    // While patches are selected, they are drawn in the colour of
+    // selections and the others in plain grey, so that the selection
+    // stands out from the colours of the patches.
+    if (g.style.z > 0.5 && in.patch_id >= 0.0) {
+        base = select(g.surface_color.rgb, g.selected_color.rgb, is_selected(in.patch_id));
     }
     if (!front) {
         base = mix(base, g.back_color.rgb, 0.65);

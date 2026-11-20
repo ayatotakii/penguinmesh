@@ -869,6 +869,17 @@ impl Document {
                     .ok_or_else(|| format!("part {part} has no triangle {triangle}"))?;
                 self.set_patch_method(patch, *method)?;
             }
+            SetPatchMethods { patches, method } => {
+                let patches = patches
+                    .iter()
+                    .map(|&(part, triangle)| {
+                        self.assembly
+                            .patch_of_key(&self.graph, self.has_part(part)?, triangle)
+                            .ok_or_else(|| format!("part {part} has no triangle {triangle}"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.set_patch_methods(&patches, *method)?;
+            }
             SegmentSize(size) => self.set_segment_size(*size),
             RidgeSegments(ids, count) => self.set_ridge_segments(&self.ridges_at(ids)?, *count),
             RidgeSize(ids, size) => self.set_ridge_size(&self.ridges_at(ids)?, *size),
@@ -1336,6 +1347,52 @@ impl Document {
         project
             .set_patch_method(&self.assembly, &self.graph, patch, method)
             .map_err(|e| e.to_string())?;
+        self.change(None, |state| state.project = project);
+        Ok(())
+    }
+
+    /// Set how the faces of several patches are made, as one step to undo.
+    /// A structured grid is refused, and nothing is changed, if any of the
+    /// patches cannot be one; the message names each with its reason.
+    pub fn set_patch_methods(
+        &mut self,
+        patches: &[usize],
+        method: PatchMethod,
+    ) -> Result<(), String> {
+        let keys = patches
+            .iter()
+            .map(|&patch| {
+                self.assembly
+                    .patch_key(&self.graph, patch)
+                    .ok_or_else(|| format!("there is no patch {patch}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.journal.action(&Action::SetPatchMethods {
+            patches: keys,
+            method,
+        });
+        if method == PatchMethod::StructuredQuads {
+            let refused: Vec<String> = patches
+                .iter()
+                .filter_map(|&patch| {
+                    self.grid_obstacle(patch)
+                        .map(|reason| format!("patch {patch}: {reason}"))
+                })
+                .collect();
+            if !refused.is_empty() {
+                return Err(format!(
+                    "{} of the patches cannot be a structured grid ({})",
+                    refused.len(),
+                    refused.join("; ")
+                ));
+            }
+        }
+        let mut project = self.state.project.clone();
+        for &patch in patches {
+            project
+                .set_patch_method(&self.assembly, &self.graph, patch, method)
+                .map_err(|e| e.to_string())?;
+        }
         self.change(None, |state| state.project = project);
         Ok(())
     }
@@ -1874,6 +1931,53 @@ mod tests {
         assert_eq!(doc.graph.patches.len(), 1);
         assert!(doc.detect());
         assert_eq!(doc.graph.ridges.len(), 14);
+    }
+
+    #[test]
+    fn several_patches_are_set_at_once_as_one_step() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        let patches: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        // Not every patch can be a grid: nothing changes, and the reasons
+        // are given patch by patch.
+        let refused = doc
+            .set_patch_methods(&patches, PatchMethod::StructuredQuads)
+            .unwrap_err();
+        assert!(refused.contains("cannot be a structured grid"), "{refused}");
+        assert!(refused.contains("patch 5:"), "{refused}");
+        assert!(
+            patches
+                .iter()
+                .all(|&p| doc.patch_method(p) == PatchMethod::Triangles)
+        );
+        doc.set_patch_methods(&[2, 3, 6], PatchMethod::QuadDominant)
+            .unwrap();
+        for p in 0..patches.len() {
+            let expected = if [2, 3, 6].contains(&p) {
+                PatchMethod::QuadDominant
+            } else {
+                PatchMethod::Triangles
+            };
+            assert_eq!(doc.patch_method(p), expected, "patch {p}");
+        }
+        // One undo takes all three back, and nothing before them.
+        doc.undo();
+        assert!(
+            patches
+                .iter()
+                .all(|&p| doc.patch_method(p) == PatchMethod::Triangles)
+        );
+        assert_eq!(doc.segment_size(), 0.2);
+        // As written to the log and read back.
+        let action = Action::SetPatchMethods {
+            patches: vec![(0, 4), (0, 6)],
+            method: PatchMethod::QuadDominant,
+        };
+        let line = action.to_string();
+        assert_eq!(line, "patch-methods quad-dominant 0:4,0:6");
+        doc.apply(&line.parse().unwrap()).unwrap();
+        assert_eq!(doc.patch_method(2), PatchMethod::QuadDominant);
+        assert_eq!(doc.patch_method(3), PatchMethod::QuadDominant);
     }
 
     #[test]

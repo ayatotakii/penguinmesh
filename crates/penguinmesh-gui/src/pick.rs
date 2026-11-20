@@ -173,6 +173,86 @@ pub fn pick_ridges_in_rect(
         .collect()
 }
 
+/// The patches seen in a rectangle of the view, given by two opposite
+/// corners in pixels. The shown triangles are drawn, the nearest in front,
+/// into a grid of cells of at most two pixels over the rectangle, and the
+/// patches of the triangles in front in some cell are taken: patches that
+/// are hidden behind others are not.
+pub fn pick_patches_in_rect(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    pointer: &Pointer,
+    corner: Vec2,
+    opposite: Vec2,
+) -> std::collections::BTreeSet<usize> {
+    let (min, max) = (corner.min(opposite), corner.max(opposite));
+    let extent = max - min;
+    // Cells of two pixels, or larger for a large rectangle.
+    let cell = (extent.x.max(extent.y) / 512.0).max(2.0);
+    let columns = ((extent.x / cell).ceil() as usize).max(1);
+    let rows = ((extent.y / cell).ceil() as usize).max(1);
+    let mut depth = vec![f32::INFINITY; columns * rows];
+    let mut front = vec![u32::MAX; columns * rows];
+    for (t, triangle) in mesh.triangles.iter().enumerate() {
+        if !pointer.scene.is_shown(triangle[0]) {
+            continue;
+        }
+        let projected: Option<Vec<(Vec2, f32)>> = triangle
+            .iter()
+            .map(|&v| {
+                pointer.camera.project(
+                    pointer.scene.to_local(mesh.points[v as usize]),
+                    pointer.view_size,
+                )
+            })
+            .collect();
+        let Some(projected) = projected else {
+            continue; // behind the camera, at least in part
+        };
+        let [(a, wa), (b, wb), (c, wc)] = [projected[0], projected[1], projected[2]];
+        let area = (b - a).perp_dot(c - a);
+        if area == 0.0 {
+            continue;
+        }
+        let low = a.min(b).min(c).max(min);
+        let high = a.max(b).max(c).min(max);
+        if low.x > high.x || low.y > high.y {
+            continue;
+        }
+        let first = ((low - min) / cell).floor();
+        let last = ((high - min) / cell).floor();
+        for row in first.y as usize..=(last.y as usize).min(rows - 1) {
+            for column in first.x as usize..=(last.x as usize).min(columns - 1) {
+                let centre = min + Vec2::new(column as f32 + 0.5, row as f32 + 0.5) * cell;
+                // Barycentric coordinates in the view; the triangle covers
+                // the centre when they all have the sign of the area.
+                let (u, v, w) = (
+                    (c - b).perp_dot(centre - b) / area,
+                    (a - c).perp_dot(centre - c) / area,
+                    (b - a).perp_dot(centre - a) / area,
+                );
+                if u < 0.0 || v < 0.0 || w < 0.0 {
+                    continue;
+                }
+                // The distance in front of the camera: its reciprocal
+                // varies linearly over the view.
+                let distance = 1.0 / (u / wa + v / wb + w / wc);
+                let at = row * columns + column;
+                if distance < depth[at] {
+                    depth[at] = distance;
+                    front[at] = t as u32;
+                }
+            }
+        }
+    }
+    front
+        .into_iter()
+        .filter(|&t| t != u32::MAX)
+        .filter_map(|t| graph.triangle_patch.get(t as usize))
+        .map(|&p| p as usize)
+        .collect()
+}
+
 /// Whether the segment from `a` to `b` has a point in the rectangle
 /// (Liang–Barsky clipping).
 fn segment_meets_rect(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
@@ -352,6 +432,58 @@ mod tests {
         );
         assert_eq!(glass.transparent.len(), 12 * 3);
         assert!(glass.surface.is_empty());
+    }
+
+    #[test]
+    fn a_rectangle_picks_the_patches_seen_in_it() {
+        let f = Fixture::new();
+        // The faces of the cube are its six patches. The default view looks
+        // from +x, -y, +z: three faces are seen, three are behind them.
+        let patch_at = |middle: [f64; 3]| {
+            let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).unwrap();
+            f.graph.triangle_patch[t] as usize
+        };
+        let seen: std::collections::BTreeSet<usize> = [
+            patch_at([1.0, 0.5, 0.5]),
+            patch_at([0.5, 0.0, 0.5]),
+            patch_at([0.5, 0.5, 1.0]),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(seen.len(), 3);
+        let whole = pick_patches_in_rect(
+            &f.mesh,
+            &f.graph,
+            &f.pointer_at([0.5, 0.5, 0.5]),
+            Vec2::ZERO,
+            SIZE,
+        );
+        assert_eq!(whole, seen);
+        // A small rectangle about the middle of the top face: that one
+        // only.
+        let top = f.pointer_at([0.5, 0.5, 1.0]).position;
+        let small = pick_patches_in_rect(
+            &f.mesh,
+            &f.graph,
+            &f.pointer_at([0.5, 0.5, 1.0]),
+            top - Vec2::splat(3.0),
+            top + Vec2::splat(3.0),
+        );
+        assert_eq!(
+            small.into_iter().collect::<Vec<_>>(),
+            [patch_at([0.5, 0.5, 1.0])]
+        );
+        // Off the cube, nothing.
+        assert!(
+            pick_patches_in_rect(
+                &f.mesh,
+                &f.graph,
+                &f.pointer_at([0.5, 0.5, 0.5]),
+                Vec2::ZERO,
+                Vec2::splat(4.0),
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
-use penguinmesh_core::ridge::PathCost;
+use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::PatchMethod;
 
 use crate::action::Action;
@@ -23,8 +23,11 @@ use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
-use crate::pick::{Pointer, pick_point_or_edge, pick_ridge, pick_ridges_in_rect, pick_triangle};
-use crate::renderer::{Renderer, Target, ViewStyle};
+use crate::pick::{
+    Pointer, pick_patches_in_rect, pick_point_or_edge, pick_ridge, pick_ridges_in_rect,
+    pick_triangle,
+};
+use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
 use crate::stroke::{PointOrEdge, Stroke, addition};
 
@@ -100,6 +103,8 @@ struct View {
     scene_version: Option<(u64, Picture)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
+    /// The selected patches as uploaded, one bit each.
+    patch_bits: Option<Vec<u32>>,
 }
 
 pub struct App {
@@ -127,10 +132,14 @@ pub struct App {
     selected: BTreeSet<usize>,
     /// The part selected in the outliner.
     part: Option<usize>,
-    /// The patch selected in the outliner, given by a triangle of the
-    /// assembled surface in it: patches are numbered again when the
-    /// ridges change, the triangles are not.
-    patch_triangle: Option<u32>,
+    /// The patches selected in the outliner or the view, each given by its
+    /// first triangle of the assembled surface: patches are numbered again
+    /// when the ridges change, the triangles are not.
+    patch_triangles: BTreeSet<u32>,
+    /// The patch a Shift-click in the outliner selects from, given so too.
+    patch_anchor: Option<u32>,
+    /// Ridges step: the Select tool picks patches instead of ridges.
+    select_patches: bool,
     /// The name being typed for the selected part, and which part it was
     /// started for.
     part_name: Option<(usize, String)>,
@@ -184,7 +193,9 @@ impl App {
             ascii_vtk: false,
             selected: BTreeSet::new(),
             part: None,
-            patch_triangle: None,
+            patch_triangles: BTreeSet::new(),
+            patch_anchor: None,
+            select_patches: false,
             part_name: None,
             shape: None,
             name_input: None,
@@ -260,7 +271,7 @@ impl App {
         self.path_input = path.display().to_string();
         self.document = Some(document);
         self.part = None;
-        self.patch_triangle = None;
+        self.clear_patches();
         self.clear_interaction();
         if let Some(view) = &mut self.view {
             view.scene_version = None;
@@ -402,11 +413,23 @@ impl App {
         document.remove_part(part);
         self.part = None;
         // The triangles of the parts after it are numbered again.
-        self.patch_triangle = None;
+        self.clear_patches();
         self.part_name = None;
         self.shape = None;
         self.message = format!("Removed {name}");
         self.clear_interaction();
+    }
+
+    /// Whether clicks in the view and Ctrl+A pick patches: in the Surface
+    /// step, and with the Select tool of the Ridges step set to them.
+    fn picks_patches(&self) -> bool {
+        self.mode == Mode::Surface
+            || (self.mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches)
+    }
+
+    fn clear_patches(&mut self) {
+        self.patch_triangles.clear();
+        self.patch_anchor = None;
     }
 
     fn delete_selected(&mut self) {
@@ -435,7 +458,7 @@ impl App {
             }
             // Undoing may bring back or take away a part, and with it the
             // numbers of the triangles after it.
-            self.patch_triangle = None;
+            self.clear_patches();
             self.clear_interaction();
         }
     }
@@ -475,9 +498,23 @@ impl App {
         {
             self.remove_part(part);
         }
-        // The keys for ridges act in their step only.
-        let ridges = self.mode == Mode::Ridges;
-        let (delete, enter, select_all) = (delete && ridges, enter && ridges, select_all && ridges);
+        // The keys for ridges act in their step only, and on patches where
+        // they are picked.
+        let patches = self.picks_patches();
+        let ridges = self.mode == Mode::Ridges && !patches;
+        if select_all
+            && patches
+            && let Some(document) = &self.document
+        {
+            self.patch_triangles = (0..document.graph.patches.len())
+                .filter_map(|p| triangle_of(&document.graph, p))
+                .collect();
+        }
+        let (delete, enter, select_all) = (
+            delete && ridges,
+            enter && self.mode == Mode::Ridges,
+            select_all && ridges,
+        );
         // While a line is being drawn, the keys act on the line.
         let drawing = !self.stroke.is_empty();
         if delete || (undo && drawing) {
@@ -490,6 +527,7 @@ impl App {
         if escape {
             self.cancel_stroke();
             self.selected.clear();
+            self.clear_patches();
         }
         if select_all
             && self.tool == Tool::Select
@@ -758,6 +796,18 @@ impl App {
         let mut pick_ridge: Option<(usize, bool)> = None;
         let mut lock_ridge: Option<(usize, bool)> = None;
         let mut patch_method: Option<(usize, PatchMethod)> = None;
+        // The patches in the order they are listed, for Shift-click, and
+        // the ones selected now.
+        let mut order: Vec<usize> = Vec::new();
+        for i in 0..parts.len() {
+            for patch in &document.info.patches {
+                if document.part_of_patch(patch.id) == Some(i) {
+                    order.push(patch.id);
+                }
+            }
+        }
+        let chosen = patches_of(&document.graph, &self.patch_triangles);
+        let mut clicked_patch: Option<usize> = None;
         for (i, part) in parts.iter().enumerate() {
             let id = ui.make_persistent_id(("part", i));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
@@ -888,22 +938,18 @@ impl App {
                         .show(ui, |ui| {
                             for (patch, triangles) in patches {
                                 ui.horizontal(|ui| {
-                                    let selected = self.patch_triangle.is_some_and(|t| {
-                                        document.graph.triangle_patch.get(t as usize)
-                                            == Some(&(patch as u32))
-                                    });
+                                    let selected = chosen.contains(&patch);
                                     let row = ui
                                         .selectable_label(selected, format!("patch {patch}"))
                                         .on_hover_text(format!(
-                                            "Show the patch in the view; click again to take the \
-                                             selection away. {triangles} triangles of the part's surface."
+                                            "Select the patch, and show it in the view. Shift-click \
+                                             selects the patches from the one clicked before, \
+                                             Ctrl-click adds a patch or takes it away. The settings \
+                                             of the selected patches are in the panel on the right. \
+                                             {triangles} triangles of the part's surface."
                                         ));
                                     if row.clicked() {
-                                        self.patch_triangle = if selected {
-                                            None
-                                        } else {
-                                            document.graph.patches[patch].triangles.first().copied()
-                                        };
+                                        clicked_patch = Some(patch);
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let before = document.patch_method(patch);
@@ -1046,6 +1092,23 @@ impl App {
             ui.add_space(50.0);
             ui.weak(egui::RichText::new(note).small());
         });
+        if let Some(patch) = clicked_patch {
+            if self.mode == Mode::Ridges {
+                self.tool = Tool::Select;
+                self.select_patches = true;
+            }
+            let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+            let anchor = self
+                .patch_anchor
+                .and_then(|t| document.graph.triangle_patch.get(t as usize))
+                .map(|&p| p as usize);
+            let (picked, anchor) = click_select(&order, &chosen, anchor, patch, shift, ctrl);
+            self.patch_triangles = picked
+                .iter()
+                .filter_map(|&p| triangle_of(&document.graph, p))
+                .collect();
+            self.patch_anchor = anchor.and_then(|p| triangle_of(&document.graph, p));
+        }
         if let Some(mode) = go_to {
             self.set_mode(mode);
         }
@@ -1066,6 +1129,7 @@ impl App {
         if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
             self.tool = Tool::Select;
+            self.select_patches = false;
             self.stroke.clear();
             self.preview.clear();
             if !add {
@@ -1395,9 +1459,10 @@ impl App {
                 if ui
                     .selectable_label(self.tool == Tool::Select, "Select")
                     .on_hover_text(
-                        "Click a ridge to select it, or drag a rectangle to select every \
-                         ridge it touches, hidden ones too. Hold Shift to add to the selection. \
-                         Delete removes the selected ridges.",
+                        "Select ridges or patches, as Pick says. Click one, or drag a rectangle \
+                         to select every ridge it touches, hidden ones too, or every patch seen \
+                         in it. Shift or Ctrl adds to the selection; Ctrl+A selects all, Esc \
+                         nothing. Delete removes the selected ridges.",
                     )
                     .clicked()
                 {
@@ -1421,6 +1486,30 @@ impl App {
                     self.selected.clear();
                 }
             });
+            if self.tool == Tool::Select {
+                ui.horizontal(|ui| {
+                    ui.label("Pick");
+                    if ui
+                        .selectable_label(!self.select_patches, "Ridges")
+                        .on_hover_text(
+                            "Select ridges, to set how they are divided or to delete them.",
+                        )
+                        .clicked()
+                    {
+                        self.select_patches = false;
+                        self.marks_version += 1;
+                    }
+                    if ui
+                        .selectable_label(self.select_patches, "Patches")
+                        .on_hover_text("Select patches, to set how their faces are made.")
+                        .clicked()
+                    {
+                        self.select_patches = true;
+                        self.hovered = None;
+                        self.marks_version += 1;
+                    }
+                });
+            }
             ui.separator();
             ui.strong("Detect ridges");
             ui.add(
@@ -1547,6 +1636,20 @@ impl App {
                     );
                 });
             }
+            ui.separator();
+            ui.strong("Selected");
+            let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
+                .into_iter()
+                .collect();
+            let (method, clear) = patch_selection_ui(ui, document, &patches);
+            if let Some(method) = method {
+                self.message = set_methods(document, &patches, method);
+            }
+            if clear {
+                self.patch_triangles.clear();
+                self.patch_anchor = None;
+            }
+            ui.separator();
             ui.horizontal(|ui| {
                 let generating = document.is_generating();
                 if primary_button(ui, "Generate", !generating)
@@ -1599,35 +1702,54 @@ impl App {
             if let Some(generated) = &document.generated {
                 let c = &generated.check;
                 let yes = |ok: bool| if ok { "yes" } else { "NO" }.to_string();
-                let mut rows = vec![
-                    ("triangles", c.triangles.to_string()),
+                // What the mesh is made of, then what must hold, then the
+                // quality of each kind of face, then size and shape.
+                let mut counts = vec![
                     ("points", c.points.to_string()),
-                    ("min angle", format!("{:.2} deg", c.min_angle_deg)),
-                    ("mean angle", format!("{:.2} deg", c.mean_min_angle_deg)),
-                    ("min shape", format!("{:.3}", c.min_shape)),
-                    ("six-edge", format!("{:.1} %", 100.0 * c.regular_points)),
-                    (
-                        "edge/size",
-                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
-                    ),
-                    ("deviation", format!("{:.3e}", c.deviation)),
+                    ("triangles", c.triangles.to_string()),
+                ];
+                let mut required = vec![
                     ("ridges kept", yes(c.ridge_points_kept)),
                     ("manifold", yes(c.manifold)),
                     ("oriented", yes(c.oriented)),
                     ("intersections", c.self_intersections.to_string()),
                     ("folds", c.folds.to_string()),
                 ];
+                let triangles = vec![
+                    ("min angle", format!("{:.2} deg", c.min_angle_deg)),
+                    ("mean angle", format!("{:.2} deg", c.mean_min_angle_deg)),
+                    ("min shape", format!("{:.3}", c.min_shape)),
+                    ("six-edge", format!("{:.1} %", 100.0 * c.regular_points)),
+                ];
+                let mut quads = Vec::new();
                 if let Some(q) = &c.quads {
-                    rows.extend([
-                        ("quads", q.quads.to_string()),
-                        ("all convex", yes(q.not_convex == 0)),
+                    counts.push(("quads", q.quads.to_string()));
+                    if let Some(d) = &q.dominant {
+                        counts.push(("quad share", format!("{:.1} %", 100.0 * d.quad_share)));
+                    }
+                    required.push(("quads convex", yes(q.not_convex == 0)));
+                    quads = vec![
                         ("min scaled J", format!("{:.3}", q.min_scaled_jacobian)),
                         ("mean scaled J", format!("{:.3}", q.mean_scaled_jacobian)),
                         ("max angle", format!("{:.2} deg", q.max_angle_deg)),
                         ("max warp", format!("{:.2} deg", q.max_warp_deg)),
                         ("four-quad", format!("{:.1} %", 100.0 * q.regular_points)),
-                    ]);
+                    ];
                 }
+                let size = vec![
+                    (
+                        "edge/size",
+                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                    ),
+                    ("deviation", format!("{:.3e}", c.deviation)),
+                ];
+                let rows = [
+                    ("Mesh", counts),
+                    ("Required", required),
+                    ("Triangles", triangles),
+                    ("Quadrilaterals", quads),
+                    ("Size and shape", size),
+                ];
                 let problem = (!c.required_hold())
                     .then_some("The mesh does not have the required properties.");
                 let stale = document
@@ -1728,34 +1850,46 @@ impl App {
             }
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
-                let mut rows = vec![
-                    ("tetrahedra", c.tetrahedra.to_string()),
+                let mut counts = vec![
                     ("points", c.points.to_string()),
                     ("added", c.added_points.to_string()),
-                    ("min dihedral", format!("{:.2} deg", c.min_dihedral_deg)),
-                    ("max dihedral", format!("{:.2} deg", c.max_dihedral_deg)),
-                    ("mean ratio", format!("{:.3}", c.min_mean_ratio)),
-                    (
-                        "edge/size",
-                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
-                    ),
-                    ("volume", format!("{:.6e}", c.volume)),
+                    ("tetrahedra", c.tetrahedra.to_string()),
+                ];
+                let mut required = vec![
                     ("lost triangles", c.surface_triangles_missing.to_string()),
                     ("inverted", c.inverted.to_string()),
                     ("open faces", c.open_faces.to_string()),
+                    ("volume", format!("{:.6e}", c.volume)),
                 ];
+                let tetrahedra = vec![
+                    ("min dihedral", format!("{:.2} deg", c.min_dihedral_deg)),
+                    ("max dihedral", format!("{:.2} deg", c.max_dihedral_deg)),
+                    ("mean ratio", format!("{:.3}", c.min_mean_ratio)),
+                ];
+                let mut pyramids = Vec::new();
                 if let Some(p) = &c.pyramids {
-                    rows.insert(1, ("pyramids", p.pyramids.to_string()));
-                    rows.extend([
-                        (
-                            "pyramid angles",
-                            format!("{:.2} - {:.2} deg", p.min_angle_deg, p.max_angle_deg),
-                        ),
+                    counts.push(("pyramids", p.pyramids.to_string()));
+                    required.extend([
                         ("quads lost", p.quads_without.to_string()),
-                        ("pyramid sides lost", p.sides_missing.to_string()),
+                        ("sides lost", p.sides_missing.to_string()),
                         ("pyramids inverted", p.inverted.to_string()),
                     ]);
+                    pyramids.push((
+                        "angles",
+                        format!("{:.2} - {:.2} deg", p.min_angle_deg, p.max_angle_deg),
+                    ));
                 }
+                let size = vec![(
+                    "edge/size",
+                    format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                )];
+                let rows = [
+                    ("Mesh", counts),
+                    ("Required", required),
+                    ("Tetrahedra", tetrahedra),
+                    ("Pyramids", pyramids),
+                    ("Size", size),
+                ];
                 let problem = (!c.required_hold())
                     .then_some("The mesh does not have the required properties.");
                 let stale = document
@@ -1801,7 +1935,22 @@ impl App {
                 ui.weak("Not generated yet.");
             }
         }
-        if mode == Mode::Ridges {
+        if mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches {
+            ui.separator();
+            ui.strong("Selected");
+            let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
+                .into_iter()
+                .collect();
+            let (method, clear) = patch_selection_ui(ui, document, &patches);
+            if let Some(method) = method {
+                self.message = set_methods(document, &patches, method);
+            }
+            if clear {
+                self.patch_triangles.clear();
+                self.patch_anchor = None;
+            }
+        }
+        if mode == Mode::Ridges && !(self.tool == Tool::Select && self.select_patches) {
             ui.separator();
             ui.strong("Selected");
             // The ridges may just have been replaced by a button above (Detect,
@@ -2050,9 +2199,13 @@ impl App {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let hint = match (self.mode, self.tool) {
+                    (Mode::Ridges, Tool::Select) if self.select_patches => {
+                        "Click / drag: select patches · Shift: add · "
+                    }
                     (Mode::Ridges, Tool::Select) => {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
+                    (Mode::Surface, _) => "Click / drag: select patches · Shift: add · ",
                     (Mode::Ridges, Tool::Add) => {
                         "Click points or edges: lay line · Alt: shortest path · \
                          Double-click / Enter: add ridge · Backspace: back · Esc: cancel · "
@@ -2110,11 +2263,13 @@ impl App {
         // select tool draws a selection rectangle.
         let (shift, ctrl, alt) =
             ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && self.mode == Mode::Ridges
-            && self.tool == Tool::Select
-            && !ctrl
-        {
+        // Patches can be picked where they are drawn: not on the volume mesh.
+        let pickable = self.picture() != Picture::VolumeMesh;
+        // In the Surface step, and with the Select tool of the Ridges step,
+        // a left drag draws a selection rectangle.
+        let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
+            || (self.mode == Mode::Surface && pickable);
+        if response.drag_started_by(egui::PointerButton::Primary) && selecting && !ctrl {
             self.box_start = response.interact_pointer_pos();
         }
         let left_turns =
@@ -2149,22 +2304,81 @@ impl App {
                 None => {
                     self.hovered = None;
                     self.hovered_target = None;
+                    if self.mode == Mode::Surface && pickable {
+                        if response.clicked() {
+                            let triangle = pointer
+                                .as_ref()
+                                .and_then(|pointer| pick_triangle(document.mesh(), pointer))
+                                .map(|t| t as u32);
+                            let patch = view_click(
+                                &document.graph,
+                                &mut self.patch_triangles,
+                                triangle,
+                                shift || ctrl,
+                            );
+                            self.patch_anchor = patch.and_then(|p| triangle_of(&document.graph, p));
+                            self.message = patch_message(&document.graph, &self.patch_triangles);
+                        }
+                        if let Some(start) = self.box_start
+                            && response.drag_stopped()
+                        {
+                            self.box_start = None;
+                            if let Some(end) = response.interact_pointer_pos() {
+                                let local =
+                                    |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+                                let view = Pointer {
+                                    camera: &self.camera,
+                                    scene: &document.scene,
+                                    position: local(end),
+                                    view_size,
+                                };
+                                let seen = pick_patches_in_rect(
+                                    document.mesh(),
+                                    &document.graph,
+                                    &view,
+                                    local(start),
+                                    local(end),
+                                );
+                                add_patches(
+                                    &document.graph,
+                                    &mut self.patch_triangles,
+                                    &seen,
+                                    shift || ctrl,
+                                );
+                                self.message =
+                                    patch_message(&document.graph, &self.patch_triangles);
+                            }
+                        }
+                    }
                 }
                 Some(Tool::Select) => {
                     self.hovered_target = None;
-                    if let Some(pointer) = &pointer {
-                        self.hovered = pick_ridge(document.mesh(), &document.graph, pointer);
-                    }
-                    if response.clicked() {
-                        // Off the ridges, a click selects the patch under the
-                        // pointer, or nothing off the surface.
-                        let patch_triangle = match (self.hovered, &pointer) {
-                            (None, Some(pointer)) => {
-                                pick_triangle(document.mesh(), pointer).map(|t| t as u32)
-                            }
-                            _ => None,
-                        };
-                        match (self.hovered, shift) {
+                    let patches = self.select_patches;
+                    self.hovered = if patches {
+                        None
+                    } else if let Some(pointer) = &pointer {
+                        pick_ridge(document.mesh(), &document.graph, pointer)
+                    } else {
+                        self.hovered
+                    };
+                    if response.clicked() && patches {
+                        let triangle = pointer
+                            .as_ref()
+                            .filter(|_| pickable)
+                            .and_then(|pointer| pick_triangle(document.mesh(), pointer))
+                            .map(|t| t as u32);
+                        let patch = view_click(
+                            &document.graph,
+                            &mut self.patch_triangles,
+                            triangle,
+                            shift || ctrl,
+                        );
+                        self.patch_anchor = patch.and_then(|p| triangle_of(&document.graph, p));
+                        self.message = patch_message(&document.graph, &self.patch_triangles);
+                    } else if response.clicked() {
+                        // Shift or Ctrl adds the ridge or takes it away; a
+                        // click off the ridges takes the selection away.
+                        match (self.hovered, shift || ctrl) {
                             (Some(ridge), true) => {
                                 if !self.selected.remove(&ridge) {
                                     self.selected.insert(ridge);
@@ -2176,13 +2390,6 @@ impl App {
                             }
                             (None, true) => {}
                             (None, false) => self.selected.clear(),
-                        }
-                        if self.hovered.is_none() {
-                            self.patch_triangle = patch_triangle;
-                            if let Some(t) = patch_triangle {
-                                let patch = document.graph.triangle_patch[t as usize];
-                                self.message = format!("Selected patch {patch}");
-                            }
                         }
                     }
                     if let Some(start) = self.box_start
@@ -2198,19 +2405,42 @@ impl App {
                                 position: local(end),
                                 view_size,
                             };
-                            let picked = pick_ridges_in_rect(
-                                document.mesh(),
-                                &document.graph,
-                                &view,
-                                local(start),
-                                local(end),
-                            );
-                            // The rectangle replaces the selection unless Shift is held.
-                            if !shift {
-                                self.selected.clear();
+                            if patches {
+                                let seen = if pickable {
+                                    pick_patches_in_rect(
+                                        document.mesh(),
+                                        &document.graph,
+                                        &view,
+                                        local(start),
+                                        local(end),
+                                    )
+                                } else {
+                                    BTreeSet::new()
+                                };
+                                add_patches(
+                                    &document.graph,
+                                    &mut self.patch_triangles,
+                                    &seen,
+                                    shift || ctrl,
+                                );
+                                self.message =
+                                    patch_message(&document.graph, &self.patch_triangles);
+                            } else {
+                                let picked = pick_ridges_in_rect(
+                                    document.mesh(),
+                                    &document.graph,
+                                    &view,
+                                    local(start),
+                                    local(end),
+                                );
+                                // The rectangle replaces the selection
+                                // unless Shift or Ctrl is held.
+                                if !(shift || ctrl) {
+                                    self.selected.clear();
+                                }
+                                self.message = format!("Selected {} ridges", picked.len());
+                                self.selected.extend(picked);
                             }
-                            self.message = format!("Selected {} ridges", picked.len());
-                            self.selected.extend(picked);
                         }
                     }
                 }
@@ -2261,12 +2491,14 @@ impl App {
 
         // Draw into the off-screen target and show it.
         let picture = self.picture();
+        let picks_patches = self.picks_patches();
         let view = self.view.get_or_insert_with(|| View {
             renderer: Renderer::new(&render_state.device),
             target: None,
             texture: None,
             scene_version: None,
             marks: None,
+            patch_bits: None,
         });
         let pixels_per_point = ui.ctx().pixels_per_point();
         let width = (view_size.x * pixels_per_point).round().max(1.0) as u32;
@@ -2296,7 +2528,7 @@ impl App {
             // The selected ridges are marked in the Ridges step only: in
             // the other steps the selection is kept but is not what is
             // being worked on, and would lie over a mesh it has no part in.
-            let marked = if self.mode == Mode::Ridges {
+            let marked = if self.mode == Mode::Ridges && !picks_patches {
                 self.selected.clone()
             } else {
                 BTreeSet::new()
@@ -2316,16 +2548,24 @@ impl App {
                     .set_overlay(&render_state.device, &lines, &points);
                 view.marks = Some((self.marks_version, marked));
             }
+            let bits = patch_bits(patches_of(&document.graph, &self.patch_triangles));
+            if view.patch_bits.as_ref() != Some(&bits) {
+                view.renderer.set_selected_patches(
+                    &render_state.device,
+                    &render_state.queue,
+                    &bits,
+                );
+                view.patch_bits = Some(bits);
+            }
         }
 
         let style = ViewStyle {
             dark: ui.visuals().dark_mode,
             mesh_points: self.mode == Mode::Ridges && self.tool == Tool::Add,
             hovered: self.hovered,
-            selected_patch: self.patch_triangle.and_then(|t| {
-                let graph = &self.document.as_ref()?.graph;
-                graph.triangle_patch.get(t as usize).map(|&p| p as usize)
-            }),
+            patch_selection: picks_patches
+                && !self.patch_triangles.is_empty()
+                && picture != Picture::VolumeMesh,
             pixels_per_point,
             // The colours of the volume mesh tell its quality: they are
             // not the colours of faces, which can be switched off.
@@ -2557,12 +2797,33 @@ fn dash(field: egui::DragValue<'_>, mixed: bool) -> egui::DragValue<'_> {
 
 /// The measurements of a generated mesh, in a section of their own: one
 /// per line, as text that can be selected and copied.
-fn result_box(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)], warning: Option<&str>) {
-    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
-    let text: String = rows
+/// The result of a generation, in groups of rows under a heading each:
+/// what belongs together stands together. Groups without rows are left
+/// out.
+fn result_box(
+    ui: &mut egui::Ui,
+    id: &str,
+    groups: &[(&str, Vec<(&str, String)>)],
+    warning: Option<&str>,
+) {
+    let width = groups
         .iter()
-        .map(|(name, value)| format!("{name:<width$}  {value}\n"))
-        .collect();
+        .flat_map(|(_, rows)| rows.iter().map(|(name, _)| name.len()))
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    let mut lines = 0;
+    for (heading, rows) in groups.iter().filter(|(_, rows)| !rows.is_empty()) {
+        if lines > 0 {
+            text.push('\n');
+            lines += 1;
+        }
+        text.push_str(&format!("{heading}\n"));
+        for (name, value) in rows {
+            text.push_str(&format!("  {name:<width$}  {value}\n"));
+        }
+        lines += 1 + rows.len();
+    }
     let text = text.trim_end().to_string();
     ui.separator();
     ui.horizontal(|ui| {
@@ -2587,7 +2848,7 @@ fn result_box(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)], warning: Opt
             .id_salt(id)
             .font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY)
-            .desired_rows(rows.len()),
+            .desired_rows(lines),
     );
 }
 
@@ -2731,6 +2992,221 @@ fn draw_marks(
 }
 
 /// The name of a way to make the faces of a patch, in the outliner.
+/// The selected patches, in increasing order, of the triangles that stand
+/// for them.
+fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> {
+    triangles
+        .iter()
+        .filter_map(|&t| graph.triangle_patch.get(t as usize))
+        .map(|&p| p as usize)
+        .collect()
+}
+
+/// The triangle that stands for a patch: its first one.
+fn triangle_of(graph: &RidgeGraph, patch: usize) -> Option<u32> {
+    graph.patches.get(patch)?.triangles.first().copied()
+}
+
+/// The selection after a click on `clicked` in a list shown in `order`,
+/// and the new anchor: Ctrl adds the item or takes it away, Shift selects
+/// the items from the anchor to it, and a plain click selects it alone, or
+/// takes the selection away if it was all that was selected.
+fn click_select(
+    order: &[usize],
+    selected: &BTreeSet<usize>,
+    anchor: Option<usize>,
+    clicked: usize,
+    shift: bool,
+    ctrl: bool,
+) -> (BTreeSet<usize>, Option<usize>) {
+    let position = |item: usize| order.iter().position(|&o| o == item);
+    if shift && let (Some(from), Some(to)) = (anchor.and_then(position), position(clicked)) {
+        let mut chosen = if ctrl {
+            selected.clone()
+        } else {
+            BTreeSet::new()
+        };
+        chosen.extend(&order[from.min(to)..=from.max(to)]);
+        return (chosen, anchor);
+    }
+    let mut chosen = selected.clone();
+    if ctrl || shift {
+        if !chosen.remove(&clicked) {
+            chosen.insert(clicked);
+        }
+    } else if chosen.len() == 1 && chosen.contains(&clicked) {
+        chosen.clear();
+    } else {
+        chosen = BTreeSet::from([clicked]);
+    }
+    (chosen, Some(clicked))
+}
+
+/// The selected patches in the panel on the right, under "Selected": which
+/// they are, and how their faces are made, set for all of them at once.
+/// Returns the way chosen, and whether the selection is to be taken away.
+fn patch_selection_ui(
+    ui: &mut egui::Ui,
+    document: &Document,
+    patches: &[usize],
+) -> (Option<PatchMethod>, bool) {
+    if patches.is_empty() {
+        // The same lines as with a selection, greyed, as for ridges, so
+        // that the panel does not jump.
+        ui.weak("No patch selected.");
+        ui.weak("Click one in the 3D view or in the outliner.");
+        ui.add_enabled_ui(false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Faces");
+                egui::ComboBox::from_id_salt("selected patches method")
+                    .selected_text("")
+                    .show_ui(ui, |_| {});
+            });
+        });
+        return (None, false);
+    }
+    let mut clear = false;
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        let names: Vec<String> = patches.iter().map(|p| p.to_string()).collect();
+        let what = match patches.len() {
+            1 => format!("Patch {}", names[0]),
+            n => format!("{n} patches: {}", names.join(", ")),
+        };
+        ui.add(egui::Label::new(what).truncate());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Clear")
+                .on_hover_text("Take the selection away (Esc).")
+                .clicked()
+            {
+                clear = true;
+            }
+        });
+    });
+    let mut methods: Vec<PatchMethod> = Vec::new();
+    for &p in patches {
+        let method = document.patch_method(p);
+        if !methods.contains(&method) {
+            methods.push(method);
+        }
+    }
+    // Why patches cannot be grids as the ridges are.
+    let obstacles: Vec<String> = patches
+        .iter()
+        .filter_map(|&p| {
+            document
+                .grid_obstacle(p)
+                .map(|reason| format!("patch {p}: {reason}"))
+        })
+        .collect();
+    ui.horizontal(|ui| {
+        ui.label("Faces");
+        let shown = match methods.as_slice() {
+            [one] => method_label(*one).to_string(),
+            _ => "(mixed)".to_string(),
+        };
+        egui::ComboBox::from_id_salt("selected patches method")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for choice in PatchMethod::ALL {
+                    let refused = choice == PatchMethod::StructuredQuads && !obstacles.is_empty();
+                    let current = methods == [choice];
+                    let response = ui
+                        .add_enabled_ui(!refused, |ui| {
+                            ui.selectable_label(current, method_label(choice))
+                        })
+                        .inner;
+                    if refused {
+                        response.on_disabled_hover_text(format!(
+                            "Not all of these patches can be a quad grid: {}",
+                            obstacles.join("; ")
+                        ));
+                    } else if response.clicked() && !current {
+                        chosen = Some(choice);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "How the faces of all the selected patches are made: triangles, a \
+                 structured grid of quadrilaterals, or mostly quadrilaterals (quad \
+                 dominant). A grid can be chosen only if every selected patch can be one.",
+            );
+    });
+    (chosen, clear)
+}
+
+/// Set how the faces of the patches are made, and say so.
+fn set_methods(document: &mut Document, patches: &[usize], method: PatchMethod) -> String {
+    match document.set_patch_methods(patches, method) {
+        Ok(()) => format!(
+            "Set {} {} to {}",
+            patches.len(),
+            if patches.len() == 1 {
+                "patch"
+            } else {
+                "patches"
+            },
+            method_label(method)
+        ),
+        Err(e) => e,
+    }
+}
+
+/// A click in the view on `triangle` of the assembled surface, or off it:
+/// with `add` the patch of the triangle is added to the selection or taken
+/// away from it, and otherwise it alone is selected, or nothing off the
+/// surface. Returns the patch clicked.
+fn view_click(
+    graph: &RidgeGraph,
+    selected: &mut BTreeSet<u32>,
+    triangle: Option<u32>,
+    add: bool,
+) -> Option<usize> {
+    let patch = triangle
+        .and_then(|t| graph.triangle_patch.get(t as usize))
+        .map(|&p| p as usize);
+    match (patch.and_then(|p| triangle_of(graph, p)), add) {
+        (Some(key), true) => {
+            if !selected.remove(&key) {
+                selected.insert(key);
+            }
+        }
+        (Some(key), false) => {
+            selected.clear();
+            selected.insert(key);
+        }
+        (None, true) => {}
+        (None, false) => selected.clear(),
+    }
+    patch
+}
+
+/// The patches seen in a selection rectangle: added to the selection with
+/// `add`, or in place of it.
+fn add_patches(
+    graph: &RidgeGraph,
+    selected: &mut BTreeSet<u32>,
+    seen: &BTreeSet<usize>,
+    add: bool,
+) {
+    if !add {
+        selected.clear();
+    }
+    selected.extend(seen.iter().filter_map(|&p| triangle_of(graph, p)));
+}
+
+/// What the status bar says about the selected patches.
+fn patch_message(graph: &RidgeGraph, selected: &BTreeSet<u32>) -> String {
+    let patches = patches_of(graph, selected);
+    match patches.len() {
+        0 => "No patch selected".to_string(),
+        1 => format!("Selected patch {}", patches.first().expect("one")),
+        n => format!("Selected {n} patches"),
+    }
+}
+
 fn method_label(method: PatchMethod) -> &'static str {
     match method {
         PatchMethod::Triangles => "Triangles",
@@ -2749,5 +3225,41 @@ mod tests {
         let selected: BTreeSet<usize> = [2, 7, 9].into_iter().collect();
         assert_eq!(existing(&selected, 8), [2, 7]);
         assert!(existing(&selected, 0).is_empty());
+    }
+
+    #[test]
+    fn patches_are_selected_by_clicks_with_shift_and_ctrl() {
+        let set = |items: &[usize]| items.iter().copied().collect::<BTreeSet<usize>>();
+        // Listed by part: 4, 2, 7 in the first, 0, 5 in the second.
+        let order = [4, 2, 7, 0, 5];
+        // A plain click selects the patch alone, and again takes it away.
+        let (chosen, anchor) = click_select(&order, &set(&[2, 0]), None, 7, false, false);
+        assert_eq!((chosen.clone(), anchor), (set(&[7]), Some(7)));
+        let (chosen, anchor) = click_select(&order, &chosen, anchor, 7, false, false);
+        assert_eq!((chosen, anchor), (set(&[]), Some(7)));
+        // Ctrl adds a patch, and takes it away.
+        let (chosen, anchor) = click_select(&order, &set(&[4]), Some(4), 0, false, true);
+        assert_eq!((chosen.clone(), anchor), (set(&[4, 0]), Some(0)));
+        let (chosen, _) = click_select(&order, &chosen, anchor, 4, false, true);
+        assert_eq!(chosen, set(&[0]));
+        // Shift selects from the anchor to the patch in the order of the
+        // list, either way, in place of what was selected; the anchor stays.
+        let (chosen, anchor) = click_select(&order, &set(&[5]), Some(2), 0, true, false);
+        assert_eq!((chosen, anchor), (set(&[2, 7, 0]), Some(2)));
+        let (chosen, _) = click_select(&order, &set(&[]), Some(0), 4, true, false);
+        assert_eq!(chosen, set(&[4, 2, 7, 0]));
+        // With Ctrl as well, the range is added to what was selected.
+        let (chosen, _) = click_select(&order, &set(&[5]), Some(4), 2, true, true);
+        assert_eq!(chosen, set(&[4, 2, 5]));
+        // Without an anchor Shift adds the patch as Ctrl does.
+        let (chosen, anchor) = click_select(&order, &set(&[5]), None, 2, true, false);
+        assert_eq!((chosen, anchor), (set(&[2, 5]), Some(2)));
+    }
+
+    #[test]
+    fn selected_patches_are_one_bit_each() {
+        assert!(patch_bits([]).is_empty());
+        assert_eq!(patch_bits([0, 3]), [0b1001]);
+        assert_eq!(patch_bits([31, 32, 70]), [1 << 31, 1, 1 << 6]);
     }
 }

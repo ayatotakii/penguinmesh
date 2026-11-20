@@ -28,8 +28,10 @@ pub struct ViewStyle {
     pub grid_points: bool,
     pub mesh_points: bool,
     pub hovered: Option<usize>,
-    /// The patch to show as selected.
-    pub selected_patch: Option<usize>,
+    /// Whether patches are selected: they are then drawn in the colour of
+    /// selections and the others in grey (see
+    /// [`Renderer::set_selected_patches`]).
+    pub patch_selection: bool,
     /// Size of one logical pixel in physical pixels, to keep line widths
     /// the same on high-resolution screens.
     pub pixels_per_point: f32,
@@ -46,7 +48,7 @@ impl Default for ViewStyle {
             grid_points: true,
             mesh_points: false,
             hovered: None,
-            selected_patch: None,
+            patch_selection: false,
             pixels_per_point: 1.0,
         }
     }
@@ -152,7 +154,12 @@ pub struct Renderer {
     line_pipeline: wgpu::RenderPipeline,
     point_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
+    bind_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    /// One bit for every patch, set for the selected ones, and how many
+    /// words of 32 bits the buffer holds.
+    selection: wgpu::Buffer,
+    selection_words: u64,
     surface: Option<Batch>,
     transparent: Option<Batch>,
     ridges: Option<Batch>,
@@ -177,25 +184,32 @@ impl Renderer {
         });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("view globals"),
-            layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
-        });
+        let selection_words = 1;
+        let selection = selection_buffer(device, selection_words);
+        let bind_group = bind_group_of(device, &bind_layout, &globals, &selection);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("view"),
             bind_group_layouts: &[Some(&bind_layout)],
@@ -296,7 +310,10 @@ impl Renderer {
             line_pipeline,
             point_pipeline,
             globals,
+            bind_layout,
             bind_group,
+            selection,
+            selection_words,
             surface: None,
             transparent: None,
             ridges: None,
@@ -316,6 +333,27 @@ impl Renderer {
         self.corners = Batch::new(device, "corners", &scene.corners);
         self.grid_points = Batch::new(device, "grid points", &scene.grid_points);
         self.mesh_points = Batch::new(device, "mesh points", &scene.mesh_points);
+    }
+
+    /// Mark the selected patches: bit `i % 32` of word `i / 32` is set for
+    /// patch `i`. Shown when [`ViewStyle::patch_selection`] is set.
+    pub fn set_selected_patches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        words: &[u32],
+    ) {
+        let needed = (words.len() as u64).max(1);
+        if needed > self.selection_words {
+            self.selection = selection_buffer(device, needed);
+            self.selection_words = needed;
+            self.bind_group =
+                bind_group_of(device, &self.bind_layout, &self.globals, &self.selection);
+        }
+        // Words past the end of the given ones are cleared.
+        let mut all = vec![0u32; self.selection_words as usize];
+        all[..words.len()].copy_from_slice(words);
+        queue.write_buffer(&self.selection, 0, bytemuck::cast_slice(&all));
     }
 
     /// Upload the temporary marks of the tool in use, replacing the previous ones.
@@ -350,7 +388,7 @@ impl Renderer {
             style: [
                 flag(style.triangle_edges),
                 flag(style.patch_colors),
-                index(style.selected_patch),
+                flag(style.patch_selection),
                 index(style.hovered),
             ],
             sizes: [2.5 * scale, 5.0 * scale, 9.0 * scale, 5.0 * scale],
@@ -425,6 +463,49 @@ impl Renderer {
         }
         queue.submit([encoder.finish()]);
     }
+}
+
+fn selection_buffer(device: &wgpu::Device, words: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("selected patches"),
+        size: 4 * words,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn bind_group_of(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    selection: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("view globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: selection.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// The bits of [`Renderer::set_selected_patches`] for a set of patches.
+pub fn patch_bits(patches: impl IntoIterator<Item = usize>) -> Vec<u32> {
+    let mut words = Vec::new();
+    for patch in patches {
+        if words.len() <= patch / 32 {
+            words.resize(patch / 32 + 1, 0);
+        }
+        words[patch / 32] |= 1 << (patch % 32);
+    }
+    words
 }
 
 #[cfg(test)]

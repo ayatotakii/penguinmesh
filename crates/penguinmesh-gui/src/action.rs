@@ -42,6 +42,12 @@ pub enum Action {
         triangle: u32,
         method: PatchMethod,
     },
+    /// The same for several patches at once, each by a part and a triangle
+    /// of it: one step to undo.
+    SetPatchMethods {
+        patches: Vec<(usize, u32)>,
+        method: PatchMethod,
+    },
     SegmentSize(f64),
     RidgeSegments(Vec<u32>, u32),
     RidgeSize(Vec<u32>, f64),
@@ -133,6 +139,13 @@ impl fmt::Display for Action {
                 triangle,
                 method,
             } => write!(f, "patch-method {part} {triangle} {method}"),
+            SetPatchMethods { patches, method } => {
+                let keys: Vec<String> = patches
+                    .iter()
+                    .map(|(part, triangle)| format!("{part}:{triangle}"))
+                    .collect();
+                write!(f, "patch-methods {method} {}", keys.join(","))
+            }
             SegmentSize(size) => write!(f, "segment-size {size}"),
             RidgeSegments(ridges, count) => write!(f, "ridge-segments {} {count}", list(ridges)),
             RidgeSize(ridges, size) => write!(f, "ridge-size {} {size}", list(ridges)),
@@ -301,6 +314,26 @@ impl std::str::FromStr for Action {
                 triangle: a.value()?,
                 method: a.value()?,
             },
+            "patch-methods" => {
+                let method = a.value()?;
+                let word = a.text()?;
+                let patches = word
+                    .split(',')
+                    .map(|key| {
+                        let (part, triangle) = key
+                            .split_once(':')
+                            .ok_or_else(|| format!("'{key}' is not PART:TRIANGLE"))?;
+                        Ok((
+                            part.parse()
+                                .map_err(|_| format!("'{key}' is not understood"))?,
+                            triangle
+                                .parse()
+                                .map_err(|_| format!("'{key}' is not understood"))?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                SetPatchMethods { patches, method }
+            }
             "segment-size" => SegmentSize(a.value()?),
             "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
             "ridge-size" => RidgeSize(a.list()?, a.value()?),
@@ -394,6 +427,10 @@ mod tests {
                 part: 0,
                 triangle: 0,
                 method: penguinmesh_core::surface::PatchMethod::Triangles,
+            },
+            SetPatchMethods {
+                patches: vec![(0, 4), (1, 74), (1, 110)],
+                method: penguinmesh_core::surface::PatchMethod::QuadDominant,
             },
             SegmentSize(0.09),
             RidgeSegments(vec![3, 14], 12),
