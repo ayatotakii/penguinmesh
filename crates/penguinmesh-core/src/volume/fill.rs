@@ -181,6 +181,21 @@ pub fn fill_watched(
     options: &VolumeOptions,
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
+    fill_moving(surface, options, &[], watch)
+}
+
+/// As [`fill_watched`], for a surface some of whose points are apexes of
+/// pyramids that stand on it (section 7.3 step P4): `apex_bases` gives,
+/// for every point of the surface, the bases of the pyramids it is the
+/// apex of, going round so that the pyramids are positive. The quality
+/// improvement may move these points, as a last resort; the result has
+/// them where they ended.
+pub(super) fn fill_moving(
+    surface: &TriMesh,
+    options: &VolumeOptions,
+    apex_bases: &[Vec<[u32; 4]>],
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<VolumeMesh, Error> {
     check_input(surface)?;
     check_options(options)?;
     let mut mesh = regions(surface, watch)?;
@@ -205,6 +220,7 @@ pub fn fill_watched(
             surface: &constraints,
             size,
             field: &field,
+            apex_bases: apex_bases.to_vec(),
         };
         refiner.run()?;
         // Step 6: quality.
@@ -222,7 +238,9 @@ pub fn fill_watched(
             used[v as usize] = true;
         }
     }
-    let mut points = surface.points.clone();
+    // The points of the surface where they are now: apexes of pyramids
+    // may have moved.
+    let mut points = mesh.points[..first_corner].to_vec();
     let mut number = vec![u32::MAX; mesh.points.len()];
     for (v, number) in number.iter_mut().enumerate().take(first_corner) {
         *number = v as u32;

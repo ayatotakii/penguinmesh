@@ -8,7 +8,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fill::{
     VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage, check_input, check_options,
-    fill_watched, regions,
+    fill_moving, fill_watched, regions,
 };
 use super::predicates::orient;
 use super::work::face_key;
@@ -64,7 +64,8 @@ pub fn fill_with_quads(
 /// the pyramids, each once, in the order of the first pyramid that has it
 /// (pyramids are in the order of their quadrilaterals), then the points
 /// added inside. Pyramids on either side of a sharp edge may share their
-/// apex and the side through the edge (section 7.3 step P2).
+/// apex and the side through the edge (section 7.3 step P2). Where nothing
+/// else mends a bad tetrahedron, the improvement moves apexes (step P4).
 pub fn fill_with_quads_watched(
     surface: &TriMesh,
     quads: &Quads,
@@ -130,22 +131,35 @@ pub fn fill_with_quads_watched(
             }
         }
     };
-    // Step P4: tetrahedra in what the sides of the pyramids bound.
-    let mut mesh = fill_watched(&bounded, options, watch)?;
-    mesh.pyramids = bases
+    fill_bounded(&bounded, &bases, &apex_number, options, watch)
+}
+
+/// Step P4: tetrahedra in what the sides of the pyramids bound, the apexes
+/// free to move as a last resort, and the pyramids with them. `apex_number`
+/// is, for every base, the point of `bounded` that is its apex.
+fn fill_bounded(
+    bounded: &TriMesh,
+    bases: &[Base],
+    apex_number: &[u32],
+    options: &VolumeOptions,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<VolumeMesh, Error> {
+    // Positive: three corners in a row and the apex are a positive
+    // tetrahedron, the apex behind the corners going round.
+    let pyramids: Vec<[u32; 5]> = bases
         .iter()
-        .enumerate()
-        .map(|(k, base)| {
-            let [a, b, c, d] = base.corners;
-            let apex = apex_number[k];
-            // Positive: three corners in a row and the apex are a positive
-            // tetrahedron, the apex behind the corners going round.
-            match base.side {
-                Side::Front => [a, d, c, b, apex],
-                Side::Back => [a, b, c, d, apex],
-            }
+        .zip(apex_number)
+        .map(|(base, &apex)| {
+            let [a, b, c, d] = pyramid_order(base);
+            [a, b, c, d, apex]
         })
         .collect();
+    let mut apex_bases: Vec<Vec<[u32; 4]>> = vec![Vec::new(); bounded.points.len()];
+    for p in &pyramids {
+        apex_bases[p[4] as usize].push([p[0], p[1], p[2], p[3]]);
+    }
+    let mut mesh = fill_moving(bounded, options, &apex_bases, watch)?;
+    mesh.pyramids = pyramids;
     Ok(mesh)
 }
 
@@ -695,6 +709,9 @@ mod tests {
             assert!(pyramid[4] <= seen);
             seen = seen.max(pyramid[4] + 1);
         }
+        // Nothing needs the apexes moved: they stay where step P2 put them.
+        let (bounded, _, _, _) = with_one_apex_scaled(&surface, &quads, 1.0);
+        assert_eq!(mesh.points[..bounded.points.len()], bounded.points[..]);
         let corner = mesh.points[mesh.pyramids[0][4] as usize];
         assert!(
             corner
@@ -782,6 +799,66 @@ mod tests {
         apexes.sort_unstable();
         apexes.dedup();
         assert_eq!(apexes.len(), mesh.pyramids.len());
+    }
+
+    /// The volume mesh of the surface with the sides of the pyramids, the
+    /// pyramids placed as step P2 places them except that the first one
+    /// not sharing its apex is `scale` times as high; and that pyramid.
+    fn with_one_apex_scaled(
+        surface: &TriMesh,
+        quads: &Quads,
+        scale: f64,
+    ) -> (TriMesh, Vec<Base>, Vec<u32>, usize) {
+        let sides = filled_sides(surface, quads, &mut |_| true).unwrap();
+        let mut bases = place(surface, quads, &sides);
+        let sharing = share(surface, &bases);
+        let k = (0..bases.len())
+            .find(|&b| sharing.group_of[b].is_none())
+            .unwrap();
+        bases[k].height *= scale;
+        let (bounded, _, apex_number) = with_sides(surface, quads, &bases, &sharing);
+        assert!(intersecting_triangles(&bounded).is_empty());
+        (bounded, bases, apex_number, k)
+    }
+
+    #[test]
+    fn an_apex_is_moved_where_nothing_else_mends_the_tetrahedra_at_it() {
+        // A pyramid three times as high as it is placed: the tetrahedra
+        // next to its long sides are bad, and moving its apex is what
+        // mends them (section 7.3 step P4).
+        let (surface, quads) = quad_box([4, 4, 4], [1.0, 1.0, 1.0]);
+        let options = VolumeOptions::default();
+        let (bounded, bases, apex_number, k) = with_one_apex_scaled(&surface, &quads, 3.0);
+        let apex = apex_number[k];
+        let worst_at = |mesh: &VolumeMesh| {
+            (0..mesh.tets.len())
+                .filter(|&t| mesh.tets[t].contains(&apex))
+                .flat_map(|t| crate::volume::quality::tet_dihedral_angles_deg(&mesh.corners(t)))
+                .fold(f64::INFINITY, f64::min)
+        };
+        // With the apex where it was placed.
+        let fixed = crate::volume::fill(&bounded, &options).unwrap();
+        let moved = fill_bounded(&bounded, &bases, &apex_number, &options, &mut |_| true).unwrap();
+        assert_ne!(moved.points[apex as usize], bounded.points[apex as usize]);
+        assert!(
+            worst_at(&moved) > worst_at(&fixed) && worst_at(&fixed) < 30.0,
+            "{} {}",
+            worst_at(&fixed),
+            worst_at(&moved)
+        );
+        // The other apexes stay where they were placed.
+        for &other in &apex_number {
+            if other != apex {
+                assert_eq!(moved.points[other as usize], bounded.points[other as usize]);
+            }
+        }
+        let check = check_volume_with_quads(&surface, &quads, &moved, &options);
+        assert!(check.required_hold(), "{check:?}");
+        // V7.
+        assert_eq!(
+            fill_bounded(&bounded, &bases, &apex_number, &options, &mut |_| true).unwrap(),
+            moved
+        );
     }
 
     #[test]

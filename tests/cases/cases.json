@@ -268,7 +268,7 @@
       "size_ratio": [0.5, 1.5]
     },
     "volume": {
-      "dihedral_deg": [22.0, 157.0],
+      "dihedral_deg": [29.0, 142.0],
       "size_ratio": [0.25, 3.0],
       "pyramid_deg": [29.0, 148.0],
       "why": "pyramids on quadrilaterals with angles up to 135 degrees, at the edges of the curved face"
@@ -297,10 +297,10 @@
       "size_ratio": [0.5, 1.5]
     },
     "volume": {
-      "dihedral_deg": [12.0, 164.0],
+      "dihedral_deg": [27.0, 140.0],
       "size_ratio": [0.2, 3.0],
-      "pyramid_deg": [26.0, 150.0],
-      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle"
+      "pyramid_deg": [26.0, 152.0],
+      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle; an apex there is moved to mend the tetrahedra next to it (volume meshing 7.3 step P4)"
     },
     "dominant_limits": {
       "min_quad_share": 0.85,
@@ -321,7 +321,7 @@
       "size_ratio": [0.5, 1.5]
     },
     "volume": {
-      "dihedral_deg": [20.0, 155.0],
+      "dihedral_deg": [29.0, 142.0],
       "size_ratio": [0.3, 3.0],
       "pyramid_deg": [44.0, 146.0]
     },

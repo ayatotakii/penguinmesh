@@ -43,6 +43,10 @@ pub(super) struct Refiner<'a> {
     pub watch: &'a mut dyn FnMut(VolumeProgress) -> bool,
     /// The largest part of the whole work reported so far.
     pub reported: f32,
+    /// For points of the surface that are apexes of pyramids, the bases of
+    /// their pyramids, going round so that the pyramids are positive
+    /// (volume meshing 7.3 step P4). Empty without pyramids.
+    pub apex_bases: Vec<Vec<[u32; 4]>>,
 }
 
 pub(super) fn distance(a: Vec3, b: Vec3) -> f64 {

@@ -28,6 +28,47 @@ impl Refiner<'_> {
         v >= self.first_free
     }
 
+    /// The bases of the pyramids the point is the apex of (section 7.3
+    /// step P4); empty for any other point.
+    fn bases_of(&self, v: u32) -> &[[u32; 4]] {
+        self.apex_bases.get(v as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The tetrahedra at a point. For an apex of pyramids, every one: the
+    /// pyramids may part the tetrahedra around it into pieces that
+    /// [`WorkMesh::star`], which goes from tetrahedron to tetrahedron, does
+    /// not all reach.
+    fn tets_at(&self, v: u32) -> Vec<u32> {
+        if self.bases_of(v).is_empty() {
+            return self.mesh.star(v);
+        }
+        self.mesh
+            .live()
+            .filter(|&t| self.mesh.tets[t as usize].contains(&v))
+            .collect()
+    }
+
+    /// The worst quality of the pyramids with the apex `v`, the apex put at
+    /// `there`: each pyramid as the four tetrahedra of either diagonal of
+    /// its base, measured as the tetrahedra are (section 7.3 step P4).
+    /// Infinite for a point that is no apex.
+    fn pyramid_quality(&self, v: u32, there: Vec3) -> f64 {
+        let mut worst = f64::INFINITY;
+        for base in self.bases_of(v) {
+            for k in 0..4 {
+                // In a fixed order of the corners, as `ordered` has them.
+                let mut ids = [base[k], base[(k + 1) % 4], base[(k + 2) % 4], v];
+                ids.sort_unstable();
+                let mut corners = ids.map(|w| if w == v { there } else { self.mesh.point(w) });
+                if super::quality::tet_volume(&corners) < 0.0 {
+                    corners.swap(0, 1);
+                }
+                worst = worst.min(quality(&corners));
+            }
+        }
+        worst
+    }
+
     /// Improve the mesh (section 6.2 step 6).
     pub fn improve(&mut self) -> Result<(), Error> {
         // Smoothing and reconnection, the first pass without smoothing.
@@ -111,12 +152,16 @@ impl Refiner<'_> {
     }
 
     /// Whether every tetrahedron at the point `v` stays positive with the
-    /// point at `there`.
+    /// point at `there`, and, for an apex, every pyramid it is the apex of,
+    /// at all four corners of its base (section 7.3 step P4).
     fn stays_valid(&self, v: u32, star: &[u32], there: Vec3) -> bool {
         star.iter().all(|&t| {
             let tet = self.mesh.tets[t as usize];
             let [a, b, c, d] = tet.map(|w| if w == v { there } else { self.mesh.point(w) });
             orient(a, b, c, d) == Ordering::Greater
+        }) && self.bases_of(v).iter().all(|base| {
+            let q = base.map(|w| self.mesh.point(w));
+            (0..4).all(|k| orient(q[k], q[(k + 1) % 4], q[(k + 2) % 4], there) == Ordering::Greater)
         })
     }
 
@@ -168,19 +213,29 @@ impl Refiner<'_> {
                 }
             }
         }
+        // Last, apexes of pyramids: moving them first would spend the
+        // shape of pyramids where the other operations suffice (section
+        // 7.3 step P4).
+        for v in t {
+            if !self.bases_of(v).is_empty() && self.smooth_point(v) {
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
-    /// Move a free point so that the worst tetrahedron at it gets better:
-    /// away from the face opposite it in that tetrahedron, or towards the
-    /// middle of the points around it, by the step that helps most.
+    /// Move a free point, or an apex of pyramids, so that the worst
+    /// tetrahedron or pyramid at it gets better: away from the face
+    /// opposite it in that tetrahedron, or towards the middle of the points
+    /// around it, by the step that helps most.
     fn smooth_point(&mut self, v: u32) -> bool {
-        let star = self.mesh.star(v);
+        let star = self.tets_at(v);
         if star.is_empty() {
             return false;
         }
         let here = self.mesh.point(v);
-        let before = self.worst(&star);
+        // For an apex, its pyramids count too.
+        let before = self.worst(&star).min(self.pyramid_quality(v, here));
         let (mut best, mut best_at) = (before, here);
         for _ in 0..4 {
             // The worst tetrahedron at the point, as things are.
@@ -235,7 +290,8 @@ impl Refiner<'_> {
                         let q = star
                             .iter()
                             .map(|&t| quality(&at(t, there)))
-                            .fold(f64::INFINITY, f64::min);
+                            .fold(f64::INFINITY, f64::min)
+                            .min(self.pyramid_quality(v, there));
                         if q > best {
                             best = q;
                             best_at = there;
