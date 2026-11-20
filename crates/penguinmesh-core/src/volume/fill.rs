@@ -11,11 +11,12 @@ use serde::Serialize;
 
 use super::delaunay::{NONE, delaunay_watched};
 use super::predicates::orient;
-use super::quality::{tet_dihedral_angles_deg, tet_mean_ratio, tet_volume};
+use super::quality::{pyramid_angles_deg, tet_dihedral_angles_deg, tet_mean_ratio, tet_volume};
 use super::recover::{Surface, recover};
 use super::refine::Refiner;
 use super::work::{WorkMesh, face_key};
 use crate::math::{Vec3, norm, sub};
+use crate::surface::Quads;
 use crate::surface::size_field::SizeField;
 use crate::{Error, TriMesh};
 
@@ -29,6 +30,12 @@ pub struct VolumeMesh {
     /// How many surfaces lie between each tetrahedron and the outside
     /// (section 6.2 step 4).
     pub depth: Vec<u32>,
+    /// The pyramids on the quadrilaterals of the surface (chapter 7): the
+    /// four corners of the base, going round, and the apex. A pyramid is
+    /// positive when each three corners in a row and the apex are a
+    /// positive tetrahedron (see [`orient`]). Empty when the surface has
+    /// no quadrilaterals.
+    pub pyramids: Vec<[u32; 5]>,
 }
 
 impl VolumeMesh {
@@ -175,63 +182,8 @@ pub fn fill_watched(
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
     check_input(surface)?;
-    let positive = |x: f64| x > 0.0 && x.is_finite();
-    if options.gradation < 0.0
-        || options.gradation.is_nan()
-        || options.max_size.is_some_and(|h| !positive(h))
-    {
-        return Err(Error::InvalidInput(
-            "the sizes of the volume mesh must be positive".into(),
-        ));
-    }
-    // Step 2: the tetrahedra of the points of the surface.
-    let all = surface.points.len().max(1);
-    let start = delaunay_watched(&surface.points, &mut |points, tetrahedra| {
-        watch(VolumeProgress {
-            stage: VolumeStage::Triangulating,
-            fraction: VolumeStage::Triangulating.fraction(points as f64 / all as f64),
-            points,
-            tetrahedra,
-        })
-    })?;
-    let mut mesh = WorkMesh::new(&start);
-    // Step 3: the edges and triangles of the surface.
-    // Every edge and every triangle of the surface is looked at once, and
-    // the few that swaps do not recover again.
-    let to_recover = (5 * surface.triangles.len() / 2).max(1);
-    let mut looked_at = 0usize;
-    let (missing, _) = recover(&mut mesh, &surface.triangles, &mut || {
-        looked_at += 1;
-        watch(VolumeProgress {
-            stage: VolumeStage::Recovering,
-            fraction: VolumeStage::Recovering.fraction(looked_at as f64 / to_recover as f64),
-            points: surface.points.len(),
-            tetrahedra: start.tets.len(),
-        })
-    })?;
-    if !missing.is_empty() {
-        return Err(Error::Failed(format!(
-            "{} edges and {} triangles of the surface could not be recovered without points on the \
-             surface (first: {}); recovery with points on the surface is not implemented yet",
-            missing.edges.len(),
-            missing.triangles.len(),
-            match (missing.edges.first(), missing.triangles.first()) {
-                (Some([a, b]), _) => format!("the edge between the points {a} and {b}"),
-                (None, Some([a, b, c])) => format!("the triangle of the points {a}, {b} and {c}"),
-                (None, None) => unreachable!("something is missing"),
-            }
-        )));
-    }
-    // Step 4: the regions. Only the ones to fill stay.
-    let depth = depths(&mesh, surface);
-    let outside: Vec<u32> = mesh
-        .live()
-        .filter(|&t| depth[t as usize].is_multiple_of(2))
-        .collect();
-    for tet in mesh.live().collect::<Vec<_>>() {
-        mesh.label[tet as usize] = depth[tet as usize];
-    }
-    mesh.remove(&outside);
+    check_options(options)?;
+    let mut mesh = regions(surface, watch)?;
     // Step 5: points inside.
     if options.add_points {
         let (field, given) = target_sizes(surface, options);
@@ -285,6 +237,7 @@ pub fn fill_watched(
         points,
         tets: Vec::new(),
         depth: Vec::new(),
+        pyramids: Vec::new(),
     };
     for tet in mesh.live() {
         result
@@ -295,9 +248,81 @@ pub fn fill_watched(
     Ok(result)
 }
 
+/// The sizes asked for must be positive.
+pub(super) fn check_options(options: &VolumeOptions) -> Result<(), Error> {
+    let positive = |x: f64| x > 0.0 && x.is_finite();
+    if options.gradation < 0.0
+        || options.gradation.is_nan()
+        || options.max_size.is_some_and(|h| !positive(h))
+    {
+        return Err(Error::InvalidInput(
+            "the sizes of the volume mesh must be positive".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Steps 2 to 4 of section 6.2: the tetrahedra of the points of the
+/// surface, with its edges and triangles brought into them, and of these
+/// only the tetrahedra of the regions to fill, labelled with their depth.
+pub(super) fn regions(
+    surface: &TriMesh,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<WorkMesh, Error> {
+    // Step 2: the tetrahedra of the points of the surface.
+    let all = surface.points.len().max(1);
+    let start = delaunay_watched(&surface.points, &mut |points, tetrahedra| {
+        watch(VolumeProgress {
+            stage: VolumeStage::Triangulating,
+            fraction: VolumeStage::Triangulating.fraction(points as f64 / all as f64),
+            points,
+            tetrahedra,
+        })
+    })?;
+    let mut mesh = WorkMesh::new(&start);
+    // Step 3: the edges and triangles of the surface.
+    // Every edge and every triangle of the surface is looked at once, and
+    // the few that swaps do not recover again.
+    let to_recover = (5 * surface.triangles.len() / 2).max(1);
+    let mut looked_at = 0usize;
+    let (missing, _) = recover(&mut mesh, &surface.triangles, &mut || {
+        looked_at += 1;
+        watch(VolumeProgress {
+            stage: VolumeStage::Recovering,
+            fraction: VolumeStage::Recovering.fraction(looked_at as f64 / to_recover as f64),
+            points: surface.points.len(),
+            tetrahedra: start.tets.len(),
+        })
+    })?;
+    if !missing.is_empty() {
+        return Err(Error::Failed(format!(
+            "{} edges and {} triangles of the surface could not be recovered without points on the \
+             surface (first: {}); recovery with points on the surface is not implemented yet",
+            missing.edges.len(),
+            missing.triangles.len(),
+            match (missing.edges.first(), missing.triangles.first()) {
+                (Some([a, b]), _) => format!("the edge between the points {a} and {b}"),
+                (None, Some([a, b, c])) => format!("the triangle of the points {a}, {b} and {c}"),
+                (None, None) => unreachable!("something is missing"),
+            }
+        )));
+    }
+    // Step 4: the regions. Only the ones to fill stay.
+    let depth = depths(&mesh, surface);
+    let outside: Vec<u32> = mesh
+        .live()
+        .filter(|&t| depth[t as usize].is_multiple_of(2))
+        .collect();
+    for tet in mesh.live().collect::<Vec<_>>() {
+        mesh.label[tet as usize] = depth[tet as usize];
+    }
+    mesh.remove(&outside);
+    Ok(mesh)
+}
+
 /// Step 1: every edge of the surface belongs to exactly two triangles, and
 /// no triangle has a point twice.
-fn check_input(surface: &TriMesh) -> Result<(), Error> {
+pub(super) fn check_input(surface: &TriMesh) -> Result<(), Error> {
     if surface.triangles.is_empty() {
         return Err(Error::InvalidInput("the surface has no triangles".into()));
     }
@@ -411,6 +436,25 @@ pub struct VolumeCheck {
     pub min_dihedral_deg: f64,
     pub max_dihedral_deg: f64,
     pub min_mean_ratio: f64,
+    /// The pyramids, when the surface has quadrilaterals (section 7.2).
+    pub pyramids: Option<PyramidCheck>,
+}
+
+/// What was measured on the pyramids of a volume mesh (section 7.2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PyramidCheck {
+    pub pyramids: usize,
+    /// V1: quadrilaterals of the surface that are not the base of exactly
+    /// one pyramid.
+    pub quads_without: usize,
+    /// V1: sides of pyramids that are not a face of a tetrahedron.
+    pub sides_missing: usize,
+    /// V2: pyramids with a corner at which they are not positive.
+    pub inverted: usize,
+    /// V5: the angles between the base and the sides, and between the
+    /// sides.
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
 }
 
 impl VolumeCheck {
@@ -422,12 +466,31 @@ impl VolumeCheck {
             && self.open_faces == 0
             && (self.volume - self.boundary_volume).abs() <= 1e-9 * scale
             && self.depths.iter().all(|d| d % 2 == 1)
+            && self
+                .pyramids
+                .as_ref()
+                .is_none_or(|p| p.quads_without == 0 && p.sides_missing == 0 && p.inverted == 0)
     }
 }
 
 /// Measure a volume mesh against the surface and the options it was made
 /// from (section 6.2 step 7).
 pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOptions) -> VolumeCheck {
+    check_volume_with_quads(surface, &Quads::default(), mesh, options)
+}
+
+/// As [`check_volume`], for a surface with quadrilaterals, each of which
+/// is to be the base of a pyramid (section 7.3 step P5).
+pub fn check_volume_with_quads(
+    surface: &TriMesh,
+    quads: &Quads,
+    mesh: &VolumeMesh,
+    options: &VolumeOptions,
+) -> VolumeCheck {
+    let sorted = |mut key: [u32; 3]| {
+        key.sort_unstable();
+        key
+    };
     // Every face of every tetrahedron, sorted by its points: the faces
     // that two tetrahedra share come next to each other. Going through
     // them in this order also makes the sums below the same every time.
@@ -438,26 +501,41 @@ pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOption
         }
     }
     faces.sort_unstable();
+    // The triangles of the surface that are faces of tetrahedra: those
+    // that are not halves of quadrilaterals.
+    let mut half = vec![false; surface.triangles.len()];
+    for &t in quads.triangles.iter().flatten() {
+        if let Some(half) = half.get_mut(t as usize) {
+            *half = true;
+        }
+    }
     let mut on_surface: Vec<[u32; 3]> = surface
         .triangles
         .iter()
-        .map(|tri| {
-            let mut key = *tri;
-            key.sort_unstable();
-            key
-        })
+        .zip(&half)
+        .filter(|(_, half)| !**half)
+        .map(|(tri, _)| sorted(*tri))
         .collect();
     on_surface.sort_unstable();
-    let surface_triangles_missing = on_surface
+    // The sides of the pyramids, which tetrahedra meet as well.
+    let mut sides: Vec<[u32; 3]> = mesh
+        .pyramids
         .iter()
-        .filter(|key| faces.binary_search_by(|f| f.0.cmp(key)).is_err())
-        .count();
+        .flat_map(|p| (0..4).map(move |k| sorted([p[k], p[(k + 1) % 4], p[4]])))
+        .collect();
+    sides.sort_unstable();
+    let is_face = |key: &[u32; 3]| faces.binary_search_by(|f| f.0.cmp(key)).is_ok();
+    let surface_triangles_missing = on_surface.iter().filter(|key| !is_face(key)).count();
     let mut open_faces = 0;
     let mut boundary_volume = 0.0;
     for owners in faces.chunk_by(|a, b| a.0 == b.0) {
         match owners.len() {
             1 => {
                 let (key, t, slot) = owners[0];
+                if sides.binary_search(&key).is_ok() {
+                    // A pyramid is on the other side.
+                    continue;
+                }
                 if on_surface.binary_search(&key).is_err() {
                     open_faces += 1;
                 }
@@ -490,20 +568,98 @@ pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOption
         }
         min_ratio = min_ratio.min(tet_mean_ratio(&corners));
     }
-    // V6: every edge once, against the target size at its ends.
-    let (field, given) = target_sizes(surface, options);
-    let size: Vec<f64> = mesh
-        .points
-        .iter()
-        .enumerate()
-        .map(|(v, &p)| given.get(v).copied().unwrap_or_else(|| field.at(p)))
-        .collect();
+    let mut volume: f64 = (0..mesh.tets.len())
+        .map(|t| tet_volume(&mesh.corners(t)))
+        .sum();
+    // The pyramids (section 7.2).
+    let point = |v: u32| mesh.points[v as usize];
+    let pyramids = (!quads.corners.is_empty() || !mesh.pyramids.is_empty()).then(|| {
+        let base = |corners: &[u32]| {
+            let mut key = [corners[0], corners[1], corners[2], corners[3]];
+            key.sort_unstable();
+            key
+        };
+        let mut bases: Vec<([u32; 4], usize)> = mesh
+            .pyramids
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (base(&p[..4]), k))
+            .collect();
+        bases.sort_unstable();
+        let mut quads_without = 0;
+        for (corners, halves) in quads.corners.iter().zip(&quads.triangles) {
+            let key = base(corners);
+            let first = bases.partition_point(|b| b.0 < key);
+            let owners = bases[first..].iter().take_while(|b| b.0 == key).count();
+            if owners != 1 {
+                quads_without += 1;
+                continue;
+            }
+            // V3: the pyramid as the two tetrahedra over the triangles the
+            // surface has the quadrilateral as, and these triangles as
+            // part of the boundary.
+            let apex = point(mesh.pyramids[bases[first].1][4]);
+            for &t in halves {
+                let [a, b, c] = surface.triangles[t as usize].map(point);
+                let positive = if orient(a, b, c, apex) == Ordering::Greater {
+                    [a, b, c, apex]
+                } else {
+                    [b, a, c, apex]
+                };
+                volume += tet_volume(&positive);
+                boundary_volume += tet_volume(&[positive[0], positive[1], positive[2], [0.0; 3]]);
+            }
+        }
+        let (mut low, mut high) = (f64::INFINITY, 0.0f64);
+        let mut turned = 0;
+        for p in &mesh.pyramids {
+            let c = p.map(point);
+            // V2: three corners in a row and the apex, at every corner.
+            if (0..4)
+                .any(|k| orient(c[k], c[(k + 1) % 4], c[(k + 2) % 4], c[4]) != Ordering::Greater)
+            {
+                turned += 1;
+            }
+            for angle in pyramid_angles_deg(&c) {
+                low = low.min(angle);
+                high = high.max(angle);
+            }
+        }
+        PyramidCheck {
+            pyramids: mesh.pyramids.len(),
+            quads_without,
+            sides_missing: sides.iter().filter(|key| !is_face(key)).count(),
+            inverted: turned,
+            min_angle_deg: low,
+            max_angle_deg: high,
+        }
+    });
+    // V6: every edge once, against the target size at its ends. The sizes
+    // are those the mesh was made with: of the surface with the sides of
+    // the pyramids in place of the quadrilaterals (section 7.3 step P4).
+    let bounding = bounding_surface(surface, &half, mesh);
+    let (field, given) = target_sizes(&bounding, options);
+    let mut size: Vec<f64> = mesh.points.iter().map(|&p| field.at(p)).collect();
+    for (v, &h) in given.iter().enumerate() {
+        let at = match v.checked_sub(surface.points.len()) {
+            None => v,
+            Some(k) => mesh.pyramids[k][4] as usize,
+        };
+        size[at] = h;
+    }
     let mut edges: Vec<(u32, u32)> = Vec::with_capacity(6 * mesh.tets.len());
     for tet in &mesh.tets {
         for i in 0..4 {
             for j in i + 1..4 {
                 edges.push((tet[i].min(tet[j]), tet[i].max(tet[j])));
             }
+        }
+    }
+    for p in &mesh.pyramids {
+        for k in 0..4 {
+            edges.push((p[k].min(p[4]), p[k].max(p[4])));
+            let next = p[(k + 1) % 4];
+            edges.push((p[k].min(next), p[k].max(next)));
         }
     }
     edges.sort_unstable();
@@ -521,18 +677,46 @@ pub fn check_volume(surface: &TriMesh, mesh: &VolumeMesh, options: &VolumeOption
         points: mesh.points.len(),
         tetrahedra: mesh.tets.len(),
         surface_triangles_missing,
-        added_points: mesh.points.len().saturating_sub(surface.points.len()),
+        added_points: mesh
+            .points
+            .len()
+            .saturating_sub(surface.points.len() + mesh.pyramids.len()),
         inverted,
         open_faces,
-        volume: (0..mesh.tets.len())
-            .map(|t| tet_volume(&mesh.corners(t)))
-            .sum(),
+        volume,
         boundary_volume,
         depths,
         min_dihedral_deg: min_angle,
         max_dihedral_deg: max_angle,
         min_mean_ratio: min_ratio,
+        pyramids,
     }
+}
+
+/// The surface that bounds the tetrahedra of a mesh: the triangles of the
+/// surface that are not halves of quadrilaterals, and the sides of the
+/// pyramids. Its points are those of the surface and then the apexes, in
+/// the order of the pyramids.
+fn bounding_surface(surface: &TriMesh, half: &[bool], mesh: &VolumeMesh) -> TriMesh {
+    if mesh.pyramids.is_empty() {
+        return surface.clone();
+    }
+    let mut points = surface.points.clone();
+    let mut triangles: Vec<[u32; 3]> = surface
+        .triangles
+        .iter()
+        .zip(half)
+        .filter(|(_, half)| !**half)
+        .map(|(t, _)| *t)
+        .collect();
+    for p in &mesh.pyramids {
+        let apex = points.len() as u32;
+        points.push(mesh.points[p[4] as usize]);
+        for k in 0..4 {
+            triangles.push([p[k], p[(k + 1) % 4], apex]);
+        }
+    }
+    TriMesh { points, triangles }
 }
 
 #[cfg(test)]

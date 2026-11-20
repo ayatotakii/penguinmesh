@@ -19,7 +19,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-pub use check::{QuadCheck, SurfaceCheck, check_surface, self_intersections};
+pub use check::{
+    QuadCheck, SurfaceCheck, check_surface, intersecting_triangles, self_intersections,
+};
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,

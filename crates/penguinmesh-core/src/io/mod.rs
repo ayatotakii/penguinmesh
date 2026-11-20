@@ -200,14 +200,15 @@ pub fn read_surface(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
     }
 }
 
-/// Write a volume mesh to a `.vtk` file, with the quality of every
-/// tetrahedron and the depth of its region as cell data.
+/// Write a volume mesh to a `.vtk` file, with the quality of every cell
+/// and the depth of its region as cell data. For a pyramid the angles are
+/// those between its faces, and there is no mean ratio.
 pub fn write_volume(
     path: impl AsRef<Path>,
     mesh: &crate::volume::VolumeMesh,
     encoding: vtk::VtkEncoding,
 ) -> Result<(), Error> {
-    use crate::volume::quality::{tet_dihedral_angles_deg, tet_mean_ratio};
+    use crate::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg, tet_mean_ratio};
     let path = path.as_ref();
     let extension = path
         .extension()
@@ -218,15 +219,42 @@ pub fn write_volume(
             "unsupported volume format '.{extension}' (supported: .vtk)"
         )));
     }
+    let smallest = |angles: &[f64]| angles.iter().copied().fold(f64::INFINITY, f64::min);
+    let largest = |angles: &[f64]| angles.iter().copied().fold(0.0, f64::max);
     let (mut min_angle, mut max_angle, mut ratio) = (Vec::new(), Vec::new(), Vec::new());
     for t in 0..mesh.tets.len() {
         let corners = mesh.corners(t);
         let angles = tet_dihedral_angles_deg(&corners);
-        min_angle.push(angles.iter().copied().fold(f64::INFINITY, f64::min));
-        max_angle.push(angles.iter().copied().fold(0.0, f64::max));
+        min_angle.push(smallest(&angles));
+        max_angle.push(largest(&angles));
         ratio.push(tet_mean_ratio(&corners));
     }
-    let depth: Vec<f64> = mesh.depth.iter().map(|&d| f64::from(d)).collect();
+    let mut depth: Vec<f64> = mesh.depth.iter().map(|&d| f64::from(d)).collect();
+    // A pyramid is in the region of the tetrahedra at its sides.
+    let mut faces: Vec<([u32; 3], u32)> = Vec::new();
+    if !mesh.pyramids.is_empty() {
+        for (tet, &d) in mesh.tets.iter().zip(&mesh.depth) {
+            for slot in 0..4 {
+                faces.push((crate::volume::work::face_key(*tet, slot), d));
+            }
+        }
+        faces.sort_unstable();
+    }
+    for pyramid in &mesh.pyramids {
+        let angles = pyramid_angles_deg(&pyramid.map(|v| mesh.points[v as usize]));
+        min_angle.push(smallest(&angles));
+        max_angle.push(largest(&angles));
+        ratio.push(f64::NAN);
+        let mut side = [pyramid[0], pyramid[1], pyramid[4]];
+        side.sort_unstable();
+        let at = faces.partition_point(|f| f.0 < side);
+        depth.push(
+            faces
+                .get(at)
+                .filter(|f| f.0 == side)
+                .map_or(f64::NAN, |f| f64::from(f.1)),
+        );
+    }
     let cell_data = [
         vtk::CellData {
             name: "min_dihedral_deg",
@@ -246,7 +274,14 @@ pub fn write_volume(
         },
     ];
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-    vtk::write_vtk_tets(&mut w, &mesh.points, &mesh.tets, &cell_data, encoding)?;
+    vtk::write_vtk_cells(
+        &mut w,
+        &mesh.points,
+        &mesh.tets,
+        &mesh.pyramids,
+        &cell_data,
+        encoding,
+    )?;
     std::io::Write::flush(&mut w)?;
     Ok(())
 }

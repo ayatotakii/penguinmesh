@@ -30,7 +30,8 @@ use penguinmesh_core::surface::{
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume, fill_watched,
+    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume_with_quads,
+    fill_with_quads_watched,
 };
 
 use crate::action::Action;
@@ -551,6 +552,7 @@ impl Document {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
         let surface = generated.surface.mesh.clone();
+        let quads = generated.surface.quads.clone();
         let options = VolumeOptions {
             max_size: self.volume_max_size,
             gradation: self.volume_growth,
@@ -567,9 +569,9 @@ impl Document {
                 }
                 !stop.load(Ordering::Relaxed)
             };
-            let result = fill_watched(&surface, &options, &mut watch)
+            let result = fill_with_quads_watched(&surface, &quads, &options, &mut watch)
                 .map(|mesh| {
-                    let check = check_volume(&surface, &mesh, &options);
+                    let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
                     (mesh, check)
                 })
                 .map_err(|e| e.to_string());
@@ -625,9 +627,13 @@ impl Document {
         self.volume_job = None;
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
-                "volume mesh: {} tetrahedra, {} points ({} added), dihedral angles {:.2} to {:.2} deg, \
+                "volume mesh: {} tetrahedra, {}{} points ({} added), dihedral angles {:.2} to {:.2} deg, \
                  edge/size {:.3} to {:.3}, surface triangles lost {}, inverted {}, open faces {}{}",
                 c.tetrahedra,
+                c.pyramids.as_ref().map_or(String::new(), |p| format!(
+                    "{} pyramids (angles {:.2} to {:.2} deg, quadrilaterals without {}, sides lost {}, inverted {}), ",
+                    p.pyramids, p.min_angle_deg, p.max_angle_deg, p.quads_without, p.sides_missing, p.inverted
+                )),
                 c.points,
                 c.added_points,
                 c.min_dihedral_deg,

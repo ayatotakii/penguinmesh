@@ -31,6 +31,46 @@ pub fn tet_dihedral_angles_deg(p: &[Vec3; 4]) -> [f64; 6] {
     })
 }
 
+/// The eight angles between the faces of a pyramid in degrees (section
+/// 7.2, V5): the four between the base and a side, in the order of the
+/// edges of the base, then the four between two sides, in the order of
+/// the corners. `p` is the four corners of the base, going round, and the
+/// apex. The base is measured as the plane at right angles to the normal
+/// of the quadrilateral, the cross product of its diagonals. A pyramid
+/// with sides of regular triangles has about 54.7 and 109.5.
+pub fn pyramid_angles_deg(p: &[Vec3; 5]) -> [f64; 8] {
+    let apex = p[4];
+    let mut normal = cross(sub(p[2], p[0]), sub(p[3], p[1]));
+    // Towards the apex.
+    let centre = [0, 1, 2].map(|k| 0.25 * (p[0][k] + p[1][k] + p[2][k] + p[3][k]));
+    if dot(normal, sub(apex, centre)) < 0.0 {
+        normal = normal.map(|x| -x);
+    }
+    let mut angles = [0.0; 8];
+    for k in 0..4 {
+        let (a, b) = (p[k], p[(k + 1) % 4]);
+        // At the edge ab of the base: the base by its normal, the side by
+        // its own, both as seen going along the edge.
+        let edge = sub(b, a);
+        let into_base = cross(normal, edge);
+        let into_base = if dot(into_base, sub(centre, a)) < 0.0 {
+            into_base.map(|x| -x)
+        } else {
+            into_base
+        };
+        let n1 = cross(edge, into_base);
+        let n2 = cross(edge, sub(apex, a));
+        angles[k] = norm(cross(n1, n2)).atan2(dot(n1, n2)).to_degrees();
+        // At the edge from the corner a to the apex: the sides before and
+        // after it.
+        let up = sub(apex, a);
+        let n1 = cross(up, sub(p[(k + 3) % 4], a));
+        let n2 = cross(up, sub(b, a));
+        angles[4 + k] = norm(cross(n1, n2)).atan2(dot(n1, n2)).to_degrees();
+    }
+    angles
+}
+
 /// Mean ratio `12·(3V)^(2/3) / (sum of squared edge lengths)`: 1 for a
 /// regular tetrahedron, 0 for a flat one, negative for an inverted one.
 pub fn tet_mean_ratio(p: &[Vec3; 4]) -> f64 {
@@ -71,6 +111,47 @@ mod tests {
             assert!((angle - (1.0f64 / 3.0).acos().to_degrees()).abs() < 1e-9);
         }
         assert!((tet_mean_ratio(&t) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_pyramid_with_regular_sides_has_the_angles_of_the_unit_pyramid() {
+        let h = 0.5f64.sqrt();
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5, h],
+        ];
+        let base = 2f64.sqrt().atan().to_degrees();
+        let between = (-1.0f64 / 3.0).acos().to_degrees();
+        for upside_down in [false, true] {
+            let mut p = corners;
+            if upside_down {
+                p[4][2] = -h;
+            }
+            let angles = pyramid_angles_deg(&p);
+            assert!(
+                angles[..4].iter().all(|a| (a - base).abs() < 1e-9),
+                "{angles:?}"
+            );
+            assert!(
+                angles[4..].iter().all(|a| (a - between).abs() < 1e-9),
+                "{angles:?}"
+            );
+        }
+        // A low pyramid: flat at the base, wide open between the sides.
+        let mut low = corners;
+        low[4][2] = 0.5 * 30f64.to_radians().tan();
+        let angles = pyramid_angles_deg(&low);
+        assert!(
+            angles[..4].iter().all(|a| (a - 30.0).abs() < 1e-9),
+            "{angles:?}"
+        );
+        assert!(
+            angles[4..].iter().all(|a| (a - 138.59).abs() < 1e-2),
+            "{angles:?}"
+        );
     }
 
     #[test]

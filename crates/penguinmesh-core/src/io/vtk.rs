@@ -4,6 +4,7 @@
 use std::io::Write;
 
 use crate::math::{Vec3, norm, sub};
+use crate::surface::Quads;
 use crate::{Error, TriMesh};
 
 /// One scalar value per cell (triangle or line), written as VTK cell data.
@@ -119,18 +120,23 @@ pub fn write_vtk_faces(
     Ok(())
 }
 
-/// Cell type of a tetrahedron in VTK.
+/// Cell types of a tetrahedron and of a pyramid in VTK.
 const VTK_TETRA: i32 = 10;
+const VTK_PYRAMID: i32 = 14;
 
-/// Write tetrahedra as a legacy VTK unstructured grid.
-pub fn write_vtk_tets(
+/// Write tetrahedra and, after them, pyramids as a legacy VTK unstructured
+/// grid. The cell data has a value for every tetrahedron and then for
+/// every pyramid. Both kinds of cells are positive as the volume mesh has
+/// them (see `VolumeMesh`).
+pub fn write_vtk_cells(
     mut w: impl Write,
     points: &[Vec3],
     tets: &[[u32; 4]],
+    pyramids: &[[u32; 5]],
     cell_data: &[CellData],
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
-    let cells = tets.len();
+    let cells = tets.len() + pyramids.len();
     check_cell_data(cell_data, cells)?;
     let binary = encoding == VtkEncoding::Binary;
     writeln!(w, "# vtk DataFile Version 3.0")?;
@@ -146,25 +152,40 @@ pub fn write_vtk_tets(
             writeln!(w, "{x} {y} {z}")?;
         }
     }
-    // VTK counts the corners of a tetrahedron the other way round.
-    writeln!(w, "CELLS {} {}", cells, cells * 5)?;
+    // VTK counts the corners of a tetrahedron, and those of the base of a
+    // pyramid, the other way round.
+    let size = tets.len() * 5 + pyramids.len() * 6;
+    writeln!(w, "CELLS {cells} {size}")?;
     if binary {
-        let mut values = Vec::with_capacity(cells * 5);
+        let mut values = Vec::with_capacity(size);
         for [a, b, c, d] in tets {
             values.extend([4, *b as i32, *a as i32, *c as i32, *d as i32]);
+        }
+        for [a, b, c, d, apex] in pyramids {
+            values.extend([5, *a, *d, *c, *b, *apex].map(|v| v as i32));
         }
         write_i32(&mut w, &values)?;
     } else {
         for [a, b, c, d] in tets {
             writeln!(w, "4 {b} {a} {c} {d}")?;
         }
+        for [a, b, c, d, apex] in pyramids {
+            writeln!(w, "5 {a} {d} {c} {b} {apex}")?;
+        }
     }
     writeln!(w, "CELL_TYPES {cells}")?;
+    let types = (0..cells).map(|cell| {
+        if cell < tets.len() {
+            VTK_TETRA
+        } else {
+            VTK_PYRAMID
+        }
+    });
     if binary {
-        write_i32(&mut w, &vec![VTK_TETRA; cells])?;
+        write_i32(&mut w, &types.collect::<Vec<_>>())?;
     } else {
-        for _ in 0..cells {
-            writeln!(w, "{VTK_TETRA}")?;
+        for kind in types {
+            writeln!(w, "{kind}")?;
         }
     }
     if cell_data.is_empty() {
@@ -206,8 +227,8 @@ pub struct VtkSurface {
     /// The cells as triangles: a quadrilateral cell is two triangles, split
     /// along its shorter diagonal.
     pub mesh: TriMesh,
-    /// The quadrilateral cells.
-    pub quads: Vec<[u32; 4]>,
+    /// The quadrilateral cells, with the two triangles of `mesh` each is.
+    pub quads: Quads,
     /// One value for every cell of the file.
     pub cell_data: Vec<(String, Vec<f64>)>,
 }
@@ -231,7 +252,7 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
         return Err(bad("only unstructured grids are read".into()));
     }
     let mut mesh = TriMesh::default();
-    let mut quads = Vec::new();
+    let mut quads = Quads::default();
     let mut cell_data = Vec::new();
     let mut cells = 0;
     let mut sizes = Vec::new();
@@ -274,6 +295,7 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
                         let c = [ids[0], ids[1], ids[2], ids[3]];
                         let p = c.map(|v| mesh.points[v as usize]);
                         let length = |u: usize, v: usize| norm(sub(p[u], p[v]));
+                        let first = mesh.triangles.len() as u32;
                         if length(0, 2) <= length(1, 3) {
                             mesh.triangles
                                 .extend([[c[0], c[1], c[2]], [c[0], c[2], c[3]]]);
@@ -281,7 +303,8 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
                             mesh.triangles
                                 .extend([[c[0], c[1], c[3]], [c[1], c[2], c[3]]]);
                         }
-                        quads.push(c);
+                        quads.corners.push(c);
+                        quads.triangles.push([first, first + 1]);
                     }
                     at += corners + 1;
                 }
@@ -532,6 +555,69 @@ mod tests {
     }
 
     #[test]
+    fn tetrahedra_and_pyramids_are_written_the_way_round_vtk_counts_them() {
+        // A pyramid on the unit square with its apex below, and a
+        // tetrahedron at one of its sides: both positive.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.5, -0.5],
+            [0.5, -1.0, -0.5],
+        ];
+        let (tets, pyramids) = ([[0, 1, 4, 5]], [[0, 1, 2, 3, 4]]);
+        let values = [1.0, 2.0];
+        let data = [CellData {
+            name: "kind",
+            values: &values,
+        }];
+        let mut out = Vec::new();
+        write_vtk_cells(
+            &mut out,
+            &points,
+            &tets,
+            &pyramids,
+            &data,
+            VtkEncoding::Ascii,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("CELLS 2 11\n4 1 0 4 5\n5 0 3 2 1 4\n"),
+            "{text}"
+        );
+        assert!(text.contains("CELL_TYPES 2\n10\n14\n"), "{text}");
+        assert!(text.contains("CELL_DATA 2\n"), "{text}");
+        // In VTK the fourth point of a tetrahedron, and the apex of a
+        // pyramid, lie in front of the corners before them, which go round
+        // counterclockwise as seen from there.
+        let front = |a: usize, b: usize, c: usize, d: usize| {
+            let [a, b, c, d] = [a, b, c, d].map(|v| points[v]);
+            let n = crate::math::cross(sub(b, a), sub(c, a));
+            crate::math::dot(n, sub(d, a)) > 0.0
+        };
+        assert!(front(1, 0, 4, 5));
+        assert!(front(0, 3, 2, 4) && front(3, 2, 1, 4));
+        // The cell data must have a value for every cell of both kinds.
+        let short = [CellData {
+            name: "kind",
+            values: &values[..1],
+        }];
+        assert!(
+            write_vtk_cells(
+                &mut Vec::new(),
+                &points,
+                &tets,
+                &pyramids,
+                &short,
+                VtkEncoding::Ascii
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_mismatched_cell_data() {
         let mesh = cube();
         let result = write_vtk(
@@ -596,7 +682,8 @@ mod tests {
                 assert!(text.contains("CELL_TYPES 2\n9\n5\n"), "{text}");
             }
             let read = read_vtk(&out).unwrap();
-            assert_eq!(read.quads, [[0, 1, 2, 3]]);
+            assert_eq!(read.quads.corners, [[0, 1, 2, 3]]);
+            assert_eq!(read.quads.triangles, [[0, 1]]);
             // Split along the shorter diagonal, 1-3.
             assert_eq!(read.mesh.triangles, [[0, 1, 3], [1, 2, 3], [1, 4, 2]]);
             assert_eq!(read.cell_data, [("patch".to_string(), values.to_vec())]);

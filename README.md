@@ -113,7 +113,7 @@ pmesh project set case.pmesh.json --patch 3 --patch-method triangles
 pmesh surface case.pmesh.json -o surface.vtk
 ```
 
-The report then lists the quadrilaterals too: whether all their corners are convex (required), their scaled Jacobian, angles, warp and edge ratio. A `.vtk` file has them as quadrilateral cells, an `.obj` file as faces of four points; an `.stl` file, and the volume mesh, take each one as two triangles split along its shorter diagonal. In the window, each patch in the outliner has a selector for *Triangles* or *Quad grid*; *Quad grid* cannot be chosen for a patch that cannot be a grid, and the reason shows when the pointer rests on it. A patch that was set to a grid and cannot be one any more has a warning mark with the reason. Clicking a patch's name in the outliner, or the patch itself in the 3D view with the *Select* tool of the Ridges step, shows it in the colour of selections.
+The report then lists the quadrilaterals too: whether all their corners are convex (required), their scaled Jacobian, angles, warp and edge ratio. A `.vtk` file has them as quadrilateral cells, an `.obj` file as faces of four points; an `.stl` file takes each one as two triangles split along its shorter diagonal. The volume mesh puts a pyramid on each (see below). In the window, each patch in the outliner has a selector for *Triangles* or *Quad grid*; *Quad grid* cannot be chosen for a patch that cannot be a grid, and the reason shows when the pointer rests on it. A patch that was set to a grid and cannot be one any more has a warning mark with the reason. Clicking a patch's name in the outliner, or the patch itself in the 3D view with the *Select* tool of the Ridges step, shows it in the colour of selections.
 
 In the window, **Generate** under *Surface mesh* does the same in the background; the checkbox of the surface mesh in the outliner switches between the result and the parts, and **Export…** saves it as `.vtk` (binary, or text with *Export .vtk as text*), `.obj` or `.stl`. Every part and mesh in the outliner has an **Export…** too. **Save** writes the project file and nothing else: the settings of the meshes and the view are saved, the meshes are not, and are generated again after opening. **Fit view** shows the whole of the part selected in the outliner, or of everything that is shown if none is; the direction of the view stays. Changing the ridges or their division leaves the generated mesh out of date.
 
@@ -124,7 +124,7 @@ What is done in the window is written to a log, one line for each action, with t
 ### Volume mesh
 
 ```
-# Fill the region enclosed by a closed surface mesh with tetrahedra; the triangles of the surface stay
+# Fill the region enclosed by a closed surface mesh with tetrahedra; the faces of the surface stay
 pmesh volume surface.vtk -o volume.vtk
 pmesh volume surface.vtk --max-size 0.3 --growth 0.2 --json
 ```
@@ -135,7 +135,9 @@ Parts of the work run on every processor; `--threads` sets how many to use. The 
 
 The triangles of the surface are brought into the tetrahedra by swaps and, where these do not suffice, with points added inside; no point is put on the surface. A surface for which this fails is refused with a message.
 
-In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown clipped along whole tetrahedra: *Clip* chooses the axis and the side, the slider the place (the coordinate is shown below it), and *Opacity* lets what lies behind show through. The axes of the model are drawn in a corner of the 3D view. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°). **Export…** saves it as `.vtk`.
+Where the surface mesh has quadrilaterals (a `.vtk` file with quadrilateral cells, or a project with patches set to a grid), the volume mesh has a pyramid on each of them, the quadrilateral its base, and tetrahedra from the sides of the pyramids on: the quadrilaterals stay faces of the mesh. The apex of a pyramid lies over the middle of its quadrilateral, at the height at which the sides of a pyramid on a square are regular triangles. A pyramid is lower where the region turns at an edge of its quadrilateral, so that it shares the angle there with the pyramid or the tetrahedra on the other side, and where another face is so close that the pyramids would cut it; faces too close even for low pyramids are reported, and no mesh is made. The report lists the pyramids, whether every quadrilateral has one, and the angles between their faces; the `.vtk` file has them as pyramid cells after the tetrahedra.
+
+In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown clipped along whole tetrahedra: *Clip* chooses the axis and the side, the slider the place (the coordinate is shown below it), and *Opacity* lets what lies behind show through. The axes of the model are drawn in a corner of the 3D view. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°); pyramids are drawn with the tetrahedra, their bases as quadrilaterals, in the colour of the smallest angle between their faces. **Export…** saves it as `.vtk`.
 
 ## Documentation
 

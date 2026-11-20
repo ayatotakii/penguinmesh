@@ -10,7 +10,7 @@ use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::spacing::RidgePoints;
 use penguinmesh_core::surface::SurfaceMesh;
 use penguinmesh_core::volume::VolumeMesh;
-use penguinmesh_core::volume::quality::tet_dihedral_angles_deg;
+use penguinmesh_core::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg};
 
 use crate::camera::Camera;
 
@@ -342,45 +342,84 @@ impl Scene {
         opacity: f32,
     ) -> Scene {
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let on_kept_side = |middle: f64| (middle < value) != flip;
         let kept: Vec<bool> = (0..mesh.tets.len())
-            .map(|t| {
-                let middle = mesh.corners(t).iter().map(|c| c[axis]).sum::<f64>() / 4.0;
-                (middle < value) != flip
+            .map(|t| on_kept_side(mesh.corners(t).iter().map(|c| c[axis]).sum::<f64>() / 4.0))
+            .collect();
+        // The pyramids are cells like the tetrahedra. A tetrahedron and a
+        // pyramid meet at a side of the pyramid.
+        let kept_pyramid: Vec<bool> = mesh
+            .pyramids
+            .iter()
+            .map(|p| {
+                on_kept_side(
+                    p.iter()
+                        .map(|&v| mesh.points[v as usize][axis])
+                        .sum::<f64>()
+                        / 5.0,
+                )
             })
             .collect();
+        let side_key = |p: &[u32; 5], k: usize| {
+            let mut key = [p[k], p[(k + 1) % 4], p[4]];
+            key.sort_unstable();
+            key
+        };
+        // For every side of a pyramid: its points, the pyramid, and the
+        // tetrahedron on its other side.
+        let mut sides: Vec<([u32; 3], usize, Option<usize>)> = mesh
+            .pyramids
+            .iter()
+            .enumerate()
+            .flat_map(|(k, p)| (0..4).map(move |i| (side_key(p, i), k, None)))
+            .collect();
+        sides.sort_unstable();
+        let side_at = |sides: &[([u32; 3], usize, Option<usize>)], key: [u32; 3]| {
+            sides.binary_search_by(|s| s.0.cmp(&key)).ok()
+        };
+        let face_of = |tet: &[u32; 4], slot: usize| {
+            let mut key = [
+                tet[(slot + 1) % 4],
+                tet[(slot + 2) % 4],
+                tet[(slot + 3) % 4],
+            ];
+            key.sort_unstable();
+            key
+        };
+        if !sides.is_empty() {
+            for (t, tet) in mesh.tets.iter().enumerate() {
+                for (slot, &neighbor) in neighbors[t].iter().enumerate() {
+                    if neighbor == u32::MAX
+                        && let Some(at) = side_at(&sides, face_of(tet, slot))
+                    {
+                        sides[at].2 = Some(t);
+                    }
+                }
+            }
+        }
         let mut surface = Vec::new();
-        for (t, tet) in mesh.tets.iter().enumerate() {
-            if !kept[t] {
-                continue;
-            }
-            let shown: Vec<usize> = (0..4)
-                .filter(|&slot| {
-                    let n = neighbors[t][slot];
-                    n == u32::MAX || !kept[n as usize]
-                })
-                .collect();
-            if shown.is_empty() {
-                continue;
-            }
-            let angles = tet_dihedral_angles_deg(&mesh.corners(t));
-            let smallest = angles.iter().copied().fold(f64::INFINITY, f64::min);
-            let [r, g, b] = angle_color(smallest as f32);
-            let local = tet.map(|v| self.to_local(mesh.points[v as usize]));
-            for slot in shown {
-                let mut face: Vec<Vec3> = (0..4).filter(|&k| k != slot).map(|k| local[k]).collect();
-                // Seen from outside the tetrahedron, the corners go round
-                // anticlockwise, as those of a surface seen from its front.
+        // A face of a cell, seen from outside the cell: its corners go
+        // round anticlockwise, as those of a surface seen from its front.
+        // `hidden` is the corner across from an edge that is not drawn.
+        let mut draw =
+            |mut face: [Vec3; 3], inside: Vec3, color: [f32; 3], hidden: Option<usize>| {
+                let mut hidden = hidden;
                 if (face[1] - face[0])
                     .cross(face[2] - face[0])
-                    .dot(local[slot] - face[0])
+                    .dot(inside - face[0])
                     > 0.0
                 {
                     face.swap(1, 2);
+                    hidden = hidden.map(|k| [0, 2, 1][k]);
                 }
                 let normal = (face[1] - face[0])
                     .cross(face[2] - face[0])
                     .normalize_or_zero();
-                for (corner, bary) in face.iter().zip(BARY) {
+                let [r, g, b] = color;
+                for (corner, mut bary) in face.iter().zip(BARY) {
+                    if let Some(k) = hidden {
+                        bary[k] = 1.0;
+                    }
                     surface.push(SurfaceVertex {
                         position: corner.to_array(),
                         normal: normal.to_array(),
@@ -388,6 +427,57 @@ impl Scene {
                         bary,
                         patch: -1.0,
                     });
+                }
+            };
+        for (t, tet) in mesh.tets.iter().enumerate() {
+            if !kept[t] {
+                continue;
+            }
+            let shown: Vec<usize> = (0..4)
+                .filter(|&slot| {
+                    let n = neighbors[t][slot];
+                    if n != u32::MAX {
+                        return !kept[n as usize];
+                    }
+                    // On the boundary, or at a pyramid that was taken away.
+                    side_at(&sides, face_of(tet, slot)).is_none_or(|at| !kept_pyramid[sides[at].1])
+                })
+                .collect();
+            if shown.is_empty() {
+                continue;
+            }
+            let angles = tet_dihedral_angles_deg(&mesh.corners(t));
+            let smallest = angles.iter().copied().fold(f64::INFINITY, f64::min);
+            let color = angle_color(smallest as f32);
+            let local = tet.map(|v| self.to_local(mesh.points[v as usize]));
+            for slot in shown {
+                let face: Vec<Vec3> = (0..4).filter(|&k| k != slot).map(|k| local[k]).collect();
+                draw([face[0], face[1], face[2]], local[slot], color, None);
+            }
+        }
+        for (k, pyramid) in mesh.pyramids.iter().enumerate() {
+            if !kept_pyramid[k] {
+                continue;
+            }
+            let corners = pyramid.map(|v| mesh.points[v as usize]);
+            let angles = pyramid_angles_deg(&corners);
+            let smallest = angles.iter().copied().fold(f64::INFINITY, f64::min);
+            let color = angle_color(smallest as f32);
+            let local = corners.map(|p| self.to_local(p));
+            let middle = local.iter().copied().sum::<Vec3>() / 5.0;
+            // The base is on the boundary: two triangles, without the edge
+            // between them.
+            draw([local[0], local[1], local[2]], middle, color, Some(1));
+            draw([local[0], local[2], local[3]], middle, color, Some(2));
+            for i in 0..4 {
+                let across = side_at(&sides, side_key(pyramid, i)).and_then(|at| sides[at].2);
+                if across.is_none_or(|t| !kept[t]) {
+                    draw(
+                        [local[i], local[(i + 1) % 4], local[4]],
+                        middle,
+                        color,
+                        None,
+                    );
                 }
             }
         }
@@ -550,6 +640,7 @@ mod tests {
             ],
             tets: vec![[0, 1, 2, 3], [0, 2, 1, 4]],
             depth: vec![1, 1],
+            pyramids: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -579,6 +670,62 @@ mod tests {
                 .cross(Vec3::from(face[2].position) - corner);
             assert!(turn.dot(Vec3::from(face[0].normal)) > 0.0);
         }
+    }
+
+    #[test]
+    fn pyramids_are_drawn_with_their_base_as_one_face() {
+        use penguinmesh_core::volume::delaunay::neighbors_of;
+        // A pyramid under the unit square, and a tetrahedron at its side
+        // along the x axis.
+        let mesh = VolumeMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.5, 0.5, -0.5],
+                [0.5, -1.0, -0.5],
+            ],
+            tets: vec![[0, 1, 4, 5]],
+            depth: vec![1],
+            pyramids: vec![[0, 1, 2, 3, 4]],
+        };
+        let surface = tetrahedron();
+        let graph = extract_ridges(&surface, &RidgeOptions::default());
+        let frame = Scene::new(&surface, &graph, Vec::new());
+        let neighbors = neighbors_of(&mesh.tets);
+        // Whole: the base as two triangles and three sides of the pyramid,
+        // and three faces of the tetrahedron. The side they share is
+        // inside.
+        let whole = frame.of_volume(&mesh, &neighbors, 1, 5.0, false, 1.0);
+        assert_eq!(whole.surface.len(), (2 + 3 + 3) * 3);
+        // The two triangles of the base have no line between them: one
+        // barycentric coordinate is one at all their corners.
+        let hidden = whole
+            .surface
+            .chunks(3)
+            .filter(|face| (0..3).any(|k| face.iter().all(|v| v.bary[k] == 1.0)))
+            .count();
+        assert_eq!(hidden, 2);
+        // Every face is seen from outside its cell.
+        let middles = [
+            frame.to_local([0.5, 0.5, -0.1]),
+            frame.to_local([0.5, -0.25, -0.25]),
+        ];
+        for face in whole.surface.chunks(3) {
+            let corner = Vec3::from(face[0].position);
+            let normal = Vec3::from(face[0].normal);
+            assert!(middles.iter().any(|m| normal.dot(corner - *m) > 0.0));
+            let turn = (Vec3::from(face[1].position) - corner)
+                .cross(Vec3::from(face[2].position) - corner);
+            assert!(turn.dot(normal) > 0.0);
+        }
+        // Cut between the two (the middle of the tetrahedron is at
+        // y = -0.25, that of the pyramid at 0.5): each is drawn whole.
+        let pyramid = frame.of_volume(&mesh, &neighbors, 1, 0.0, true, 1.0);
+        assert_eq!(pyramid.surface.len(), (2 + 4) * 3);
+        let tetrahedron = frame.of_volume(&mesh, &neighbors, 1, 0.0, false, 1.0);
+        assert_eq!(tetrahedron.surface.len(), 4 * 3);
     }
 
     #[test]

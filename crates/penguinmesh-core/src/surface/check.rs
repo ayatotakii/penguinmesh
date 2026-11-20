@@ -379,9 +379,64 @@ pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) ->
     folds
 }
 /// Number of pairs of triangles that have no point in common and cut each
-/// other. Triangles are sorted into the cells of a grid by their boxes, and
-/// only triangles that share a cell are compared.
+/// other.
 pub fn self_intersections(mesh: &TriMesh) -> usize {
+    near_pairs(mesh, |s, t| {
+        let touching = mesh.triangles[s]
+            .iter()
+            .any(|v| mesh.triangles[t].contains(v));
+        !touching && triangles_cut(&mesh.corners(s), &mesh.corners(t))
+    })
+    .len()
+}
+
+/// The pairs of triangles that meet anywhere but in the corners and edges
+/// they share, decided exactly: also triangles with a common corner whose
+/// other edges pass through each other, and triangles with a common edge
+/// that lie on each other. (Triangles in one plane that share a corner
+/// only are not found.)
+pub fn intersecting_triangles(mesh: &TriMesh) -> Vec<[u32; 2]> {
+    near_pairs(mesh, |s, t| {
+        let (x, y) = (mesh.triangles[s], mesh.triangles[t]);
+        let shared: Vec<u32> = x.iter().copied().filter(|v| y.contains(v)).collect();
+        let point = |v: u32| mesh.points[v as usize];
+        // The corners of a triangle that are not shared, as points.
+        let rest = |tri: [u32; 3]| -> Vec<Vec3> {
+            tri.iter()
+                .filter(|v| !shared.contains(v))
+                .map(|&v| point(v))
+                .collect()
+        };
+        match shared.len() {
+            0 => triangles_cut(&mesh.corners(s), &mesh.corners(t)),
+            1 => {
+                let (a, c) = (rest(x), rest(y));
+                segment_cuts(a[0], a[1], &mesh.corners(t))
+                    || segment_cuts(c[0], c[1], &mesh.corners(s))
+            }
+            2 => {
+                let (u, v) = (point(shared[0]), point(shared[1]));
+                let (a, b) = (rest(x)[0], rest(y)[0]);
+                if orient(u, v, a, b) != std::cmp::Ordering::Equal {
+                    return false;
+                }
+                // In one plane: they lie on each other when both are on
+                // the same side of the common edge, which a point off the
+                // plane tells.
+                let normal = cross(sub(v, u), sub(a, u));
+                let off = add(u, normal);
+                let side = orient(u, v, off, a);
+                side != std::cmp::Ordering::Equal && side == orient(u, v, off, b)
+            }
+            _ => true,
+        }
+    })
+}
+
+/// The pairs of triangles whose boxes meet and for which `cut` holds, in
+/// a fixed order. Triangles are sorted into the cells of a grid by their
+/// boxes, and only triangles that share a cell are compared.
+fn near_pairs(mesh: &TriMesh, cut: impl Fn(usize, usize) -> bool) -> Vec<[u32; 2]> {
     let boxes: Vec<(Vec3, Vec3)> = (0..mesh.triangles.len())
         .map(|t| {
             let c = mesh.corners(t);
@@ -392,7 +447,7 @@ pub fn self_intersections(mesh: &TriMesh) -> usize {
         })
         .collect();
     if boxes.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     let mut widest = 0.0;
@@ -431,7 +486,7 @@ pub fn self_intersections(mesh: &TriMesh) -> usize {
         }
     }
     entries.sort_unstable();
-    let mut found = 0;
+    let mut found = Vec::new();
     for group in entries.chunk_by(|a, b| a.0 == b.0) {
         for (i, &(here, s)) in group.iter().enumerate() {
             for &(_, t) in &group[i + 1..] {
@@ -444,15 +499,13 @@ pub fn self_intersections(mesh: &TriMesh) -> usize {
                 }
                 let apart =
                     (0..3).any(|k| boxes[t].0[k] > boxes[s].1[k] || boxes[s].0[k] > boxes[t].1[k]);
-                let touching = mesh.triangles[s]
-                    .iter()
-                    .any(|v| mesh.triangles[t].contains(v));
-                if !apart && !touching && triangles_cut(&mesh.corners(s), &mesh.corners(t)) {
-                    found += 1;
+                if !apart && cut(s, t) {
+                    found.push([s.min(t) as u32, s.max(t) as u32]);
                 }
             }
         }
     }
+    found.sort_unstable();
     found
 }
 /// Whether an edge of one triangle passes through the other.
@@ -560,6 +613,40 @@ mod tests {
         };
         assert_eq!(self_intersections(&mesh), 1);
         assert_eq!(self_intersections(&cube()), 0);
+    }
+
+    #[test]
+    fn triangles_that_share_points_and_cut_each_other_are_found() {
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, 0.5, -1.0],
+            [1.0, 0.5, 1.0],
+            [0.5, 0.5, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0],
+            [0.0, 0.0, 2.0],
+        ];
+        let pairs = |triangles: &[[u32; 3]]| {
+            intersecting_triangles(&TriMesh {
+                points: points.clone(),
+                triangles: triangles.to_vec(),
+            })
+        };
+        // A common corner, and an edge of one through the other.
+        assert_eq!(pairs(&[[0, 1, 2], [0, 3, 4]]), [[0, 1]]);
+        // A common corner only: nothing of one passes through the other.
+        assert!(pairs(&[[0, 1, 2], [0, 7, 8]]).is_empty());
+        // A common edge, in one plane: on each other, or side by side.
+        assert_eq!(pairs(&[[0, 1, 2], [0, 1, 5]]), [[0, 1]]);
+        assert!(pairs(&[[0, 1, 2], [1, 0, 7]]).is_empty());
+        // A common edge, not in one plane.
+        assert!(pairs(&[[0, 1, 2], [0, 1, 8]]).is_empty());
+        // No common point.
+        assert_eq!(pairs(&[[0, 1, 2], [3, 4, 6]]), [[0, 1]]);
+        // The surfaces the meshes are made from do not cut themselves.
+        assert!(intersecting_triangles(&cube()).is_empty());
     }
 
     #[test]

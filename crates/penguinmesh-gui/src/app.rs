@@ -1013,7 +1013,13 @@ impl App {
         let note = match (&document.volume, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(volume), _) => format!("{} tetrahedra", volume.check.tetrahedra),
+            (Some(volume), _) => match &volume.check.pyramids {
+                Some(p) => format!(
+                    "{} tetrahedra, {} pyramids",
+                    volume.check.tetrahedra, p.pyramids
+                ),
+                None => format!("{} tetrahedra", volume.check.tetrahedra),
+            },
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -1702,7 +1708,7 @@ impl App {
             }
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
-                let rows = [
+                let mut rows = vec![
                     ("tetrahedra", c.tetrahedra.to_string()),
                     ("points", c.points.to_string()),
                     ("added", c.added_points.to_string()),
@@ -1718,6 +1724,18 @@ impl App {
                     ("inverted", c.inverted.to_string()),
                     ("open faces", c.open_faces.to_string()),
                 ];
+                if let Some(p) = &c.pyramids {
+                    rows.insert(1, ("pyramids", p.pyramids.to_string()));
+                    rows.extend([
+                        (
+                            "pyramid angles",
+                            format!("{:.2} - {:.2} deg", p.min_angle_deg, p.max_angle_deg),
+                        ),
+                        ("quads lost", p.quads_without.to_string()),
+                        ("pyramid sides lost", p.sides_missing.to_string()),
+                        ("pyramids inverted", p.inverted.to_string()),
+                    ]);
+                }
                 let problem = (!c.required_hold())
                     .then_some("The mesh does not have the required properties.");
                 let stale = document
@@ -2422,9 +2440,15 @@ impl eframe::App for App {
                 match outcome {
                     Ok(()) => {
                         self.show_volume = true;
-                        let tetrahedra = document.volume.as_ref().map_or(0, |v| v.check.tetrahedra);
-                        self.message =
-                            format!("Generated a volume mesh of {tetrahedra} tetrahedra");
+                        let check = document.volume.as_ref().map(|v| &v.check);
+                        let tetrahedra = check.map_or(0, |c| c.tetrahedra);
+                        self.message = match check.and_then(|c| c.pyramids.as_ref()) {
+                            Some(p) => format!(
+                                "Generated a volume mesh of {tetrahedra} tetrahedra and {} pyramids",
+                                p.pyramids
+                            ),
+                            None => format!("Generated a volume mesh of {tetrahedra} tetrahedra"),
+                        };
                     }
                     Err(e) => self.message = format!("Volume mesh: {e}"),
                 }

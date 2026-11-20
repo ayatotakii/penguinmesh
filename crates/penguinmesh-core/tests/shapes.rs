@@ -1,7 +1,8 @@
 //! The test shapes: every shape in `tests/cases/cases.json` is meshed from
 //! end to end and checked against the properties the theory guide requires
 //! (guide 5.2; for the patches listed under `quads`, which are made of
-//! structured grids of quadrilaterals, quad-surface-meshing 5.2). Run with
+//! structured grids of quadrilaterals, quad-surface-meshing 5.2). The volume
+//! mesh has a pyramid on every quadrilateral (volume meshing 7). Run with
 //! `--nocapture` to see the measured quality.
 
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use penguinmesh_core::spacing::distribute_points;
 use penguinmesh_core::surface::{
     PatchMethod, SurfaceOptions, check_surface, generate_surface, structured_grid_obstacles,
 };
-use penguinmesh_core::volume::{VolumeOptions, check_volume, fill};
+use penguinmesh_core::volume::{VolumeOptions, check_volume_with_quads, fill_with_quads};
 use serde_json::Value;
 
 fn cases_dir() -> PathBuf {
@@ -26,6 +27,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut failures = Vec::new();
     let mut volumes = Vec::new();
     let mut quads = Vec::new();
+    let mut pyramids = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -168,9 +170,27 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         if !volume_limits.is_null() {
             let surface = &result.mesh;
             let volume_options = VolumeOptions::default();
-            match fill(surface, &volume_options) {
+            match fill_with_quads(surface, &result.quads, &volume_options) {
                 Ok(volume) => {
-                    let check = check_volume(surface, &volume, &volume_options);
+                    let check =
+                        check_volume_with_quads(surface, &result.quads, &volume, &volume_options);
+                    // The pyramids on the quadrilaterals (volume meshing
+                    // 7.2): V5 for them, measured against the pass line.
+                    if let Some(p) = &check.pyramids {
+                        pyramids.push(format!(
+                            "{name:<14} {:>7} {:>9.2} {:>9.2}",
+                            p.pyramids, p.min_angle_deg, p.max_angle_deg
+                        ));
+                        let angles = &volume_limits["pyramid_deg"];
+                        let (low, high) =
+                            (angles[0].as_f64().unwrap(), angles[1].as_f64().unwrap());
+                        if p.min_angle_deg < low || p.max_angle_deg > high {
+                            failures.push(format!(
+                                "{name}: angles of the pyramids {:.2} to {:.2}, not within {low} to {high}",
+                                p.min_angle_deg, p.max_angle_deg
+                            ));
+                        }
+                    }
                     volumes.push(format!(
                         "{name:<14} {:>7} {:>9.2} {:>9.2} {:>9.3} {:>9.3} {:>9.3}",
                         check.tetrahedra,
@@ -204,7 +224,11 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                         ));
                     }
                     // V7 (required): the same result again.
-                    if fill(surface, &volume_options).ok().as_ref() != Some(&volume) {
+                    if fill_with_quads(surface, &result.quads, &volume_options)
+                        .ok()
+                        .as_ref()
+                        != Some(&volume)
+                    {
                         failures.push(format!("{name}: a second run gave a different volume mesh"));
                     }
                 }
@@ -233,6 +257,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "quads", "quads", "min q_J", "min q_C", "min eta", "max ang", "max warp", "max L/l"
     );
     for line in &quads {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<14} {:>7} {:>9} {:>9}",
+        "pyramids", "number", "min ang", "max ang"
+    );
+    for line in &pyramids {
         println!("{line}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

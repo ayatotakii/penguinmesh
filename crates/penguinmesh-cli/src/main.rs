@@ -21,10 +21,12 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 use penguinmesh_core::surface::{
-    PatchMethod, SurfaceCheck, SurfaceOptions, check_surface, generate_surface,
+    PatchMethod, Quads, SurfaceCheck, SurfaceOptions, check_surface, generate_surface,
     structured_grid_obstacles,
 };
-use penguinmesh_core::volume::{VolumeCheck, VolumeOptions, check_volume, fill};
+use penguinmesh_core::volume::{
+    VolumeCheck, VolumeOptions, check_volume_with_quads, fill_with_quads,
+};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -143,8 +145,9 @@ enum Command {
         json: bool,
     },
     /// Generate a volume mesh: tetrahedra that fill the region enclosed by
-    /// a surface mesh, and a report of its properties. The triangles of the
-    /// surface mesh stay as they are.
+    /// a surface mesh, with a pyramid on every quadrilateral of it, and a
+    /// report of its properties. The faces of the surface mesh stay as
+    /// they are.
     Volume {
         /// Closed surface mesh (.vtk as written by `pmesh surface`, .stl or
         /// .obj), or project file (.pmesh.json), whose surface mesh is made
@@ -662,7 +665,7 @@ fn run(cli: Cli) -> Result<()> {
             ascii,
             json,
         } => {
-            let surface = read_surface_mesh(&file)?;
+            let (surface, quads) = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
                 Some(read_project(&file)?)
@@ -678,8 +681,9 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
                 threads,
             };
-            let mesh = fill(&surface, &options).map_err(|e| format!("{}: {e}", file.display()))?;
-            let check = check_volume(&surface, &mesh, &options);
+            let mesh = fill_with_quads(&surface, &quads, &options)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -716,9 +720,10 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
     penguinmesh_core::io::read_surface(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// The surface mesh a volume mesh is made from: a file with the mesh, or
-/// the surface mesh of a project, which is made here from its settings.
-fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
+/// The surface mesh a volume mesh is made from, with its quadrilaterals: a
+/// file with the mesh, or the surface mesh of a project, which is made
+/// here from its settings.
+fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
         let settings = SurfaceSettings {
@@ -739,7 +744,7 @@ fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
             )
             .into());
         }
-        return Ok(surface.mesh);
+        return Ok((surface.mesh, surface.quads));
     }
     let is_vtk = file
         .extension()
@@ -748,9 +753,9 @@ fn read_surface_mesh(file: &Path) -> Result<TriMesh> {
         let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let read = penguinmesh_core::io::vtk::read_vtk(&bytes)
             .map_err(|e| format!("{}: {e}", file.display()))?;
-        return Ok(read.mesh);
+        return Ok((read.mesh, read.quads));
     }
-    read_surface(file)
+    Ok((read_surface(file)?, Quads::default()))
 }
 
 fn print_volume_check(file: &Path, c: &VolumeCheck) {
@@ -758,6 +763,9 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     println!("{}", file.display());
     println!("  points       {}", c.points);
     println!("  tetrahedra   {}", c.tetrahedra);
+    if let Some(p) = &c.pyramids {
+        println!("  pyramids     {}", p.pyramids);
+    }
     println!();
     println!("Required");
     println!(
@@ -766,10 +774,19 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         c.surface_triangles_missing,
         c.added_points
     );
+    if let Some(p) = &c.pyramids {
+        println!(
+            "     quadrilaterals kept   {} ({} without a pyramid, {} sides of pyramids missing)",
+            mark(p.quads_without == 0 && p.sides_missing == 0),
+            p.quads_without,
+            p.sides_missing
+        );
+    }
+    let turned = c.pyramids.as_ref().map_or(0, |p| p.inverted);
     println!(
         "  V2 none inverted         {} ({})",
-        mark(c.inverted == 0),
-        c.inverted
+        mark(c.inverted + turned == 0),
+        c.inverted + turned
     );
     let scale = c.volume.abs().max(c.boundary_volume.abs());
     let filled = c.open_faces == 0 && (c.volume - c.boundary_volume).abs() <= 1e-9 * scale;
@@ -792,6 +809,12 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         c.min_dihedral_deg, c.max_dihedral_deg
     );
     println!("  mean ratio        at least {:.4}", c.min_mean_ratio);
+    if let Some(p) = &c.pyramids {
+        println!(
+            "  pyramid angles    {:.2} to {:.2} degrees",
+            p.min_angle_deg, p.max_angle_deg
+        );
+    }
     println!(
         "  edge / target     {:.3} to {:.3}",
         c.min_size_ratio, c.max_size_ratio
