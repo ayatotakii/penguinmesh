@@ -4,6 +4,10 @@
 //! structured grids of quadrilaterals, quad-surface-meshing 5.2). The volume
 //! mesh has a pyramid on every quadrilateral (volume meshing 7). Run with
 //! `--nocapture` to see the measured quality.
+//!
+//! A case may give patches their way to be made: `"quads"` lists patches
+//! made as structured grids, `"methods"` maps patch numbers, or `"all"`,
+//! to a method by its name in project files (`"quad_dominant"`).
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +32,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut volumes = Vec::new();
     let mut quads = Vec::new();
     let mut pyramids = Vec::new();
+    let mut dominant = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -53,6 +58,19 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             for patch in patches {
                 options.patch_method[patch.as_u64().unwrap() as usize] =
                     PatchMethod::StructuredQuads;
+            }
+        }
+        if let Some(methods) = case["methods"].as_object() {
+            options
+                .patch_method
+                .resize(graph.patches.len(), PatchMethod::Triangles);
+            for (patch, method) in methods {
+                let method: PatchMethod = serde_json::from_value(method.clone()).unwrap();
+                if patch == "all" {
+                    options.patch_method.fill(method);
+                } else {
+                    options.patch_method[patch.parse::<usize>().unwrap()] = method;
+                }
             }
         }
         // A patch that cannot be a structured grid is refused with the
@@ -164,6 +182,61 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 None => failures.push(format!("{name}: no quadrilaterals were made")),
             }
         }
+        // P8 and P11 (measured) of the quad-dominant patches
+        // (quad-surface-meshing 7.8).
+        if let Some(limits) = case.get("dominant_limits") {
+            match check
+                .quads
+                .as_ref()
+                .and_then(|q| q.dominant.as_ref().map(|d| (q, d)))
+            {
+                Some((q, d)) => {
+                    dominant.push(format!(
+                        "{name:<14} {:>7} {:>7} {:>9.3} {:>9.4} {:>9.4} {:>9.4} {:>9.2} {:>9.3}",
+                        d.quads,
+                        d.triangles,
+                        d.quad_share,
+                        q.min_angle_quality,
+                        q.mean_angle_quality,
+                        q.min_condition,
+                        d.min_triangle_angle_deg,
+                        q.regular_points
+                    ));
+                    let share = limits["min_quad_share"].as_f64().unwrap();
+                    if d.quad_share < share {
+                        failures.push(format!(
+                            "{name}: quadrilaterals are {:.3} of the faces, below {share}",
+                            d.quad_share
+                        ));
+                    }
+                    let eta = limits["min_angle_quality"].as_f64().unwrap();
+                    if q.min_angle_quality < eta {
+                        failures.push(format!(
+                            "{name}: smallest angle quality {:.4} is below {eta}",
+                            q.min_angle_quality
+                        ));
+                    }
+                    let condition = limits["min_condition"].as_f64().unwrap();
+                    if q.min_condition < condition {
+                        failures.push(format!(
+                            "{name}: smallest q_C {:.4} is below {condition}",
+                            q.min_condition
+                        ));
+                    }
+                    // A patch with an odd number of edges on its border
+                    // keeps a triangle (quad-surface-meshing 1.4, 7.1).
+                    if let Some(least) = limits["min_triangles"].as_u64()
+                        && (d.triangles as u64) < least
+                    {
+                        failures.push(format!(
+                            "{name}: {} triangles are left, fewer than {least}",
+                            d.triangles
+                        ));
+                    }
+                }
+                None => failures.push(format!("{name}: no quad-dominant patch was made")),
+            }
+        }
         // The volume mesh inside the surface mesh, for closed shapes
         // (volume meshing 5.2).
         let volume_limits = &case["volume"];
@@ -257,6 +330,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "quads", "quads", "min q_J", "min q_C", "min eta", "max ang", "max warp", "max L/l"
     );
     for line in &quads {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<14} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "dominant", "quads", "tris", "share", "min eta", "mean eta", "min q_C", "tri ang", "deg 4"
+    );
+    for line in &dominant {
         println!("{line}");
     }
     println!(

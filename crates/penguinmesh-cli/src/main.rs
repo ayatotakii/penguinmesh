@@ -95,8 +95,9 @@ enum Command {
         vtk: Option<PathBuf>,
     },
     /// Generate a surface mesh: triangles of the target size that keep the
-    /// grid points on the ridges, or structured grids of quadrilaterals on
-    /// the patches of a project set so, and a report of its quality.
+    /// grid points on the ridges, or structured grids of quadrilaterals or
+    /// mostly quadrilaterals (quad-dominant) on the patches of a project
+    /// set so, and a report of its quality.
     Surface {
         /// Surface file (.stl or .obj), whose ridges are detected, or project
         /// file (.pmesh.json), whose parts and ridges are used.
@@ -121,6 +122,16 @@ enum Command {
         /// Rounds of smoothing of the structured grids of quadrilaterals.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
         quad_smoothing: u32,
+        /// The least angle quality of a quadrilateral in quad-dominant
+        /// patches, from 0 to 1: a pair of triangles is merged only if
+        /// none of the angles of the quadrilateral is further from a right
+        /// angle than (1 - this) times 90 degrees; 0.5 allows 45 to 135
+        /// degrees. Default: the project's, or 0.5.
+        #[arg(long, value_name = "QUALITY")]
+        quad_threshold: Option<f64>,
+        /// Rounds of smoothing of quad-dominant patches.
+        #[arg(long, default_value_t = SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING, value_name = "COUNT")]
+        dominant_smoothing: u32,
         /// Threads to use; 0 uses every processor. The result is the same
         /// whatever the number.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
@@ -450,12 +461,15 @@ enum ProjectAction {
             requires = "patch_method"
         )]
         patch: Vec<String>,
-        /// How the faces of the patches are made: triangles, or
-        /// structured-quads for a structured grid of quadrilaterals. A
-        /// grid needs a patch whose border is exactly four ridges, the
-        /// opposite ones with the same number of segments; a patch that
-        /// cannot be a grid as the ridges are is refused with the reason,
-        /// and nothing is changed. `pmesh ridges` tells which patches can.
+        /// How the faces of the patches are made: triangles,
+        /// structured-quads for a structured grid of quadrilaterals, or
+        /// quad-dominant for mostly quadrilaterals, made by merging
+        /// triangles two by two where they make good ones. A grid needs a
+        /// patch whose border is exactly four ridges, the opposite ones
+        /// with the same number of segments; a patch that cannot be a grid
+        /// as the ridges are is refused with the reason, and nothing is
+        /// changed. `pmesh ridges` tells which patches can. Quad-dominant
+        /// patches have no conditions.
         #[arg(long, value_name = "METHOD", requires = "patch")]
         patch_method: Option<PatchMethod>,
         /// Let the parts follow the sizes of the project again.
@@ -469,6 +483,10 @@ enum ProjectAction {
         /// the ridges.
         #[arg(long, value_name = "RATE")]
         surface_growth: Option<f64>,
+        /// The least angle quality of a quadrilateral in quad-dominant
+        /// patches, from 0 to 1, for `pmesh surface` and the GUI.
+        #[arg(long, value_name = "QUALITY")]
+        quad_threshold: Option<f64>,
         /// Largest edge length inside the volume mesh, for `pmesh volume`
         /// and the GUI.
         #[arg(long, value_name = "LENGTH", conflicts_with = "no_volume_max_size")]
@@ -623,6 +641,8 @@ fn run(cli: Cli) -> Result<()> {
             ascii,
             json,
             quad_smoothing,
+            quad_threshold,
+            dominant_smoothing,
         } => {
             let options = RidgeOptions {
                 feature_angle_deg: feature_angle,
@@ -635,6 +655,8 @@ fn run(cli: Cli) -> Result<()> {
                 growth,
                 iterations,
                 quad_smoothing,
+                quad_threshold,
+                dominant_smoothing,
                 threads,
             };
             let (graph, grid, options) = surface_inputs(&input, &settings)?;
@@ -732,6 +754,8 @@ fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
             growth: None,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             quad_smoothing: 0,
+            quad_threshold: None,
+            dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
             threads: 0,
         };
         let (graph, grid, options) = surface_inputs(&input, &settings)?;
@@ -880,15 +904,27 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
         println!("    max warp [deg]   {:>7.2}", q.max_warp_deg);
         println!("    max edge ratio   {:>7.2}", q.max_edge_ratio);
         println!(
-            "    four-quad points {:>6.1}%  (degree {} to {})",
+            "    four-quad points {:>6.1}%  (degree {} to {}; {} points with triangles too)",
             100.0 * q.regular_points,
             q.min_degree,
-            q.max_degree
+            q.max_degree,
+            q.mixed_points
         );
         println!(
             "    edge / target    {:.2} to {:.2}  (measured only)",
             q.min_size_ratio, q.max_size_ratio
         );
+        if let Some(d) = &q.dominant {
+            println!(
+                "  quad-dominant patches: {} quadrilaterals, {} triangles",
+                d.quads, d.triangles
+            );
+            println!("    quadrilaterals   {:>6.1}%", 100.0 * d.quad_share);
+            println!(
+                "    triangle angle   {:>7.2}  (smallest, degrees)",
+                d.min_triangle_angle_deg
+            );
+        }
     }
 }
 
@@ -911,6 +947,7 @@ struct Input {
     /// The saved surface mesh settings of a project.
     max_size: Option<f64>,
     growth: Option<f64>,
+    quad_threshold: Option<f64>,
     /// The parts of a project, for their own mesh sizes.
     parts: Option<Assembly>,
 }
@@ -964,6 +1001,7 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             size: project.segment_size,
             max_size: project.surface_max_size,
             growth: project.surface_growth,
+            quad_threshold: project.quad_threshold,
             parts: Some(assembly),
         })
     } else {
@@ -975,6 +1013,7 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             size: None,
             max_size: None,
             growth: None,
+            quad_threshold: None,
             parts: None,
         })
     }
@@ -988,6 +1027,8 @@ struct SurfaceSettings {
     growth: Option<f64>,
     iterations: u32,
     quad_smoothing: u32,
+    quad_threshold: Option<f64>,
+    dominant_smoothing: u32,
     threads: usize,
 }
 
@@ -1013,6 +1054,11 @@ fn surface_inputs(
             .map_or(Vec::new(), |parts| parts.patches_kept(&graph)),
         patch_method: input.patch_methods(&graph),
         quad_smoothing: settings.quad_smoothing,
+        quad_threshold: settings
+            .quad_threshold
+            .or(input.quad_threshold)
+            .unwrap_or(SurfaceOptions::DEFAULT_QUAD_THRESHOLD),
+        dominant_smoothing: settings.dominant_smoothing,
         gradation: settings
             .growth
             .or(input.growth)
@@ -1465,6 +1511,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             patch_method,
             surface_max_size,
             surface_growth,
+            quad_threshold,
             volume_max_size,
             no_volume_max_size,
             volume_growth,
@@ -1507,6 +1554,15 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     return Err(format!("the growth must not be negative, not {growth}").into());
                 }
                 project.surface_growth = Some(growth);
+            }
+            if let Some(quality) = quad_threshold {
+                if !(0.0..=1.0).contains(&quality) {
+                    return Err(format!(
+                        "the least angle quality of a quadrilateral must be from 0 to 1, not {quality}"
+                    )
+                    .into());
+                }
+                project.quad_threshold = Some(quality);
             }
             if let Some(size) = volume_max_size {
                 if !(size > 0.0 && size.is_finite()) {

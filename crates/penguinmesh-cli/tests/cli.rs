@@ -847,3 +847,59 @@ fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
     assert!(error.contains("not a way to mesh a patch"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn patches_of_a_project_can_be_mostly_quadrilaterals() {
+    let dir = workdir("dominant");
+    let sample = sample();
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "set", "p.pmesh.json", "--size", "0.05"]);
+    // The top of the box has a hole and cannot be a grid; quad-dominant
+    // has no conditions (quad-surface-meshing 7.1).
+    let text = run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--patch",
+        "6",
+        "--patch-method",
+        "quad-dominant",
+    ]);
+    assert!(
+        text.contains("patch 6 (box_cylinder:74) quad-dominant"),
+        "{text}"
+    );
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(saved.contains("\"method\": \"quad_dominant\""), "{saved}");
+    let report = run(&["surface", "p.pmesh.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let dominant = &report["quads"]["dominant"];
+    assert_eq!(report["quads"]["not_convex"], 0);
+    assert!(dominant["quad_share"].as_f64().unwrap() > 0.7, "{dominant}");
+    // A higher threshold kept in the project leaves more triangles.
+    run(&["project", "set", "p.pmesh.json", "--quad-threshold", "0.8"]);
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(saved.contains("\"quad_threshold\": 0.8"), "{saved}");
+    let strict = run(&["surface", "p.pmesh.json", "--json"]);
+    let strict: serde_json::Value = serde_json::from_str(&strict).unwrap();
+    let share = |r: &serde_json::Value| r["quads"]["dominant"]["quad_share"].as_f64().unwrap();
+    assert!(share(&strict) < share(&report), "{strict}");
+    assert!(strict["quads"]["min_angle_quality"].as_f64().unwrap() >= 0.8);
+    // Given on the command line, it is taken over the project's.
+    let given = run(&[
+        "surface",
+        "p.pmesh.json",
+        "--json",
+        "--quad-threshold",
+        "0.5",
+    ]);
+    let given: serde_json::Value = serde_json::from_str(&given).unwrap();
+    assert_eq!(share(&given), share(&report));
+    let error = fails(
+        &["project", "set", "p.pmesh.json", "--quad-threshold", "1.5"],
+        &dir,
+    );
+    assert!(error.contains("from 0 to 1"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

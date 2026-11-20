@@ -53,6 +53,10 @@ pub struct Project {
     /// been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_growth: Option<f64>,
+    /// The least angle quality of a quadrilateral in quad-dominant patches
+    /// (quad-surface-meshing 7.3, `η_d`), once it has been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quad_threshold: Option<f64>,
     /// Largest edge length inside the volume mesh, once it has been set.
     /// Without it, the largest spacing of the surface mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +348,7 @@ impl Project {
             segment_size: None,
             surface_max_size: None,
             surface_growth: None,
+            quad_threshold: None,
             volume_max_size: None,
             volume_growth: None,
             view: None,

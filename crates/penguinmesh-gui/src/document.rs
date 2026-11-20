@@ -168,6 +168,8 @@ pub struct Document {
     /// How fast the edge length of the surface mesh may grow away from
     /// the ridges.
     pub surface_growth: f64,
+    /// The least angle quality of a quadrilateral in quad-dominant patches.
+    pub quad_threshold: f64,
     /// The surface mesh generated from the current ridges, if any. It is
     /// dropped when the ridges or their division change.
     pub generated: Option<Generated>,
@@ -251,6 +253,9 @@ impl Document {
         let document_growth = project
             .surface_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
+        let quad_threshold = project
+            .quad_threshold
+            .unwrap_or(SurfaceOptions::DEFAULT_QUAD_THRESHOLD);
         let options = RidgeOptions::default();
         let mut document = Document {
             path,
@@ -274,6 +279,7 @@ impl Document {
             state: State { project, surfaces },
             surface_max_size: document_max_size,
             surface_growth: document_growth,
+            quad_threshold,
             generated: None,
             job: None,
             volume_max_size,
@@ -423,6 +429,7 @@ impl Document {
         self.journal.action(&Action::GenerateSurface {
             max_size: self.surface_max_size,
             growth: self.surface_growth,
+            quad_threshold: self.quad_threshold,
         });
         let options = self.surface_options();
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
@@ -453,6 +460,14 @@ impl Document {
         });
     }
 
+    /// Whether a patch is set to be made quad dominant: the threshold of
+    /// the quality of quadrilaterals matters only then.
+    pub fn has_quad_dominant(&self) -> bool {
+        self.assembly
+            .patch_methods(&self.graph)
+            .contains(&PatchMethod::QuadDominant)
+    }
+
     /// The settings of the surface mesh generation as they are now.
     fn surface_options(&self) -> SurfaceOptions {
         SurfaceOptions {
@@ -463,6 +478,8 @@ impl Document {
             patch_kept: self.assembly.patches_kept(&self.graph),
             patch_method: self.assembly.patch_methods(&self.graph),
             quad_smoothing: 0,
+            quad_threshold: self.quad_threshold,
+            dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -883,9 +900,14 @@ impl Document {
             }
             Undo => self.undo(),
             Redo => self.redo(),
-            GenerateSurface { max_size, growth } => {
+            GenerateSurface {
+                max_size,
+                growth,
+                quad_threshold,
+            } => {
                 self.surface_max_size = *max_size;
                 self.surface_growth = *growth;
+                self.quad_threshold = *quad_threshold;
                 self.start_surface();
             }
             CancelSurface => self.cancel_surface(),
@@ -1121,6 +1143,7 @@ impl Document {
         let mut project = self.state.project.clone();
         project.surface_max_size = Some(self.surface_max_size);
         project.surface_growth = Some(self.surface_growth);
+        project.quad_threshold = Some(self.quad_threshold);
         project.view = self.view;
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);

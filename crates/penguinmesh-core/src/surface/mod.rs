@@ -6,9 +6,11 @@
 //! ridges stay exactly where they were put. A patch can instead be filled
 //! with a structured grid of quadrilaterals, as the theory guide
 //! `docs/theory/quad-surface-meshing.md`, chapter 6, says (cited by its name
-//! and the section).
+//! and the section), or with triangles merged into quadrilaterals where
+//! they make good ones (chapter 7).
 
 mod check;
+mod dominant;
 mod operations;
 pub(crate) mod size_field;
 mod structured;
@@ -20,7 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub use check::{
-    QuadCheck, SurfaceCheck, check_surface, intersecting_triangles, self_intersections,
+    DominantCheck, QuadCheck, SurfaceCheck, check_surface, intersecting_triangles,
+    self_intersections,
 };
 
 use operations::{
@@ -48,16 +51,25 @@ pub enum PatchMethod {
     /// A structured grid of quadrilaterals on a patch whose border is
     /// four ridges (quad-surface-meshing 6).
     StructuredQuads,
+    /// Mostly quadrilaterals, made by merging triangles two by two where
+    /// they make good ones; triangles stay elsewhere
+    /// (quad-surface-meshing 7).
+    QuadDominant,
 }
 
 impl PatchMethod {
-    pub const ALL: [PatchMethod; 2] = [PatchMethod::Triangles, PatchMethod::StructuredQuads];
+    pub const ALL: [PatchMethod; 3] = [
+        PatchMethod::Triangles,
+        PatchMethod::StructuredQuads,
+        PatchMethod::QuadDominant,
+    ];
 
     /// The word for the method on the command line and in logs.
     pub fn word(self) -> &'static str {
         match self {
             PatchMethod::Triangles => "triangles",
             PatchMethod::StructuredQuads => "structured-quads",
+            PatchMethod::QuadDominant => "quad-dominant",
         }
     }
 }
@@ -103,6 +115,12 @@ pub struct SurfaceOptions {
     pub patch_method: Vec<PatchMethod>,
     /// Rounds of smoothing of structured grids, `N_w` (quad-surface-meshing 6.6).
     pub quad_smoothing: u32,
+    /// The least angle quality `η` of a quadrilateral in a quad-dominant
+    /// patch, `η_d` (quad-surface-meshing 7.3).
+    pub quad_threshold: f64,
+    /// Rounds of smoothing of quad-dominant patches, `N_s`
+    /// (quad-surface-meshing 7.6).
+    pub dominant_smoothing: u32,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -116,6 +134,13 @@ pub struct SurfaceOptions {
 impl SurfaceOptions {
     pub const DEFAULT_GRADATION: f64 = 0.25;
     pub const DEFAULT_ITERATIONS: u32 = 3;
+    /// `η_d` unless set: all four angles between 45 and 135 degrees
+    /// (quad-surface-meshing 10).
+    pub const DEFAULT_QUAD_THRESHOLD: f64 = 0.5;
+    /// `N_s` unless set (quad-surface-meshing 10). Measured on the test
+    /// shapes, the worst `q_C` stops getting better after two rounds, and
+    /// the mean `η` after about five.
+    pub const DEFAULT_DOMINANT_SMOOTHING: u32 = 5;
 
     pub fn new(max_size: f64) -> Self {
         SurfaceOptions {
@@ -124,6 +149,8 @@ impl SurfaceOptions {
             patch_kept: Vec::new(),
             patch_method: Vec::new(),
             quad_smoothing: 0,
+            quad_threshold: Self::DEFAULT_QUAD_THRESHOLD,
+            dominant_smoothing: Self::DEFAULT_DOMINANT_SMOOTHING,
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
@@ -281,6 +308,12 @@ pub fn generate_surface_watched(
             options.gradation
         )));
     }
+    if !(0.0..=1.0).contains(&options.quad_threshold) {
+        return Err(Error::InvalidInput(format!(
+            "the least angle quality of a quadrilateral must be from 0 to 1, not {}",
+            options.quad_threshold
+        )));
+    }
     if grid.len() != graph.ridges.len() || graph.triangle_patch.len() != mesh.triangles.len() {
         return Err(Error::InvalidInput(
             "the ridges and their grid points do not belong to this surface".into(),
@@ -290,7 +323,9 @@ pub fn generate_surface_watched(
         .map(|patch| options.method_of(patch) == PatchMethod::StructuredQuads)
         .collect();
     let both: Vec<String> = (0..graph.patches.len())
-        .filter(|&patch| quad_patches[patch] && options.is_kept(patch))
+        .filter(|&patch| {
+            options.method_of(patch) != PatchMethod::Triangles && options.is_kept(patch)
+        })
         .map(|patch| patch.to_string())
         .collect();
     if !both.is_empty() {
@@ -421,6 +456,16 @@ pub fn generate_surface_watched(
                             &stop,
                             &counts[patch],
                         );
+                    if finished && options.method_of(patch) == PatchMethod::QuadDominant {
+                        // quad-surface-meshing 7, steps 2 to 5, on the
+                        // triangles made in step 1.
+                        job.merged = dominant::quad_dominant(
+                            &mut job.work,
+                            &surface[patch],
+                            options.quad_threshold,
+                            options.dominant_smoothing,
+                        );
+                    }
                     if finished {
                         *jobs[patch].lock().unwrap() = Some(job);
                     }
@@ -513,6 +558,12 @@ pub fn generate_surface_watched(
         }
         let shared = part.global.len();
         let mut index: Vec<u32> = part.global.iter().map(|&g| new_index[g as usize]).collect();
+        let mut in_quad = vec![false; part.work.triangles.len()];
+        for (_, halves) in &part.merged.quads {
+            for &t in halves {
+                in_quad[t as usize] = true;
+            }
+        }
         for local in shared..part.work.points.len() {
             let alive = !part.work.around[local].is_empty();
             index.push(if alive {
@@ -525,11 +576,20 @@ pub fn generate_surface_watched(
             }
         }
         for t in 0..part.work.triangles.len() {
-            if part.work.alive[t] {
+            if part.work.alive[t] && !in_quad[t] {
                 out.triangles
                     .push(part.work.triangles[t].map(|v| index[v as usize]));
                 triangle_patch.push(patch as u32);
             }
+        }
+        for (corners, _) in &part.merged.quads {
+            add_quad(
+                &mut out,
+                &mut triangle_patch,
+                &mut quads,
+                corners.map(|v| index[v as usize]),
+                patch as u32,
+            );
         }
     }
     for ridge in &mut ridge_points {
@@ -568,18 +628,31 @@ fn add_grid(
             Vertex::Shared(global) => new_index[global as usize],
             Vertex::New(k) => base + k,
         });
-        let p = c.map(|v| out.points[v as usize]);
-        let halves = if distance(p[0], p[2]) <= distance(p[1], p[3]) {
-            [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
-        } else {
-            [[c[0], c[1], c[3]], [c[1], c[2], c[3]]]
-        };
-        let first = out.triangles.len() as u32;
-        out.triangles.extend(halves);
-        triangle_patch.extend([patch, patch]);
-        quads.corners.push(c);
-        quads.triangles.push([first, first + 1]);
+        add_quad(out, triangle_patch, quads, c, patch);
     }
+}
+
+/// Put a quadrilateral into the surface mesh as two triangles, split along
+/// its shorter diagonal, or along the one from its first corner when both
+/// are as long (ADR 0011).
+fn add_quad(
+    out: &mut TriMesh,
+    triangle_patch: &mut Vec<u32>,
+    quads: &mut Quads,
+    c: [u32; 4],
+    patch: u32,
+) {
+    let p = c.map(|v| out.points[v as usize]);
+    let halves = if distance(p[0], p[2]) <= distance(p[1], p[3]) {
+        [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]
+    } else {
+        [[c[0], c[1], c[3]], [c[1], c[2], c[3]]]
+    };
+    let first = out.triangles.len() as u32;
+    out.triangles.extend(halves);
+    triangle_patch.extend([patch, patch]);
+    quads.corners.push(c);
+    quads.triangles.push([first, first + 1]);
 }
 
 /// For every patch, why it cannot be a structured grid of quadrilaterals
@@ -696,6 +769,8 @@ struct PatchWork {
     global: Vec<u32>,
     /// Ideal number of edges at every point, counted within the patch.
     ideal: Vec<usize>,
+    /// The quadrilaterals of a quad-dominant patch (quad-surface-meshing 7).
+    merged: dominant::Merged,
 }
 impl PatchWork {
     fn cut_out(whole: &Work, patch: u32) -> Self {
@@ -743,6 +818,7 @@ impl PatchWork {
             work,
             global,
             ideal,
+            merged: dominant::Merged::default(),
         }
     }
 

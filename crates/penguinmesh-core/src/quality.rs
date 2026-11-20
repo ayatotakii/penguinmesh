@@ -142,31 +142,64 @@ pub fn quad_corners_positive(p: &[Vec3; 4]) -> bool {
     })
 }
 
+/// The sign of the Jacobian at every corner of a quadrilateral, decided
+/// exactly as in [`quad_corners_positive`] (quad-surface-meshing 1.3).
+pub(crate) fn quad_corner_signs(p: &[Vec3; 4]) -> [std::cmp::Ordering; 4] {
+    [0, 1, 2, 3].map(|k| corner_sign(p[k], p[(k + 1) % 4], p[(k + 2) % 4], p[(k + 3) % 4]))
+}
+
 /// The sign of `(u·e)(f·f) - (u·f)(e·f)` for the corner `at` of a
 /// quadrilateral, with `u = next - at`, `e = opposite - at` and
 /// `f = before - next`.
 fn corner_sign(at: Vec3, next: Vec3, opposite: Vec3, before: Vec3) -> std::cmp::Ordering {
+    // `u × f` and `e × f`, as the differences of the points they are.
+    cross_dot_sign([next, at, before, next], [opposite, at, before, next])
+}
+
+/// Whether two triangles face the same way: the sign of the dot product
+/// of their normals, `((b-a)×(c-a)) · ((e-d)×(f-d))`, decided exactly.
+/// `Greater` when they do; `Equal` when one of them has no area.
+pub(crate) fn normals_sign([a, b, c]: [Vec3; 3], [d, e, f]: [Vec3; 3]) -> std::cmp::Ordering {
+    cross_dot_sign([b, a, c, a], [e, d, f, d])
+}
+
+/// The sign of `(u × v) · (w × x)` for `u = p[0] - p[1]`, `v = p[2] -
+/// p[3]`, `w = q[0] - q[1]` and `x = q[2] - q[3]`, which is
+/// `(u·w)(v·x) - (u·x)(v·w)`. It is computed in floating point numbers
+/// where their error cannot change the sign, and without rounding
+/// otherwise.
+fn cross_dot_sign(p: [Vec3; 4], q: [Vec3; 4]) -> std::cmp::Ordering {
     use crate::exact::Expansion;
-    let (u, e, f) = (sub(next, at), sub(opposite, at), sub(before, next));
-    let value = dot(u, e) * dot(f, f) - dot(u, f) * dot(e, f);
+    let (u, v, w, x) = (
+        sub(p[0], p[1]),
+        sub(p[2], p[3]),
+        sub(q[0], q[1]),
+        sub(q[2], q[3]),
+    );
+    let value = dot(u, w) * dot(v, x) - dot(u, x) * dot(v, w);
     // What the terms could be at most, were nothing cancelled. Each of
-    // the nine operations behind `value` is off by at most 2^-53 of its
+    // the operations behind `value` is off by at most 2^-53 of its
     // result, so the error is below 2^-48 of this by a wide margin.
     let size = |a: Vec3, b: Vec3| (0..3).map(|i| (a[i] * b[i]).abs()).sum::<f64>();
-    let bound = (size(u, e) * size(f, f) + size(u, f) * size(e, f)) * 2f64.powi(-48);
+    let bound = (size(u, w) * size(v, x) + size(u, x) * size(v, w)) * 2f64.powi(-48);
     if value.abs() > bound {
         return value.partial_cmp(&0.0).expect("a number");
     }
     let vector = |a: Vec3, b: Vec3| [0, 1, 2].map(|i| Expansion::difference(a[i], b[i]));
-    let (u, e, f) = (vector(next, at), vector(opposite, at), vector(before, next));
+    let (u, v, w, x) = (
+        vector(p[0], p[1]),
+        vector(p[2], p[3]),
+        vector(q[0], q[1]),
+        vector(q[2], q[3]),
+    );
     let dot = |a: &[Expansion; 3], b: &[Expansion; 3]| {
         (0..3).fold(Expansion::default(), |sum, i| {
             sum.add(&a[i].multiply(&b[i]))
         })
     };
-    dot(&u, &e)
-        .multiply(&dot(&f, &f))
-        .add(&dot(&u, &f).multiply(&dot(&e, &f)).negate())
+    dot(&u, &w)
+        .multiply(&dot(&v, &x))
+        .add(&dot(&u, &x).multiply(&dot(&v, &w)).negate())
         .sign()
 }
 

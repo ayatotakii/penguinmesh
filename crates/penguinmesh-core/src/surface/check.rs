@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::size_field::{MAX_GRID_CELLS, boundary_edges, size_fields};
 use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
-use super::{Face, SurfaceMesh, SurfaceOptions};
+use super::{Face, PatchMethod, SurfaceMesh, SurfaceOptions};
 use crate::TriMesh;
 use crate::bvh::Bvh;
 use crate::math::{Vec3, cross, dot, sub};
@@ -89,15 +89,35 @@ pub struct QuadCheck {
     pub max_warp_deg: f64,
     /// P8: largest ratio of the longest to the shortest edge.
     pub max_edge_ratio: f64,
-    /// P9: share of the points off the ridges that have four
-    /// quadrilaterals, and the fewest and most there are at such a point.
+    /// P9: share of the points off the ridges with quadrilaterals only
+    /// around them that have four, and the fewest and most there are at
+    /// such a point (quad-surface-meshing 5.2).
     pub regular_points: f64,
     pub min_degree: usize,
     pub max_degree: usize,
+    /// P9: points off the ridges with both triangles and quadrilaterals
+    /// around them, whose degree is not counted.
+    pub mixed_points: usize,
     /// P10, measured only: smallest and largest edge length off the
     /// ridges divided by the size field.
     pub min_size_ratio: f64,
     pub max_size_ratio: f64,
+    /// The quad-dominant patches, if there are any (quad-surface-meshing 7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dominant: Option<DominantCheck>,
+}
+
+/// Measurements of the quad-dominant patches of a surface mesh
+/// (quad-surface-meshing 5.2, P8 and P11).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DominantCheck {
+    pub quads: usize,
+    pub triangles: usize,
+    /// P11: the share of the faces of these patches that are
+    /// quadrilaterals.
+    pub quad_share: f64,
+    /// P8: the smallest angle of the triangles left in them, in degrees.
+    pub min_triangle_angle_deg: f64,
 }
 /// Measure a mesh made by [`generate_surface`] from the same inputs.
 pub fn check_surface(
@@ -213,8 +233,14 @@ pub fn check_surface(
     }
     let (mut min_angle, mut angle_sum, mut min_shape) = (f64::INFINITY, 0.0, f64::INFINITY);
     let mut in_quad = vec![0usize; out.points.len()];
+    let mut in_triangle = vec![false; out.points.len()];
     let mut triangle_faces = 0;
-    for face in &faces {
+    // The faces of the quad-dominant patches (quad-surface-meshing 5.2).
+    let dominant_patch =
+        |patch: u32| options.method_of(patch as usize) == PatchMethod::QuadDominant;
+    let (mut dominant_quads, mut dominant_triangles) = (0, 0);
+    let mut dominant_angle = f64::INFINITY;
+    for (face, &patch) in faces.iter().zip(&face_patch) {
         match *face {
             Face::Triangle(t) => {
                 let corners = out.corners(t as usize);
@@ -223,10 +249,20 @@ pub fn check_surface(
                 angle_sum += angle;
                 min_shape = min_shape.min(triangle_shape(&corners));
                 triangle_faces += 1;
+                for v in out.triangles[t as usize] {
+                    in_triangle[v as usize] = true;
+                }
+                if dominant_patch(patch) {
+                    dominant_triangles += 1;
+                    dominant_angle = dominant_angle.min(angle);
+                }
             }
             Face::Quad(q) => {
                 for &v in &result.quads.corners[q as usize] {
                     in_quad[v as usize] += 1;
+                }
+                if dominant_patch(patch) {
+                    dominant_quads += 1;
                 }
             }
         }
@@ -236,10 +272,22 @@ pub fn check_surface(
         .collect();
     let regular = inner.iter().filter(|&&v| edges_at[v] == 6).count();
     let quads = (!result.quads.corners.is_empty()).then(|| {
+        // P9 counts the points with quadrilaterals only around them.
         let inner: Vec<usize> = (0..out.points.len())
-            .filter(|&v| !on_boundary[v] && in_quad[v] > 0)
+            .filter(|&v| !on_boundary[v] && in_quad[v] > 0 && !in_triangle[v])
             .collect();
-        check_quads(result, &inner, &in_quad, quad_min_ratio, quad_max_ratio)
+        let mut check = check_quads(result, &inner, &in_quad, quad_min_ratio, quad_max_ratio);
+        check.mixed_points = (0..out.points.len())
+            .filter(|&v| !on_boundary[v] && in_quad[v] > 0 && in_triangle[v])
+            .count();
+        let faces = dominant_quads + dominant_triangles;
+        check.dominant = (faces > 0).then(|| DominantCheck {
+            quads: dominant_quads,
+            triangles: dominant_triangles,
+            quad_share: dominant_quads as f64 / faces as f64,
+            min_triangle_angle_deg: dominant_angle,
+        });
+        check
     });
 
     SurfaceCheck {
@@ -302,6 +350,7 @@ fn check_quads(
         regular_points: 1.0,
         min_degree: 4,
         max_degree: 4,
+        mixed_points: 0,
         min_size_ratio: if max_size_ratio == 0.0 {
             1.0
         } else {
@@ -312,6 +361,7 @@ fn check_quads(
         } else {
             max_size_ratio
         },
+        dominant: None,
     };
     for corners in &quads.corners {
         let p = corners.map(|v| result.mesh.points[v as usize]);

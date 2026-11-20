@@ -66,6 +66,8 @@ pub enum Action {
     GenerateSurface {
         max_size: f64,
         growth: f64,
+        /// `η_d` of quad-dominant patches.
+        quad_threshold: f64,
     },
     CancelSurface,
     GenerateVolume {
@@ -150,8 +152,12 @@ impl fmt::Display for Action {
             AddRidge(points) => write!(f, "add-ridge {}", list(points)),
             Undo => write!(f, "undo"),
             Redo => write!(f, "redo"),
-            GenerateSurface { max_size, growth } => {
-                write!(f, "generate-surface {max_size} {growth}")
+            GenerateSurface {
+                max_size,
+                growth,
+                quad_threshold,
+            } => {
+                write!(f, "generate-surface {max_size} {growth} {quad_threshold}")
             }
             CancelSurface => write!(f, "cancel-surface"),
             GenerateVolume { max_size, growth } => {
@@ -318,6 +324,14 @@ impl std::str::FromStr for Action {
             "generate-surface" => GenerateSurface {
                 max_size: a.value()?,
                 growth: a.value()?,
+                // Logs written before quad-dominant patches have no
+                // threshold; the default is what was there then.
+                quad_threshold: match a.words.next() {
+                    Some(word) => word
+                        .parse()
+                        .map_err(|_| format!("'{word}' is not understood"))?,
+                    None => penguinmesh_core::surface::SurfaceOptions::DEFAULT_QUAD_THRESHOLD,
+                },
             },
             "cancel-surface" => CancelSurface,
             "generate-volume" => GenerateVolume {
@@ -405,6 +419,7 @@ mod tests {
             GenerateSurface {
                 max_size: 0.01,
                 growth: 0.25,
+                quad_threshold: 0.6,
             },
             CancelSurface,
             GenerateVolume {
@@ -429,6 +444,18 @@ mod tests {
             let line = action.to_string();
             assert_eq!(line.parse::<Action>(), Ok(action), "{line}");
         }
+    }
+
+    #[test]
+    fn logs_from_before_quad_dominant_patches_still_read() {
+        assert_eq!(
+            "generate-surface 0.01 0.25".parse::<Action>(),
+            Ok(Action::GenerateSurface {
+                max_size: 0.01,
+                growth: 0.25,
+                quad_threshold: penguinmesh_core::surface::SurfaceOptions::DEFAULT_QUAD_THRESHOLD,
+            })
+        );
     }
 
     #[test]

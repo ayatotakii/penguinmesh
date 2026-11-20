@@ -936,10 +936,12 @@ impl App {
                                             })
                                             .response
                                             .on_hover_text(
-                                                "How the faces of the patch are made: triangles, or a structured \
-                                                 grid of quadrilaterals. A grid needs a patch whose border is \
-                                                 exactly four ridges, the opposite ones with the same number of \
-                                                 segments; it cannot be chosen for other patches.",
+                                                "How the faces of the patch are made: triangles, a structured \
+                                                 grid of quadrilaterals, or mostly quadrilaterals made by merging \
+                                                 triangles two by two where they make good ones (quad dominant). \
+                                                 A grid needs a patch whose border is exactly four ridges, the \
+                                                 opposite ones with the same number of segments; it cannot be \
+                                                 chosen for other patches.",
                                             );
                                         // Set to a grid before, and the ridges have changed since.
                                         if before == PatchMethod::StructuredQuads
@@ -1527,6 +1529,24 @@ impl App {
                  the increase in length per unit of distance.",
                 );
             });
+            // Only patches made quad dominant use it.
+            if document.has_quad_dominant() {
+                ui.horizontal(|ui| {
+                    ui.label("Quad quality");
+                    ui.add(
+                        egui::DragValue::new(&mut document.quad_threshold)
+                            .speed(0.005)
+                            .range(0.0..=1.0)
+                            .max_decimals(3),
+                    )
+                    .on_hover_text(
+                        "For patches set to quad dominant: two triangles are merged into a \
+                 quadrilateral only if none of its angles is further from a right angle \
+                 than (1 - this) times 90 degrees. 0.5 allows 45 to 135 degrees; higher \
+                 leaves more triangles.",
+                    );
+                });
+            }
             ui.horizontal(|ui| {
                 let generating = document.is_generating();
                 if primary_button(ui, "Generate", !generating)
@@ -2715,6 +2735,7 @@ fn method_label(method: PatchMethod) -> &'static str {
     match method {
         PatchMethod::Triangles => "Triangles",
         PatchMethod::StructuredQuads => "Quad grid",
+        PatchMethod::QuadDominant => "Quad dominant",
     }
 }
 
