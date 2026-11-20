@@ -524,6 +524,13 @@ pub fn check_volume_with_quads(
         .flat_map(|p| (0..4).map(move |k| sorted([p[k], p[(k + 1) % 4], p[4]])))
         .collect();
     sides.sort_unstable();
+    // A side two pyramids share (their apex in common) is between them,
+    // and no tetrahedron has it (section 7.2, V1).
+    let shared_sides: Vec<[u32; 3]> = sides
+        .chunk_by(|a, b| a == b)
+        .filter(|run| run.len() == 2)
+        .map(|run| run[0])
+        .collect();
     let is_face = |key: &[u32; 3]| faces.binary_search_by(|f| f.0.cmp(key)).is_ok();
     let surface_triangles_missing = on_surface.iter().filter(|key| !is_face(key)).count();
     let mut open_faces = 0;
@@ -628,7 +635,10 @@ pub fn check_volume_with_quads(
         PyramidCheck {
             pyramids: mesh.pyramids.len(),
             quads_without,
-            sides_missing: sides.iter().filter(|key| !is_face(key)).count(),
+            sides_missing: sides
+                .iter()
+                .filter(|key| !is_face(key) && shared_sides.binary_search(key).is_err())
+                .count(),
             inverted: turned,
             min_angle_deg: low,
             max_angle_deg: high,
@@ -640,10 +650,11 @@ pub fn check_volume_with_quads(
     let bounding = bounding_surface(surface, &half, mesh);
     let (field, given) = target_sizes(&bounding, options);
     let mut size: Vec<f64> = mesh.points.iter().map(|&p| field.at(p)).collect();
+    let apexes = distinct_apexes(mesh);
     for (v, &h) in given.iter().enumerate() {
         let at = match v.checked_sub(surface.points.len()) {
             None => v,
-            Some(k) => mesh.pyramids[k][4] as usize,
+            Some(k) => apexes[k] as usize,
         };
         size[at] = h;
     }
@@ -709,14 +720,38 @@ fn bounding_surface(surface: &TriMesh, half: &[bool], mesh: &VolumeMesh) -> TriM
         .filter(|(_, half)| !**half)
         .map(|(t, _)| *t)
         .collect();
+    // Each apex once, and the sides two pyramids share left out.
+    let apexes = distinct_apexes(mesh);
+    for &apex in &apexes {
+        points.push(mesh.points[apex as usize]);
+    }
+    let number =
+        |apex: u32| (surface.points.len() + apexes.binary_search(&apex).expect("an apex")) as u32;
+    let mut sides: Vec<([u32; 3], [u32; 3])> = Vec::new();
     for p in &mesh.pyramids {
-        let apex = points.len() as u32;
-        points.push(mesh.points[p[4] as usize]);
         for k in 0..4 {
-            triangles.push([p[k], p[(k + 1) % 4], apex]);
+            let side = [p[k], p[(k + 1) % 4], p[4]];
+            let mut key = side;
+            key.sort_unstable();
+            sides.push((key, side));
+        }
+    }
+    sides.sort_unstable();
+    for run in sides.chunk_by(|a, b| a.0 == b.0) {
+        if run.len() == 1 {
+            let [a, b, apex] = run[0].1;
+            triangles.push([a, b, number(apex)]);
         }
     }
     TriMesh { points, triangles }
+}
+
+/// The apexes of the pyramids, each once, in increasing order.
+fn distinct_apexes(mesh: &VolumeMesh) -> Vec<u32> {
+    let mut apexes: Vec<u32> = mesh.pyramids.iter().map(|p| p[4]).collect();
+    apexes.sort_unstable();
+    apexes.dedup();
+    apexes
 }
 
 #[cfg(test)]

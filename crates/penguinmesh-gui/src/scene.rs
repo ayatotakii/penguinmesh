@@ -470,8 +470,15 @@ impl Scene {
             draw([local[0], local[1], local[2]], middle, color, Some(1));
             draw([local[0], local[2], local[3]], middle, color, Some(2));
             for i in 0..4 {
-                let across = side_at(&sides, side_key(pyramid, i)).and_then(|at| sides[at].2);
-                if across.is_none_or(|t| !kept[t]) {
+                let key = side_key(pyramid, i);
+                // A side another kept pyramid shares is inside.
+                let first = sides.partition_point(|s| s.0 < key);
+                let shared = sides[first..]
+                    .iter()
+                    .take_while(|s| s.0 == key)
+                    .any(|s| s.1 != k && kept_pyramid[s.1]);
+                let across = side_at(&sides, key).and_then(|at| sides[at].2);
+                if !shared && across.is_none_or(|t| !kept[t]) {
                     draw(
                         [local[i], local[(i + 1) % 4], local[4]],
                         middle,

@@ -61,8 +61,10 @@ pub fn fill_with_quads(
 /// Without quadrilaterals this is [`fill_watched`].
 ///
 /// The points of the result are those of the surface, then the apexes of
-/// the pyramids in the order of the quadrilaterals, then the points added
-/// inside.
+/// the pyramids, each once, in the order of the first pyramid that has it
+/// (pyramids are in the order of their quadrilaterals), then the points
+/// added inside. Pyramids on either side of a sharp edge may share their
+/// apex and the side through the edge (section 7.3 step P2).
 pub fn fill_with_quads_watched(
     surface: &TriMesh,
     quads: &Quads,
@@ -79,14 +81,17 @@ pub fn fill_with_quads_watched(
     let sides = filled_sides(surface, quads, watch)?;
     // Step P2: where the apexes go.
     let mut bases = place(surface, quads, &sides);
+    // The pyramids on either side of an edge share their apex where that
+    // makes them better.
+    let mut sharing = share(surface, &bases);
     // Step P3: the surface with the sides of the pyramids in place of the
     // quadrilaterals must not cut itself.
     let mut tries = 0;
-    let bounded = loop {
-        let (bounded, owner) = with_sides(surface, quads, &bases);
+    let (bounded, apex_number) = loop {
+        let (bounded, owner, apex_number) = with_sides(surface, quads, &bases, &sharing);
         let cuts = intersecting_triangles(&bounded);
         if cuts.is_empty() {
-            break bounded;
+            break (bounded, apex_number);
         }
         // The pyramids that have a side among the triangles that cut.
         let mut low: Vec<usize> = Vec::new();
@@ -116,19 +121,23 @@ pub fn fill_with_quads_watched(
             )));
         }
         tries += 1;
+        // Pyramids that share an apex and cut something go back to apexes
+        // of their own; others are made lower.
         for b in low {
-            bases[b].height *= 0.5;
+            match sharing.group_of[b] {
+                Some(g) => sharing.dissolve(g),
+                None => bases[b].height *= 0.5,
+            }
         }
     };
     // Step P4: tetrahedra in what the sides of the pyramids bound.
     let mut mesh = fill_watched(&bounded, options, watch)?;
-    let first_apex = surface.points.len() as u32;
     mesh.pyramids = bases
         .iter()
         .enumerate()
         .map(|(k, base)| {
             let [a, b, c, d] = base.corners;
-            let apex = first_apex + k as u32;
+            let apex = apex_number[k];
             // Positive: three corners in a row and the apex are a positive
             // tetrahedron, the apex behind the corners going round.
             match base.side {
@@ -330,15 +339,21 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
 /// The surface with the four sides of every pyramid in place of its
 /// quadrilateral: the points of the surface and then the apexes, the
 /// triangles that are not halves of quadrilaterals with pyramids and then
-/// the sides. With it, for every triangle, the pyramid it is a side of.
-fn with_sides(surface: &TriMesh, quads: &Quads, bases: &[Base]) -> (TriMesh, Vec<Option<usize>>) {
+/// the sides. With it, for every triangle, the pyramid it is a side of,
+/// and for every pyramid the number of its apex. An apex that pyramids
+/// share is one point, and a side two pyramids share is left out: it lies
+/// between them.
+fn with_sides(
+    surface: &TriMesh,
+    quads: &Quads,
+    bases: &[Base],
+    sharing: &Sharing,
+) -> (TriMesh, Vec<Option<usize>>, Vec<u32>) {
     let mut replaced = vec![false; surface.triangles.len()];
-    let mut base_of = vec![usize::MAX; quads.corners.len()];
     // The bases are in the order of their quadrilaterals.
     let mut next = 0;
     for (q, corners) in quads.corners.iter().enumerate() {
         if bases.get(next).is_some_and(|b| b.corners == *corners) {
-            base_of[q] = next;
             next += 1;
             for &t in &quads.triangles[q] {
                 replaced[t as usize] = true;
@@ -354,17 +369,233 @@ fn with_sides(surface: &TriMesh, quads: &Quads, bases: &[Base]) -> (TriMesh, Vec
         .map(|(t, _)| *t)
         .collect();
     let mut owner = vec![None; triangles.len()];
+    let mut apex_number = Vec::with_capacity(bases.len());
+    let mut group_number = vec![u32::MAX; sharing.apex.len()];
+    let mut sides: Vec<([u32; 3], [u32; 3], usize)> = Vec::with_capacity(4 * bases.len());
     for (k, base) in bases.iter().enumerate() {
-        let apex = points.len() as u32;
-        points.push(add(base.centre, scale(base.normal, base.height)));
+        let apex = match sharing.group_of[k] {
+            Some(g) if group_number[g] != u32::MAX => group_number[g],
+            group => {
+                let apex = points.len() as u32;
+                points.push(sharing.apex_of(bases, k));
+                if let Some(g) = group {
+                    group_number[g] = apex;
+                }
+                apex
+            }
+        };
+        apex_number.push(apex);
         for i in 0..4 {
             // Going round as the quadrilateral does, so that the surface
             // keeps its orientation.
-            triangles.push([base.corners[i], base.corners[(i + 1) % 4], apex]);
-            owner.push(Some(k));
+            let side = [base.corners[i], base.corners[(i + 1) % 4], apex];
+            let mut key = side;
+            key.sort_unstable();
+            sides.push((key, side, k));
         }
     }
-    (TriMesh { points, triangles }, owner)
+    sides.sort_unstable();
+    for run in sides.chunk_by(|a, b| a.0 == b.0) {
+        if run.len() == 1 {
+            triangles.push(run[0].1);
+            owner.push(Some(run[0].2));
+        }
+    }
+    (TriMesh { points, triangles }, owner, apex_number)
+}
+
+/// Which pyramids share their apex (section 7.3 step P2).
+struct Sharing {
+    /// For every pyramid, its group, if it shares its apex.
+    group_of: Vec<Option<usize>>,
+    /// The pyramids of every group, and their apex.
+    members: Vec<Vec<usize>>,
+    apex: Vec<Vec3>,
+}
+
+impl Sharing {
+    fn none(pyramids: usize) -> Self {
+        Sharing {
+            group_of: vec![None; pyramids],
+            members: Vec::new(),
+            apex: Vec::new(),
+        }
+    }
+
+    fn apex_of(&self, bases: &[Base], b: usize) -> Vec3 {
+        match self.group_of[b] {
+            Some(g) => self.apex[g],
+            None => add(bases[b].centre, scale(bases[b].normal, bases[b].height)),
+        }
+    }
+
+    fn dissolve(&mut self, g: usize) {
+        for &b in &self.members[g] {
+            self.group_of[b] = None;
+        }
+    }
+}
+
+/// The corners of the base of a pyramid in the order in which the pyramid
+/// is positive (see [`fill_with_quads_watched`]).
+fn pyramid_order(base: &Base) -> [u32; 4] {
+    let [a, b, c, d] = base.corners;
+    match base.side {
+        Side::Front => [a, d, c, b],
+        Side::Back => [a, b, c, d],
+    }
+}
+
+/// Whether the pyramid on `base` with its apex at `apex` is positive at all
+/// four corners, decided exactly.
+fn positive(surface: &TriMesh, base: &Base, apex: Vec3) -> bool {
+    let c = pyramid_order(base).map(|v| surface.points[v as usize]);
+    (0..4).all(|k| orient(c[k], c[(k + 1) % 4], c[(k + 2) % 4], apex) == Ordering::Greater)
+}
+
+/// The shape of a pyramid: the smallest mean ratio of the four tetrahedra
+/// it is when its base is divided along either diagonal [Owen & Saigal
+/// 2001, with the radius ratio]. Unlike the angles between its faces, it
+/// falls for a pyramid much taller than wide.
+fn shape(surface: &TriMesh, base: &Base, apex: Vec3) -> f64 {
+    let c = pyramid_order(base).map(|v| surface.points[v as usize]);
+    (0..4)
+        .map(|k| {
+            super::quality::tet_mean_ratio(&[c[k], c[(k + 1) % 4], c[(k + 2) % 4], apex]).abs()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Whether the corners of two quadrilaterals all lie in one plane, decided
+/// exactly. Their normals are then parallel, and no point is nearest to
+/// both lines; computed in floating point numbers, such a point is
+/// anywhere along them.
+fn in_one_plane(surface: &TriMesh, p: &Base, q: &Base) -> bool {
+    let point = |v: u32| surface.points[v as usize];
+    let [a, b, c, _] = p.corners.map(point);
+    p.corners
+        .iter()
+        .chain(&q.corners)
+        .all(|&v| orient(a, b, c, point(v)) == Ordering::Equal)
+}
+
+/// The point nearest to the lines through the centres of the bases along
+/// their normals, in the sense of least squares. `None` if the lines are
+/// parallel.
+fn nearest_to_normals(bases: &[Base], members: &[usize]) -> Option<Vec3> {
+    let mut m = [[0.0; 3]; 3];
+    let mut r = [0.0; 3];
+    for &b in members {
+        let (c, n) = (bases[b].centre, bases[b].normal);
+        for i in 0..3 {
+            for j in 0..3 {
+                let p = if i == j { 1.0 } else { 0.0 } - n[i] * n[j];
+                m[i][j] += p;
+                r[i] += p * c[j];
+            }
+        }
+    }
+    let det = |m: &[[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(&m);
+    if d == 0.0 || !d.is_finite() {
+        return None;
+    }
+    let x: Vec3 = std::array::from_fn(|k| {
+        let mut mk = m;
+        for row in 0..3 {
+            mk[row][k] = r[row];
+        }
+        det(&mk) / d
+    });
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// The pyramids on either side of an edge share their apex where the
+/// worse shape of the two is better so than with an apex each (section 7.3
+/// step P2). Pairs
+/// that share make groups (three at the corner of a box); a group whose
+/// common apex is not better for all its pyramids together keeps apexes of
+/// their own.
+fn share(surface: &TriMesh, bases: &[Base]) -> Sharing {
+    let mut sharing = Sharing::none(bases.len());
+    // By the shape of the four tetrahedra of a pyramid, not by the angles
+    // between its faces, which look good for a pyramid much taller than
+    // wide.
+    let measure = |base: &Base, apex: Vec3| shape(surface, base, apex);
+    // The pyramids at every edge.
+    let mut at_edge: Vec<((u32, u32), usize)> = Vec::new();
+    for (b, base) in bases.iter().enumerate() {
+        for k in 0..4 {
+            let (u, v) = (base.corners[k], base.corners[(k + 1) % 4]);
+            at_edge.push(((u.min(v), u.max(v)), b));
+        }
+    }
+    at_edge.sort_unstable();
+    let separate: Vec<f64> = (0..bases.len())
+        .map(|b| measure(&bases[b], sharing.apex_of(bases, b)))
+        .collect();
+    // Union of pairs, the smaller number as the root.
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..bases.len()).collect();
+    for run in at_edge.chunk_by(|a, b| a.0 == b.0) {
+        let [(_, p), (_, q)] = run else {
+            continue;
+        };
+        let (p, q) = (*p, *q);
+        if bases[p].side != bases[q].side || in_one_plane(surface, &bases[p], &bases[q]) {
+            continue;
+        }
+        let Some(apex) = nearest_to_normals(bases, &[p, q]) else {
+            continue;
+        };
+        if !positive(surface, &bases[p], apex) || !positive(surface, &bases[q], apex) {
+            continue;
+        }
+        let together = measure(&bases[p], apex).min(measure(&bases[q], apex));
+        if together > separate[p].min(separate[q]) {
+            let (rp, rq) = (root(&mut parent, p), root(&mut parent, q));
+            parent[rp.max(rq)] = rp.min(rq);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); bases.len()];
+    for b in 0..bases.len() {
+        let r = root(&mut parent, b);
+        groups[r].push(b);
+    }
+    for members in groups.into_iter().filter(|m| m.len() > 1) {
+        let Some(apex) = nearest_to_normals(bases, &members) else {
+            continue;
+        };
+        let fits = members.iter().all(|&b| positive(surface, &bases[b], apex));
+        let together = members
+            .iter()
+            .map(|&b| measure(&bases[b], apex))
+            .fold(f64::INFINITY, f64::min);
+        let apart = members
+            .iter()
+            .map(|&b| separate[b])
+            .fold(f64::INFINITY, f64::min);
+        if !fits || together <= apart {
+            continue;
+        }
+        let g = sharing.members.len();
+        for &b in &members {
+            sharing.group_of[b] = Some(g);
+        }
+        sharing.members.push(members);
+        sharing.apex.push(apex);
+    }
+    sharing
 }
 
 #[cfg(test)]
@@ -432,22 +663,45 @@ mod tests {
         let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
         assert!(check.required_hold(), "{check:?}");
         assert!((check.volume - 1.0).abs() < 1e-12, "{}", check.volume);
-        // At the edges of the box the region turns by a right angle, which
-        // the two pyramids there and the tetrahedron between them share
-        // (section 7.3 step P2); on the faces the sides are regular.
+        // At the edges of the box the region turns by a right angle; the
+        // pyramids on either side share their apex there, at the middle of
+        // the cube the two squares are faces of, and take 45 degrees each
+        // (section 7.3 step P2). On the faces the sides are regular.
         let pyramids = check.pyramids.unwrap();
-        assert!((pyramids.min_angle_deg - 30.0).abs() < 1e-9, "{pyramids:?}");
-        assert!(pyramids.max_angle_deg < 139.0, "{pyramids:?}");
+        assert!((pyramids.min_angle_deg - 45.0).abs() < 1e-9, "{pyramids:?}");
+        assert!(
+            (pyramids.max_angle_deg - 120.0).abs() < 1e-9,
+            "{pyramids:?}"
+        );
         let inner = mesh.pyramids[5].map(|v| mesh.points[v as usize]);
         let angles = crate::volume::quality::pyramid_angles_deg(&inner);
         assert!(
             angles[..4].iter().all(|a| (a - 54.7356).abs() < 1e-3),
             "{angles:?}"
         );
-        // The apexes come right after the points of the surface.
-        for (k, pyramid) in mesh.pyramids.iter().enumerate() {
-            assert_eq!(pyramid[4] as usize, surface.points.len() + k);
+        // One apex at each corner of the box, one for each pair across an
+        // edge between the corners, and one for each pyramid inside a
+        // face: 8 + 12 * 2 + 6 * 4.
+        let mut apexes: Vec<u32> = mesh.pyramids.iter().map(|p| p[4]).collect();
+        apexes.sort_unstable();
+        apexes.dedup();
+        assert_eq!(apexes.len(), 56);
+        // They come right after the points of the surface, in the order of
+        // the first pyramid that has each.
+        let first = surface.points.len() as u32;
+        assert_eq!(apexes, (first..first + 56).collect::<Vec<_>>());
+        let mut seen = first;
+        for pyramid in &mesh.pyramids {
+            assert!(pyramid[4] <= seen);
+            seen = seen.max(pyramid[4] + 1);
         }
+        let corner = mesh.points[mesh.pyramids[0][4] as usize];
+        assert!(
+            corner
+                .iter()
+                .all(|&x| (x - 0.125).abs() < 1e-12 || (x - 0.875).abs() < 1e-12),
+            "{corner:?}"
+        );
         // V7.
         assert_eq!(fill_with_quads(&surface, &quads, &options).unwrap(), mesh);
     }
@@ -462,7 +716,7 @@ mod tests {
         let sides = filled_sides(&surface, &quads, &mut |_| true).unwrap();
         let bases = place(&surface, &quads, &sides);
         assert_eq!(bases.len(), quads.corners.len());
-        let (bounded, _) = with_sides(&surface, &quads, &bases);
+        let (bounded, _, _) = with_sides(&surface, &quads, &bases, &Sharing::none(bases.len()));
         assert!(!intersecting_triangles(&bounded).is_empty());
         let options = VolumeOptions::default();
         let mesh = fill_with_quads(&surface, &quads, &options).unwrap();
@@ -473,6 +727,61 @@ mod tests {
             let z = mesh.points[pyramid[4] as usize][2];
             assert!(z > 0.0 && z < 0.1, "{z}");
         }
+    }
+
+    /// A prism with `n` sides about the z axis, of radius 1 and height
+    /// `height`, its sides in `n` by `m` quadrilaterals, its ends fans of
+    /// triangles.
+    fn quad_prism(n: usize, m: usize, height: f64) -> (TriMesh, Quads) {
+        let mut mesh = TriMesh::default();
+        let mut quads = Quads::default();
+        let at = |i: usize, j: usize| (j * n + i % n) as u32;
+        for j in 0..=m {
+            for i in 0..n {
+                let a = 2.0 * PI * i as f64 / n as f64;
+                mesh.points
+                    .push([a.cos(), a.sin(), height * j as f64 / m as f64]);
+            }
+        }
+        for j in 0..m {
+            for i in 0..n {
+                // Counterclockwise seen from outside.
+                let c = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                let first = mesh.triangles.len() as u32;
+                mesh.triangles
+                    .extend([[c[0], c[1], c[2]], [c[0], c[2], c[3]]]);
+                quads.corners.push(c);
+                quads.triangles.push([first, first + 1]);
+            }
+        }
+        for (j, z, up) in [(0, 0.0, false), (m, height, true)] {
+            let middle = mesh.points.len() as u32;
+            mesh.points.push([0.0, 0.0, z]);
+            for i in 0..n {
+                let (u, v) = (at(i, j), at(i + 1, j));
+                mesh.triangles
+                    .push(if up { [u, v, middle] } else { [v, u, middle] });
+            }
+        }
+        (mesh, quads)
+    }
+
+    #[test]
+    fn pyramids_on_a_curved_face_do_not_share_an_apex_far_away() {
+        // Inside a prism of 24 sides, the normals of the quadrilaterals on
+        // its sides meet at the axis, far from the quadrilaterals: a
+        // pyramid with its apex there would be tall and thin (section 7.3
+        // step P2, the shape decides). The quadrilaterals above each other
+        // lie in one plane, where no apex is shared either.
+        let (surface, quads) = quad_prism(24, 4, 1.0);
+        let options = VolumeOptions::default();
+        let mesh = fill_with_quads(&surface, &quads, &options).unwrap();
+        let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
+        assert!(check.required_hold(), "{check:?}");
+        let mut apexes: Vec<u32> = mesh.pyramids.iter().map(|p| p[4]).collect();
+        apexes.sort_unstable();
+        apexes.dedup();
+        assert_eq!(apexes.len(), mesh.pyramids.len());
     }
 
     #[test]
@@ -513,9 +822,14 @@ mod tests {
         mesh.pyramids.pop();
         let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
         assert!(!check.required_hold());
-        assert_eq!(check.pyramids.unwrap().quads_without, 1);
-        // The sides of the pyramid that is gone are faces of tetrahedra
-        // with nothing behind them.
-        assert_eq!(check.open_faces, 4);
+        let pyramids = check.pyramids.unwrap();
+        assert_eq!(pyramids.quads_without, 1);
+        // In a grid of 2 by 2 every quadrilateral is at a corner of the
+        // box, and its pyramid shares two sides with the pyramids across
+        // the edges there. Its other two sides are faces of tetrahedra with
+        // nothing behind them now, and the two it shared are sides of one
+        // pyramid only, with no tetrahedron behind them either.
+        assert_eq!(check.open_faces, 2);
+        assert_eq!(pyramids.sides_missing, 2);
     }
 }

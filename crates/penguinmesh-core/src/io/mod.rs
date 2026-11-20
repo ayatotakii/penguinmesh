@@ -245,15 +245,17 @@ pub fn write_volume(
         min_angle.push(smallest(&angles));
         max_angle.push(largest(&angles));
         ratio.push(f64::NAN);
-        let mut side = [pyramid[0], pyramid[1], pyramid[4]];
-        side.sort_unstable();
-        let at = faces.partition_point(|f| f.0 < side);
-        depth.push(
+        // A side another pyramid shares is no face of a tetrahedron.
+        let found = (0..4).find_map(|k| {
+            let mut side = [pyramid[k], pyramid[(k + 1) % 4], pyramid[4]];
+            side.sort_unstable();
+            let at = faces.partition_point(|f| f.0 < side);
             faces
                 .get(at)
                 .filter(|f| f.0 == side)
-                .map_or(f64::NAN, |f| f64::from(f.1)),
-        );
+                .map(|f| f64::from(f.1))
+        });
+        depth.push(found.unwrap_or(f64::NAN));
     }
     let cell_data = [
         vtk::CellData {

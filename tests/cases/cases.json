@@ -158,7 +158,7 @@
     "file": "cube.stl",
     "size": 0.1,
     "quads": [0, 1, 2, 3, 4, 5],
-    "checks": "a closed surface of structured grids of quadrilaterals only, and the volume mesh with a pyramid on each of them: where the cube turns by a right angle the pyramids are lower",
+    "checks": "a closed surface of structured grids of quadrilaterals only, and the volume mesh with a pyramid on each of them: the pyramids at the edges and corners of the cube share their apexes",
     "limits": {
       "min_angle_deg": 25.0,
       "size_ratio": [0.5, 1.5]
