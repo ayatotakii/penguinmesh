@@ -29,7 +29,7 @@ pub use check::{
 };
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
-pub use layers::{SideLayers, layer_grid, ridge_sides};
+pub use layers::{LayerPreview, SideLayers, layer_grid, layer_preview, ridge_sides};
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,

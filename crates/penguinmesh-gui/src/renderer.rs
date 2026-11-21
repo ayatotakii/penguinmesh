@@ -26,6 +26,8 @@ pub struct ViewStyle {
     pub ridges: bool,
     pub corners: bool,
     pub grid_points: bool,
+    /// The layers as they will be made, before the surface mesh is.
+    pub layers: bool,
     pub mesh_points: bool,
     pub hovered: Option<usize>,
     /// Whether patches are selected: they are then drawn in the colour of
@@ -46,6 +48,7 @@ impl Default for ViewStyle {
             ridges: true,
             corners: true,
             grid_points: true,
+            layers: true,
             mesh_points: false,
             hovered: None,
             patch_selection: false,
@@ -165,6 +168,7 @@ pub struct Renderer {
     ridges: Option<Batch>,
     corners: Option<Batch>,
     grid_points: Option<Batch>,
+    layers: Option<Batch>,
     mesh_points: Option<Batch>,
     overlay_lines: Option<Batch>,
     overlay_points: Option<Batch>,
@@ -319,6 +323,7 @@ impl Renderer {
             ridges: None,
             corners: None,
             grid_points: None,
+            layers: None,
             mesh_points: None,
             overlay_lines: None,
             overlay_points: None,
@@ -332,6 +337,7 @@ impl Renderer {
         self.ridges = Batch::new(device, "ridges", &scene.lines);
         self.corners = Batch::new(device, "corners", &scene.corners);
         self.grid_points = Batch::new(device, "grid points", &scene.grid_points);
+        self.layers = Batch::new(device, "layers", &scene.layer_lines);
         self.mesh_points = Batch::new(device, "mesh points", &scene.mesh_points);
     }
 
@@ -449,6 +455,7 @@ impl Renderer {
                 }
             };
             instanced(&self.point_pipeline, &self.mesh_points, style.mesh_points);
+            instanced(&self.line_pipeline, &self.layers, style.layers);
             instanced(&self.line_pipeline, &self.ridges, style.ridges);
             instanced(&self.point_pipeline, &self.grid_points, style.grid_points);
             instanced(&self.point_pipeline, &self.corners, style.corners);

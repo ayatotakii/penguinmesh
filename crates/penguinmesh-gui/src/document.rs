@@ -26,9 +26,9 @@ use penguinmesh_core::spacing::{
 use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
-    LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck, SurfaceMesh,
-    SurfaceOptions, check_surface, generate_surface_watched, layer_grid, ridge_sides,
-    structured_grid_obstacles,
+    LayerPreview, LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck,
+    SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, layer_preview,
+    ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -154,6 +154,9 @@ pub struct Document {
     pub layered_grid: Vec<RidgePoints>,
     /// Why the layers as they are set cannot be made, if they cannot.
     pub layer_problem: Option<String>,
+    /// The layers as the surface mesh will make them, before it is made
+    /// (without its grid, which is `layered_grid`).
+    pub layer_preview: LayerPreview,
     /// For every ridge, the patch on its left and on its right.
     pub ridge_sides: Vec<[Option<u32>; 2]>,
     pub grid_info: PointsReport,
@@ -282,6 +285,7 @@ impl Document {
             grid: Vec::new(),
             layered_grid: Vec::new(),
             layer_problem: None,
+            layer_preview: LayerPreview::default(),
             ridge_sides: Vec::new(),
             grid_info: PointsReport::default(),
             grid_obstacles: std::cell::OnceCell::new(),
@@ -385,10 +389,14 @@ impl Document {
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         self.grid_obstacles = std::cell::OnceCell::new();
         self.ridge_sides = ridge_sides(mesh, &self.graph);
-        let layered = layer_grid(mesh, &self.graph, &self.grid, &self.surface_options());
-        (self.layered_grid, self.layer_problem) = match layered {
-            Ok(grid) => (grid, None),
-            Err(e) => (self.grid.clone(), Some(e.to_string())),
+        let layered = layer_preview(mesh, &self.graph, &self.grid, &self.surface_options());
+        (self.layered_grid, self.layer_preview, self.layer_problem) = match layered {
+            Ok(mut preview) => (std::mem::take(&mut preview.grid), preview, None),
+            Err(e) => (
+                self.grid.clone(),
+                LayerPreview::default(),
+                Some(e.to_string()),
+            ),
         };
         // A surface mesh belongs to the ridges it was made from, and a
         // volume mesh to its surface mesh: from now on they are out of
@@ -418,6 +426,8 @@ impl Document {
         }
         self.scene = Scene::new(mesh, &self.graph, opacity);
         self.scene.set_grid(&self.graph, &self.layered_grid);
+        self.scene
+            .set_layers(&self.layer_preview.faces, &patch_opacity);
         if let Some(generated) = &mut self.generated {
             generated.scene = self.scene.of_surface(&generated.surface, &patch_opacity);
         }
@@ -1060,6 +1070,29 @@ impl Document {
     /// The layers on the sides of a ridge.
     pub fn ridge_layers(&self, ridge: usize) -> RidgeLayers {
         self.ridges().lines()[ridge].layers
+    }
+
+    /// The sides of ridges (by their place in the list) that face `patch`:
+    /// the whole border of the patch.
+    pub fn sides_facing(&self, patch: u32) -> Vec<(usize, RidgeSide)> {
+        self.ridge_sides
+            .iter()
+            .enumerate()
+            .flat_map(|(ridge, sides)| {
+                RidgeSide::BOTH
+                    .into_iter()
+                    .filter(move |side| sides[side.index()] == Some(patch))
+                    .map(move |side| (ridge, side))
+            })
+            .collect()
+    }
+
+    /// The sides of ridges (by their place in the list) that have layers.
+    pub fn layered_sides(&self) -> Vec<(usize, RidgeSide)> {
+        (0..self.ridges().lines().len())
+            .flat_map(|ridge| RidgeSide::BOTH.into_iter().map(move |side| (ridge, side)))
+            .filter(|&(ridge, side)| self.ridge_layers(ridge).side(side).is_some())
+            .collect()
     }
 
     /// Set the layers on sides of ridges (ridges by their place in the
@@ -2063,6 +2096,43 @@ mod tests {
         assert!(check.required_hold(), "{check:?}");
         let layers = check.layers.as_ref().unwrap();
         assert_eq!(layers.sides[0].most, 6);
+    }
+
+    #[test]
+    fn layers_are_drawn_before_they_are_made_and_copied_round_a_patch() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        let ridge = doc.ridges().find("12").unwrap();
+        let patch = doc.ridge_sides[ridge][RidgeSide::Left.index()].unwrap();
+        let setting = LayerSetting {
+            first_height: 0.005,
+            growth: 1.2,
+            layers: 4,
+        };
+        assert!(doc.scene.layer_lines.is_empty());
+        doc.set_layers(&[(ridge, RidgeSide::Left)], Some(setting))
+            .unwrap();
+        doc.end_drag();
+        assert!(!doc.layer_preview.faces.is_empty());
+        assert!(!doc.scene.layer_lines.is_empty());
+        assert_eq!(doc.layer_preview.sides[0].most, 4);
+        assert_eq!(doc.layered_sides(), [(ridge, RidgeSide::Left)]);
+        // Copied to the whole border of the patch, as one step.
+        let border = doc.sides_facing(patch);
+        assert!(border.len() > 1 && border.contains(&(ridge, RidgeSide::Left)));
+        for &(r, side) in &border {
+            assert_eq!(doc.ridge_sides[r][side.index()], Some(patch));
+        }
+        doc.set_layers(&border, Some(setting)).unwrap();
+        doc.end_drag();
+        assert_eq!(doc.layered_sides(), border);
+        doc.undo();
+        assert_eq!(doc.layered_sides(), [(ridge, RidgeSide::Left)]);
+        let all = doc.layered_sides();
+        doc.set_layers(&all, None).unwrap();
+        assert!(doc.layer_preview.faces.is_empty());
+        assert!(doc.scene.layer_lines.is_empty());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! Positions are stored relative to the centre of the model, in `f32`. This
 //! keeps precision for models that sit far from the origin of their file.
 
+use std::collections::BTreeMap;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
@@ -60,6 +62,11 @@ impl LineInstance {
     pub const PREVIEW: f32 = -2.0;
     /// `ridge` value of a segment of a selected ridge, drawn over the ridge.
     pub const SELECTED: f32 = -3.0;
+    /// `ridge` value of an edge of the layers drawn before they are made.
+    pub const LAYER: f32 = -4.0;
+    /// `ridge` value of an edge of the layers that only one of their faces
+    /// has: where they end.
+    pub const LAYER_EDGE: f32 = -5.0;
 }
 
 pub struct Scene {
@@ -78,6 +85,8 @@ pub struct Scene {
     pub mesh_points: Vec<PointInstance>,
     /// Grid points on the ridges, without those at corners.
     pub grid_points: Vec<PointInstance>,
+    /// The edges of the layers as they will be made (see [`Scene::set_layers`]).
+    pub layer_lines: Vec<LineInstance>,
     /// The opacity of the part of each point of the mesh: 0 for a hidden
     /// part, which is neither drawn nor picked; below 1 for a see-through
     /// part, which hides nothing from picking. Empty if every part is
@@ -175,6 +184,7 @@ impl Scene {
             corners,
             mesh_points,
             grid_points: Vec::new(),
+            layer_lines: Vec::new(),
             ridge_shown: graph
                 .ridges
                 .iter()
@@ -319,6 +329,7 @@ impl Scene {
                 .collect(),
             mesh_points: Vec::new(),
             grid_points,
+            layer_lines: Vec::new(),
             opacity: Vec::new(),
             ridge_shown: Vec::new(),
         }
@@ -502,6 +513,7 @@ impl Scene {
             corners: Vec::new(),
             mesh_points: Vec::new(),
             grid_points: Vec::new(),
+            layer_lines: Vec::new(),
             opacity: Vec::new(),
             ridge_shown: Vec::new(),
         }
@@ -528,6 +540,43 @@ impl Scene {
                 });
             }
         }
+    }
+
+    /// Set the faces of the layers as they will be made, each with the
+    /// patch it lies on; those on patches whose part is hidden are left out
+    /// (`patch_opacity` 0). An edge of one face only is drawn wider: there
+    /// the layers end.
+    pub fn set_layers(&mut self, faces: &[(u32, Vec<[f64; 3]>)], patch_opacity: &[f32]) {
+        let bits = |p: [f64; 3]| p.map(f64::to_bits);
+        // By their two ends: the edge, and how many faces have it.
+        type Edge = ([f64; 3], [f64; 3], usize);
+        let mut edges: BTreeMap<([u64; 3], [u64; 3]), Edge> = BTreeMap::new();
+        for (patch, corners) in faces {
+            if patch_opacity.get(*patch as usize) == Some(&0.0) {
+                continue;
+            }
+            for (i, &a) in corners.iter().enumerate() {
+                let b = corners[(i + 1) % corners.len()];
+                let key = if bits(a) < bits(b) {
+                    (bits(a), bits(b))
+                } else {
+                    (bits(b), bits(a))
+                };
+                edges.entry(key).or_insert((a, b, 0)).2 += 1;
+            }
+        }
+        self.layer_lines = edges
+            .into_values()
+            .map(|(a, b, faces)| LineInstance {
+                a: self.to_local(a).to_array(),
+                b: self.to_local(b).to_array(),
+                ridge: if faces == 1 {
+                    LineInstance::LAYER_EDGE
+                } else {
+                    LineInstance::LAYER
+                },
+            })
+            .collect();
     }
 
     /// Convert a point from file coordinates to the local frame.

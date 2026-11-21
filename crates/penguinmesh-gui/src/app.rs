@@ -13,7 +13,7 @@ use glam::Vec2;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
-use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
+use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
 use penguinmesh_core::transform::Transform;
 
 use crate::action::Action;
@@ -21,7 +21,7 @@ use crate::action::Action;
 /// The colour that marks layers in the panels.
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
-use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
+use crate::document::{Document, Generated, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
@@ -154,6 +154,9 @@ pub struct App {
     /// The layers to set when a patch is ticked for ridges that have none
     /// yet, as last edited.
     layer_setting: Option<LayerSetting>,
+    /// Whether the places where fewer layers were made than set are marked
+    /// on the surface mesh.
+    show_fewer: bool,
     /// The name being typed for the selected ridge, and which ridge
     /// (by position and number) it was started for.
     name_input: Option<((usize, u32), String)>,
@@ -210,6 +213,7 @@ impl App {
             shape: None,
             uniform_scale: true,
             layer_setting: None,
+            show_fewer: false,
             name_input: None,
             box_start: None,
             hovered: None,
@@ -1876,6 +1880,41 @@ impl App {
                     .surface_is_stale()
                     .then_some("Out of date: the ridges or sizes have changed since.");
                 result_box(ui, "surface result", &rows, problem.or(stale));
+                // Where fewer layers were made than set (layers 5.2, L5).
+                let fewer = fewer_places(generated);
+                if !fewer.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Fewer layers than set at {} places", fewer.len()),
+                        );
+                        let label = if self.show_fewer { "Hide" } else { "Show" };
+                        let button = ui.button(label).on_hover_text(
+                            "Mark the grid points where fewer layers were made than set, \
+                             and turn the view to them.",
+                        );
+                        if button.clicked() {
+                            self.show_fewer = !self.show_fewer;
+                            self.marks_version += 1;
+                            if self.show_fewer {
+                                self.show_surface = true;
+                                let scene = &generated.scene;
+                                let local: Vec<glam::Vec3> =
+                                    fewer.iter().map(|&p| scene.to_local(p)).collect();
+                                let (low, high) = local.iter().fold(
+                                    (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)),
+                                    |(low, high), &p| (low.min(p), high.max(p)),
+                                );
+                                let radius = (0.5 * (high - low).length()).max(0.05 * scene.radius);
+                                let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
+                                self.camera =
+                                    Camera::fit_to(scene.radius, 0.5 * (low + high), radius);
+                                self.camera.yaw = yaw;
+                                self.camera.pitch = pitch;
+                            }
+                        }
+                    });
+                }
             } else if !document.is_generating() {
                 ui.weak("Not generated yet.");
             }
@@ -2302,6 +2341,12 @@ impl App {
                     ui.checkbox(&mut self.style.corners, "Corners");
                     ui.checkbox(&mut self.style.grid_points, "Grid points");
                 }
+                if picture == Picture::Parts && !document.layer_preview.faces.is_empty() {
+                    ui.checkbox(&mut self.style.layers, "Layers").on_hover_text(
+                        "The layers as the surface mesh will make them. Where layers \
+                         meet other layers, it makes fewer.",
+                    );
+                }
             });
 
         if settled {
@@ -2663,12 +2708,19 @@ impl App {
                 *version == self.marks_version && *selected == marked
             });
             if !shown {
+                let fewer = match &document.generated {
+                    Some(generated) if self.show_fewer && picture == Picture::SurfaceMesh => {
+                        fewer_places(generated)
+                    }
+                    _ => Vec::new(),
+                };
                 let (lines, points) = draw_marks(
                     document,
                     &marked,
                     &self.stroke,
                     &self.preview,
                     self.hovered_target.map(|(target, _)| target),
+                    &fewer,
                 );
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
@@ -3074,6 +3126,7 @@ fn draw_marks(
     stroke: &Stroke,
     preview: &[u32],
     hovered: Option<PointOrEdge>,
+    fewer: &[[f64; 3]],
 ) -> (Vec<LineInstance>, Vec<PointInstance>) {
     let local = |point: u32| {
         document
@@ -3088,6 +3141,10 @@ fn draw_marks(
             position: local(point),
             kind: PointInstance::MARKER,
         })
+        .chain(fewer.iter().map(|&p| PointInstance {
+            position: document.scene.to_local(p).to_array(),
+            kind: PointInstance::MARKER,
+        }))
         .collect();
     let line = |segment: &[u32], ridge: f32| LineInstance {
         a: local(segment[0]),
@@ -3115,6 +3172,18 @@ fn draw_marks(
         )
         .collect();
     (lines, points)
+}
+
+/// The grid points where fewer layers were made than set (theory: layers
+/// 5.2, L5).
+fn fewer_places(generated: &Generated) -> Vec<[f64; 3]> {
+    generated
+        .surface
+        .layers
+        .sides
+        .iter()
+        .flat_map(|side| side.fewer.iter().copied())
+        .collect()
 }
 
 /// The name of a way to make the faces of a patch, in the outliner.
@@ -3441,9 +3510,13 @@ fn layers_ui(
         .collect();
     // The values shown: those of the first side with layers, or those
     // that a new side gets.
-    let spacing = chosen.first().map_or(document.segment_size(), |&r| {
-        document.grid_info.ridges[r].max_spacing
-    });
+    // The shortest spacing of the grid points of the selected ridges: the
+    // triangles beside them are about as long.
+    let spacing = chosen
+        .iter()
+        .map(|&r| document.grid_info.ridges[r].min_spacing)
+        .reduce(f64::min)
+        .unwrap_or(document.segment_size());
     let fresh = layer_setting.unwrap_or(LayerSetting {
         first_height: two_digits(spacing / 20.0),
         growth: 1.2,
@@ -3531,18 +3604,8 @@ fn layers_ui(
                 ui.label("Thickness");
                 ui.label(format!("{:.5}", setting.total()));
                 ui.end_row();
-                ui.label("Last layer");
-                let last = setting.height(setting.layers as usize);
-                ui.label(format!(
-                    "{last:.5}  ({:.2} of the ridge spacing)",
-                    last / spacing
-                ))
-                .on_hover_text(
-                    "The layers stop where a layer gets as high as the triangles beside \
-                     it are long; near 1, the outer layers are left out.",
-                );
-                ui.end_row();
             });
+        stack_ui(ui, &setting, spacing);
     });
     if setting != before {
         if layered.is_empty() {
@@ -3551,22 +3614,164 @@ fn layers_ui(
             message = Some(e);
         }
     }
-    ui.add_enabled_ui(!layered.is_empty(), |ui| {
-        if ui
-            .button("Remove layers")
-            .on_hover_text("Take the layers away from every side of the selected ridges.")
-            .clicked()
-        {
-            if let Err(e) = document.set_layers(&layered, None) {
-                message = Some(e);
+    // The layers as the surface mesh will make them, on the selected sides.
+    let ids: BTreeSet<u32> = chosen
+        .iter()
+        .map(|&r| document.graph.ridges[r].id)
+        .collect();
+    let drawn: Vec<&SideLayers> = document
+        .layer_preview
+        .sides
+        .iter()
+        .filter(|side| ids.contains(&side.ridge))
+        .collect();
+    if !drawn.is_empty() {
+        let least = drawn.iter().map(|side| side.least).min().unwrap_or(0);
+        let most = drawn.iter().map(|side| side.most).max().unwrap_or(0);
+        let wanted = drawn.iter().map(|side| side.wanted).max().unwrap_or(0);
+        let made = if least == most {
+            format!("{most} of {wanted} layers")
+        } else {
+            format!("{least} - {most} of {wanted} layers")
+        };
+        ui.horizontal(|ui| {
+            ui.label("Drawn");
+            ui.label(made);
+        })
+        .response
+        .on_hover_text(
+            "The layers drawn in the view, as the surface mesh will make them. \
+             Fewer are made where they reach the size of the triangles beside them, \
+             leave the patch, or would make a face that is not valid; where they \
+             meet other layers, the surface mesh makes fewer still.",
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!layered.is_empty(), |ui| {
+            if ui
+                .button("Remove layers")
+                .on_hover_text("Take the layers away from every side of the selected ridges.")
+                .clicked()
+            {
+                if let Err(e) = document.set_layers(&layered, None) {
+                    message = Some(e);
+                }
+                *settled = true;
             }
-            *settled = true;
-        }
+        });
+        ui.add_enabled_ui(!layered.is_empty(), |ui| {
+            ui.menu_button("Copy to", |ui| {
+                let mut targets = None;
+                for &patch in by_patch.keys() {
+                    if ui
+                        .button(format!("Every ridge beside patch {patch}"))
+                        .on_hover_text(
+                            "Layers with these values along the whole border of the \
+                             patch, on the side of every ridge that faces it.",
+                        )
+                        .clicked()
+                    {
+                        targets = Some(document.sides_facing(patch));
+                    }
+                }
+                if ui
+                    .button("Every side with layers")
+                    .on_hover_text("These values for all the layers, on every ridge.")
+                    .clicked()
+                {
+                    targets = Some(document.layered_sides());
+                }
+                if let Some(targets) = targets {
+                    if let Err(e) = document.set_layers(&targets, Some(before)) {
+                        message = Some(e);
+                    }
+                    *settled = true;
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("Give other ridges layers with the values shown.");
+        });
     });
     if let Some(problem) = &document.layer_problem {
         ui.colored_label(ui.visuals().warn_fg_color, problem);
     }
     message
+}
+
+/// The layers of `setting` stacked on the ridge, next to a square as long
+/// as the triangles beside the ridge (`spacing`): the layers stop where a
+/// layer gets as high as they are long (theory: layers 6.4, condition 1).
+fn stack_ui(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
+    let heights: Vec<f64> = (1..=setting.layers as usize)
+        .map(|k| setting.height(k))
+        .collect();
+    let last = heights.last().copied().unwrap_or(0.0);
+    let ratio = last / spacing;
+    ui.horizontal(|ui| {
+        let tall = 64.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(128.0, tall + 8.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let scale = tall as f64 / setting.total().max(spacing);
+        let base = rect.bottom() - 4.0;
+        let (left, width) = (rect.left() + 6.0, 40.0);
+        let mut z = base;
+        let line = ui.visuals().text_color();
+        for (k, &h) in heights.iter().enumerate() {
+            let dz = (h * scale) as f32;
+            let alpha = 0.45 + 0.5 * (k + 1) as f32 / heights.len() as f32;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(left, z - dz), egui::pos2(left + width, z)),
+                0.0,
+                LAYER_COLOR.gamma_multiply(alpha),
+            );
+            if dz > 2.0 {
+                painter.hline(left..=left + width, z - dz, egui::Stroke::new(0.5, line));
+            }
+            z -= dz;
+        }
+        let side = ((spacing * scale) as f32).min(tall);
+        let square = egui::Rect::from_min_max(
+            egui::pos2(left + width + 8.0, base - side),
+            egui::pos2(left + width + 8.0 + side, base),
+        );
+        painter.rect_stroke(
+            square,
+            0.0,
+            egui::Stroke::new(1.0, line),
+            egui::StrokeKind::Inside,
+        );
+        painter.hline(
+            rect.left()..=rect.right(),
+            base,
+            egui::Stroke::new(2.0, line),
+        );
+        ui.vertical(|ui| {
+            ui.label(format!("Last layer  {last:.5}"));
+            ui.label(format!("Ridge spacing  {spacing:.5}"));
+            let (text, color) = if ratio < 0.8 {
+                (
+                    format!("Last / spacing  {ratio:.2}"),
+                    ui.visuals().text_color(),
+                )
+            } else {
+                (
+                    format!("Last / spacing  {ratio:.2}"),
+                    ui.visuals().warn_fg_color,
+                )
+            };
+            ui.colored_label(color, text);
+            if ratio >= 1.0 {
+                ui.colored_label(ui.visuals().warn_fg_color, "outer layers left out");
+            }
+        });
+    })
+    .response
+    .on_hover_text(
+        "The layers on the ridge, and a square as long as the shortest spacing of \
+         its grid points: the triangles beside the ridge are about as long. The \
+         layers stop where a layer gets as high as the triangles beside it are long.",
+    );
 }
 
 /// `x` rounded to two significant digits.

@@ -119,7 +119,8 @@ struct LineIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
     @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
-                               // -3 for a selected ridge
+                               // -3 for a selected ridge, -4 for an edge of
+                               // layers, -5 for an edge where layers end
 }
 
 struct LineOut {
@@ -150,6 +151,15 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
     if (in.ridge < -2.5) {
         color = g.selected_color.rgb;
         lift = 0.004;
+    }
+    // Edges of layers lie under the ridges, in the orange of 0xff8a3d.
+    if (in.ridge < -3.5) {
+        color = vec3<f32>(1.0, 0.254, 0.047);
+        width = g.sizes.x * 0.45;
+        lift = 0.002;
+    }
+    if (in.ridge < -4.5) {
+        width = g.sizes.x * 0.8;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

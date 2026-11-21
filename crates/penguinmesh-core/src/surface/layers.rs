@@ -2560,6 +2560,113 @@ pub(super) fn build_patch(
     size: &SizeField,
     options: &SurfaceOptions,
 ) -> Result<PatchLayers, Error> {
+    let (mut builder, start) = prepare(
+        mesh,
+        graph,
+        grid,
+        ridge_points,
+        placed,
+        patch,
+        size,
+        options,
+    )?;
+    let mut state = start.clone();
+    let mut carved = None;
+    for _ in 0..MAX_ATTEMPTS {
+        while builder.round(&mut state, false) {}
+        match builder.attempt(work, patch, &state) {
+            Ok(done) => {
+                carved = Some(done);
+                break;
+            }
+            Err(blame) => {
+                // Layers 6.4, condition 5: one layer less where they met.
+                let mut lowered = false;
+                for item in blame {
+                    let count = state.count(item);
+                    if count > 0 {
+                        lowered |= state.lower(item, count - 1);
+                    }
+                }
+                if !lowered {
+                    return Err(Error::Failed(format!(
+                        "patch {patch}: the outer edge of the layers cannot be cut into it"
+                    )));
+                }
+            }
+        }
+    }
+    let Some(carved) = carved else {
+        return Err(Error::Failed(format!(
+            "patch {patch}: the layers did not settle"
+        )));
+    };
+    let map = carved.local.write_back(work, patch);
+    // The faces, by points of the mesh or points of their own.
+    let mut own: BTreeMap<PointKey, u32> = BTreeMap::new();
+    let mut points = Vec::new();
+    let mut faces = Vec::with_capacity(carved.elements.len());
+    for element in &carved.elements {
+        let corners = element
+            .corners
+            .iter()
+            .map(|p| match p.key {
+                PointKey::Grid(g) => LayerCorner::Mesh(g),
+                key => match carved.inserted.get(&key) {
+                    Some(&v) => LayerCorner::Mesh(map[v as usize]),
+                    None => LayerCorner::Own(*own.entry(key).or_insert_with(|| {
+                        points.push(p.at);
+                        points.len() as u32 - 1
+                    })),
+                },
+            })
+            .collect();
+        faces.push(corners);
+    }
+    // The heights of the last layers next to the edges of the outer edge
+    // (layers 5.2, L6).
+    let mut lengths: BTreeMap<PointKey, Vec<f64>> = BTreeMap::new();
+    for &(a, b, length) in &carved.frontier {
+        lengths.entry(a).or_default().push(length);
+        lengths.entry(b).or_default().push(length);
+    }
+    let mut tops = Vec::new();
+    for item in builder.sequences(&state).iter().flat_map(|seq| &seq.items) {
+        let curve = &builder.curves[&item.key];
+        let m = state.count(*item);
+        if m > 0
+            && let Some(at) = lengths.get(&curve.points[m].key)
+        {
+            let height = norm(sub(curve.points[m].at, curve.points[m - 1].at));
+            tops.push((height, at.iter().sum::<f64>() / at.len() as f64));
+        }
+    }
+    let (sides, max_step) = builder.report(start, &state, graph, patch);
+    Ok(PatchLayers {
+        patch,
+        faces,
+        points,
+        sides,
+        max_step,
+        tops,
+        covered: carved.covered.iter().map(|&(a, b)| key(a, b)).collect(),
+    })
+}
+
+/// Layers 6.3: the sides of the patch, their grid points and settings, and
+/// how the layers end at every corner; with the numbers of layers to start
+/// from, those of the blocks.
+#[allow(clippy::too_many_arguments)]
+fn prepare<'a>(
+    mesh: &'a TriMesh,
+    graph: &'a RidgeGraph,
+    grid: &[RidgePoints],
+    ridge_points: &[Vec<u32>],
+    placed: &[[usize; 2]],
+    patch: u32,
+    size: &'a SizeField,
+    options: &SurfaceOptions,
+) -> Result<(Builder<'a>, State), Error> {
     let shape = Shape::new(mesh, graph, patch);
     let sides = ridge_sides(mesh, graph);
     let loops = border_loops(&shape, graph, &sides, patch)
@@ -2649,7 +2756,7 @@ pub(super) fn build_patch(
             reach,
         });
     }
-    let mut builder = Builder {
+    let builder = Builder {
         shape,
         size,
         loops: data,
@@ -2666,128 +2773,149 @@ pub(super) fn build_patch(
             }
         }
     }
-    let mut state = start.clone();
-    let mut carved = None;
-    for _ in 0..MAX_ATTEMPTS {
-        while builder.round(&mut state, false) {}
-        match builder.attempt(work, patch, &state) {
-            Ok(done) => {
-                carved = Some(done);
-                break;
+    Ok((builder, start))
+}
+
+impl<'a> Builder<'a> {
+    /// What was made on every side with layers (layers 5.2, L5), and the
+    /// most layers by which neighbouring curves differ (L3). `start` is
+    /// the state the numbers were lowered from, `state` where they ended.
+    fn report(
+        &mut self,
+        start: State,
+        state: &State,
+        graph: &RidgeGraph,
+        patch: u32,
+    ) -> (Vec<SideLayers>, u32) {
+        let mut plan = start;
+        while self.round(&mut plan, true) {}
+        let sequences = self.sequences(state);
+        let mut max_step = 0;
+        for seq in &sequences {
+            for (a, b) in seq.pairs() {
+                max_step = max_step.max(state.count(a).abs_diff(state.count(b)) as u32);
             }
-            Err(blame) => {
-                // Layers 6.4, condition 5: one layer less where they met.
-                let mut lowered = false;
-                for item in blame {
-                    let count = state.count(item);
-                    if count > 0 {
-                        lowered |= state.lower(item, count - 1);
+        }
+        let mut report: BTreeMap<(usize, usize), (u32, u32, Vec<Vec3>)> = BTreeMap::new();
+        for item in sequences.iter().flat_map(|seq| &seq.items) {
+            let curve = &self.curves[&item.key];
+            let m = state.count(*item);
+            let fewer = plan.counts.get(&item.key).is_some_and(|&want| m < want)
+                || match item.tie {
+                    Tie::Own => false,
+                    Tie::Alpha(l, s) | Tie::Beta(l, s) => {
+                        state.blocks[&(l, s)] != plan.blocks[&(l, s)]
                     }
+                };
+            for walk in self.walks_of(item.key) {
+                let entry = report.entry(walk).or_insert((u32::MAX, 0, Vec::new()));
+                if !matches!(item.key, CurveKey::Corner { .. }) {
+                    entry.0 = entry.0.min(m as u32);
+                    entry.1 = entry.1.max(m as u32);
                 }
-                if !lowered {
-                    return Err(Error::Failed(format!(
-                        "patch {patch}: the outer edge of the layers cannot be cut into it"
-                    )));
+                if fewer {
+                    entry.2.push(curve.points[0].at);
                 }
             }
         }
-    }
-    let Some(carved) = carved else {
-        return Err(Error::Failed(format!(
-            "patch {patch}: the layers did not settle"
-        )));
-    };
-    let map = carved.local.write_back(work, patch);
-    // The faces, by points of the mesh or points of their own.
-    let mut own: BTreeMap<PointKey, u32> = BTreeMap::new();
-    let mut points = Vec::new();
-    let mut faces = Vec::with_capacity(carved.elements.len());
-    for element in &carved.elements {
-        let corners = element
-            .corners
-            .iter()
-            .map(|p| match p.key {
-                PointKey::Grid(g) => LayerCorner::Mesh(g),
-                key => match carved.inserted.get(&key) {
-                    Some(&v) => LayerCorner::Mesh(map[v as usize]),
-                    None => LayerCorner::Own(*own.entry(key).or_insert_with(|| {
-                        points.push(p.at);
-                        points.len() as u32 - 1
-                    })),
-                },
-            })
-            .collect();
-        faces.push(corners);
-    }
-    // The report (layers 5.2, L3, L5 and L6).
-    let mut plan = start;
-    while builder.round(&mut plan, true) {}
-    let sequences = builder.sequences(&state);
-    let mut max_step = 0;
-    for seq in &sequences {
-        for (a, b) in seq.pairs() {
-            max_step = max_step.max(state.count(a).abs_diff(state.count(b)) as u32);
-        }
-    }
-    let mut lengths: BTreeMap<PointKey, Vec<f64>> = BTreeMap::new();
-    for &(a, b, length) in &carved.frontier {
-        lengths.entry(a).or_default().push(length);
-        lengths.entry(b).or_default().push(length);
-    }
-    let mut tops = Vec::new();
-    let mut report: BTreeMap<(usize, usize), (u32, u32, Vec<Vec3>)> = BTreeMap::new();
-    for item in sequences.iter().flat_map(|seq| &seq.items) {
-        let curve = &builder.curves[&item.key];
-        let m = state.count(*item);
-        if m > 0
-            && let Some(at) = lengths.get(&curve.points[m].key)
-        {
-            let height = norm(sub(curve.points[m].at, curve.points[m - 1].at));
-            tops.push((height, at.iter().sum::<f64>() / at.len() as f64));
-        }
-        let fewer = plan.counts.get(&item.key).is_some_and(|&want| m < want)
-            || match item.tie {
-                Tie::Own => false,
-                Tie::Alpha(l, s) | Tie::Beta(l, s) => state.blocks[&(l, s)] != plan.blocks[&(l, s)],
-            };
-        for walk in builder.walks_of(item.key) {
-            let entry = report.entry(walk).or_insert((u32::MAX, 0, Vec::new()));
-            if !matches!(item.key, CurveKey::Corner { .. }) {
-                entry.0 = entry.0.min(m as u32);
-                entry.1 = entry.1.max(m as u32);
-            }
-            if fewer {
-                entry.2.push(curve.points[0].at);
+        let mut sides = Vec::new();
+        for (l, lp) in self.loops.iter().enumerate() {
+            for (s, walk) in lp.walks.iter().enumerate() {
+                let Some(setting) = lp.settings[s] else {
+                    continue;
+                };
+                let (least, most, fewer) = report.remove(&(l, s)).unwrap_or((0, 0, Vec::new()));
+                sides.push(SideLayers {
+                    ridge: graph.ridges[walk.ridge].id,
+                    side: walk.side(),
+                    patch,
+                    wanted: setting.layers,
+                    least: if least == u32::MAX { 0 } else { least },
+                    most,
+                    fewer,
+                });
             }
         }
+        (sides, max_step)
     }
-    let mut side_reports = Vec::new();
-    for (l, lp) in builder.loops.iter().enumerate() {
-        for (s, walk) in lp.walks.iter().enumerate() {
-            let Some(setting) = lp.settings[s] else {
-                continue;
-            };
-            let (least, most, fewer) = report.remove(&(l, s)).unwrap_or((0, 0, Vec::new()));
-            side_reports.push(SideLayers {
-                ridge: graph.ridges[walk.ridge].id,
-                side: walk.side(),
-                patch,
-                wanted: setting.layers,
-                least: if least == u32::MAX { 0 } else { least },
-                most,
-                fewer,
-            });
+}
+
+/// The layers as they will be made, drawn before the surface mesh is:
+/// their faces, and what was made on every side with layers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayerPreview {
+    /// The grid points of the ridges, as [`layer_grid`] gives them.
+    pub grid: Vec<RidgePoints>,
+    /// The faces of the layers: the patch each lies on, and its corners
+    /// (four, or three where the number of layers changes).
+    pub faces: Vec<(u32, Vec<Vec3>)>,
+    pub sides: Vec<SideLayers>,
+}
+
+/// The layers of `options`, found as the surface mesh finds them (theory:
+/// layers 6.2 to 6.4) but without cutting their outer edge into the
+/// patches (6.5): where layers meet other layers (6.4, condition 5), the
+/// surface mesh makes fewer than these.
+pub fn layer_preview(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    options: &SurfaceOptions,
+) -> Result<LayerPreview, Error> {
+    let plan = plan_ends(mesh, graph, grid, options)?;
+    let mut out = LayerPreview::default();
+    if plan.patches.is_empty() {
+        out.grid = plan.grid;
+        return Ok(out);
+    }
+    // The grid points stand for points of the mesh being made: those at
+    // the ends of a ridge are points of the surface, shared with the
+    // ridges that meet there; the others are numbered after them.
+    let mut next = mesh.points.len() as u32;
+    let ridge_points: Vec<Vec<u32>> = graph
+        .ridges
+        .iter()
+        .zip(&plan.grid)
+        .map(|(ridge, points)| {
+            let last = points.points.len() - 1;
+            (0..=last)
+                .map(|i| {
+                    if i == 0 {
+                        ridge.points[0]
+                    } else if i == last {
+                        ridge.points[ridge.points.len() - 1]
+                    } else {
+                        next += 1;
+                        next - 1
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    for (patch, size) in &plan.patches {
+        let (mut builder, start) = prepare(
+            mesh,
+            graph,
+            &plan.grid,
+            &ridge_points,
+            &plan.placed,
+            *patch,
+            size,
+            options,
+        )?;
+        let mut state = start.clone();
+        while builder.round(&mut state, false) {}
+        for element in builder.elements(&state) {
+            out.faces.push((
+                *patch,
+                element.corners.iter().map(|corner| corner.at).collect(),
+            ));
         }
+        out.sides
+            .extend(builder.report(start, &state, graph, *patch).0);
     }
-    Ok(PatchLayers {
-        patch,
-        faces,
-        points,
-        sides: side_reports,
-        max_step,
-        tops,
-        covered: carved.covered.iter().map(|&(a, b)| key(a, b)).collect(),
-    })
+    out.grid = plan.grid;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2859,15 +2987,26 @@ mod tests {
             self.ridges.set_layers(r, layers);
         }
 
+        fn options(&self) -> SurfaceOptions {
+            let mut options = SurfaceOptions::new(self.size);
+            options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            options
+        }
+
         pub fn run(&self) -> (SurfaceMesh, SurfaceCheck, Vec<RidgePoints>) {
             let graph = self.ridges.graph(&self.mesh);
             let grid = distribute_points(&self.mesh, &self.ridges, self.size).unwrap();
-            let mut options = SurfaceOptions::new(self.size);
-            options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            let options = self.options();
             let result = generate_surface(&self.mesh, &graph, &grid, &options).unwrap();
             let check = check_surface(&self.mesh, &graph, &grid, &options, &result);
             let layered = layer_grid(&self.mesh, &graph, &grid, &options).unwrap();
             (result, check, layered)
+        }
+
+        pub fn preview(&self) -> LayerPreview {
+            let graph = self.ridges.graph(&self.mesh);
+            let grid = distribute_points(&self.mesh, &self.ridges, self.size).unwrap();
+            layer_preview(&self.mesh, &graph, &grid, &self.options()).unwrap()
         }
     }
 
@@ -2927,6 +3066,26 @@ mod tests {
         assert_eq!(layers_check.not_convex, 0);
         assert!(layers_check.max_step <= 1);
         assert_eq!(layers_check.quads, 10 * 5, "{layers_check:#?}");
+    }
+
+    // The layers drawn before the surface mesh is made are those it makes,
+    // where no layers meet: here two sides that meet in a block.
+    #[test]
+    fn the_preview_has_the_layers_that_are_made() {
+        let mut case = Case::new(square(4), 0.1);
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let left = case.ridge(|p| p[0] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 5));
+        case.layer(left, setting(0.01, 1.25, 4));
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let preview = case.preview();
+        assert_eq!(preview.grid, grid);
+        assert_eq!(preview.sides, result.layers.sides);
+        let quads = preview.faces.iter().filter(|f| f.1.len() == 4).count();
+        assert_eq!(quads, result.layers.quads.len());
+        assert_eq!(preview.faces.len() - quads, result.layers.triangles.len());
+        assert!(quads > 0);
     }
 }
 
