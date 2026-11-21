@@ -336,7 +336,9 @@ impl RidgeSet {
     /// Only where it must is the line cut: where it touches an existing
     /// ridge or itself, and where it runs along an edge that already is a
     /// ridge (that part is left out). Existing ridges are split where the
-    /// new line touches them; their pieces get the default division.
+    /// new line touches them, and where another ridge ends in their middle
+    /// (as a fault left them in saved projects); their pieces get the
+    /// default division.
     /// Returns whether anything was added.
     pub fn add(&mut self, path: &[u32]) -> bool {
         let mut used: BTreeSet<Edge> = self.0.iter().flat_map(RidgeLine::edges).collect();
@@ -404,8 +406,22 @@ impl RidgeSet {
         true
     }
 
-    /// Split ridges at the given points wherever one lies in their middle.
+    /// Split ridges where one of the given points, or the end of another
+    /// ridge, lies in their middle.
     fn split_at(&mut self, points: &BTreeSet<u32>) {
+        // How many ridges end at every point; a loop ends at its start once.
+        let mut ends: BTreeMap<u32, usize> = BTreeMap::new();
+        for line in &self.0 {
+            *ends.entry(line.points[0]).or_default() += 1;
+            if !line.is_closed() {
+                *ends.entry(line.points[line.points.len() - 1]).or_default() += 1;
+            }
+        }
+        // Whether a ridge is cut at point `p`, which is its start (and so
+        // one of its ends) if `start`.
+        let cut = |p: u32, start: bool| {
+            points.contains(&p) || ends.get(&p).is_some_and(|&n| n > usize::from(start))
+        };
         let mut next_id = self.next_id();
         // The first piece keeps the number and the name of the ridge.
         let mut piece = |line: &RidgeLine, first: bool, points: &[u32]| {
@@ -425,9 +441,7 @@ impl RidgeSet {
             if line.is_closed() {
                 // Every point of a loop is in its middle; the start only
                 // by convention. Make the first cut the start.
-                let cuts: Vec<usize> = (0..last)
-                    .filter(|&i| points.contains(&line.points[i]))
-                    .collect();
+                let cuts: Vec<usize> = (0..last).filter(|&i| cut(line.points[i], i == 0)).collect();
                 let Some(&first) = cuts.first() else {
                     lines.push(line);
                     continue;
@@ -447,9 +461,7 @@ impl RidgeSet {
                     start = cut;
                 }
             } else {
-                let cuts: Vec<usize> = (1..last)
-                    .filter(|&i| points.contains(&line.points[i]))
-                    .collect();
+                let cuts: Vec<usize> = (1..last).filter(|&i| cut(line.points[i], false)).collect();
                 if cuts.is_empty() {
                     lines.push(line);
                     continue;
@@ -538,18 +550,21 @@ impl RidgeSet {
     /// edges and keep the two rules of a ridge set.
     pub fn check(&self, mesh: &TriMesh) -> Result<(), Error> {
         let invalid =
-            |ridge: usize, what: String| Err(Error::InvalidInput(format!("ridge {ridge}: {what}")));
+            |ridge: u32, what: String| Err(Error::InvalidInput(format!("ridge {ridge}: {what}")));
         let sides = sorted_sides(mesh);
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
-        for (i, line) in self.0.iter().enumerate() {
+        for line in &self.0 {
             if !ids.insert(line.id) {
-                return invalid(i, format!("the number {} is used by two ridges", line.id));
+                return invalid(
+                    line.id,
+                    format!("the number {} is used by two ridges", line.id),
+                );
             }
             if let Some(name) = &line.name {
                 check_name(name)?;
                 if !names.insert(name) {
-                    return invalid(i, format!("the name '{name}' is used by two ridges"));
+                    return invalid(line.id, format!("the name '{name}' is used by two ridges"));
                 }
             }
         }
@@ -557,20 +572,20 @@ impl RidgeSet {
         // Per point: how many ridges pass it, and whether any passes it in
         // its middle.
         let mut passes: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
-        for (i, line) in self.0.iter().enumerate() {
+        for line in &self.0 {
             if line.points.len() < 2 {
-                return invalid(i, "a ridge needs at least two points".into());
+                return invalid(line.id, "a ridge needs at least two points".into());
             }
             if let Some(&p) = line
                 .points
                 .iter()
                 .find(|&&p| p as usize >= mesh.points.len())
             {
-                return invalid(i, format!("there is no point {p}"));
+                return invalid(line.id, format!("there is no point {p}"));
             }
             if !(line.rule.ratio.is_finite() && line.rule.ratio > 0.0) {
                 return invalid(
-                    i,
+                    line.id,
                     format!("the growth must be positive, not {}", line.rule.ratio),
                 );
             }
@@ -579,26 +594,26 @@ impl RidgeSet {
                 .size
                 .is_some_and(|size| !(size.is_finite() && size > 0.0))
             {
-                return invalid(i, "the segment size must be positive".into());
+                return invalid(line.id, "the segment size must be positive".into());
             }
             if line.rule.segments == Some(0) {
-                return invalid(i, "a ridge needs at least one segment".into());
+                return invalid(line.id, "a ridge needs at least one segment".into());
             }
             for setting in [line.layers.left, line.layers.right].into_iter().flatten() {
                 if let Err(e) = setting.check() {
-                    return invalid(i, e.to_string());
+                    return invalid(line.id, e.to_string());
                 }
             }
             for w in line.points.windows(2) {
                 if edge_triangles(&sides, w[0], w[1]).next().is_none() {
                     return invalid(
-                        i,
+                        line.id,
                         format!("points {} and {} are not joined by a mesh edge", w[0], w[1]),
                     );
                 }
                 if !used.insert(edge(w[0], w[1])) {
                     return invalid(
-                        i,
+                        line.id,
                         format!("the edge {}-{} is already part of a ridge", w[0], w[1]),
                     );
                 }
@@ -611,14 +626,14 @@ impl RidgeSet {
                 entry.1 |= k != 0 && k != last;
             }
         }
-        for (i, line) in self.0.iter().enumerate() {
+        for line in &self.0 {
             if let Some(p) = line
                 .points
                 .iter()
                 .find(|p| matches!(passes[p], (2.., true)))
             {
                 return invalid(
-                    i,
+                    line.id,
                     format!(
                         "ridges may only meet at their ends, but point {p} is in the middle of one"
                     ),
@@ -1493,6 +1508,37 @@ mod tests {
         assert_eq!(graph.corners.len(), 2);
         assert_eq!(graph.ridges[0].corners, Some([0, 0]));
         assert!(graph.ridges[0].is_closed());
+    }
+
+    // A loop that another ridge ends on is split where a new ridge touches
+    // it, not turned to start there: drawing a ridge along the leading edge
+    // of the wing of the test shapes left its trailing edge in the middle
+    // of the loop around its end face.
+    #[test]
+    fn a_loop_another_ridge_ends_on_is_split_where_a_new_one_touches_it() {
+        let mesh = cube();
+        let mut set = RidgeSet::default();
+        assert!(set.add(&[0, 1, 3, 2, 0])); // around the bottom face
+        assert!(set.add(&[3, 7]));
+        assert!(set.add(&[1, 5]));
+        set.check(&mesh).unwrap();
+        assert_eq!(set.len(), 4);
+        ridge_with(&set, &[3, 2, 0, 1]);
+        ridge_with(&set, &[1, 3]);
+        assert_eq!(set.graph(&mesh).corners.len(), 4);
+
+        // Ridges left so, ending in the middle of the loop, are split when
+        // a ridge is drawn anywhere.
+        let mut left = RidgeSet(vec![
+            RidgeLine::new(0, vec![1, 3, 2, 0, 1]),
+            RidgeLine::new(1, vec![3, 7]),
+            RidgeLine::new(2, vec![1, 5]),
+        ]);
+        assert!(left.check(&mesh).is_err());
+        assert!(left.add(&[4, 6]));
+        left.check(&mesh).unwrap();
+        ridge_with(&left, &[3, 2, 0, 1]);
+        ridge_with(&left, &[1, 3]);
     }
 
     #[test]

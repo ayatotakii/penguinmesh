@@ -154,6 +154,18 @@
     }
   },
   {
+    "name": "naca_wing_leading_edge",
+    "file": "naca_wing.stl",
+    "size": 0.02,
+    "add_ridges": [[80, 81]],
+    "checks": "a ridge drawn along the leading edge, between the loops around the end faces that the trailing edge ends on; it used to leave the trailing edge in the middle of the loops",
+    "limits": {
+      "min_angle_deg": 14.0,
+      "size_ratio": [0.25, 1.55],
+      "why": "as naca_wing"
+    }
+  },
+  {
     "name": "cube_quads",
     "file": "cube.stl",
     "size": 0.1,

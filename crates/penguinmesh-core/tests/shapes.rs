@@ -9,6 +9,9 @@
 //! made as structured grids, `"methods"` maps patch numbers, or `"all"`,
 //! to a method by its name in project files (`"quad_dominant"`).
 //!
+//! A case may draw ridges after the detection, as the draw tool does:
+//! `"add_ridges"` lists them, each by the points of the mesh it passes.
+//!
 //! A case may set layers along ridges (theory: layers 6): `"layers"` gives
 //! the first height, the growth and the number of layers, for both sides
 //! of every ridge, or of the ridges it lists by number under `"ridges"`,
@@ -56,6 +59,20 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         } else {
             RidgeSet::detect(&mesh, &RidgeOptions::default())
         };
+        if let Some(lines) = case["add_ridges"].as_array() {
+            for line in lines {
+                let path: Vec<u32> = line
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_u64().unwrap() as u32)
+                    .collect();
+                assert!(ridges.add(&path), "{name}: nothing added for {path:?}");
+            }
+            ridges
+                .check(&mesh)
+                .unwrap_or_else(|e| panic!("{name}: the drawn ridges are not valid: {e}"));
+        }
         if let Some(layers) = case.get("layers") {
             let setting = LayerSetting {
                 first_height: layers["first_height"].as_f64().unwrap(),

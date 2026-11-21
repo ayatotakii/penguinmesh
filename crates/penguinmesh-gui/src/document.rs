@@ -152,6 +152,9 @@ pub struct Document {
     /// The grid points as the surface mesh will have them: with the heights
     /// of layers where layers end against ridges (theory: layers 6.2).
     pub layered_grid: Vec<RidgePoints>,
+    /// Why the ridges of the project broke the rules when it was opened,
+    /// if they did.
+    pub ridge_problem: Option<String>,
     /// Why the layers as they are set cannot be made, if they cannot.
     pub layer_problem: Option<String>,
     /// The layers as the surface mesh will make them, before it is made
@@ -236,7 +239,12 @@ impl Document {
             let mut project = Project::read(path).map_err(|e| context(&e))?;
             project.files_from(folder_of(path));
             let surfaces = project.surfaces(Path::new("")).map_err(|e| context(&e))?;
-            Self::from_project(project, surfaces, Some(path.to_path_buf()))
+            // Ridges that break the rules are opened all the same, to be
+            // put right here.
+            let problem = project.check_ridges(&surfaces).err();
+            let mut document = Self::from_project(project, surfaces, Some(path.to_path_buf()))?;
+            document.ridge_problem = problem.map(|e| e.to_string());
+            Ok(document)
         } else {
             let mesh = read_surface(path).map_err(|e| context(&e))?;
             let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
@@ -284,6 +292,7 @@ impl Document {
             info: RidgeReport::default(),
             grid: Vec::new(),
             layered_grid: Vec::new(),
+            ridge_problem: None,
             layer_problem: None,
             layer_preview: LayerPreview::default(),
             ridge_sides: Vec::new(),
@@ -477,6 +486,10 @@ impl Document {
         });
         let options = self.surface_options();
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
+        // Ridges that break the rules cannot be meshed: say why.
+        let ridges = self.ridges().check(&mesh).map_err(|e| {
+            format!("{e}. Drawing a ridge splits ridges where others end in their middle")
+        });
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -488,12 +501,14 @@ impl Document {
                 }
                 !stop.load(Ordering::Relaxed)
             };
-            let result = generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch)
-                .map(|surface| {
-                    let check = check_surface(&mesh, &graph, &grid, &options, &surface);
-                    (surface, check)
-                })
-                .map_err(|e| e.to_string());
+            let result = ridges.and_then(|()| {
+                generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch)
+                    .map(|surface| {
+                        let check = check_surface(&mesh, &graph, &grid, &options, &surface);
+                        (surface, check)
+                    })
+                    .map_err(|e| e.to_string())
+            });
             // Nobody listens any more if the ridges changed meanwhile.
             let _ = sender.send(result);
         });
@@ -2096,6 +2111,62 @@ mod tests {
         assert!(check.required_hold(), "{check:?}");
         let layers = check.layers.as_ref().unwrap();
         assert_eq!(layers.sides[0].most, 6);
+    }
+
+    // A project saved with a ridge along the leading edge of the wing of
+    // the test shapes had the trailing edge end in the middle of the loops
+    // around the end faces. It opens, and the trailing edge drawn again
+    // puts it right.
+    #[test]
+    fn a_project_whose_ridges_break_the_rules_opens_to_be_put_right() {
+        let wing = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cases/naca_wing.stl"
+        );
+        let doc = Document::open(Path::new(wing)).unwrap();
+        let mut project = doc.project().clone();
+        let mut lines = project.parts[0].ridges.clone().into_lines();
+        // The loops start at the leading edge, as they were left.
+        for line in lines.iter_mut().filter(|line| line.is_closed()) {
+            let last = line.points.len() - 1;
+            let k = line
+                .points
+                .iter()
+                .position(|&p| p == 80 || p == 81)
+                .unwrap();
+            let mut points = line.points[k..last].to_vec();
+            points.extend_from_slice(&line.points[..=k]);
+            line.points = points;
+        }
+        let mut leading = lines[0].clone();
+        leading.id = 3;
+        leading.points = vec![80, 81];
+        lines.push(leading);
+        project.parts[0].ridges = RidgeSet::from_lines(lines);
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("wing.pmesh.json");
+        project.write(&file).unwrap();
+        let mut opened = Document::open(&file).unwrap();
+        assert!(opened.ridge_problem.is_some());
+        opened.start_surface();
+        let error = loop {
+            if let Some(outcome) = opened.poll_surface() {
+                break outcome.unwrap_err();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            error.contains("ridges may only meet at their ends"),
+            "{error}"
+        );
+        // The leading edge drawn again splits the loops at the trailing edge too.
+        let leading = opened.ridges().find("3").unwrap();
+        opened.delete_ridges(&[leading]);
+        assert!(opened.add_ridge(&[80, 81]));
+        opened.ridges().check(opened.mesh()).unwrap();
+        assert_eq!(opened.graph.ridges.len(), 6);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -1259,6 +1259,7 @@ fn open_project(path: &Path) -> Result<(Project, Assembly)> {
     let project = read_project(path)?;
     let surfaces = project
         .surfaces(folder_of(path))
+        .and_then(|surfaces| project.check_ridges(&surfaces).map(|()| surfaces))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let assembly = project.assemble(&surfaces);
     Ok((project, assembly))

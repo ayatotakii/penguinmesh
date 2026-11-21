@@ -287,6 +287,11 @@ impl App {
             document.project().parts.len(),
             document.graph.ridges.len()
         );
+        if let Some(problem) = &document.ridge_problem {
+            self.journal
+                .note(&format!("the ridges break the rules: {problem}"));
+            self.message += &format!(". The ridges break the rules: {problem}");
+        }
         self.problem = None;
         self.show_surface = false;
         self.show_volume = false;

@@ -593,7 +593,7 @@ impl Project {
 
     /// The surfaces of all parts, in order. `folder` is the folder of the
     /// project file. Fails if a file no longer has the size its part
-    /// recorded.
+    /// recorded. The ridges are not checked (see [`Project::check_ridges`]).
     pub fn surfaces(&self, folder: &Path) -> Result<Vec<TriMesh>, Error> {
         self.parts
             .iter()
@@ -611,12 +611,20 @@ impl Project {
                         size.triangles
                     )));
                 }
-                part.ridges
-                    .check(&mesh)
-                    .map_err(|e| Error::InvalidInput(format!("part '{}': {e}", part.name)))?;
                 Ok(mesh)
             })
             .collect()
+    }
+
+    /// Fail unless the ridges of every part are valid for its surface, one
+    /// of `surfaces` as [`Project::surfaces`] gives them.
+    pub fn check_ridges(&self, surfaces: &[TriMesh]) -> Result<(), Error> {
+        for (part, mesh) in self.parts.iter().zip(surfaces) {
+            part.ridges
+                .check(mesh)
+                .map_err(|e| Error::InvalidInput(format!("part '{}': {e}", part.name)))?;
+        }
+        Ok(())
     }
 
     /// Put the surfaces of the parts (as given by [`Project::surfaces`])
