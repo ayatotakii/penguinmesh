@@ -15,6 +15,7 @@ use penguinmesh_core::io::{SURFACE_EXTENSIONS, VOLUME_EXTENSIONS};
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
+use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 
 use crate::action::Action;
@@ -148,6 +149,15 @@ pub struct App {
     patch_anchor: Option<u32>,
     /// Ridges step: the Select tool picks patches instead of ridges.
     select_patches: bool,
+    /// Geometry step: a click picks connected faces instead of a part.
+    pick_faces: bool,
+    /// The selected connected faces, each given by its part and its first
+    /// triangle of the part's own surface: the triangles of a part are
+    /// numbered again only when its own surface changes.
+    faces: BTreeSet<(usize, u32)>,
+    /// The patches that hold the selected faces, to draw them, and the
+    /// scene they were found in.
+    face_patches: Option<(u64, BTreeSet<usize>)>,
     /// The name being typed for the selected part, and which part it was
     /// started for.
     part_name: Option<(usize, String)>,
@@ -213,6 +223,9 @@ impl App {
             patch_triangles: BTreeSet::new(),
             patch_anchor: None,
             select_patches: false,
+            pick_faces: false,
+            faces: BTreeSet::new(),
+            face_patches: None,
             part_name: None,
             shape: None,
             uniform_scale: true,
@@ -458,9 +471,32 @@ impl App {
             || (self.mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches)
     }
 
+    /// Drop the selections that are given by triangles, for when the
+    /// triangles are numbered again.
     fn clear_patches(&mut self) {
         self.patch_triangles.clear();
         self.patch_anchor = None;
+        self.faces.clear();
+        self.face_patches = None;
+    }
+
+    /// Remove the selected connected faces from their parts. Undo brings
+    /// them back.
+    fn remove_faces(&mut self) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let triangles: Vec<(usize, u32)> = self.faces.iter().copied().collect();
+        if triangles.is_empty() {
+            return;
+        }
+        self.message = match document.remove_connected_faces(&triangles) {
+            Ok(removed) => format!("Removed {removed} faces"),
+            Err(e) => e,
+        };
+        // The triangles of the parts are numbered again.
+        self.clear_patches();
+        self.clear_interaction();
     }
 
     fn delete_selected(&mut self) {
@@ -522,12 +558,14 @@ impl App {
                 i.key_pressed(egui::Key::A) && i.modifiers.command,
             )
         });
-        // In the Geometry step, Delete removes the selected part.
-        if delete
-            && self.mode == Mode::Geometry
-            && let Some(part) = self.part
-        {
-            self.remove_part(part);
+        // In the Geometry step, Delete removes the selected faces, or the
+        // selected part.
+        if delete && self.mode == Mode::Geometry {
+            if self.pick_faces {
+                self.remove_faces();
+            } else if let Some(part) = self.part {
+                self.remove_part(part);
+            }
         }
         // The keys for ridges act in their step only, and on patches where
         // they are picked.
@@ -688,7 +726,8 @@ impl App {
                 if ui
                     .button("Open…")
                     .on_hover_text(
-                        "Open a project (.pmesh.json), or an STL or OBJ file as a new project.",
+                        "Open a project (.pmesh.json), or another file as a new project of \
+                         one part; the dialog lists the formats that can be read.",
                     )
                     .clicked()
                 {
@@ -698,7 +737,8 @@ impl App {
                 if ui
                     .button("Import…")
                     .on_hover_text(
-                        "Add STL or OBJ files as parts. You can also drop them on the window.",
+                        "Add files as parts; the dialog lists the formats that can be read. \
+                     You can also drop them on the window.",
                     )
                     .clicked()
                 {
@@ -746,7 +786,7 @@ impl App {
                 ui.label("Open by path");
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("path to a .pmesh.json, .stl or .obj file")
+                        .hint_text("path to a .pmesh.json file, or a file to import")
                         .desired_width(320.0),
                 );
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1217,7 +1257,8 @@ impl App {
             if ui
                 .button("Files…")
                 .on_hover_text(
-                    "Add STL or OBJ files as parts. You can also drop them on the window.",
+                    "Add files as parts; the dialog lists the formats that can be read. \
+                     You can also drop them on the window.",
                 )
                 .clicked()
             {
@@ -1510,6 +1551,45 @@ impl App {
         changed
     }
 
+    /// Geometry step: what a click in the view picks, and what can be done
+    /// to the selected faces.
+    fn pick_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Pick");
+            if ui
+                .selectable_label(!self.pick_faces, "Parts")
+                .on_hover_text("A click in the view selects the part under the pointer.")
+                .clicked()
+            {
+                self.pick_faces = false;
+            }
+            if ui
+                .selectable_label(self.pick_faces, "Connected faces")
+                .on_hover_text(
+                    "A click in the view selects the face under the pointer and every face \
+                     connected to it across shared edges. Shift adds to the selection, or \
+                     takes faces out of it.",
+                )
+                .clicked()
+            {
+                self.pick_faces = true;
+            }
+        });
+        if self.pick_faces
+            && !self.faces.is_empty()
+            && ui
+                .button("Remove faces")
+                .on_hover_text(
+                    "Remove the selected faces from their parts. Ridges whose edges are all \
+                     left stay, with their settings; the others go. Undo brings them back.",
+                )
+                .clicked()
+        {
+            self.remove_faces();
+        }
+        ui.separator();
+    }
+
     /// The settings of the step of the work that is open.
     fn mode_panel(&mut self, ui: &mut egui::Ui) {
         if self.document.is_none() {
@@ -1518,6 +1598,9 @@ impl App {
         let mode = self.mode;
         let picture = self.picture();
         ui.heading(mode.name());
+        if mode == Mode::Geometry {
+            self.pick_ui(ui);
+        }
         if mode == Mode::Geometry && self.part_settings(ui) {
             return; // the parts changed: everything below is out of date
         }
@@ -2420,6 +2503,9 @@ impl App {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
                     (Mode::Surface, _) => "Click / drag: select patches · Shift: add · ",
+                    (Mode::Geometry, _) if self.pick_faces => {
+                        "Click: select connected faces · Shift: add · Delete: remove them · "
+                    }
                     (Mode::Geometry, _) => "Click: select a part · Delete: remove it · ",
                     (Mode::Ridges, Tool::Add) => {
                         "Click points or edges: lay line · Alt: shortest path · \
@@ -2455,7 +2541,7 @@ impl App {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Nothing is open.\n\nOpen a project (.pmesh.json) or an STL or OBJ file\nwith File › Open…, or drop it here.",
+                "Nothing is open.\n\nOpen a project (.pmesh.json), or another file as a new project,\nwith File › Open…, or drop it here.",
                 egui::FontId::proportional(16.0),
                 ui.visuals().weak_text_color(),
             );
@@ -2525,9 +2611,47 @@ impl App {
                 None => {
                     self.hovered = None;
                     self.hovered_target = None;
-                    // In the Geometry step, a click selects the part under
-                    // the pointer, as its row in the outliner does.
-                    if self.mode == Mode::Geometry && parts_shown && response.clicked() {
+                    // In the Geometry step, a click selects the connected
+                    // faces under the pointer: they are kept by their first
+                    // triangle.
+                    if self.mode == Mode::Geometry
+                        && self.pick_faces
+                        && parts_shown
+                        && response.clicked()
+                    {
+                        let triangle = pointer
+                            .as_ref()
+                            .and_then(|pointer| pick_triangle(document.mesh(), pointer));
+                        let first = triangle.and_then(|t| {
+                            document.part_triangle(
+                                connected_faces(document.mesh(), &[t as u32])[0] as usize,
+                            )
+                        });
+                        match (first, shift || ctrl) {
+                            (Some(first), true) => {
+                                if !self.faces.remove(&first) {
+                                    self.faces.insert(first);
+                                }
+                            }
+                            (Some(first), false) => self.faces = BTreeSet::from([first]),
+                            (None, true) => {}
+                            (None, false) => self.faces.clear(),
+                        }
+                        let faces = selected_faces(document, &self.faces);
+                        self.face_patches =
+                            Some((document.scene_version, patches_of_faces(document, &faces)));
+                        self.message = match faces.len() {
+                            0 => "No faces selected".into(),
+                            n => format!("Selected {n} faces"),
+                        };
+                    }
+                    // Otherwise, a click selects the part under the pointer,
+                    // as its row in the outliner does.
+                    if self.mode == Mode::Geometry
+                        && !self.pick_faces
+                        && parts_shown
+                        && response.clicked()
+                    {
                         self.part = pointer
                             .as_ref()
                             .and_then(|pointer| pick_triangle(document.mesh(), pointer))
@@ -2826,9 +2950,19 @@ impl App {
                     .set_overlay(&render_state.device, &lines, &points);
                 view.marks = Some((self.marks_version, marked));
             }
-            // The selected part in the Geometry step is drawn as selected
-            // patches are.
-            let chosen = if self.mode == Mode::Geometry {
+            // The selected faces or part in the Geometry step are drawn as
+            // selected patches are. The patches of the faces are found again
+            // when the scene changes.
+            let chosen = if self.mode == Mode::Geometry && self.pick_faces {
+                let version = document.scene_version;
+                if self.face_patches.as_ref().map(|(v, _)| *v) != Some(version) {
+                    let faces = selected_faces(document, &self.faces);
+                    self.face_patches = Some((version, patches_of_faces(document, &faces)));
+                }
+                self.face_patches
+                    .as_ref()
+                    .map_or(BTreeSet::new(), |(_, patches)| patches.clone())
+            } else if self.mode == Mode::Geometry {
                 self.part
                     .map_or(BTreeSet::new(), |part| document.patches_of_part(part))
             } else {
@@ -2853,7 +2987,11 @@ impl App {
                 && !self.patch_triangles.is_empty()
                 && picture != Picture::VolumeMesh)
                 || (self.mode == Mode::Geometry
-                    && self.part.is_some()
+                    && if self.pick_faces {
+                        !self.faces.is_empty()
+                    } else {
+                        self.part.is_some()
+                    }
                     && picture == Picture::Parts),
             pixels_per_point,
             // The colours of the volume mesh tell its quality: they are
@@ -3319,6 +3457,30 @@ fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> 
     triangles
         .iter()
         .filter_map(|&t| graph.triangle_patch.get(t as usize))
+        .map(|&p| p as usize)
+        .collect()
+}
+
+/// The selected connected faces, given as in [`App::faces`], as triangles
+/// of the assembled surface.
+fn selected_faces(document: &Document, faces: &BTreeSet<(usize, u32)>) -> Vec<u32> {
+    let seeds: Vec<u32> = faces
+        .iter()
+        .filter_map(|&(part, t)| document.triangle_in_parts(part, t))
+        .map(|t| t as u32)
+        .collect();
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    connected_faces(document.mesh(), &seeds)
+}
+
+/// The patches that hold some of `faces`, triangles of the assembled
+/// surface.
+fn patches_of_faces(document: &Document, faces: &[u32]) -> BTreeSet<usize> {
+    faces
+        .iter()
+        .filter_map(|&t| document.graph.triangle_patch.get(t as usize))
         .map(|&p| p as usize)
         .collect()
 }

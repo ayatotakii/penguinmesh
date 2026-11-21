@@ -1218,3 +1218,86 @@ fn an_imported_surface_is_kept_by_the_project() {
     ok(&["ridges", "p.pmesh.json"], &dir);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// The connected faces that hold a triangle are removed from a part, with
+// their ridges; the rest of the part is kept.
+#[test]
+fn connected_faces_are_removed_from_a_part() {
+    let dir = workdir("remove_faces");
+    // Two tetrahedra apart from each other.
+    let mut obj = String::new();
+    for x in [0.0, 3.0] {
+        for p in [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ] {
+            obj += &format!("v {} {} {}\n", p[0] + x, p[1], p[2]);
+        }
+    }
+    for first in [1, 5] {
+        for [a, b, c] in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            obj += &format!("f {} {} {}\n", first + a, first + b, first + c);
+        }
+    }
+    std::fs::write(dir.join("two.obj"), obj).unwrap();
+    ok(&["project", "import", "p.pmesh.json", "two.obj"], &dir);
+    ok(
+        &[
+            "project",
+            "add-box",
+            "p.pmesh.json",
+            "--min",
+            "-1,-1,-1",
+            "--max",
+            "5,2,2",
+        ],
+        &dir,
+    );
+    let listed = ok(&["project", "list", "p.pmesh.json", "--json"], &dir);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed[0]["ridges"], 12);
+
+    let done = ok(
+        &[
+            "project",
+            "remove-faces",
+            "p.pmesh.json",
+            "--connected",
+            "two:0",
+        ],
+        &dir,
+    );
+    assert!(done.contains("removed 4 faces of 'two'"), "{done}");
+    let listed = ok(&["project", "list", "p.pmesh.json", "--json"], &dir);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed[0]["triangles"], 4);
+    assert_eq!(listed[0]["ridges"], 6);
+    ok(&["ridges", "p.pmesh.json"], &dir);
+
+    // A triangle the part does not have, and a box, are refused.
+    let error = fails(
+        &[
+            "project",
+            "remove-faces",
+            "p.pmesh.json",
+            "--connected",
+            "two:4",
+        ],
+        &dir,
+    );
+    assert!(error.contains("has no triangle 4"), "{error}");
+    let error = fails(
+        &[
+            "project",
+            "remove-faces",
+            "p.pmesh.json",
+            "--connected",
+            "box:0",
+        ],
+        &dir,
+    );
+    assert!(error.contains("imported parts only"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

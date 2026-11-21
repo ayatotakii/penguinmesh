@@ -12,7 +12,7 @@
 //! are unique in the whole project, so they mean the same in both.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -570,6 +570,122 @@ impl Project {
 
     pub fn remove(&mut self, part: usize) -> Part {
         self.parts.remove(part)
+    }
+
+    /// Remove the triangles `triangles` from `surface`, the surface of the
+    /// imported part at `part`, and return what is left. The points and
+    /// triangles left are numbered again in their order, and what refers
+    /// to them follows. A ridge whose edges are all left stays, with its
+    /// number and settings, but without layers on a side that has no face
+    /// any more; the other ridges go. Patch settings on removed triangles
+    /// go, and a quadrilateral with a removed triangle leaves the other as
+    /// a triangle. The part gets a surface of its own in the geometry file,
+    /// as a copy of it may share the old one (ADR 0014).
+    pub fn remove_faces(
+        &mut self,
+        part: usize,
+        surface: &PartSurface,
+        triangles: &[u32],
+    ) -> Result<PartSurface, Error> {
+        let name = &self.parts[part].name;
+        let Source::Imported { from, .. } = &self.parts[part].source else {
+            return Err(Error::InvalidInput(format!(
+                "part '{name}' is made from its dimensions: faces can be removed from imported parts only"
+            )));
+        };
+        let from = from.clone();
+        let mesh = &surface.mesh;
+        let mut removed = vec![false; mesh.triangles.len()];
+        for &t in triangles {
+            if let Some(r) = removed.get_mut(t as usize) {
+                *r = true;
+            }
+        }
+        if !removed.contains(&true) {
+            return Err(Error::InvalidInput(format!(
+                "no faces of part '{name}' are given to remove"
+            )));
+        }
+        if !removed.contains(&false) {
+            return Err(Error::InvalidInput(format!(
+                "that would remove every face of part '{name}': remove the part instead"
+            )));
+        }
+        let kept: Vec<&[u32; 3]> = (mesh.triangles.iter().zip(&removed))
+            .filter(|(_, r)| !**r)
+            .map(|(t, _)| t)
+            .collect();
+        // New numbers of the points and triangles that are left.
+        let mut used = vec![false; mesh.points.len()];
+        for &v in kept.iter().copied().flatten() {
+            used[v as usize] = true;
+        }
+        let mut left = PartSurface::default();
+        let mut point = vec![u32::MAX; mesh.points.len()];
+        for (v, &p) in mesh.points.iter().enumerate() {
+            if used[v] {
+                point[v] = left.mesh.points.len() as u32;
+                left.mesh.points.push(p);
+            }
+        }
+        let mut triangle = vec![None; mesh.triangles.len()];
+        for (t, corners) in mesh.triangles.iter().enumerate() {
+            if !removed[t] {
+                triangle[t] = Some(left.mesh.triangles.len() as u32);
+                left.mesh.triangles.push(corners.map(|v| point[v as usize]));
+            }
+        }
+        for (corners, pair) in surface.quads.corners.iter().zip(&surface.quads.triangles) {
+            if let [Some(a), Some(b)] = pair.map(|t| triangle[t as usize]) {
+                left.quads.corners.push(corners.map(|v| point[v as usize]));
+                left.quads.triangles.push([a, b]);
+            }
+        }
+        // The edges left, each the way a triangle goes round it: the face on
+        // the left of a ridge goes round its edges in the ridge's direction
+        // (ADR 0013).
+        let sides: BTreeSet<(u32, u32)> = kept
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .collect();
+        let lines = self.parts[part]
+            .ridges
+            .lines()
+            .iter()
+            .filter(|line| {
+                line.points
+                    .windows(2)
+                    .all(|e| sides.contains(&(e[0], e[1])) || sides.contains(&(e[1], e[0])))
+            })
+            .map(|line| {
+                let mut line = line.clone();
+                if let [a, b, ..] = line.points[..] {
+                    if !sides.contains(&(a, b)) {
+                        line.layers.left = None;
+                    }
+                    if !sides.contains(&(b, a)) {
+                        line.layers.right = None;
+                    }
+                }
+                line.points = line.points.iter().map(|&v| point[v as usize]).collect();
+                line
+            })
+            .collect();
+        let id = self.next_import_id();
+        let entry = &mut self.parts[part];
+        entry.source = Source::Imported { id, from };
+        entry.geometry = GeometrySize::of(&left.mesh);
+        entry.ridges = RidgeSet::from_lines(lines);
+        entry.patch_methods.retain_mut(|setting| {
+            match triangle.get(setting.triangle as usize).copied().flatten() {
+                Some(t) => {
+                    setting.triangle = t;
+                    true
+                }
+                None => false,
+            }
+        });
+        Ok(left)
     }
 
     /// The surfaces of all parts, in order, for the project file at
@@ -1186,6 +1302,92 @@ mod tests {
             "{error}"
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // Removing faces numbers the rest again, and the ridges and settings
+    // that refer to them follow.
+    #[test]
+    fn removed_faces_take_what_refers_to_them_away() {
+        let layer = Some(crate::surface::LayerSetting {
+            first_height: 0.1,
+            growth: 1.2,
+            layers: 3,
+        });
+        let mut project = Project::new();
+        let surface = PartSurface::from(cube());
+        let source = Source::Imported {
+            id: 0,
+            from: "cube.stl".into(),
+        };
+        let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
+        project.add(None, source, &surface.mesh, ridges).unwrap();
+        let mut lines = project.parts[0].ridges.clone().into_lines();
+        for line in &mut lines {
+            line.layers.left = layer;
+            line.layers.right = layer;
+        }
+        project.parts[0].ridges = RidgeSet::from_lines(lines);
+        project.parts[0].patch_methods = [0, 5]
+            .map(|triangle| PatchSetting {
+                triangle,
+                method: PatchMethod::Keep,
+            })
+            .to_vec();
+        // The bottom of the cube, triangles 0 and 1.
+        let left = project.remove_faces(0, &surface, &[0, 1]).unwrap();
+        assert_eq!(left.mesh.points, surface.mesh.points);
+        assert_eq!(left.mesh.triangles, surface.mesh.triangles[2..]);
+        let part = &project.parts[0];
+        assert_eq!(part.geometry, GeometrySize::of(&left.mesh));
+        assert!(matches!(part.source, Source::Imported { id: 1, .. }));
+        part.ridges.check(&left.mesh).unwrap();
+        // The four ridges round the bottom keep the layers on the side
+        // that has a face; the others keep both.
+        assert_eq!(part.ridges.len(), 12);
+        let one_sided = part
+            .ridges
+            .lines()
+            .iter()
+            .filter(|line| line.layers.left.is_none() != line.layers.right.is_none())
+            .count();
+        assert_eq!(one_sided, 4);
+        assert_eq!(part.patch_methods.len(), 1);
+        assert_eq!(part.patch_methods[0].triangle, 3);
+
+        // Of two cubes, the faces connected to the first go, with its ridges.
+        let mut two = cube();
+        let second = cube();
+        two.points
+            .extend(second.points.iter().map(|p| [p[0] + 2.0, p[1], p[2]]));
+        two.triangles
+            .extend(second.triangles.iter().map(|t| t.map(|v| v + 8)));
+        let mut project = Project::new();
+        let surface = PartSurface::from(two);
+        let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
+        let source = Source::Imported {
+            id: 0,
+            from: "two.stl".into(),
+        };
+        project.add(None, source, &surface.mesh, ridges).unwrap();
+        let ids: Vec<u32> = project.parts[0].ridges.lines()[12..]
+            .iter()
+            .map(|line| line.id)
+            .collect();
+        let first = crate::topology::connected_faces(&surface.mesh, &[0]);
+        assert_eq!(first, (0..12).collect::<Vec<u32>>());
+        let left = project.remove_faces(0, &surface, &first).unwrap();
+        assert_eq!(left.mesh.triangles, cube().triangles);
+        let part = &project.parts[0];
+        assert_eq!(
+            part.ridges.lines().iter().map(|l| l.id).collect::<Vec<_>>(),
+            ids
+        );
+        part.ridges.check(&left.mesh).unwrap();
+        // Every face, or a box, cannot be removed from.
+        let all: Vec<u32> = (0..12).collect();
+        assert!(project.remove_faces(0, &left, &all).is_err());
+        let (mut boxes, surfaces) = two_boxes();
+        assert!(boxes.remove_faces(0, &surfaces[0], &[0]).is_err());
     }
 
     #[test]

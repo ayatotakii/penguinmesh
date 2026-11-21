@@ -52,6 +52,9 @@ pub enum Action {
         patches: Vec<(usize, u32)>,
         method: PatchMethod,
     },
+    /// Remove from parts the connected faces that hold these triangles,
+    /// each a part and a triangle of its own surface.
+    RemoveConnectedFaces(Vec<(usize, u32)>),
     SegmentSize(f64),
     RidgeSegments(Vec<u32>, u32),
     RidgeSize(Vec<u32>, f64),
@@ -97,6 +100,15 @@ pub enum Action {
 fn list<T: fmt::Display>(items: &[T]) -> String {
     let items: Vec<String> = items.iter().map(T::to_string).collect();
     items.join(",")
+}
+
+/// Triangles of parts as `PART:TRIANGLE,PART:TRIANGLE...`.
+fn part_triangles(triangles: &[(usize, u32)]) -> String {
+    let keys: Vec<String> = triangles
+        .iter()
+        .map(|(part, triangle)| format!("{part}:{triangle}"))
+        .collect();
+    keys.join(",")
 }
 
 fn optional(size: &Option<f64>) -> String {
@@ -156,11 +168,10 @@ impl fmt::Display for Action {
                 method,
             } => write!(f, "patch-method {part} {triangle} {method}"),
             SetPatchMethods { patches, method } => {
-                let keys: Vec<String> = patches
-                    .iter()
-                    .map(|(part, triangle)| format!("{part}:{triangle}"))
-                    .collect();
-                write!(f, "patch-methods {method} {}", keys.join(","))
+                write!(f, "patch-methods {method} {}", part_triangles(patches))
+            }
+            RemoveConnectedFaces(triangles) => {
+                write!(f, "remove-connected-faces {}", part_triangles(triangles))
             }
             SegmentSize(size) => write!(f, "segment-size {size}"),
             RidgeSegments(ridges, count) => write!(f, "ridge-segments {} {count}", list(ridges)),
@@ -282,6 +293,20 @@ impl Args<'_> {
             .collect()
     }
 
+    /// Triangles of parts, as `PART:TRIANGLE,PART:TRIANGLE...`.
+    fn part_triangles(&mut self) -> Result<Vec<(usize, u32)>, String> {
+        let word = self.text()?;
+        word.split(',')
+            .map(|key| {
+                let (part, triangle) = key
+                    .split_once(':')
+                    .ok_or_else(|| format!("'{key}' is not PART:TRIANGLE"))?;
+                let bad = |_| format!("'{key}' is not understood");
+                Ok((part.parse().map_err(bad)?, triangle.parse().map_err(bad)?))
+            })
+            .collect()
+    }
+
     fn triple(&mut self) -> Result<[f64; 3], String> {
         let values: Vec<f64> = self.list()?;
         <[f64; 3]>::try_from(values).map_err(|_| "three coordinates are needed".to_string())
@@ -355,26 +380,11 @@ impl std::str::FromStr for Action {
                 triangle: a.value()?,
                 method: a.value()?,
             },
-            "patch-methods" => {
-                let method = a.value()?;
-                let word = a.text()?;
-                let patches = word
-                    .split(',')
-                    .map(|key| {
-                        let (part, triangle) = key
-                            .split_once(':')
-                            .ok_or_else(|| format!("'{key}' is not PART:TRIANGLE"))?;
-                        Ok((
-                            part.parse()
-                                .map_err(|_| format!("'{key}' is not understood"))?,
-                            triangle
-                                .parse()
-                                .map_err(|_| format!("'{key}' is not understood"))?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                SetPatchMethods { patches, method }
-            }
+            "patch-methods" => SetPatchMethods {
+                method: a.value()?,
+                patches: a.part_triangles()?,
+            },
+            "remove-connected-faces" => RemoveConnectedFaces(a.part_triangles()?),
             "segment-size" => SegmentSize(a.value()?),
             "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
             "ridge-size" => RidgeSize(a.list()?, a.value()?),
@@ -510,6 +520,7 @@ mod tests {
                 patches: vec![(0, 4), (1, 74), (1, 110)],
                 method: penguinmesh_core::surface::PatchMethod::QuadDominant,
             },
+            RemoveConnectedFaces(vec![(0, 12), (2, 400)]),
             SegmentSize(0.09),
             RidgeSegments(vec![3, 14], 12),
             RidgeSize(vec![7], 0.065),

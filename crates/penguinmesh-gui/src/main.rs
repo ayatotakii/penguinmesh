@@ -28,8 +28,8 @@ use crate::renderer::ViewStyle;
 #[derive(Parser)]
 #[command(name = "pmesh-gui", version, about = "PenguinMesh graphical interface")]
 struct Args {
-    /// Project file to open (.pmesh.json), or a surface file (.stl or
-    /// .obj) to open as a new project.
+    /// Project file to open (.pmesh.json), or another file to open as a
+    /// new project of one part.
     file: Option<PathBuf>,
     /// Write a picture of the surface and its ridges to this PNG file
     /// instead of opening a window.

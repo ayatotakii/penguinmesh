@@ -1,5 +1,6 @@
 //! `pmesh`: command-line entry to the PenguinMesh core.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -24,6 +25,7 @@ use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceOptions, check_surface,
     generate_surface, layer_grid, ridge_sides, structured_grid_obstacles,
 };
+use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
     VolumeCheck, VolumeOptions, check_volume_with_quads, fill_with_quads,
@@ -40,8 +42,8 @@ struct Cli {
 enum Command {
     /// Inspect a surface: size, connectivity defects and triangle quality.
     Info {
-        /// Surface file (.stl or .obj), or project file (.pmesh.json) for
-        /// all its parts together.
+        /// Surface file, or project file (.pmesh.json) for all its parts
+        /// together.
         file: PathBuf,
         /// Edges whose neighbouring normals differ by more than this many
         /// degrees are counted as feature edges.
@@ -54,8 +56,8 @@ enum Command {
     /// Extract ridges: the feature lines of a surface, the corners where they
     /// end and the patches they enclose.
     Ridges {
-        /// Surface file (.stl or .obj), whose ridges are detected, or project
-        /// file (.pmesh.json), whose parts and ridges are used.
+        /// Surface file, whose ridges are detected, or project file
+        /// (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
         /// An edge is a feature edge when the normals of its two triangles
         /// differ by more than this many degrees.
@@ -74,8 +76,8 @@ enum Command {
     /// Place grid points on the ridges: divide every ridge into segments of
     /// a target size, or as the project says for single ridges.
     Points {
-        /// Surface file (.stl or .obj), whose ridges are detected, or project
-        /// file (.pmesh.json), whose parts and ridges are used.
+        /// Surface file, whose ridges are detected, or project file
+        /// (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
         /// Target length of a segment. Needed unless the project has one;
         /// replaces the project's if both are given.
@@ -100,8 +102,8 @@ enum Command {
     /// mostly quadrilaterals (quad-dominant) on the patches of a project
     /// set so, and a report of its quality.
     Surface {
-        /// Surface file (.stl or .obj), whose ridges are detected, or project
-        /// file (.pmesh.json), whose parts and ridges are used.
+        /// Surface file, whose ridges are detected, or project file
+        /// (.pmesh.json), whose parts and ridges are used.
         file: PathBuf,
         /// Target length of a grid segment on the ridges. Needed unless
         /// the project has one; replaces the project's if both are given.
@@ -161,9 +163,9 @@ enum Command {
     /// report of its properties. The faces of the surface mesh stay as
     /// they are.
     Volume {
-        /// Closed surface mesh (.vtk as written by `pmesh surface`, .stl or
-        /// .obj), or project file (.pmesh.json), whose surface mesh is made
-        /// first, from its settings.
+        /// Closed surface mesh (such as a .vtk written by `pmesh surface`),
+        /// or project file (.pmesh.json), whose surface mesh is made first,
+        /// from its settings.
         file: PathBuf,
         /// Largest edge length inside. Default: the project's, or the
         /// largest spacing of the surface mesh.
@@ -204,7 +206,7 @@ enum Command {
     /// Convert a surface. The output format follows the extension:
     /// .vtk (with triangle quality as cell data), .obj or .stl (binary).
     Convert {
-        /// Surface file (.stl or .obj).
+        /// Surface file.
         input: PathBuf,
         /// Output file (.vtk, .obj or .stl).
         output: PathBuf,
@@ -402,6 +404,23 @@ enum ProjectAction {
         /// Names or numbers of the parts.
         #[arg(required = true)]
         parts: Vec<String>,
+    },
+    /// Remove faces from imported parts. The points and triangles left are
+    /// numbered again; ridges whose edges are all left stay, with their
+    /// settings, and the others go.
+    RemoveFaces {
+        /// Project file to change.
+        project: PathBuf,
+        /// Remove the connected faces that hold these triangles, each as
+        /// PART:TRIANGLE, a triangle of the part's own surface: every face
+        /// that can be reached from it across shared edges.
+        #[arg(
+            long,
+            value_name = "PART:TRIANGLE",
+            value_delimiter = ',',
+            required = true
+        )]
+        connected: Vec<String>,
     },
     /// Write a part to a file: .vtk (with triangle quality as cell data),
     /// .obj or .stl. (A generated mesh is written with `-o` when it is made.)
@@ -1302,18 +1321,11 @@ fn find_patches(
     let mut patches: Vec<usize> = keys
         .iter()
         .map(|key| -> Result<usize> {
-            if let Some((part, triangle)) = key.rsplit_once(':') {
-                let part = find_parts(&[part.to_string()], project)?[0];
-                let triangle: u32 = triangle
-                    .parse()
-                    .map_err(|_| format!("'{triangle}' in '{key}' is not a triangle number"))?;
-                return assembly.patch_of_key(graph, part, triangle).ok_or_else(|| {
-                    format!(
-                        "part '{}' has no triangle {triangle}",
-                        project.parts[part].name
-                    )
-                    .into()
-                });
+            if key.contains(':') {
+                let (part, triangle) = part_triangle(key, project)?;
+                return Ok(assembly
+                    .patch_of_key(graph, part, triangle)
+                    .expect("the part has the triangle"));
             }
             key.parse::<usize>()
                 .ok()
@@ -1326,6 +1338,25 @@ fn find_patches(
     patches.sort_unstable();
     patches.dedup();
     Ok(patches)
+}
+
+/// A triangle of a part's own surface, given as `PART:TRIANGLE`.
+fn part_triangle(key: &str, project: &Project) -> Result<(usize, u32)> {
+    let (part, triangle) = key
+        .rsplit_once(':')
+        .ok_or_else(|| format!("give a triangle as PART:TRIANGLE, not '{key}'"))?;
+    let part = find_parts(&[part.to_string()], project)?[0];
+    let triangle: u32 = triangle
+        .parse()
+        .map_err(|_| format!("'{triangle}' in '{key}' is not a triangle number"))?;
+    if triangle as usize >= project.parts[part].geometry.triangles {
+        return Err(format!(
+            "part '{}' has no triangle {triangle}",
+            project.parts[part].name
+        )
+        .into());
+    }
+    Ok((part, triangle))
 }
 
 /// Three coordinates given as `X,Y,Z`.
@@ -1598,6 +1629,33 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 .map(|&part| format!("'{}'", project.remove(part).name))
                 .collect();
             (path, project, format!("removed {}", names.join(", ")))
+        }
+        ProjectAction::RemoveFaces {
+            project: path,
+            connected,
+        } => {
+            let mut project = read_project(&path)?;
+            let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+            let mut surfaces = project.surfaces(&path).map_err(context)?;
+            let mut seeds: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for key in &connected {
+                let (part, triangle) = part_triangle(key, &project)?;
+                seeds.entry(part).or_default().push(triangle);
+            }
+            let mut removed = Vec::new();
+            for (part, seeds) in seeds {
+                let faces = connected_faces(&surfaces[part].mesh, &seeds);
+                surfaces[part] = project
+                    .remove_faces(part, &surfaces[part], &faces)
+                    .map_err(context)?;
+                removed.push(format!(
+                    "{} faces of '{}'",
+                    faces.len(),
+                    project.parts[part].name
+                ));
+            }
+            project.write_geometry(&path, &surfaces).map_err(context)?;
+            (path, project, format!("removed {}", removed.join(", ")))
         }
         ProjectAction::Export {
             project: path,

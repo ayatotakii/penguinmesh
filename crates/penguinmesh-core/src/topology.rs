@@ -85,6 +85,37 @@ pub(crate) fn fold_angle(s: &Side, t: &Side, normals: &[Option<Vec3>]) -> Option
     Some(norm(cross(n, m)).atan2(dot(n, m)))
 }
 
+/// The connected faces that hold the triangles `seeds`: every triangle
+/// that can be reached from one of them across shared edges, sorted.
+/// Seeds that are not triangles of the mesh are left out.
+pub fn connected_faces(mesh: &TriMesh, seeds: &[u32]) -> Vec<u32> {
+    // Triangles that share an edge get the same root, the smallest of them.
+    let mut root: Vec<usize> = (0..mesh.triangles.len()).collect();
+    fn find(root: &mut [usize], mut t: usize) -> usize {
+        while root[t] != t {
+            root[t] = root[root[t]];
+            t = root[t];
+        }
+        t
+    }
+    for edge in sorted_sides(mesh).chunk_by(same_edge) {
+        for pair in edge.windows(2) {
+            let (a, b) = (find(&mut root, pair[0].2), find(&mut root, pair[1].2));
+            root[a.max(b)] = a.min(b);
+        }
+    }
+    let n = root.len();
+    let wanted: Vec<usize> = seeds
+        .iter()
+        .filter(|&&t| (t as usize) < n)
+        .map(|&t| find(&mut root, t as usize))
+        .collect();
+    (0..n)
+        .filter(|&t| wanted.contains(&find(&mut root, t)))
+        .map(|t| t as u32)
+        .collect()
+}
+
 /// Analyse the edges of a surface mesh.
 pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyReport {
     let normals = unit_normals(mesh);
@@ -123,6 +154,27 @@ pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyRepor
 mod tests {
     use super::*;
     use crate::testutil::cube;
+
+    // Faces are connected across edges, not across points alone.
+    #[test]
+    fn connected_faces_go_across_edges() {
+        // Two triangles on an edge, and a third that only touches a point.
+        let mesh = TriMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [1.0, 2.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [3, 4, 5], [1, 3, 2]],
+        };
+        assert_eq!(connected_faces(&mesh, &[2]), [0, 2]);
+        assert_eq!(connected_faces(&mesh, &[1]), [1]);
+        assert_eq!(connected_faces(&mesh, &[1, 0, 9]), [0, 1, 2]);
+        assert_eq!(connected_faces(&cube(), &[5]).len(), 12);
+    }
 
     #[test]
     fn closed_cube() {

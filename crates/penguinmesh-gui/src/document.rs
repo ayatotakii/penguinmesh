@@ -2,6 +2,7 @@
 //! follows from them. All changes go through the core; nothing here
 //! depends on egui.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -24,6 +25,7 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 
+use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
@@ -959,6 +961,9 @@ impl Document {
                     .collect::<Result<Vec<_>, String>>()?;
                 self.set_patch_methods(&patches, *method)?;
             }
+            RemoveConnectedFaces(triangles) => {
+                self.remove_connected_faces(triangles)?;
+            }
             SegmentSize(size) => self.set_segment_size(*size),
             RidgeSegments(ids, count) => self.set_ridge_segments(&self.ridges_at(ids)?, *count),
             RidgeSize(ids, size) => self.set_ridge_size(&self.ridges_at(ids)?, *size),
@@ -1421,6 +1426,36 @@ impl Document {
         Ok(())
     }
 
+    /// Remove from parts the connected faces that hold these triangles,
+    /// each a part and a triangle of its own surface; what refers to the
+    /// faces goes with them (see [`Project::remove_faces`]). This can be
+    /// undone. Returns how many faces were removed.
+    pub fn remove_connected_faces(&mut self, triangles: &[(usize, u32)]) -> Result<usize, String> {
+        self.journal
+            .action(&Action::RemoveConnectedFaces(triangles.to_vec()));
+        let mut seeds: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for &(part, triangle) in triangles {
+            seeds
+                .entry(self.has_part(part)?)
+                .or_default()
+                .push(triangle);
+        }
+        let mut state = self.state.clone();
+        let mut removed = 0;
+        for (part, seeds) in seeds {
+            let surface = Arc::clone(&state.surfaces[part]);
+            let faces = connected_faces(&surface.mesh, &seeds);
+            let left = state
+                .project
+                .remove_faces(part, &surface, &faces)
+                .map_err(|e| e.to_string())?;
+            state.surfaces[part] = Arc::new(left);
+            removed += faces.len();
+        }
+        self.change(None, |current| *current = state);
+        Ok(removed)
+    }
+
     /// Remove a part with its ridges. This can be undone.
     pub fn remove_part(&mut self, part: usize) -> bool {
         self.journal.action(&Action::RemovePart(part));
@@ -1449,6 +1484,24 @@ impl Document {
     /// The part a triangle of the parts side by side belongs to.
     pub fn part_of_triangle(&self, triangle: usize) -> Option<usize> {
         self.assembly.part_of_triangle(triangle)
+    }
+
+    /// The triangle of the parts side by side that is `triangle` of the
+    /// part's own surface.
+    pub fn triangle_in_parts(&self, part: usize, triangle: u32) -> Option<usize> {
+        let range = self.assembly.triangles.get(part)?;
+        let t = range.start + triangle as usize;
+        range.contains(&t).then_some(t)
+    }
+
+    /// The part a triangle of the parts side by side belongs to, and its
+    /// number in the part's own surface.
+    pub fn part_triangle(&self, triangle: usize) -> Option<(usize, u32)> {
+        let part = self.assembly.part_of_triangle(triangle)?;
+        Some((
+            part,
+            (triangle - self.assembly.triangles[part].start) as u32,
+        ))
     }
 
     /// The patches of a part.
@@ -2004,6 +2057,48 @@ mod tests {
         assert!(doc.remove_part(0));
         assert_eq!(doc.project().parts[0].name, "farfield");
         assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    // The connected faces of a triangle are removed from its part, with
+    // undo; a box keeps its faces.
+    #[test]
+    fn connected_faces_are_removed_with_undo() {
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-faces-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Two tetrahedra apart from each other.
+        let mut obj = String::new();
+        for x in [0.0, 3.0] {
+            for p in [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ] {
+                obj += &format!("v {} {} {}\n", p[0] + x, p[1], p[2]);
+            }
+        }
+        for first in [1, 5] {
+            for [a, b, c] in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+                obj += &format!("f {} {} {}\n", first + a, first + b, first + c);
+            }
+        }
+        let path = folder.join("two.obj");
+        std::fs::write(&path, obj).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        assert_eq!(doc.graph.ridges.len(), 12);
+        assert_eq!(doc.remove_connected_faces(&[(0, 5)]), Ok(4));
+        assert_eq!(doc.mesh().triangles.len(), 4);
+        assert_eq!(doc.graph.ridges.len(), 6);
+        assert_eq!(doc.project().parts[0].geometry.triangles, 4);
+        doc.undo();
+        assert_eq!(doc.mesh().triangles.len(), 8);
+        doc.redo();
+        assert_eq!(doc.mesh().triangles.len(), 4);
+        // The faces of a box stay.
+        let part = doc.add_shape(doc.default_box()).unwrap();
+        assert!(doc.remove_connected_faces(&[(part, 0)]).is_err());
+        assert_eq!(doc.mesh().triangles.len(), 4 + 12);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
