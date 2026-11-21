@@ -8,6 +8,12 @@
 //! A case may give patches their way to be made: `"quads"` lists patches
 //! made as structured grids, `"methods"` maps patch numbers, or `"all"`,
 //! to a method by its name in project files (`"quad_dominant"`).
+//!
+//! A case may set layers along ridges (theory: layers 6): `"layers"` gives
+//! the first height, the growth and the number of layers, for both sides
+//! of every ridge, or of the ridges it lists by number under `"ridges"`,
+//! on the patches it lists under `"patches"` if it does. Its pass line is
+//! under `"layer_limits"` (layers 5.2, L5 and L6).
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +21,8 @@ use penguinmesh_core::io::read_surface;
 use penguinmesh_core::ridge::{RidgeOptions, RidgeSet};
 use penguinmesh_core::spacing::distribute_points;
 use penguinmesh_core::surface::{
-    PatchMethod, SurfaceOptions, check_surface, generate_surface, structured_grid_obstacles,
+    LayerSetting, PatchMethod, RidgeLayers, RidgeSide, SurfaceOptions, check_surface,
+    generate_surface, ridge_sides, structured_grid_obstacles,
 };
 use penguinmesh_core::volume::{VolumeOptions, check_volume_with_quads, fill_with_quads};
 use serde_json::Value;
@@ -33,6 +40,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut quads = Vec::new();
     let mut pyramids = Vec::new();
     let mut dominant = Vec::new();
+    let mut layers = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -43,16 +51,50 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         let mesh = read_surface(cases_dir().join(case["file"].as_str().unwrap())).unwrap();
         // A shape may be meshed without any ridge, its corners and creases
         // left to the faces.
-        let ridges = if case["ridges"].as_str() == Some("none") {
+        let mut ridges = if case["ridges"].as_str() == Some("none") {
             RidgeSet::default()
         } else {
             RidgeSet::detect(&mesh, &RidgeOptions::default())
         };
+        if let Some(layers) = case.get("layers") {
+            let setting = LayerSetting {
+                first_height: layers["first_height"].as_f64().unwrap(),
+                growth: layers["growth"].as_f64().unwrap(),
+                layers: layers["layers"].as_u64().unwrap() as u32,
+            };
+            let sides = ridge_sides(&mesh, &ridges.graph(&mesh));
+            let which: Vec<usize> = match layers["ridges"].as_array() {
+                Some(list) => list
+                    .iter()
+                    .map(|id| ridges.find(&id.to_string()).unwrap())
+                    .collect(),
+                None => (0..ridges.len()).collect(),
+            };
+            let patches: Option<Vec<u64>> = layers["patches"]
+                .as_array()
+                .map(|list| list.iter().map(|p| p.as_u64().unwrap()).collect());
+            for r in which {
+                let mut both = RidgeLayers::default();
+                for side in RidgeSide::BOTH {
+                    let Some(patch) = sides[r][side.index()] else {
+                        continue;
+                    };
+                    if patches
+                        .as_ref()
+                        .is_none_or(|list| list.contains(&u64::from(patch)))
+                    {
+                        both.set(side, Some(setting));
+                    }
+                }
+                ridges.set_layers(r, both);
+            }
+        }
         let grid = distribute_points(&mesh, &ridges, size).unwrap();
         let graph = ridges.graph(&mesh);
         // The faces may have a limit of their own, apart from the ridges.
         let max_size = case["max_size"].as_f64().unwrap_or(size);
         let mut options = SurfaceOptions::new(max_size);
+        options.layers = ridges.lines().iter().map(|line| line.layers).collect();
         if let Some(patches) = case["quads"].as_array() {
             options.patch_method = vec![PatchMethod::Triangles; graph.patches.len()];
             for patch in patches {
@@ -180,6 +222,40 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                     }
                 }
                 None => failures.push(format!("{name}: no quadrilaterals were made")),
+            }
+        }
+        // L5 and L6 (measured) of the layers (layers 5.2).
+        if let Some(limits) = case.get("layer_limits") {
+            match &check.layers {
+                Some(l) => {
+                    let least = l.sides.iter().map(|side| side.least).min().unwrap_or(0);
+                    let fewer: usize = l.sides.iter().map(|side| side.fewer.len()).sum();
+                    layers.push(format!(
+                        "{name:<14} {:>7} {:>7} {:>7} {:>7} {:>9.4} {:>9.3} {:>9.3} {:>9.2}",
+                        l.quads,
+                        l.triangles,
+                        least,
+                        fewer,
+                        l.min_scaled_jacobian,
+                        l.min_height_ratio,
+                        l.max_height_ratio,
+                        l.min_triangle_angle_deg
+                    ));
+                    let jacobian = limits["min_scaled_jacobian"].as_f64().unwrap();
+                    if l.min_scaled_jacobian < jacobian {
+                        failures.push(format!(
+                            "{name}: smallest scaled Jacobian of the layers {:.4} is below {jacobian}",
+                            l.min_scaled_jacobian
+                        ));
+                    }
+                    let most = limits["max_fewer"].as_u64().unwrap() as usize;
+                    if fewer > most {
+                        failures.push(format!(
+                            "{name}: {fewer} growth curves have fewer layers, more than {most}"
+                        ));
+                    }
+                }
+                None => failures.push(format!("{name}: no layers were made")),
             }
         }
         // P8 and P11 (measured) of the quad-dominant patches
@@ -330,6 +406,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "quads", "quads", "min q_J", "min q_C", "min eta", "max ang", "max warp", "max L/l"
     );
     for line in &quads {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<14} {:>7} {:>7} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
+        "layers", "quads", "tris", "least", "fewer", "min q_J", "min h/l", "max h/l", "tri ang"
+    );
+    for line in &layers {
         println!("{line}");
     }
     println!(

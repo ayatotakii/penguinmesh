@@ -642,8 +642,16 @@ impl Project {
             );
             points.push(offset..mesh.points.len() as u32);
             triangles.push(first..mesh.triangles.len());
+            // A mirror turns the triangles over, so that the patch left of a
+            // ridge in the part's own surface is right of it here.
+            let mirrors = transform.mirrors();
             lines.extend(part.ridges.lines().iter().map(|line| RidgeLine {
                 points: line.points.iter().map(|&v| v + offset).collect(),
+                layers: if mirrors {
+                    line.layers.swapped()
+                } else {
+                    line.layers
+                },
                 ..line.clone()
             }));
         }
@@ -678,8 +686,14 @@ impl Project {
                     Error::InvalidInput(format!("ridge {} does not lie on one part", line.id))
                 })?;
             let offset = assembly.points[part].start;
+            let mirrors = self.parts[part].transform.mirrors();
             parts[part].push(RidgeLine {
                 points: line.points.iter().map(|&v| v - offset).collect(),
+                layers: if mirrors {
+                    line.layers.swapped()
+                } else {
+                    line.layers
+                },
                 ..line.clone()
             });
         }
@@ -996,6 +1010,54 @@ mod tests {
         };
         assert!(project.set_transform(0, bad).is_err());
         assert_eq!(project.parts[0].transform, transform);
+    }
+
+    // A mirror turns the triangles of a part over, so the patch that is on
+    // the left of a ridge in the part's own surface is on its right in the
+    // assembled one: the layers stay with their patch.
+    #[test]
+    fn layers_stay_with_their_patch_when_a_part_is_mirrored() {
+        use crate::surface::{LayerSetting, RidgeLayers, RidgeSide, ridge_sides};
+        let (mut project, surfaces) = two_boxes();
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 4,
+        };
+        let mut layers = RidgeLayers::default();
+        layers.set(RidgeSide::Left, Some(setting));
+        project.parts[0].ridges.set_layers(0, layers);
+        let patch_of_layers = |project: &Project| {
+            let assembly = project.assemble(&surfaces);
+            let graph = assembly.ridges.graph(&assembly.mesh);
+            let sides = ridge_sides(&assembly.mesh, &graph);
+            let line = &assembly.ridges.lines()[0];
+            let side = RidgeSide::BOTH
+                .into_iter()
+                .find(|&side| line.layers.side(side).is_some())
+                .unwrap();
+            // The patch, by a triangle of the part's own surface.
+            let patch = sides[0][side.index()].unwrap();
+            let first = graph.patches[patch as usize].triangles[0];
+            (assembly, first)
+        };
+        let (_, before) = patch_of_layers(&project);
+        let mirror = Transform {
+            scale: [-1.0, 1.0, 1.0],
+            ..Transform::IDENTITY
+        };
+        project.set_transform(0, mirror).unwrap();
+        let (assembly, after) = patch_of_layers(&project);
+        assert_eq!(after, before);
+        assert_eq!(
+            assembly.ridges.lines()[0].layers.right,
+            Some(setting),
+            "the side changes in the assembled surface"
+        );
+        // Handed back, the part keeps them on its own side.
+        let ridges = assembly.ridges.clone();
+        project.take_ridges(&assembly, &ridges).unwrap();
+        assert_eq!(project.parts[0].ridges.lines()[0].layers, layers);
     }
 
     #[test]

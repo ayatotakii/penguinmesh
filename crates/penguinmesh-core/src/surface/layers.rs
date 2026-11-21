@@ -1,0 +1,3265 @@
+//! Layers on the surface: rows of quadrilaterals along ridges, made in a
+//! patch before the rest of it is meshed. This implements the theory
+//! manual `docs/theory/layers.md`, chapters 5 and 6, cited below as
+//! "layers" with the section.
+//!
+//! The work goes in two parts. [`plan_ends`] puts the heights of the
+//! layers on the ridges where layers end at corners (layers 6.2); it
+//! changes the grid points, so it is done for all ridges before anything
+//! else. [`build_patch`] then makes the layers of one patch (layers 6.3 to
+//! 6.6): growth curves, the number of layers on each, and the outer edge
+//! cut into the triangles of the patch, which leaves the rest of the
+//! patch to be meshed as any other.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::layer_setting::{LayerSetting, RidgeSide};
+use super::size_field::SizeField;
+use super::working_mesh::{EdgeKey, Work, area_normal, key, midpoint};
+use super::{PatchMethod, SurfaceOptions};
+use crate::bvh::{Bvh, Region, nearest_with_region};
+use crate::math::{Vec3, cross, dot, norm, sub};
+use crate::quality::{normals_sign, quad_corner_signs, quad_faces};
+use crate::ridge::RidgeGraph;
+use crate::spacing::{RidgePoints, divide_between_ends};
+use crate::volume::predicates::orient;
+use crate::{Error, TriMesh};
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: Vec3, s: f64) -> Vec3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+/// `a` with the length 1, or `None` when it has none.
+fn unit(a: Vec3) -> Option<Vec3> {
+    let length = norm(a);
+    (length > 0.0 && length.is_finite()).then(|| scale(a, 1.0 / length))
+}
+
+/// The angle between two vectors, in radians.
+fn angle_between(a: Vec3, b: Vec3) -> f64 {
+    norm(cross(a, b)).atan2(dot(a, b))
+}
+
+/// Directed edges of the triangles, `((a, b), t)` for the edge from `a` to
+/// `b` of triangle `t`, sorted.
+fn directed_edges(triangles: impl Iterator<Item = (u32, [u32; 3])>) -> Vec<((u32, u32), u32)> {
+    let mut edges: Vec<((u32, u32), u32)> = triangles
+        .flat_map(|(t, [a, b, c])| [((a, b), t), ((b, c), t), ((c, a), t)])
+        .collect();
+    edges.sort_unstable();
+    edges
+}
+
+/// The triangles with the edge from `a` to `b`.
+fn with_edge(edges: &[((u32, u32), u32)], a: u32, b: u32) -> impl Iterator<Item = u32> + '_ {
+    let start = edges.partition_point(|e| e.0 < (a, b));
+    edges[start..]
+        .iter()
+        .take_while(move |e| e.0 == (a, b))
+        .map(|e| e.1)
+}
+
+/// For every ridge of `graph`, the patch on its left and on its right
+/// (see [`RidgeSide`]), or `None` where that side is not one patch: where
+/// the surface ends at the ridge, or where more than two faces meet.
+pub fn ridge_sides(mesh: &TriMesh, graph: &RidgeGraph) -> Vec<[Option<u32>; 2]> {
+    let edges = directed_edges(
+        mesh.triangles
+            .iter()
+            .enumerate()
+            .map(|(t, &tri)| (t as u32, tri)),
+    );
+    graph
+        .ridges
+        .iter()
+        .map(|ridge| {
+            let side = |forward: bool| {
+                let mut patch = None;
+                for w in ridge.points.windows(2) {
+                    let (a, b) = if forward { (w[0], w[1]) } else { (w[1], w[0]) };
+                    let mut found = with_edge(&edges, a, b);
+                    let (Some(t), None) = (found.next(), found.next()) else {
+                        return None;
+                    };
+                    let p = graph.triangle_patch[t as usize];
+                    if patch.is_some_and(|q| q != p) {
+                        return None;
+                    }
+                    patch = Some(p);
+                }
+                patch
+            };
+            [side(true), side(false)]
+        })
+        .collect()
+}
+
+/// The setting of the layers on a side of a ridge, if it has any.
+fn setting_of(options: &SurfaceOptions, ridge: usize, side: RidgeSide) -> Option<LayerSetting> {
+    options
+        .layers
+        .get(ridge)
+        .and_then(|layers| layers.side(side))
+}
+
+/// The patches that get layers, each with the sides of ridges that have
+/// layers in it, after checking that they can (layers 5.1, 6.6).
+fn layered_patches(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    options: &SurfaceOptions,
+) -> Result<BTreeMap<u32, Vec<(usize, RidgeSide)>>, Error> {
+    let mut patches: BTreeMap<u32, Vec<(usize, RidgeSide)>> = BTreeMap::new();
+    if options.layers.iter().all(|layers| layers.is_empty()) {
+        return Ok(patches);
+    }
+    if options.layers.len() != graph.ridges.len() {
+        return Err(Error::InvalidInput(
+            "the layers are not set for the ridges of this surface".into(),
+        ));
+    }
+    let sides = ridge_sides(mesh, graph);
+    for (r, ridge) in graph.ridges.iter().enumerate() {
+        for side in RidgeSide::BOTH {
+            let Some(setting) = setting_of(options, r, side) else {
+                continue;
+            };
+            let refuse = |why: String| {
+                Error::InvalidInput(format!(
+                    "ridge {}: no layers can be made on its {side} side: {why}",
+                    ridge.id
+                ))
+            };
+            setting.check().map_err(|e| refuse(e.to_string()))?;
+            let Some(patch) = sides[r][side.index()] else {
+                return Err(refuse(
+                    "that side is not one patch (the surface ends there, or more than two faces meet)"
+                        .into(),
+                ));
+            };
+            // Layers 6.6: a structured grid is not made with layers.
+            if options.method_of(patch as usize) == PatchMethod::StructuredQuads {
+                return Err(refuse(format!(
+                    "patch {patch} is to be a structured grid, which the rest of it would not be"
+                )));
+            }
+            if options.is_kept(patch as usize) {
+                return Err(refuse(format!(
+                    "patch {patch} keeps its triangles as they are"
+                )));
+            }
+            patches.entry(patch).or_default().push((r, side));
+        }
+    }
+    Ok(patches)
+}
+
+/// The original triangles of a patch, and what the layers need of them.
+struct Shape<'a> {
+    mesh: &'a TriMesh,
+    /// The patch's triangles, in the order of `graph.patches[patch]`,
+    /// which is also the order of the search tree of the patch.
+    triangles: &'a [u32],
+    /// Directed edges of the triangles, with their places in `triangles`.
+    edges: Vec<((u32, u32), u32)>,
+    /// Edges on the border of the patch.
+    border: BTreeSet<EdgeKey>,
+    border_points: BTreeSet<u32>,
+    /// The triangles at every point of the patch (places in `triangles`).
+    around: BTreeMap<u32, Vec<u32>>,
+    /// Every ridge edge of the surface, with its ridge and its place on it.
+    ridge_edges: BTreeMap<EdgeKey, (usize, usize)>,
+}
+
+/// A point put on the patch (layers 6.3: "projected onto the triangles").
+#[derive(Debug, Clone, Copy)]
+struct Projected {
+    at: Vec3,
+    /// The triangle it lies on, as a place in `Shape::triangles`.
+    triangle: u32,
+    /// Whether it lies on the border of the patch (layers 6.4, condition 2).
+    on_border: bool,
+}
+
+impl<'a> Shape<'a> {
+    fn new(mesh: &'a TriMesh, graph: &'a RidgeGraph, patch: u32) -> Self {
+        let triangles = &graph.patches[patch as usize].triangles[..];
+        let edges = directed_edges(
+            triangles
+                .iter()
+                .enumerate()
+                .map(|(k, &t)| (k as u32, mesh.triangles[t as usize])),
+        );
+        let mut ridge_edges = BTreeMap::new();
+        for (r, ridge) in graph.ridges.iter().enumerate() {
+            for (i, w) in ridge.points.windows(2).enumerate() {
+                ridge_edges.insert(key(w[0], w[1]), (r, i));
+            }
+        }
+        let mut border = BTreeSet::new();
+        let mut around: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (k, &t) in triangles.iter().enumerate() {
+            let [a, b, c] = mesh.triangles[t as usize];
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let across = with_edge(&edges, v, u).next().is_some();
+                if !across || ridge_edges.contains_key(&key(u, v)) {
+                    border.insert(key(u, v));
+                }
+            }
+            for v in [a, b, c] {
+                around.entry(v).or_default().push(k as u32);
+            }
+        }
+        let border_points = border.iter().flat_map(|&(a, b)| [a, b]).collect();
+        Shape {
+            mesh,
+            triangles,
+            edges,
+            border,
+            border_points,
+            around,
+            ridge_edges,
+        }
+    }
+
+    fn corner_ids(&self, k: u32) -> [u32; 3] {
+        self.mesh.triangles[self.triangles[k as usize] as usize]
+    }
+
+    fn corners(&self, k: u32) -> [Vec3; 3] {
+        self.corner_ids(k).map(|v| self.mesh.points[v as usize])
+    }
+
+    /// The triangle with the edge from `a` to `b`.
+    fn half_edge(&self, a: u32, b: u32) -> Option<u32> {
+        with_edge(&self.edges, a, b).next()
+    }
+
+    fn is_border(&self, a: u32, b: u32) -> bool {
+        self.border.contains(&key(a, b))
+    }
+
+    /// Put a point on the patch (layers 6.3): the nearest point of the
+    /// triangles reached from triangle `start` across edges that are not
+    /// on the border of the patch, nearest first, as long as they come no
+    /// further than the nearest found; and whether that point lies on the
+    /// border of the patch.
+    fn project_from(&self, p: Vec3, start: u32) -> Option<Projected> {
+        let distance = |k: u32| {
+            let (q, region) = nearest_with_region(p, &self.corners(k));
+            (norm(sub(p, q)), q, region)
+        };
+        let mut waiting: Vec<(f64, u32)> = vec![(distance(start).0, start)];
+        let mut seen = BTreeSet::from([start]);
+        let mut best: Option<(f64, u32)> = None;
+        while !waiting.is_empty() {
+            // The nearest waiting triangle; of equally near, the first.
+            let at = (0..waiting.len())
+                .min_by(|&i, &j| {
+                    waiting[i]
+                        .0
+                        .total_cmp(&waiting[j].0)
+                        .then(waiting[i].1.cmp(&waiting[j].1))
+                })
+                .expect("one is waiting");
+            let (d, k) = waiting.swap_remove(at);
+            if best.is_some_and(|(least, _)| d > least) {
+                break;
+            }
+            if best.is_none_or(|(least, _)| d < least) {
+                best = Some((d, k));
+            }
+            let [a, b, c] = self.corner_ids(k);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if self.is_border(u, v) {
+                    continue;
+                }
+                if let Some(next) = self.half_edge(v, u)
+                    && seen.insert(next)
+                {
+                    waiting.push((distance(next).0, next));
+                }
+            }
+        }
+        let (_, k) = best?;
+        let (at, region) = nearest_with_region(p, &self.corners(k));
+        let ids = self.corner_ids(k);
+        let on_border = match region {
+            Region::Corner(i) => self.border_points.contains(&ids[i]),
+            Region::Edge(i) => self.is_border(ids[i], ids[(i + 1) % 3]),
+            Region::Face => false,
+        };
+        at.iter().all(|x| x.is_finite()).then_some(Projected {
+            at,
+            triangle: k,
+            on_border,
+        })
+    }
+
+    /// The normal of the patch at one of its points on a side of a ridge
+    /// (layers 6.3, `n_P`): the sum of the normals of its triangles there
+    /// on that side, each as long as twice its area, with the first of
+    /// them. The side is walked from `u` through `v` to `w`, with the
+    /// patch on its left: the triangles are those from the one on the edge
+    /// from `u` to `v` round to the one on the edge from `v` to `w`. Where
+    /// the patch lies on both sides of a ridge, the other side's triangles
+    /// are not counted.
+    fn normal_between(&self, u: u32, v: u32, w: u32) -> (Vec3, u32) {
+        let mut normal = [0.0; 3];
+        let Some(first) = self.half_edge(u, v) else {
+            return (normal, 0);
+        };
+        let (mut t, mut from) = (first, u);
+        for _ in 0..=self.around.get(&v).map_or(0, Vec::len) {
+            normal = add(normal, area_normal(self.corners(t)));
+            let ids = self.corner_ids(t);
+            let Some(at) = (0..3).find(|&k| ids[k] == from && ids[(k + 1) % 3] == v) else {
+                break;
+            };
+            let to = ids[(at + 2) % 3];
+            if to == w {
+                break;
+            }
+            let Some(across) = self.half_edge(to, v) else {
+                break;
+            };
+            (t, from) = (across, to);
+        }
+        (normal, first)
+    }
+}
+
+/// A side of a ridge, walked with the patch on its left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Walk {
+    ridge: usize,
+    forward: bool,
+}
+
+impl Walk {
+    fn side(self) -> RidgeSide {
+        if self.forward {
+            RidgeSide::Left
+        } else {
+            RidgeSide::Right
+        }
+    }
+
+    /// The end of its ridge it starts at: 0 for the ridge's start, 1 for
+    /// its end.
+    fn start_end(self) -> usize {
+        if self.forward { 0 } else { 1 }
+    }
+
+    fn finish_end(self) -> usize {
+        1 - self.start_end()
+    }
+}
+
+/// One loop of the border of a patch: sides of ridges one after another,
+/// with the patch on their left.
+struct BorderLoop {
+    walks: Vec<Walk>,
+    /// The angle of the patch at the corner where each side starts, in
+    /// degrees (layers 6.2, `θ`); `None` for a ridge that is a loop by
+    /// itself, without a corner.
+    angles: Vec<Option<f64>>,
+}
+
+/// The loops of the border of a patch. Every edge of the border must be an
+/// edge of a ridge, and every ridge on the border must have the patch alone
+/// on that side (layers 5.1).
+fn border_loops(
+    shape: &Shape,
+    graph: &RidgeGraph,
+    sides: &[[Option<u32>; 2]],
+    patch: u32,
+) -> Result<Vec<BorderLoop>, String> {
+    // The sides of ridges with the patch on their left.
+    let mut walks = Vec::new();
+    for (r, ridge_sides) in sides.iter().enumerate() {
+        for (forward, side) in [(true, 0), (false, 1)] {
+            if ridge_sides[side] == Some(patch) {
+                walks.push(Walk { ridge: r, forward });
+            }
+        }
+    }
+    let points = |w: Walk| -> Vec<u32> {
+        let mut points = graph.ridges[w.ridge].points.clone();
+        if !w.forward {
+            points.reverse();
+        }
+        points
+    };
+    // Every edge of the border, walked with the patch on the left, must be
+    // on one of these sides.
+    let mut on_walks = BTreeSet::new();
+    for &w in &walks {
+        for pair in points(w).windows(2) {
+            on_walks.insert((pair[0], pair[1]));
+        }
+    }
+    for (&(a, b), _) in shape.edges.iter().map(|(e, k)| (e, k)) {
+        if shape.is_border(a, b) && !on_walks.contains(&(a, b)) {
+            return Err(match shape.ridge_edges.get(&key(a, b)) {
+                Some(&(r, _)) => format!(
+                    "ridge {} does not have the patch alone on its side",
+                    graph.ridges[r].id
+                ),
+                None => "its border is not all ridges".into(),
+            });
+        }
+    }
+    let first: BTreeMap<(u32, u32), usize> = walks
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let p = points(w);
+            ((p[0], p[1]), i)
+        })
+        .collect();
+    // Around the end of every side, through the triangles of the patch,
+    // to the side that starts there (layers 6.2: the angle `θ`).
+    let mut next = vec![(usize::MAX, 0.0); walks.len()];
+    for (i, &w) in walks.iter().enumerate() {
+        let p = points(w);
+        let (mut from, v) = (p[p.len() - 2], p[p.len() - 1]);
+        let Some(mut t) = shape.half_edge(from, v) else {
+            return Err("its triangles do not agree in orientation".into());
+        };
+        let mut angle = 0.0;
+        let mut found = None;
+        for _ in 0..=shape.around.get(&v).map_or(0, Vec::len) {
+            let ids = shape.corner_ids(t);
+            let Some(at) = (0..3).find(|&k| ids[k] == from && ids[(k + 1) % 3] == v) else {
+                return Err("its triangles do not agree in orientation".into());
+            };
+            let to = ids[(at + 2) % 3];
+            let pv = shape.mesh.points[v as usize];
+            angle += angle_between(
+                sub(shape.mesh.points[from as usize], pv),
+                sub(shape.mesh.points[to as usize], pv),
+            );
+            if shape.is_border(v, to) {
+                found = Some((v, to));
+                break;
+            }
+            let Some(across) = shape.half_edge(to, v) else {
+                return Err("its triangles do not agree in orientation".into());
+            };
+            (t, from) = (across, to);
+        }
+        let start = found.and_then(|edge| first.get(&edge).copied());
+        let Some(start) = start else {
+            return Err(format!(
+                "its border cannot be followed around point {v} of the surface"
+            ));
+        };
+        next[i] = (start, angle.to_degrees());
+    }
+    let mut used = vec![false; walks.len()];
+    let mut loops = Vec::new();
+    for begin in 0..walks.len() {
+        if used[begin] {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut i = begin;
+        while !used[i] {
+            used[i] = true;
+            members.push(i);
+            i = next[i].0;
+        }
+        if i != begin {
+            return Err("its border does not close into loops".into());
+        }
+        // The angle at the start of a side is found from the side before it.
+        let angles = (0..members.len())
+            .map(|m| {
+                let before = members[(m + members.len() - 1) % members.len()];
+                let w = walks[members[m]];
+                let lone = members.len() == 1 && graph.ridges[w.ridge].corners.is_none();
+                (!lone).then_some(next[before].1)
+            })
+            .collect();
+        loops.push(BorderLoop {
+            walks: members.iter().map(|&m| walks[m]).collect(),
+            angles,
+        });
+    }
+    Ok(loops)
+}
+
+/// How the layers end at a corner of the border of a patch (layers 6.2,
+/// 6.3), between the side that arrives at it and the side that leaves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Neither side has layers.
+    Nothing,
+    /// One side has layers, which go down to none at the corner.
+    Taper { arriving: bool },
+    /// Both sides have layers, and one growth curve leaves the corner
+    /// between them.
+    Bisector,
+    /// One side has layers, which end against the other: the grid points
+    /// of the other next to the corner are at the heights of the layers.
+    Against { owner_arriving: bool },
+    /// Both sides have layers, which meet in a block of quadrilaterals,
+    /// computed from the owner's side.
+    Block { owner_arriving: bool },
+}
+
+impl Ending {
+    /// Layers 6.2 and 6.3: how the layers end at a corner of angle
+    /// `angle`, with the settings of the arriving and the leaving side.
+    fn at(
+        angle: f64,
+        corner_angle: f64,
+        arriving: (Option<LayerSetting>, u32),
+        leaving: (Option<LayerSetting>, u32),
+    ) -> Ending {
+        let inward = angle <= 180.0 - corner_angle;
+        match (arriving.0.is_some(), leaving.0.is_some(), inward) {
+            (false, false, _) => Ending::Nothing,
+            (true, false, false) => Ending::Taper { arriving: true },
+            (false, true, false) => Ending::Taper { arriving: false },
+            (true, true, false) => Ending::Bisector,
+            (true, false, true) => Ending::Against {
+                owner_arriving: true,
+            },
+            (false, true, true) => Ending::Against {
+                owner_arriving: false,
+            },
+            // Layers 6.3: the block is computed from the ridge of the
+            // smaller number.
+            (true, true, true) => Ending::Block {
+                owner_arriving: arriving.1 <= leaving.1,
+            },
+        }
+    }
+}
+
+/// The grid points of the ridges with the heights of the layers put in
+/// where layers end at corners (layers 6.2), and how many heights each
+/// ridge got at its start and at its end.
+pub(super) struct LayerGrid {
+    pub grid: Vec<RidgePoints>,
+    pub placed: Vec<[usize; 2]>,
+    /// The patches with layers, and the size fields they had before the
+    /// heights were put in (layers 6.4, condition 1).
+    pub patches: Vec<(u32, SizeField)>,
+}
+
+/// The size field of a patch from the grid points of its ridges (guide
+/// 6.3), as [`super::size_field::size_fields`] makes it from the edges
+/// between them.
+fn plain_size_field(
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    patch: u32,
+    options: &SurfaceOptions,
+) -> SizeField {
+    let bits = |p: Vec3| p.map(f64::to_bits);
+    let mut spacing: BTreeMap<[u64; 3], (Vec3, f64, u32)> = BTreeMap::new();
+    for points in grid {
+        for w in points.points.windows(2) {
+            let length = norm(sub(w[1], w[0]));
+            for p in [w[0], w[1]] {
+                let entry = spacing.entry(bits(p)).or_insert((p, 0.0, 0));
+                entry.1 += length;
+                entry.2 += 1;
+            }
+        }
+    }
+    let mut border = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &r in &graph.patches[patch as usize].ridges {
+        for &p in &grid[r as usize].points {
+            if seen.insert(bits(p)) {
+                let (_, total, count) = spacing[&bits(p)];
+                border.push((p, total / f64::from(count)));
+            }
+        }
+    }
+    SizeField::new(
+        border,
+        options.gradation,
+        options.max_size_of(patch as usize),
+    )
+}
+
+/// The distance along a line of points from its start, at every point.
+fn along(line: &[Vec3]) -> Vec<f64> {
+    let mut at = vec![0.0];
+    for w in line.windows(2) {
+        at.push(at[at.len() - 1] + norm(sub(w[1], w[0])));
+    }
+    at
+}
+
+/// The point at a distance along a line of points.
+fn point_along(line: &[Vec3], at: &[f64], distance: f64) -> Option<Vec3> {
+    let i = at.partition_point(|&a| a <= distance);
+    if i == 0 || i >= line.len() {
+        return None;
+    }
+    let (a, b) = (line[i - 1], line[i]);
+    let length = at[i] - at[i - 1];
+    let t = if length > 0.0 {
+        (distance - at[i - 1]) / length
+    } else {
+        0.0
+    };
+    Some(add(a, scale(sub(b, a), t)))
+}
+
+/// Layers 6.2: the heights of the layers put on the ridges at the corners
+/// where layers end against them.
+pub(super) fn plan_ends(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    options: &SurfaceOptions,
+) -> Result<LayerGrid, Error> {
+    let layered = layered_patches(mesh, graph, options)?;
+    let mut out = LayerGrid {
+        grid: grid.to_vec(),
+        placed: vec![[0, 0]; graph.ridges.len()],
+        patches: Vec::new(),
+    };
+    if layered.is_empty() {
+        return Ok(out);
+    }
+    let sides = ridge_sides(mesh, graph);
+    // (ridge, end) -> (the heights, how many of them fit, the ridge they come from)
+    let mut ends: BTreeMap<(usize, usize), (Vec<f64>, usize, u32)> = BTreeMap::new();
+    for &patch in layered.keys() {
+        let shape = Shape::new(mesh, graph, patch);
+        let loops = border_loops(&shape, graph, &sides, patch)
+            .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
+        let size = plain_size_field(graph, grid, patch, options);
+        for border in &loops {
+            let n = border.walks.len();
+            for (s, angle) in border.angles.iter().enumerate() {
+                let Some(angle) = *angle else { continue };
+                let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
+                let (la, lb) = (
+                    setting_of(options, a.ridge, a.side()),
+                    setting_of(options, b.ridge, b.side()),
+                );
+                let ending = Ending::at(
+                    angle,
+                    options.corner_angle_deg,
+                    (la, graph.ridges[a.ridge].id),
+                    (lb, graph.ridges[b.ridge].id),
+                );
+                // (the setting whose heights go, the side they go on, the end of its ridge)
+                let mut puts = Vec::new();
+                match ending {
+                    Ending::Against { owner_arriving } | Ending::Block { owner_arriving } => {
+                        let block = matches!(ending, Ending::Block { .. });
+                        if owner_arriving || block {
+                            puts.push((la.expect("layered"), a.ridge, b.ridge, b.start_end()));
+                        }
+                        if !owner_arriving || block {
+                            puts.push((lb.expect("layered"), b.ridge, a.ridge, a.finish_end()));
+                        }
+                    }
+                    _ => {}
+                }
+                for (setting, from, on, end) in puts {
+                    let s = setting.distances();
+                    let mut line: Vec<Vec3> = graph.ridges[on]
+                        .points
+                        .iter()
+                        .map(|&v| mesh.points[v as usize])
+                        .collect();
+                    if end == 1 {
+                        line.reverse();
+                    }
+                    let at = along(&line);
+                    let length = at[at.len() - 1];
+                    // Layers 6.2: only the heights below the size field there.
+                    let mut fit = 0;
+                    for (k, &distance) in s.iter().enumerate().skip(1) {
+                        if distance >= length {
+                            break;
+                        }
+                        let Some(p) = point_along(&line, &at, distance) else {
+                            break;
+                        };
+                        if setting.height(k) >= size.at(p) {
+                            break;
+                        }
+                        fit = k;
+                    }
+                    let heights = s[1..].to_vec();
+                    let id = graph.ridges[from].id;
+                    match ends.get_mut(&(on, end)) {
+                        Some((old, old_fit, old_id)) => {
+                            if *old != heights {
+                                return Err(Error::InvalidInput(format!(
+                                    "the layers of ridges {old_id} and {id} end on the same end of \
+                                     ridge {} with different heights; give them the same setting",
+                                    graph.ridges[on].id
+                                )));
+                            }
+                            *old_fit = (*old_fit).min(fit);
+                        }
+                        None => {
+                            ends.insert((on, end), (heights, fit, id));
+                        }
+                    }
+                }
+            }
+        }
+        out.patches.push((patch, size));
+    }
+    // Layers 6.2: the heights from the two ends must leave the ridge
+    // between them; the higher end gives way, one height at a time.
+    for r in 0..graph.ridges.len() {
+        let start = ends.get(&(r, 0)).map(|(h, fit, _)| h[..*fit].to_vec());
+        let end = ends.get(&(r, 1)).map(|(h, fit, _)| h[..*fit].to_vec());
+        if start.is_none() && end.is_none() {
+            continue;
+        }
+        let (mut start, mut end) = (start.unwrap_or_default(), end.unwrap_or_default());
+        let length = graph.ridges[r].length(mesh);
+        loop {
+            let (a, b) = (
+                start.last().copied().unwrap_or(0.0),
+                end.last().copied().unwrap_or(0.0),
+            );
+            if a + b < length {
+                break;
+            }
+            match a.partial_cmp(&b) {
+                Some(Ordering::Greater) => {
+                    start.pop();
+                }
+                Some(Ordering::Less) => {
+                    end.pop();
+                }
+                _ => {
+                    start.pop();
+                    end.pop();
+                }
+            }
+        }
+        out.placed[r] = [start.len(), end.len()];
+        if start.is_empty() && end.is_empty() {
+            continue;
+        }
+        let Some(division) = grid[r].division else {
+            return Err(Error::InvalidInput(format!(
+                "ridge {} keeps its own points, so layers cannot end on it",
+                graph.ridges[r].id
+            )));
+        };
+        let line: Vec<Vec3> = graph.ridges[r]
+            .points
+            .iter()
+            .map(|&v| mesh.points[v as usize])
+            .collect();
+        out.grid[r] = divide_between_ends(&line, &division, &start, &end);
+    }
+    Ok(out)
+}
+
+/// The grid points of the ridges of `graph` with the heights of the
+/// layers of `options` put in where layers end against ridges at corners
+/// (theory: layers 6.2). Without layers, they are `grid` as it is.
+pub fn layer_grid(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    options: &SurfaceOptions,
+) -> Result<Vec<RidgePoints>, Error> {
+    Ok(plan_ends(mesh, graph, grid, options)?.grid)
+}
+
+/// A grid point on the border of a patch, as a side walks along it.
+#[derive(Debug, Clone, Copy)]
+struct GridPoint {
+    at: Vec3,
+    /// The point of the mesh being made.
+    global: u32,
+    /// The normal of the patch there (`n_P`, layers 6.3), of any length.
+    normal: Vec3,
+    /// A triangle of the patch at the point.
+    triangle: u32,
+}
+
+/// A growth curve, by where it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CurveKey {
+    /// From grid point `i` inside side `s` of loop `l`.
+    Normal { l: usize, s: usize, i: usize },
+    /// From the corner where side `s` of loop `l` starts.
+    Corner { l: usize, s: usize },
+    /// In the block at that corner, from the owner's grid point `j ≥ 1`.
+    Owner { l: usize, s: usize, j: usize },
+    /// In the block at that corner, from the other side's grid point `k`.
+    Other { l: usize, s: usize, k: usize },
+}
+
+/// A point of the layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PointKey {
+    /// A grid point, as a point of the mesh being made.
+    Grid(u32),
+    /// Layer `k` of a growth curve.
+    Curve(CurveKey, usize),
+    /// `b_jk` of the block at the corner where side `s` of loop `l` starts.
+    Block {
+        l: usize,
+        s: usize,
+        j: usize,
+        k: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CurvePoint {
+    at: Vec3,
+    key: PointKey,
+    /// The triangle of the patch it lies on.
+    triangle: u32,
+}
+
+/// A growth curve: its points from the border outwards, and the most
+/// layers it can have by layers 6.4, conditions 1 and 2.
+#[derive(Debug, Clone)]
+struct Curve {
+    points: Vec<CurvePoint>,
+    max: usize,
+}
+
+/// The block at a corner (layers 6.3): `b[j][k]`, `j` along the owner's
+/// side and `k` along the other's.
+#[derive(Debug, Clone)]
+struct BlockGrid {
+    b: Vec<Vec<CurvePoint>>,
+    /// The most layers of the owner's curve from `r_j` and of the other's
+    /// curve from `q_k`.
+    owner_max: Vec<usize>,
+    other_max: Vec<usize>,
+}
+
+/// What the number of layers of a curve is tied to (layers 6.4, the block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tie {
+    Own,
+    /// The rows `α` of the block at a corner `(l, s)`.
+    Alpha(usize, usize),
+    /// The columns `β`.
+    Beta(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Item {
+    key: CurveKey,
+    tie: Tie,
+    run: usize,
+}
+
+/// The growth curves of a loop in order, and whether the last is joined
+/// to the first.
+struct Sequence {
+    items: Vec<Item>,
+    closed: bool,
+}
+
+impl Sequence {
+    /// The pairs of neighbouring curves that make layers together.
+    fn pairs(&self) -> Vec<(Item, Item)> {
+        let mut pairs: Vec<(Item, Item)> = self
+            .items
+            .windows(2)
+            .filter(|w| w[0].run == w[1].run)
+            .map(|w| (w[0], w[1]))
+            .collect();
+        if self.closed && self.items.len() > 1 {
+            pairs.push((self.items[self.items.len() - 1], self.items[0]));
+        }
+        pairs
+    }
+}
+
+/// The numbers of layers: of every curve by itself, and of the blocks.
+#[derive(Debug, Clone, Default)]
+struct State {
+    counts: BTreeMap<CurveKey, usize>,
+    blocks: BTreeMap<(usize, usize), (usize, usize)>,
+}
+
+/// A face of the layers: a quadrilateral or a triangle, going round as the
+/// surface does, with the curves of every edge (for the blame of layers
+/// 6.5).
+#[derive(Debug, Clone)]
+struct Element {
+    corners: Vec<CurvePoint>,
+    /// For every edge, from corner `e` to corner `e + 1`, the curves it is on.
+    edges: Vec<Vec<Item>>,
+}
+
+/// One side of a loop with its settings and grid points.
+struct LoopData {
+    walks: Vec<Walk>,
+    points: Vec<Vec<GridPoint>>,
+    settings: Vec<Option<LayerSetting>>,
+    angles: Vec<Option<f64>>,
+    /// How the layers end at the corner where each side starts.
+    endings: Vec<Option<Ending>>,
+    /// At that corner, the heights the other side got (`α_max`) and the
+    /// owner got (`β_max`).
+    reach: Vec<(usize, usize)>,
+}
+
+/// The layers of a patch, as [`build_patch`] makes them.
+pub(super) struct PatchLayers {
+    pub patch: u32,
+    /// The faces of the layers, by their corners.
+    pub faces: Vec<Vec<LayerCorner>>,
+    /// Points of the layers that are not points of the mesh.
+    pub points: Vec<Vec3>,
+    pub sides: Vec<SideLayers>,
+    pub max_step: u32,
+    pub tops: Vec<(f64, f64)>,
+    /// The edges of the border under the layers, as edges of the mesh.
+    pub covered: Vec<EdgeKey>,
+}
+
+/// A corner of a face of the layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayerCorner {
+    /// A point of the mesh being made.
+    Mesh(u32),
+    /// A point of [`PatchLayers::points`].
+    Own(u32),
+}
+
+/// The layers made on one side of a ridge (theory: layers 5.2, L5).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SideLayers {
+    /// The number of the ridge.
+    pub ridge: u32,
+    pub side: RidgeSide,
+    pub patch: u32,
+    /// The most layers set, `n`.
+    pub wanted: u32,
+    /// The fewest and the most layers on a growth curve inside the side.
+    pub least: u32,
+    pub most: u32,
+    /// Where growth curves have fewer layers than the ends of the layers
+    /// allow (layers 6.4): the grid points they start from.
+    pub fewer: Vec<Vec3>,
+}
+
+struct Builder<'a> {
+    shape: Shape<'a>,
+    size: &'a SizeField,
+    loops: Vec<LoopData>,
+    curves: BTreeMap<CurveKey, Curve>,
+    blocks: BTreeMap<(usize, usize), BlockGrid>,
+    /// Whether the quadrilateral or triangle with these corners is valid
+    /// (layers 6.4, condition 3).
+    valid: BTreeMap<Vec<PointKey>, bool>,
+    /// Pairs of neighbouring grid points: the edges of the border.
+    segments: BTreeSet<EdgeKey>,
+}
+
+/// The faces of a layer between two curves (layers 6.6).
+fn faces_between(a: &Curve, b: &Curve, ma: usize, mb: usize, ia: Item, ib: Item) -> Vec<Element> {
+    let mut faces = Vec::new();
+    for k in 1..=ma.min(mb) {
+        faces.push(Element {
+            corners: vec![a.points[k - 1], b.points[k - 1], b.points[k], a.points[k]],
+            edges: vec![vec![ia, ib], vec![ib], vec![ia, ib], vec![ia]],
+        });
+    }
+    if ma + 1 == mb {
+        faces.push(Element {
+            corners: vec![a.points[ma], b.points[ma], b.points[ma + 1]],
+            edges: vec![vec![ia, ib], vec![ib], vec![ia, ib]],
+        });
+    } else if mb + 1 == ma {
+        faces.push(Element {
+            corners: vec![a.points[mb], b.points[mb], a.points[mb + 1]],
+            edges: vec![vec![ia, ib], vec![ia, ib], vec![ia]],
+        });
+    }
+    faces
+}
+
+impl State {
+    fn count(&self, item: Item) -> usize {
+        match item.tie {
+            Tie::Own => self.counts[&item.key],
+            Tie::Alpha(l, s) => self.blocks[&(l, s)].0,
+            Tie::Beta(l, s) => self.blocks[&(l, s)].1,
+        }
+    }
+
+    /// Lower the number of layers of a curve to at most `to`. Returns
+    /// whether it changed.
+    fn lower(&mut self, item: Item, to: usize) -> bool {
+        let slot = match item.tie {
+            Tie::Own => self.counts.get_mut(&item.key).expect("a counted curve"),
+            Tie::Alpha(l, s) => &mut self.blocks.get_mut(&(l, s)).expect("a block").0,
+            Tie::Beta(l, s) => &mut self.blocks.get_mut(&(l, s)).expect("a block").1,
+        };
+        if *slot > to {
+            *slot = to;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<'a> Builder<'a> {
+    fn block(&self, l: usize, s: usize, state: &State) -> (usize, usize) {
+        state.blocks[&(l, s)]
+    }
+
+    /// The role of grid point `i` inside side `s` of loop `l`: the curve
+    /// it starts, if any (layers 6.3).
+    fn role(&self, l: usize, s: usize, i: usize, state: &State) -> Option<(CurveKey, Tie)> {
+        let lp = &self.loops[l];
+        let n = lp.walks.len();
+        let len = lp.points[s].len();
+        if let Some(ending) = lp.endings[s] {
+            let (alpha_max, beta_max) = lp.reach[s];
+            match ending {
+                Ending::Against {
+                    owner_arriving: true,
+                } if i <= alpha_max => return None,
+                Ending::Block {
+                    owner_arriving: true,
+                } if i <= alpha_max => {
+                    let (alpha, _) = self.block(l, s, state);
+                    return match i.cmp(&alpha) {
+                        Ordering::Less => None,
+                        Ordering::Equal => Some((CurveKey::Other { l, s, k: i }, Tie::Beta(l, s))),
+                        Ordering::Greater => Some((CurveKey::Other { l, s, k: i }, Tie::Own)),
+                    };
+                }
+                Ending::Block {
+                    owner_arriving: false,
+                } if i <= beta_max => {
+                    let (_, beta) = self.block(l, s, state);
+                    let tie = if i <= beta {
+                        Tie::Alpha(l, s)
+                    } else {
+                        Tie::Own
+                    };
+                    return Some((CurveKey::Owner { l, s, j: i }, tie));
+                }
+                _ => {}
+            }
+        }
+        let c = (s + 1) % n;
+        let back = len - 1 - i;
+        if let Some(ending) = lp.endings[c] {
+            let (alpha_max, beta_max) = lp.reach[c];
+            match ending {
+                Ending::Against {
+                    owner_arriving: false,
+                } if back <= alpha_max => return None,
+                Ending::Block {
+                    owner_arriving: true,
+                } if back <= beta_max => {
+                    let (_, beta) = self.block(l, c, state);
+                    let tie = if back <= beta {
+                        Tie::Alpha(l, c)
+                    } else {
+                        Tie::Own
+                    };
+                    return Some((CurveKey::Owner { l, s: c, j: back }, tie));
+                }
+                Ending::Block {
+                    owner_arriving: false,
+                } if back <= alpha_max => {
+                    let (alpha, _) = self.block(l, c, state);
+                    return match back.cmp(&alpha) {
+                        Ordering::Less => None,
+                        Ordering::Equal => {
+                            Some((CurveKey::Other { l, s: c, k: back }, Tie::Beta(l, c)))
+                        }
+                        Ordering::Greater => Some((CurveKey::Other { l, s: c, k: back }, Tie::Own)),
+                    };
+                }
+                _ => {}
+            }
+        }
+        lp.settings[s].map(|_| (CurveKey::Normal { l, s, i }, Tie::Own))
+    }
+
+    /// The growth curves of every loop, in order (layers 6.3 and 6.4).
+    fn sequences(&self, state: &State) -> Vec<Sequence> {
+        let mut run = 0;
+        let mut out = Vec::new();
+        for (l, lp) in self.loops.iter().enumerate() {
+            let mut items = Vec::new();
+            let mut broke = false;
+            let initial = run;
+            let push = |items: &mut Vec<Item>, key, tie, run| items.push(Item { key, tie, run });
+            if lp.angles.iter().all(Option::is_none) {
+                // A ridge that is a loop by itself.
+                let len = lp.points[0].len() - 1;
+                if lp.settings[0].is_some() {
+                    for i in 0..len {
+                        push(&mut items, CurveKey::Normal { l, s: 0, i }, Tie::Own, run);
+                    }
+                }
+                run += 1;
+                let closed = !items.is_empty();
+                out.push(Sequence { items, closed });
+                continue;
+            }
+            for s in 0..lp.walks.len() {
+                let corner = CurveKey::Corner { l, s };
+                match lp.endings[s].expect("every side starts at a corner") {
+                    Ending::Nothing => {
+                        run += 1;
+                        broke = true;
+                    }
+                    Ending::Taper { arriving: true }
+                    | Ending::Against {
+                        owner_arriving: true,
+                    } => {
+                        push(&mut items, corner, Tie::Own, run);
+                        run += 1;
+                        broke = true;
+                    }
+                    Ending::Taper { arriving: false }
+                    | Ending::Against {
+                        owner_arriving: false,
+                    } => {
+                        run += 1;
+                        broke = true;
+                        push(&mut items, corner, Tie::Own, run);
+                    }
+                    Ending::Bisector => push(&mut items, corner, Tie::Own, run),
+                    Ending::Block {
+                        owner_arriving: true,
+                    } => {
+                        let (alpha, _) = self.block(l, s, state);
+                        push(&mut items, corner, Tie::Alpha(l, s), run);
+                        run += 1;
+                        broke = true;
+                        if alpha == 0 {
+                            push(
+                                &mut items,
+                                CurveKey::Other { l, s, k: 0 },
+                                Tie::Beta(l, s),
+                                run,
+                            );
+                        }
+                    }
+                    Ending::Block {
+                        owner_arriving: false,
+                    } => {
+                        let (alpha, _) = self.block(l, s, state);
+                        if alpha == 0 {
+                            push(
+                                &mut items,
+                                CurveKey::Other { l, s, k: 0 },
+                                Tie::Beta(l, s),
+                                run,
+                            );
+                        }
+                        run += 1;
+                        broke = true;
+                        push(&mut items, corner, Tie::Alpha(l, s), run);
+                    }
+                }
+                for i in 1..lp.points[s].len() - 1 {
+                    if let Some((key, tie)) = self.role(l, s, i, state) {
+                        push(&mut items, key, tie, run);
+                    }
+                }
+            }
+            // The loop goes round: the curves before its first break belong
+            // to the run that reaches its end, and go after it.
+            if broke {
+                let first = items.iter().take_while(|item| item.run == initial).count();
+                for item in &mut items[..first] {
+                    item.run = run;
+                }
+                items.rotate_left(first);
+            }
+            run += 1;
+            out.push(Sequence {
+                items,
+                closed: !broke && !lp.walks.is_empty(),
+            });
+        }
+        out
+    }
+}
+
+impl<'a> Builder<'a> {
+    fn point_of(g: GridPoint) -> CurvePoint {
+        CurvePoint {
+            at: g.at,
+            key: PointKey::Grid(g.global),
+            triangle: g.triangle,
+        }
+    }
+
+    /// The setting of the side that owns a block or an ending, and of the
+    /// other side, at the corner where side `s` starts.
+    fn owner_and_other(&self, l: usize, s: usize) -> (Option<LayerSetting>, Option<LayerSetting>) {
+        let lp = &self.loops[l];
+        let n = lp.walks.len();
+        let (a, b) = (lp.settings[(s + n - 1) % n], lp.settings[s]);
+        match lp.endings[s] {
+            Some(Ending::Against { owner_arriving } | Ending::Block { owner_arriving }) => {
+                if owner_arriving {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            }
+            _ => (a, b),
+        }
+    }
+
+    /// The grid points `r_j` of the owner and `q_k` of the other side at
+    /// the corner where side `s` starts, from the corner outwards.
+    fn corner_points(&self, l: usize, s: usize) -> (Vec<GridPoint>, Vec<GridPoint>) {
+        let lp = &self.loops[l];
+        let n = lp.walks.len();
+        let (a, b) = (&lp.points[(s + n - 1) % n], &lp.points[s]);
+        let backward: Vec<GridPoint> = a.iter().rev().copied().collect();
+        let owner_arriving = matches!(
+            lp.endings[s],
+            Some(
+                Ending::Against {
+                    owner_arriving: true
+                } | Ending::Block {
+                    owner_arriving: true
+                }
+            )
+        );
+        if owner_arriving {
+            (backward, b.clone())
+        } else {
+            (b.clone(), backward)
+        }
+    }
+
+    /// Layers 6.3: a growth curve from a grid point inside a side.
+    fn normal_curve(&self, l: usize, s: usize, i: usize) -> Curve {
+        let lp = &self.loops[l];
+        let points = &lp.points[s];
+        let setting = lp.settings[s].expect("a side with layers");
+        let lone = lp.angles.iter().all(Option::is_none);
+        let (before, after) = if lone {
+            let m = points.len() - 1;
+            (points[(i + m - 1) % m], points[(i + 1) % m])
+        } else {
+            (points[i - 1], points[i + 1])
+        };
+        let g = points[i];
+        let key = CurveKey::Normal { l, s, i };
+        let mut curve = Curve {
+            points: vec![Self::point_of(g)],
+            max: 0,
+        };
+        let direction = unit(sub(after.at, before.at))
+            .zip(unit(g.normal))
+            .and_then(|(t, n)| unit(cross(n, t)));
+        let Some(d) = direction else {
+            return curve;
+        };
+        for k in 1..=setting.layers as usize {
+            let h = setting.height(k);
+            let from = curve.points[k - 1];
+            let Some(p) = self
+                .shape
+                .project_from(add(from.at, scale(d, h)), from.triangle)
+            else {
+                break;
+            };
+            // Layers 6.4, conditions 2 and 1.
+            if p.on_border || h >= self.size.at(p.at) {
+                break;
+            }
+            curve.points.push(CurvePoint {
+                at: p.at,
+                key: PointKey::Curve(key, k),
+                triangle: p.triangle,
+            });
+            curve.max = k;
+        }
+        curve
+    }
+
+    /// Layers 6.3: the growth curve from a corner where layers go on past
+    /// it, along the line that halves the angle of the patch there.
+    fn bisector_curve(&self, l: usize, s: usize) -> Curve {
+        let lp = &self.loops[l];
+        let n = lp.walks.len();
+        let (a, b) = (&lp.points[(s + n - 1) % n], &lp.points[s]);
+        let (la, lb) = (
+            lp.settings[(s + n - 1) % n].expect("layers"),
+            lp.settings[s].expect("layers"),
+        );
+        let v = b[0];
+        let key = CurveKey::Corner { l, s };
+        let mut curve = Curve {
+            points: vec![Self::point_of(v)],
+            max: 0,
+        };
+        let angle = lp.angles[s].expect("a corner");
+        let half = (angle.to_radians() / 2.0).sin().abs();
+        let direction = unit(v.normal).and_then(|n| {
+            let ta = unit(sub(v.at, a[a.len() - 2].at))?;
+            let tb = unit(sub(b[1].at, v.at))?;
+            unit(add(cross(n, ta), cross(n, tb)))
+        });
+        let Some(d) = direction else {
+            return curve;
+        };
+        let (sa, sb) = (la.distances(), lb.distances());
+        for k in 1..=la.layers.min(lb.layers) as usize {
+            let distance = sa[k].min(sb[k]) / half;
+            if !distance.is_finite() {
+                break;
+            }
+            let h = la.height(k).min(lb.height(k));
+            let start = curve.points[k - 1].triangle;
+            let Some(p) = self
+                .shape
+                .project_from(add(v.at, scale(d, distance)), start)
+            else {
+                break;
+            };
+            if p.on_border || h >= self.size.at(p.at) {
+                break;
+            }
+            curve.points.push(CurvePoint {
+                at: p.at,
+                key: PointKey::Curve(key, k),
+                triangle: p.triangle,
+            });
+            curve.max = k;
+        }
+        curve
+    }
+
+    /// Layers 6.3: the block of quadrilaterals where two sides with layers
+    /// meet at an inward corner, computed from the owner's side.
+    fn block_grid(&self, l: usize, s: usize) -> BlockGrid {
+        let (alpha_max, beta_max) = self.loops[l].reach[s];
+        let (r, q) = self.corner_points(l, s);
+        let (owner, other) = self.owner_and_other(l, s);
+        let (owner, other) = (owner.expect("layers"), other.expect("layers"));
+        let mut b = vec![vec![Self::point_of(r[0]); alpha_max + 1]; beta_max + 1];
+        let mut bad = vec![vec![false; alpha_max + 1]; beta_max + 1];
+        for k in 0..=alpha_max {
+            b[0][k] = Self::point_of(q[k]);
+        }
+        for j in 1..=beta_max {
+            b[j][0] = Self::point_of(r[j]);
+            for k in 1..=alpha_max {
+                let target = add(b[j][k - 1].at, sub(q[k].at, q[k - 1].at));
+                match self.shape.project_from(target, b[j][k - 1].triangle) {
+                    Some(p) => {
+                        b[j][k] = CurvePoint {
+                            at: p.at,
+                            key: PointKey::Block { l, s, j, k },
+                            triangle: p.triangle,
+                        };
+                        bad[j][k] = p.on_border;
+                    }
+                    None => {
+                        b[j][k] = CurvePoint {
+                            at: target,
+                            key: PointKey::Block { l, s, j, k },
+                            triangle: b[j][k - 1].triangle,
+                        };
+                        bad[j][k] = true;
+                    }
+                }
+            }
+        }
+        // Layers 6.4, conditions 1 and 2, for the curves of both sides.
+        let mut owner_max = vec![alpha_max; beta_max + 1];
+        for (j, most) in owner_max.iter_mut().enumerate().skip(1) {
+            *most = (1..=alpha_max)
+                .find(|&k| bad[j][k] || owner.height(k) >= self.size.at(b[j][k].at))
+                .map_or(alpha_max, |k| k - 1);
+        }
+        let mut other_max = vec![beta_max; alpha_max + 1];
+        for (k, most) in other_max.iter_mut().enumerate().skip(1) {
+            *most = (1..=beta_max)
+                .find(|&j| bad[j][k] || other.height(j) >= self.size.at(b[j][k].at))
+                .map_or(beta_max, |j| j - 1);
+        }
+        BlockGrid {
+            b,
+            owner_max,
+            other_max,
+        }
+    }
+
+    /// Compute a curve if it is not known yet.
+    fn ensure(&mut self, key: CurveKey) {
+        if self.curves.contains_key(&key) {
+            return;
+        }
+        let block = |builder: &mut Self, l: usize, s: usize| {
+            if !builder.blocks.contains_key(&(l, s)) {
+                let grid = builder.block_grid(l, s);
+                builder.blocks.insert((l, s), grid);
+            }
+        };
+        let curve = match key {
+            CurveKey::Normal { l, s, i } => self.normal_curve(l, s, i),
+            CurveKey::Corner { l, s } => {
+                let ending = self.loops[l].endings[s].expect("a corner");
+                match ending {
+                    Ending::Bisector => self.bisector_curve(l, s),
+                    Ending::Against { .. } | Ending::Block { .. } => {
+                        // The grid points of the other side, which are at
+                        // the heights of the owner's layers (layers 6.2).
+                        let alpha_max = self.loops[l].reach[s].0;
+                        let (r, q) = self.corner_points(l, s);
+                        let mut points = vec![Self::point_of(r[0])];
+                        points.extend(q[1..=alpha_max].iter().map(|&g| Self::point_of(g)));
+                        Curve {
+                            points,
+                            max: alpha_max,
+                        }
+                    }
+                    Ending::Taper { .. } | Ending::Nothing => {
+                        let (r, _) = self.corner_points(l, s);
+                        Curve {
+                            points: vec![Self::point_of(r[0])],
+                            max: 0,
+                        }
+                    }
+                }
+            }
+            CurveKey::Owner { l, s, j } => {
+                block(self, l, s);
+                let grid = &self.blocks[&(l, s)];
+                Curve {
+                    points: grid.b[j].clone(),
+                    max: grid.owner_max[j],
+                }
+            }
+            CurveKey::Other { l, s, k } => {
+                block(self, l, s);
+                let grid = &self.blocks[&(l, s)];
+                Curve {
+                    points: grid.b.iter().map(|row| row[k]).collect(),
+                    max: grid.other_max[k],
+                }
+            }
+        };
+        self.curves.insert(key, curve);
+    }
+
+    /// The number of layers a curve would have from the ends of the layers
+    /// alone (layers 6.2 and 6.3), before conditions 1 to 3 and 5 of 6.4.
+    fn wanted(&self, key: CurveKey) -> usize {
+        match key {
+            CurveKey::Normal { l, s, .. } => {
+                self.loops[l].settings[s].map_or(0, |x| x.layers as usize)
+            }
+            CurveKey::Corner { l, s } => {
+                let lp = &self.loops[l];
+                let n = lp.walks.len();
+                match lp.endings[s] {
+                    Some(Ending::Bisector) => {
+                        let a = lp.settings[(s + n - 1) % n].map_or(0, |x| x.layers);
+                        let b = lp.settings[s].map_or(0, |x| x.layers);
+                        a.min(b) as usize
+                    }
+                    Some(Ending::Against { .. } | Ending::Block { .. }) => lp.reach[s].0,
+                    _ => 0,
+                }
+            }
+            CurveKey::Owner { l, s, .. } => {
+                let owner = self
+                    .owner_and_other(l, s)
+                    .0
+                    .map_or(0, |x| x.layers as usize);
+                owner.min(self.loops[l].reach[s].0)
+            }
+            CurveKey::Other { l, s, .. } => {
+                let other = self
+                    .owner_and_other(l, s)
+                    .1
+                    .map_or(0, |x| x.layers as usize);
+                other.min(self.loops[l].reach[s].1)
+            }
+        }
+    }
+
+    /// Whether a face of the layers is valid (layers 6.4, condition 3):
+    /// a quadrilateral with every corner Jacobian positive, facing as the
+    /// triangle of the patch under `facing` does; a triangle facing so.
+    fn face_valid(&mut self, corners: &[CurvePoint], facing: CurvePoint) -> bool {
+        let keys: Vec<PointKey> = corners.iter().map(|p| p.key).collect();
+        if let Some(&valid) = self.valid.get(&keys) {
+            return valid;
+        }
+        let under = self.shape.corners(facing.triangle);
+        let valid = match corners {
+            [a, b, c, d] => {
+                let quad = [a.at, b.at, c.at, d.at];
+                quad_corner_signs(&quad)
+                    .iter()
+                    .all(|&sign| sign == Ordering::Greater)
+                    && quad_faces(&quad, under) == Ordering::Greater
+            }
+            [a, b, c] => normals_sign([a.at, b.at, c.at], under) == Ordering::Greater,
+            _ => false,
+        };
+        self.valid.insert(keys, valid);
+        valid
+    }
+
+    /// One round of layers 6.4: the most layers of every curve
+    /// (conditions 1 and 2), then condition 3, then condition 4. Returns
+    /// whether a number of layers was lowered; the caller goes on until it
+    /// is not. With `plan`, only condition 4 is used, from the numbers the
+    /// ends allow.
+    fn round(&mut self, state: &mut State, plan: bool) -> bool {
+        let sequences = self.sequences(state);
+        for item in sequences.iter().flat_map(|seq| &seq.items) {
+            self.ensure(item.key);
+            if item.tie == Tie::Own && !state.counts.contains_key(&item.key) {
+                let start = if plan {
+                    self.wanted(item.key)
+                } else {
+                    self.curves[&item.key].max
+                };
+                state.counts.insert(item.key, start);
+            }
+        }
+        let mut changed = false;
+        if !plan {
+            for item in sequences.iter().flat_map(|seq| &seq.items) {
+                let lowered = state.lower(*item, self.curves[&item.key].max);
+                changed |= lowered;
+            }
+            if changed {
+                return true;
+            }
+            for seq in &sequences {
+                for (a, b) in seq.pairs() {
+                    let (ma, mb) = (state.count(a), state.count(b));
+                    let (ca, cb) = (self.curves[&a.key].clone(), self.curves[&b.key].clone());
+                    let mut lowered = false;
+                    for k in 1..=ma.min(mb) {
+                        let quad = [
+                            ca.points[k - 1],
+                            cb.points[k - 1],
+                            cb.points[k],
+                            ca.points[k],
+                        ];
+                        if !self.face_valid(&quad, ca.points[k]) {
+                            match ma.cmp(&mb) {
+                                Ordering::Greater => state.lower(a, k - 1),
+                                Ordering::Less => state.lower(b, k - 1),
+                                Ordering::Equal => state.lower(a, k - 1) | state.lower(b, k - 1),
+                            };
+                            lowered = true;
+                            break;
+                        }
+                    }
+                    if !lowered && ma.abs_diff(mb) == 1 {
+                        let (triangle, high, low) = if ma < mb {
+                            ([ca.points[ma], cb.points[ma], cb.points[ma + 1]], b, ma)
+                        } else {
+                            ([ca.points[mb], cb.points[mb], ca.points[mb + 1]], a, mb)
+                        };
+                        if !self.face_valid(&triangle, triangle[2]) {
+                            lowered = state.lower(high, low);
+                        }
+                    }
+                    changed |= lowered;
+                }
+            }
+            if changed {
+                return true;
+            }
+        }
+        // Condition 4: neighbouring curves differ by one layer at most.
+        for seq in &sequences {
+            for (a, b) in seq.pairs() {
+                let (ma, mb) = (state.count(a), state.count(b));
+                if ma > mb + 1 {
+                    changed |= state.lower(a, mb + 1);
+                } else if mb > ma + 1 {
+                    changed |= state.lower(b, ma + 1);
+                }
+            }
+        }
+        changed
+    }
+
+    /// The faces of the layers as the numbers of layers are now (layers 6.6).
+    fn elements(&self, state: &State) -> Vec<Element> {
+        let mut faces = Vec::new();
+        for seq in self.sequences(state) {
+            for (a, b) in seq.pairs() {
+                faces.extend(faces_between(
+                    &self.curves[&a.key],
+                    &self.curves[&b.key],
+                    state.count(a),
+                    state.count(b),
+                    a,
+                    b,
+                ));
+            }
+        }
+        faces
+    }
+}
+
+/// The triangles of one patch of the mesh being made, cut out to have the
+/// outer edges of its layers cut into them (layers 6.5).
+struct Local {
+    work: Work,
+    /// The point of the whole mesh every point started as; points made
+    /// here come after these.
+    global: Vec<u32>,
+    of_global: BTreeMap<u32, u32>,
+    /// For every triangle, the triangle it was cut from at the start.
+    origin: Vec<u32>,
+    by_origin: Vec<Vec<u32>>,
+    /// The triangles at the start, for finding where points go.
+    tree: Bvh,
+    /// The edges of the border of the patch.
+    border: BTreeSet<EdgeKey>,
+    /// The edges that may not be crossed: the border and what is cut.
+    barrier: BTreeSet<EdgeKey>,
+    /// Points that cutting may not pass through or move: on the border,
+    /// or put in by cutting.
+    protected: Vec<bool>,
+    /// The edge of the outer edge every cut edge belongs to, and the
+    /// edges of the outer edge at every point put in for them.
+    cut_by: BTreeMap<EdgeKey, u32>,
+    point_of: BTreeMap<u32, Vec<u32>>,
+}
+
+/// Where a cut is while it goes from one point to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Point(u32),
+    /// Across the edge between two points, coming from a triangle.
+    Cross(u32, u32, u32),
+}
+
+impl Local {
+    fn cut(work: &Work, patch: u32, segments: &BTreeSet<EdgeKey>) -> Local {
+        let triangles: Vec<[u32; 3]> = (0..work.triangles.len())
+            .filter(|&t| work.alive[t] && work.patch[t] == patch)
+            .map(|t| work.triangles[t])
+            .collect();
+        let mut global: Vec<u32> = triangles.iter().flatten().copied().collect();
+        global.sort_unstable();
+        global.dedup();
+        let of_global: BTreeMap<u32, u32> = global
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| (g, i as u32))
+            .collect();
+        let mut local = Work {
+            points: global.iter().map(|&g| work.points[g as usize]).collect(),
+            triangles: Vec::new(),
+            alive: Vec::new(),
+            patch: Vec::new(),
+            around: vec![Vec::new(); global.len()],
+            fixed: vec![false; global.len()],
+            open: vec![false; global.len()],
+            constrained: BTreeSet::new(),
+        };
+        for triangle in &triangles {
+            local.add_triangle(triangle.map(|g| of_global[&g]), patch);
+        }
+        let mut border = BTreeSet::new();
+        for t in 0..local.triangles.len() as u32 {
+            let [a, b, c] = local.triangles[t as usize];
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let single = local.edge_triangles(u, v).len() == 1;
+                let ridge = segments.contains(&key(global[u as usize], global[v as usize]));
+                if single || ridge {
+                    border.insert(key(u, v));
+                }
+            }
+        }
+        let mut protected = vec![false; global.len()];
+        for &(a, b) in &border {
+            protected[a as usize] = true;
+            protected[b as usize] = true;
+        }
+        let count = local.triangles.len();
+        let tree = Bvh::new((0..count as u32).map(|t| local.corners(t)).collect());
+        Local {
+            work: local,
+            global,
+            of_global,
+            origin: (0..count as u32).collect(),
+            by_origin: (0..count as u32).map(|t| vec![t]).collect(),
+            tree,
+            barrier: border.clone(),
+            border,
+            protected,
+            cut_by: BTreeMap::new(),
+            point_of: BTreeMap::new(),
+        }
+    }
+
+    fn at(&self, v: u32) -> Vec3 {
+        self.work.points[v as usize]
+    }
+
+    /// Note that the triangles from `first` on were cut from `from`.
+    fn cut_from(&mut self, first: usize, from: &[u32]) {
+        for (t, &parent) in (first..self.work.triangles.len()).zip(from) {
+            let origin = self.origin[parent as usize];
+            self.origin.push(origin);
+            self.by_origin[origin as usize].push(t as u32);
+        }
+    }
+
+    /// Split the edge from `a` to `b` at `position`, keeping track of the
+    /// triangles. Returns the new point.
+    fn split(&mut self, a: u32, b: u32, position: Vec3) -> u32 {
+        let parents = self.work.edge_triangles(a, b);
+        let first = self.work.triangles.len();
+        let m = self.work.split(a, b, position);
+        self.cut_from(first, &parents);
+        self.protected.push(true);
+        m
+    }
+
+    /// Put a point into the triangles (layers 6.5: the last points of the
+    /// growth curves): into the triangle it lies over, onto the edge, or by
+    /// moving the point it lies over, if that keeps every triangle facing
+    /// as it did. Returns the point, or `None` if it cannot be put in.
+    fn insert(&mut self, p: Vec3) -> Option<u32> {
+        let (_, _, start) = self.tree.nearest_triangle(p)?;
+        let candidates: Vec<u32> = self.by_origin[start as usize]
+            .iter()
+            .copied()
+            .filter(|&t| self.work.alive[t as usize])
+            .collect();
+        // Where the point lies over a triangle, decided exactly: by whether
+        // the triangle from each edge to the point faces as the triangle
+        // does (inside), has no area (on the line of the edge), or not.
+        let mut chosen = None;
+        for &t in &candidates {
+            let corners = self.work.corners(t);
+            let signs =
+                [0, 1, 2].map(|k| normals_sign([corners[k], corners[(k + 1) % 3], p], corners));
+            if signs.contains(&Ordering::Less) {
+                continue;
+            }
+            let on: Vec<usize> = (0..3).filter(|&k| signs[k] == Ordering::Equal).collect();
+            chosen = Some(match on.as_slice() {
+                [] => (t, Region::Face),
+                [k] => (t, Region::Edge(*k)),
+                [k, _] => (t, Region::Corner((*k + 1) % 3)),
+                _ => continue,
+            });
+            break;
+        }
+        // Over no triangle (where the surface folds): the nearest point.
+        let (t, region) = match chosen {
+            Some(found) => found,
+            None => {
+                let mut best: Option<(f64, u32, Region)> = None;
+                for &t in &candidates {
+                    let (q, region) = nearest_with_region(p, &self.work.corners(t));
+                    let d = norm(sub(p, q));
+                    if best.is_none_or(|(least, _, _)| d < least) {
+                        best = Some((d, t, region));
+                    }
+                }
+                let (_, t, region) = best?;
+                (t, region)
+            }
+        };
+        let ids = self.work.triangles[t as usize];
+        match region {
+            Region::Face => {
+                let before = self.work.corners(t);
+                let [a, b, c] = ids;
+                let corners = |u: u32, v: u32| [self.at(u), self.at(v), p];
+                let faces = [corners(a, b), corners(b, c), corners(c, a)];
+                if faces
+                    .iter()
+                    .any(|&face| normals_sign(face, before) != Ordering::Greater)
+                {
+                    return None;
+                }
+                let m = self.work.add_point(p);
+                self.protected.push(true);
+                self.work.remove_triangle(t);
+                let first = self.work.triangles.len();
+                let patch = self.work.patch[t as usize];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    self.work.add_triangle([u, v, m], patch);
+                }
+                self.cut_from(first, &[t, t, t]);
+                Some(m)
+            }
+            Region::Edge(i) => {
+                let (a, b) = (ids[i], ids[(i + 1) % 3]);
+                if self.barrier.contains(&key(a, b)) {
+                    return None;
+                }
+                for s in self.work.edge_triangles(a, b) {
+                    let before = self.work.corners(s);
+                    for gone in [a, b] {
+                        let after = self.work.with_point(s, gone, p);
+                        if normals_sign(after, before) != Ordering::Greater {
+                            return None;
+                        }
+                    }
+                }
+                Some(self.split(a, b, p))
+            }
+            Region::Corner(i) => {
+                let w = ids[i];
+                if self.protected[w as usize] {
+                    return None;
+                }
+                for &s in &self.work.around[w as usize] {
+                    let before = self.work.corners(s);
+                    let after = self.work.with_point(s, w, p);
+                    if normals_sign(after, before) != Ordering::Greater {
+                        return None;
+                    }
+                }
+                self.work.points[w as usize] = p;
+                self.protected[w as usize] = true;
+                Some(w)
+            }
+        }
+    }
+
+    /// Layers 6.5: cut edge `f` of the outer edge, from `p` to `q`, into
+    /// the triangles, along the plane through `p`, `q` and `p + n̄`.
+    /// Returns the points along the cut, from `p` to `q`. If the cut meets
+    /// the border, another edge of the outer edge, or does not reach `q`,
+    /// returns the other edges of the outer edge it met.
+    fn carve(&mut self, f: u32, p: u32, q: u32, np: Vec3, nq: Vec3) -> Result<Vec<u32>, Vec<u32>> {
+        let none = Vec::new;
+        let (pp, pq) = (self.at(p), self.at(q));
+        let normal = add(unit(np).ok_or_else(none)?, unit(nq).ok_or_else(none)?);
+        let m = cross(sub(pq, pp), normal);
+        if norm(m) == 0.0 {
+            return Err(none());
+        }
+        let third = add(pp, normal);
+        let side = |x: Vec3| orient(pp, pq, third, x);
+        let crossing = |a: Vec3, b: Vec3| {
+            let (fa, fb) = (dot(sub(a, pp), m), dot(sub(b, pp), m));
+            let t = fa / (fa - fb);
+            let x = add(a, scale(sub(b, a), t));
+            if t > 0.0 && t < 1.0 && x != a && x != b {
+                x
+            } else {
+                midpoint(a, b)
+            }
+        };
+        let mut steps = vec![At::Point(p)];
+        let mut visited: BTreeSet<u32> = BTreeSet::from([p]);
+        let mut crossed: BTreeSet<EdgeKey> = BTreeSet::new();
+        let mut at = At::Point(p);
+        let limit = 4 * self.work.triangles.len() + 16;
+        let mut arrived = false;
+        for _ in 0..limit {
+            match at {
+                At::Point(c) => {
+                    if c != p {
+                        steps.push(at);
+                    }
+                    if c == q {
+                        arrived = true;
+                        break;
+                    }
+                    if c != p && self.protected[c as usize] {
+                        let met = self.point_of.get(&c).cloned().unwrap_or_default();
+                        return Err(met.into_iter().filter(|&g| g != f).collect());
+                    }
+                    let pc = self.at(c);
+                    let toward = sub(pq, pc);
+                    let mut best: Option<(f64, At)> = None;
+                    let mut consider = |position: Vec3, next: At| {
+                        let d = sub(position, pc);
+                        let length = norm(d);
+                        if length == 0.0 {
+                            return;
+                        }
+                        let score = dot(d, toward) / length;
+                        if score > 0.0 && best.is_none_or(|(most, _)| score > most) {
+                            best = Some((score, next));
+                        }
+                    };
+                    for &t in &self.work.around[c as usize] {
+                        let tri = self.work.triangles[t as usize];
+                        let i = tri.iter().position(|&v| v == c).expect("a corner");
+                        let (x, y) = (tri[(i + 1) % 3], tri[(i + 2) % 3]);
+                        if x == q || y == q {
+                            if !self.barrier.contains(&key(c, q)) {
+                                best = Some((f64::INFINITY, At::Point(q)));
+                                break;
+                            }
+                            continue;
+                        }
+                        let (sx, sy) = (side(self.at(x)), side(self.at(y)));
+                        if sx == Ordering::Equal && !visited.contains(&x) {
+                            consider(self.at(x), At::Point(x));
+                        }
+                        if sy == Ordering::Equal && !visited.contains(&y) {
+                            consider(self.at(y), At::Point(y));
+                        }
+                        if sx != Ordering::Equal
+                            && sy != Ordering::Equal
+                            && sx != sy
+                            && !crossed.contains(&key(x, y))
+                        {
+                            consider(crossing(self.at(x), self.at(y)), At::Cross(x, y, t));
+                        }
+                    }
+                    let Some((_, next)) = best else {
+                        return Err(none());
+                    };
+                    if let At::Point(v) = next {
+                        visited.insert(v);
+                    }
+                    at = next;
+                }
+                At::Cross(a, b, from) => {
+                    if self.barrier.contains(&key(a, b)) {
+                        return Err(self.cut_by.get(&key(a, b)).copied().into_iter().collect());
+                    }
+                    if !crossed.insert(key(a, b)) {
+                        return Err(none());
+                    }
+                    steps.push(at);
+                    let others: Vec<u32> = self
+                        .work
+                        .edge_triangles(a, b)
+                        .into_iter()
+                        .filter(|&t| t != from)
+                        .collect();
+                    let &[t] = others.as_slice() else {
+                        return Err(none());
+                    };
+                    let z = self.work.third(t, a, b);
+                    let sz = side(self.at(z));
+                    at = if sz == Ordering::Equal {
+                        if !visited.insert(z) {
+                            return Err(none());
+                        }
+                        At::Point(z)
+                    } else if sz == side(self.at(a)) {
+                        At::Cross(z, b, t)
+                    } else {
+                        At::Cross(a, z, t)
+                    };
+                }
+            }
+        }
+        if !arrived {
+            return Err(none());
+        }
+        let mut path = vec![p];
+        for step in &steps[1..] {
+            match *step {
+                At::Point(v) => {
+                    if path.last() != Some(&v) {
+                        path.push(v);
+                    }
+                }
+                At::Cross(a, b, _) => {
+                    if self.work.edge_triangles(a, b).is_empty() {
+                        return Err(none());
+                    }
+                    let x = crossing(self.at(a), self.at(b));
+                    path.push(self.split(a, b, x));
+                }
+            }
+        }
+        for w in path.windows(2) {
+            if self.work.edge_triangles(w[0], w[1]).is_empty() {
+                return Err(none());
+            }
+        }
+        for w in path.windows(2) {
+            self.barrier.insert(key(w[0], w[1]));
+            self.cut_by.insert(key(w[0], w[1]), f);
+        }
+        for &v in &path {
+            self.protected[v as usize] = true;
+            let edges = self.point_of.entry(v).or_default();
+            if !edges.contains(&f) {
+                edges.push(f);
+            }
+        }
+        Ok(path)
+    }
+
+    /// The triangle with the edge from `a` to `b`, if there is one.
+    fn left_of(&self, a: u32, b: u32) -> Option<u32> {
+        self.work.around[a as usize].iter().copied().find(|&t| {
+            let tri = self.work.triangles[t as usize];
+            (0..3).any(|i| tri[i] == a && tri[(i + 1) % 3] == b)
+        })
+    }
+
+    /// The parts the cut triangles fall into, across edges that are not
+    /// barriers: a part for every live triangle.
+    fn parts(&self) -> Vec<usize> {
+        let mut part = vec![usize::MAX; self.work.triangles.len()];
+        let mut count = 0;
+        for start in 0..self.work.triangles.len() {
+            if !self.work.alive[start] || part[start] != usize::MAX {
+                continue;
+            }
+            part[start] = count;
+            let mut stack = vec![start as u32];
+            while let Some(t) = stack.pop() {
+                let [a, b, c] = self.work.triangles[t as usize];
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    if self.barrier.contains(&key(u, v)) {
+                        continue;
+                    }
+                    for s in self.work.edge_triangles(u, v) {
+                        if part[s as usize] == usize::MAX {
+                            part[s as usize] = count;
+                            stack.push(s);
+                        }
+                    }
+                }
+            }
+            count += 1;
+        }
+        part
+    }
+
+    /// Put the triangles back into the whole mesh, in place of those of the
+    /// patch. Returns the point of the whole mesh of every point.
+    fn write_back(&self, work: &mut Work, patch: u32) -> Vec<u32> {
+        for t in 0..work.triangles.len() {
+            if work.alive[t] && work.patch[t] == patch {
+                work.remove_triangle(t as u32);
+            }
+        }
+        let mut map = Vec::with_capacity(self.work.points.len());
+        for (v, &position) in self.work.points.iter().enumerate() {
+            match self.global.get(v) {
+                Some(&g) => {
+                    work.points[g as usize] = position;
+                    map.push(g);
+                }
+                None => map.push(work.add_point(position)),
+            }
+        }
+        for t in 0..self.work.triangles.len() {
+            if self.work.alive[t] {
+                let triangle = self.work.triangles[t].map(|v| map[v as usize]);
+                work.add_triangle(triangle, patch);
+            }
+        }
+        map
+    }
+}
+
+/// Most attempts at clearing the way for taking a cut point away, as for
+/// the points on ridges (guide 6.2, step 1).
+const REMOVE_ATTEMPTS: usize = 16;
+
+/// Layers 6.5: take away the points of a cut that are not its ends, by
+/// collapsing each along the cut (guide 6.2, step 1), so that the cut
+/// becomes one edge. A collapse is done if it keeps the connectivity and
+/// every triangle it changes faces as `facing`, a triangle of the patch,
+/// does. Returns false if a point cannot be taken away.
+fn remove_cut_points(work: &mut Work, path: &[u32], facing: [Vec3; 3]) -> bool {
+    let can = |work: &Work, gone: u32, kept: u32| {
+        let shared = work.edge_triangles(gone, kept);
+        if shared.is_empty() {
+            return false;
+        }
+        let mut opposite: Vec<u32> = shared.iter().map(|&t| work.third(t, gone, kept)).collect();
+        opposite.sort_unstable();
+        let near_kept = work.neighbors(kept);
+        let common: Vec<u32> = work
+            .neighbors(gone)
+            .into_iter()
+            .filter(|v| near_kept.binary_search(v).is_ok())
+            .collect();
+        if common != opposite {
+            return false;
+        }
+        let target = work.points[kept as usize];
+        work.around[gone as usize]
+            .iter()
+            .filter(|t| !shared.contains(t))
+            .all(|&t| normals_sign(work.with_point(t, gone, target), facing) == Ordering::Greater)
+    };
+    let blocking = |work: &Work, v: u32, w: u32| {
+        let opposite: Vec<u32> = work
+            .edge_triangles(v, w)
+            .iter()
+            .map(|&t| work.third(t, v, w))
+            .collect();
+        let near_w = work.neighbors(w);
+        work.neighbors(v)
+            .into_iter()
+            .find(|x| near_w.binary_search(x).is_ok() && !opposite.contains(x))
+    };
+    let previous = path[0];
+    for i in 1..path.len() - 1 {
+        let v = path[i];
+        let next = path[i + 1];
+        let mut done = false;
+        for _ in 0..REMOVE_ATTEMPTS {
+            if let Some(target) = [previous, next].into_iter().find(|&w| can(work, v, w)) {
+                work.collapse(v, target);
+                done = true;
+                break;
+            }
+            // Layers 6.5: flip the edges at the point until one triangle is
+            // left, and take that away. Flips that leave more than one
+            // may let a collapse through.
+            let before = work.around[v as usize].len();
+            if remove_by_flips(work, v, facing) {
+                done = true;
+                break;
+            }
+            if work.around[v as usize].len() < before {
+                continue;
+            }
+            let Some(blocking) = blocking(work, v, previous).or_else(|| blocking(work, v, next))
+            else {
+                break;
+            };
+            let middle = midpoint(work.points[v as usize], work.points[blocking as usize]);
+            work.split(v, blocking, middle);
+        }
+        if !done {
+            return false;
+        }
+    }
+    true
+}
+
+/// Layers 6.5: take a point of a cut away by flipping the edges at it,
+/// on the side of the cut that is kept, until one triangle is left, and
+/// taking that triangle away. A flip is done if both new triangles face as
+/// `facing` does. Returns false, with some edges flipped, if it cannot.
+fn remove_by_flips(work: &mut Work, v: u32, facing: [Vec3; 3]) -> bool {
+    let limit = 4 * work.around[v as usize].len() + 8;
+    for _ in 0..limit {
+        let around = work.around[v as usize].clone();
+        if let [last] = around[..] {
+            work.remove_triangle(last);
+            return true;
+        }
+        let mut flipped = false;
+        for w in work.neighbors(v) {
+            let Some((t0, t1, c, d)) = work.wings(v, w) else {
+                continue;
+            };
+            if c == d || !work.edge_triangles(c, d).is_empty() {
+                continue;
+            }
+            let p = |u: u32| work.points[u as usize];
+            // (v, w, c) and (w, v, d) become (v, d, c) and (d, w, c).
+            let faces = [[p(v), p(d), p(c)], [p(d), p(w), p(c)]];
+            if faces
+                .iter()
+                .all(|&face| normals_sign(face, facing) == Ordering::Greater)
+            {
+                work.replace_point(t0, w, d);
+                work.replace_point(t1, v, c);
+                flipped = true;
+                break;
+            }
+        }
+        if !flipped {
+            return false;
+        }
+    }
+    false
+}
+
+/// The outer edge cut into a patch (layers 6.5).
+struct Carved {
+    local: Local,
+    elements: Vec<Element>,
+    /// The point of `local` of every point of the layers put in by cutting.
+    inserted: BTreeMap<PointKey, u32>,
+    /// The edges of the outer edge, with their length.
+    frontier: Vec<(PointKey, PointKey, f64)>,
+    /// The edges of the border under the layers.
+    covered: BTreeSet<(u32, u32)>,
+}
+
+impl<'a> Builder<'a> {
+    /// Layers 6.5: cut the outer edge of the layers into the triangles of
+    /// the patch, find where layers meet or overlap, and take the
+    /// triangles under the layers away. On failure, the curves to lower.
+    fn attempt(&mut self, work: &Work, patch: u32, state: &State) -> Result<Carved, Vec<Item>> {
+        let elements = self.elements(state);
+        let mut uses: BTreeMap<(PointKey, PointKey), Vec<(usize, usize)>> = BTreeMap::new();
+        for (e, element) in elements.iter().enumerate() {
+            let n = element.corners.len();
+            for i in 0..n {
+                let (a, b) = (element.corners[i].key, element.corners[(i + 1) % n].key);
+                uses.entry((a.min(b), a.max(b))).or_default().push((e, i));
+            }
+        }
+        let ends = |(e, i): (usize, usize)| {
+            let corners = &elements[e].corners;
+            (corners[i], corners[(i + 1) % corners.len()])
+        };
+        let mut blame: Vec<Item> = Vec::new();
+        let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut frontier: Vec<(usize, usize)> = Vec::new();
+        for (&(a, b), list) in &uses {
+            let on_border = match (a, b) {
+                (PointKey::Grid(x), PointKey::Grid(y)) => self.segments.contains(&key(x, y)),
+                _ => false,
+            };
+            let opposite = list.len() == 2 && {
+                let (first, second) = (ends(list[0]), ends(list[1]));
+                first.0.key == second.1.key
+            };
+            // An edge of the border has faces of the layers on one side,
+            // or on both where the patch lies on both sides of its ridge.
+            if on_border && (list.len() == 1 || opposite) {
+                for &use_ in list {
+                    let (from, to) = ends(use_);
+                    if let (PointKey::Grid(x), PointKey::Grid(y)) = (from.key, to.key) {
+                        covered.insert((x, y));
+                    }
+                }
+            } else if !on_border && list.len() == 1 {
+                frontier.push(list[0]);
+            } else if on_border || !opposite {
+                // Faces of the layers lie on each other.
+                for &(e, i) in list {
+                    blame.extend(&elements[e].edges[i]);
+                }
+            }
+        }
+        if !blame.is_empty() {
+            return Err(blame);
+        }
+        frontier.sort_unstable();
+        let owners = |f: usize| elements[frontier[f].0].edges[frontier[f].1].clone();
+        let mut local = Local::cut(work, patch, &self.segments);
+        let mut inserted: BTreeMap<PointKey, u32> = BTreeMap::new();
+        // The edges of the outer edge at every point of it.
+        let mut at_point: BTreeMap<PointKey, Vec<usize>> = BTreeMap::new();
+        for (f, &edge) in frontier.iter().enumerate() {
+            let (from, to) = ends(edge);
+            for p in [from, to] {
+                at_point.entry(p.key).or_default().push(f);
+            }
+        }
+        // Edge by edge: put in its two ends, if they are not in yet, and
+        // cut it. Points further along are not in yet, so that a cut does
+        // not meet them where the outer edge goes straight on.
+        let mut paths = Vec::with_capacity(frontier.len());
+        for (f, &edge) in frontier.iter().enumerate() {
+            let (from, to) = ends(edge);
+            for p in [from, to] {
+                if inserted.contains_key(&p.key) {
+                    continue;
+                }
+                let local_point = match p.key {
+                    PointKey::Grid(g) => local.of_global.get(&g).copied(),
+                    _ => local.insert(p.at),
+                };
+                let edges = &at_point[&p.key];
+                match local_point {
+                    Some(v) => {
+                        inserted.insert(p.key, v);
+                        local
+                            .point_of
+                            .insert(v, edges.iter().map(|&g| g as u32).collect());
+                    }
+                    None => {
+                        return Err(edges.iter().flat_map(|&g| owners(g)).collect());
+                    }
+                }
+            }
+            let normal = |p: CurvePoint| area_normal(self.shape.corners(p.triangle));
+            match local.carve(
+                f as u32,
+                inserted[&from.key],
+                inserted[&to.key],
+                normal(from),
+                normal(to),
+            ) {
+                Ok(path) => paths.push(path),
+                Err(met) => {
+                    // Layers 6.5: both edges that met lose a layer at their ends.
+                    let mut blame = owners(f);
+                    blame.extend(met.iter().flat_map(|&g| owners(g as usize)));
+                    return Err(blame);
+                }
+            }
+        }
+        // Mark the parts: the side of the layers from the edges of the
+        // border under the layers and from the inner side of the outer
+        // edge; the other side from the rest (layers 6.5, overlaps).
+        let part = local.parts();
+        let count = part
+            .iter()
+            .filter(|&&p| p != usize::MAX)
+            .max()
+            .map_or(0, |&p| p + 1);
+        let (mut layer, mut rest) = (vec![false; count], vec![false; count]);
+        let (mut layer_side, mut rest_side) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+        for (f, path) in paths.iter().enumerate() {
+            for w in path.windows(2) {
+                if let Some(t) = local.left_of(w[0], w[1]) {
+                    layer[part[t as usize]] = true;
+                    layer_side[part[t as usize]].push(f);
+                }
+                if let Some(t) = local.left_of(w[1], w[0]) {
+                    rest[part[t as usize]] = true;
+                    rest_side[part[t as usize]].push(f);
+                }
+            }
+        }
+        for t in 0..local.work.triangles.len() {
+            if !local.work.alive[t] {
+                continue;
+            }
+            let [a, b, c] = local.work.triangles[t];
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if !local.border.contains(&key(u, v)) {
+                    continue;
+                }
+                let global = (local.global.get(u as usize), local.global.get(v as usize));
+                let under = matches!(global, (Some(&x), Some(&y)) if covered.contains(&(x, y)));
+                if under {
+                    layer[part[t]] = true;
+                } else {
+                    rest[part[t]] = true;
+                }
+            }
+        }
+        for p in 0..count {
+            if layer[p] && rest[p] {
+                let side = if rest_side[p].is_empty() {
+                    &layer_side[p]
+                } else {
+                    &rest_side[p]
+                };
+                blame.extend(side.iter().flat_map(|&f| owners(f)));
+            }
+        }
+        if !blame.is_empty() {
+            return Err(blame);
+        }
+        for t in 0..local.work.triangles.len() {
+            if local.work.alive[t] && layer[part[t]] {
+                local.work.remove_triangle(t as u32);
+            }
+        }
+        // Layers 6.5: the points cut in that are not grid points of the
+        // outer edge are taken away, as on ridges (guide 6.2, step 1).
+        for (f, path) in paths.iter().enumerate() {
+            let (p, q) = (path[0], path[path.len() - 1]);
+            if path.len() > 2 {
+                let facing = self.shape.corners(ends(frontier[f]).0.triangle);
+                if !remove_cut_points(&mut local.work, path, facing) {
+                    return Err(owners(f));
+                }
+            }
+            if local.work.edge_triangles(p, q).is_empty() {
+                return Err(owners(f));
+            }
+        }
+        let frontier = frontier
+            .iter()
+            .map(|&edge| {
+                let (from, to) = ends(edge);
+                (from.key, to.key, norm(sub(to.at, from.at)))
+            })
+            .collect();
+        Ok(Carved {
+            local,
+            elements,
+            inserted,
+            frontier,
+            covered,
+        })
+    }
+
+    /// The sides of the loops a curve belongs to, for the report.
+    fn walks_of(&self, key: CurveKey) -> Vec<(usize, usize)> {
+        let before =
+            |l: usize, s: usize| (s + self.loops[l].walks.len() - 1) % self.loops[l].walks.len();
+        let owner_arriving = |l: usize, s: usize| {
+            matches!(
+                self.loops[l].endings[s],
+                Some(
+                    Ending::Against {
+                        owner_arriving: true
+                    } | Ending::Block {
+                        owner_arriving: true
+                    } | Ending::Taper { arriving: true }
+                )
+            )
+        };
+        match key {
+            CurveKey::Normal { l, s, .. } => vec![(l, s)],
+            CurveKey::Owner { l, s, .. } => {
+                vec![(
+                    l,
+                    if owner_arriving(l, s) {
+                        before(l, s)
+                    } else {
+                        s
+                    },
+                )]
+            }
+            CurveKey::Other { l, s, .. } => {
+                vec![(
+                    l,
+                    if owner_arriving(l, s) {
+                        s
+                    } else {
+                        before(l, s)
+                    },
+                )]
+            }
+            CurveKey::Corner { l, s } => match self.loops[l].endings[s] {
+                Some(Ending::Bisector) => vec![(l, before(l, s)), (l, s)],
+                Some(Ending::Nothing) | None => Vec::new(),
+                _ => vec![(
+                    l,
+                    if owner_arriving(l, s) {
+                        before(l, s)
+                    } else {
+                        s
+                    },
+                )],
+            },
+        }
+    }
+}
+
+/// The grid points of a side of a ridge, in the order it is walked, with
+/// the normal of the patch at each (layers 6.3).
+fn walk_points(
+    shape: &Shape,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    ridge_points: &[Vec<u32>],
+    walk: Walk,
+) -> Vec<GridPoint> {
+    let chain = &graph.ridges[walk.ridge].points;
+    let last = chain.len() - 1;
+    let closed = chain[0] == chain[last];
+    // The points before and after point `c` of the ridge, as it is walked;
+    // at an end of an open ridge, the end itself (the caller puts in the
+    // normal at corners).
+    let around = |c: usize| {
+        let before = if c > 0 {
+            chain[c - 1]
+        } else if closed {
+            chain[last - 1]
+        } else {
+            chain[c]
+        };
+        let after = if c < last {
+            chain[c + 1]
+        } else if closed {
+            chain[1]
+        } else {
+            chain[c]
+        };
+        if walk.forward {
+            (before, after)
+        } else {
+            (after, before)
+        }
+    };
+    let points = &grid[walk.ridge];
+    let mut out: Vec<GridPoint> = points
+        .points
+        .iter()
+        .zip(&points.segments)
+        .zip(&ridge_points[walk.ridge])
+        .map(|((&at, &segment), &global)| {
+            let (a, b) = (chain[segment], chain[segment + 1]);
+            let at_point = |c: usize| {
+                let (u, w) = around(c);
+                shape.normal_between(u, chain[c], w)
+            };
+            let (normal, triangle) = if at == shape.mesh.points[a as usize] {
+                at_point(segment)
+            } else if at == shape.mesh.points[b as usize] {
+                at_point(segment + 1)
+            } else {
+                let (u, v) = if walk.forward { (a, b) } else { (b, a) };
+                let k = shape.half_edge(u, v).expect("the patch is on this side");
+                (area_normal(shape.corners(k)), k)
+            };
+            GridPoint {
+                at,
+                global,
+                normal,
+                triangle,
+            }
+        })
+        .collect();
+    if !walk.forward {
+        out.reverse();
+    }
+    out
+}
+
+/// Most attempts at cutting the outer edge of a patch. Every failed one
+/// lowers the number of layers somewhere, so this is reached only when
+/// something is wrong.
+const MAX_ATTEMPTS: usize = 1 << 16;
+
+/// Layers 6.3 to 6.6: make the layers of a patch. `work` is the mesh being
+/// made after its ridges got their grid points (guide 6.2, step 1); the
+/// triangles of the patch are replaced by those of the rest of it, outside
+/// the outer edge of the layers. `grid` and `ridge_points` are the grid
+/// points with the heights of the layers in them (layers 6.2), `placed`
+/// how many heights every ridge got at its ends, `size` the size field of
+/// the patch before the heights were put in.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_patch(
+    work: &mut Work,
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    ridge_points: &[Vec<u32>],
+    placed: &[[usize; 2]],
+    patch: u32,
+    size: &SizeField,
+    options: &SurfaceOptions,
+) -> Result<PatchLayers, Error> {
+    let shape = Shape::new(mesh, graph, patch);
+    let sides = ridge_sides(mesh, graph);
+    let loops = border_loops(&shape, graph, &sides, patch)
+        .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
+    let mut segments = BTreeSet::new();
+    let mut data = Vec::with_capacity(loops.len());
+    for border in loops {
+        let n = border.walks.len();
+        let mut points: Vec<Vec<GridPoint>> = border
+            .walks
+            .iter()
+            .map(|&w| walk_points(&shape, graph, grid, ridge_points, w))
+            .collect();
+        // At a corner, the normal of the patch from the triangles between
+        // the side that arrives and the side that leaves.
+        let chain = |w: Walk| {
+            let mut chain = graph.ridges[w.ridge].points.clone();
+            if !w.forward {
+                chain.reverse();
+            }
+            chain
+        };
+        for s in 0..n {
+            if border.angles[s].is_none() {
+                continue;
+            }
+            let before = chain(border.walks[(s + n - 1) % n]);
+            let after = chain(border.walks[s]);
+            let (normal, triangle) =
+                shape.normal_between(before[before.len() - 2], after[0], after[1]);
+            points[s][0].normal = normal;
+            points[s][0].triangle = triangle;
+            let previous = &mut points[(s + n - 1) % n];
+            let end = previous.len() - 1;
+            previous[end].normal = normal;
+            previous[end].triangle = triangle;
+        }
+        for side in &points {
+            for w in side.windows(2) {
+                segments.insert(key(w[0].global, w[1].global));
+            }
+        }
+        let settings: Vec<Option<LayerSetting>> = border
+            .walks
+            .iter()
+            .map(|w| setting_of(options, w.ridge, w.side()))
+            .collect();
+        let mut endings = Vec::with_capacity(n);
+        let mut reach = Vec::with_capacity(n);
+        for s in 0..n {
+            let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
+            let ending = border.angles[s].map(|angle| {
+                Ending::at(
+                    angle,
+                    options.corner_angle_deg,
+                    (settings[(s + n - 1) % n], graph.ridges[a.ridge].id),
+                    (settings[s], graph.ridges[b.ridge].id),
+                )
+            });
+            // The heights the arriving side got at its end, and the
+            // leaving side at its start.
+            let on_a = placed[a.ridge][a.finish_end()];
+            let on_b = placed[b.ridge][b.start_end()];
+            reach.push(match ending {
+                Some(Ending::Against {
+                    owner_arriving: true,
+                }) => (on_b, 0),
+                Some(Ending::Against {
+                    owner_arriving: false,
+                }) => (on_a, 0),
+                Some(Ending::Block {
+                    owner_arriving: true,
+                }) => (on_b, on_a),
+                Some(Ending::Block {
+                    owner_arriving: false,
+                }) => (on_a, on_b),
+                _ => (0, 0),
+            });
+            endings.push(ending);
+        }
+        data.push(LoopData {
+            walks: border.walks,
+            points,
+            settings,
+            angles: border.angles,
+            endings,
+            reach,
+        });
+    }
+    let mut builder = Builder {
+        shape,
+        size,
+        loops: data,
+        curves: BTreeMap::new(),
+        blocks: BTreeMap::new(),
+        valid: BTreeMap::new(),
+        segments,
+    };
+    let mut start = State::default();
+    for (l, lp) in builder.loops.iter().enumerate() {
+        for (s, ending) in lp.endings.iter().enumerate() {
+            if matches!(ending, Some(Ending::Block { .. })) {
+                start.blocks.insert((l, s), lp.reach[s]);
+            }
+        }
+    }
+    let mut state = start.clone();
+    let mut carved = None;
+    for _ in 0..MAX_ATTEMPTS {
+        while builder.round(&mut state, false) {}
+        match builder.attempt(work, patch, &state) {
+            Ok(done) => {
+                carved = Some(done);
+                break;
+            }
+            Err(blame) => {
+                // Layers 6.4, condition 5: one layer less where they met.
+                let mut lowered = false;
+                for item in blame {
+                    let count = state.count(item);
+                    if count > 0 {
+                        lowered |= state.lower(item, count - 1);
+                    }
+                }
+                if !lowered {
+                    return Err(Error::Failed(format!(
+                        "patch {patch}: the outer edge of the layers cannot be cut into it"
+                    )));
+                }
+            }
+        }
+    }
+    let Some(carved) = carved else {
+        return Err(Error::Failed(format!(
+            "patch {patch}: the layers did not settle"
+        )));
+    };
+    let map = carved.local.write_back(work, patch);
+    // The faces, by points of the mesh or points of their own.
+    let mut own: BTreeMap<PointKey, u32> = BTreeMap::new();
+    let mut points = Vec::new();
+    let mut faces = Vec::with_capacity(carved.elements.len());
+    for element in &carved.elements {
+        let corners = element
+            .corners
+            .iter()
+            .map(|p| match p.key {
+                PointKey::Grid(g) => LayerCorner::Mesh(g),
+                key => match carved.inserted.get(&key) {
+                    Some(&v) => LayerCorner::Mesh(map[v as usize]),
+                    None => LayerCorner::Own(*own.entry(key).or_insert_with(|| {
+                        points.push(p.at);
+                        points.len() as u32 - 1
+                    })),
+                },
+            })
+            .collect();
+        faces.push(corners);
+    }
+    // The report (layers 5.2, L3, L5 and L6).
+    let mut plan = start;
+    while builder.round(&mut plan, true) {}
+    let sequences = builder.sequences(&state);
+    let mut max_step = 0;
+    for seq in &sequences {
+        for (a, b) in seq.pairs() {
+            max_step = max_step.max(state.count(a).abs_diff(state.count(b)) as u32);
+        }
+    }
+    let mut lengths: BTreeMap<PointKey, Vec<f64>> = BTreeMap::new();
+    for &(a, b, length) in &carved.frontier {
+        lengths.entry(a).or_default().push(length);
+        lengths.entry(b).or_default().push(length);
+    }
+    let mut tops = Vec::new();
+    let mut report: BTreeMap<(usize, usize), (u32, u32, Vec<Vec3>)> = BTreeMap::new();
+    for item in sequences.iter().flat_map(|seq| &seq.items) {
+        let curve = &builder.curves[&item.key];
+        let m = state.count(*item);
+        if m > 0
+            && let Some(at) = lengths.get(&curve.points[m].key)
+        {
+            let height = norm(sub(curve.points[m].at, curve.points[m - 1].at));
+            tops.push((height, at.iter().sum::<f64>() / at.len() as f64));
+        }
+        let fewer = plan.counts.get(&item.key).is_some_and(|&want| m < want)
+            || match item.tie {
+                Tie::Own => false,
+                Tie::Alpha(l, s) | Tie::Beta(l, s) => state.blocks[&(l, s)] != plan.blocks[&(l, s)],
+            };
+        for walk in builder.walks_of(item.key) {
+            let entry = report.entry(walk).or_insert((u32::MAX, 0, Vec::new()));
+            if !matches!(item.key, CurveKey::Corner { .. }) {
+                entry.0 = entry.0.min(m as u32);
+                entry.1 = entry.1.max(m as u32);
+            }
+            if fewer {
+                entry.2.push(curve.points[0].at);
+            }
+        }
+    }
+    let mut side_reports = Vec::new();
+    for (l, lp) in builder.loops.iter().enumerate() {
+        for (s, walk) in lp.walks.iter().enumerate() {
+            let Some(setting) = lp.settings[s] else {
+                continue;
+            };
+            let (least, most, fewer) = report.remove(&(l, s)).unwrap_or((0, 0, Vec::new()));
+            side_reports.push(SideLayers {
+                ridge: graph.ridges[walk.ridge].id,
+                side: walk.side(),
+                patch,
+                wanted: setting.layers,
+                least: if least == u32::MAX { 0 } else { least },
+                most,
+                fewer,
+            });
+        }
+    }
+    Ok(PatchLayers {
+        patch,
+        faces,
+        points,
+        sides: side_reports,
+        max_step,
+        tops,
+        covered: carved.covered.iter().map(|&(a, b)| key(a, b)).collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ridge::{RidgeOptions, RidgeSet};
+    use crate::spacing::distribute_points;
+    use crate::surface::{SurfaceCheck, SurfaceMesh, check_surface, generate_surface};
+
+    /// A flat square of side 1 in the xy plane, facing +z, in `n` by `n`
+    /// squares of two triangles each.
+    pub(crate) fn square(n: usize) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        for j in 0..=n {
+            for i in 0..=n {
+                mesh.points
+                    .push([i as f64 / n as f64, j as f64 / n as f64, 0.0]);
+            }
+        }
+        let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+        for j in 0..n {
+            for i in 0..n {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        mesh
+    }
+
+    pub(crate) struct Case {
+        pub mesh: TriMesh,
+        pub ridges: RidgeSet,
+        pub size: f64,
+    }
+
+    impl Case {
+        pub fn new(mesh: TriMesh, size: f64) -> Self {
+            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+            Case { mesh, ridges, size }
+        }
+
+        /// The ridge whose points all satisfy `on`, and the side of it with
+        /// a patch.
+        pub fn ridge(&self, on: impl Fn(Vec3) -> bool) -> usize {
+            self.ridges
+                .lines()
+                .iter()
+                .position(|line| {
+                    line.points
+                        .iter()
+                        .all(|&v| on(self.mesh.points[v as usize]))
+                })
+                .expect("a ridge there")
+        }
+
+        /// Set layers on the side of ridge `r` that faces `patch_point`'s
+        /// patch... here simply: on every side of the ridge with a patch.
+        pub fn layer(&mut self, r: usize, setting: LayerSetting) {
+            let graph = self.ridges.graph(&self.mesh);
+            let sides = ridge_sides(&self.mesh, &graph);
+            let mut layers = self.ridges.lines()[r].layers;
+            for side in RidgeSide::BOTH {
+                if sides[r][side.index()].is_some() {
+                    layers.set(side, Some(setting));
+                }
+            }
+            self.ridges.set_layers(r, layers);
+        }
+
+        pub fn run(&self) -> (SurfaceMesh, SurfaceCheck, Vec<RidgePoints>) {
+            let graph = self.ridges.graph(&self.mesh);
+            let grid = distribute_points(&self.mesh, &self.ridges, self.size).unwrap();
+            let mut options = SurfaceOptions::new(self.size);
+            options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            let result = generate_surface(&self.mesh, &graph, &grid, &options).unwrap();
+            let check = check_surface(&self.mesh, &graph, &grid, &options, &result);
+            let layered = layer_grid(&self.mesh, &graph, &grid, &options).unwrap();
+            (result, check, layered)
+        }
+    }
+
+    fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
+        LayerSetting {
+            first_height,
+            growth,
+            layers,
+        }
+    }
+
+    /// Write a mesh for looking at, when `PMESH_DUMP` names a folder.
+    pub(crate) fn dump(name: &str, result: &SurfaceMesh) {
+        if let Ok(folder) = std::env::var("PMESH_DUMP") {
+            let path = std::path::Path::new(&folder).join(format!("{name}.obj"));
+            crate::io::write_surface_mesh(&path, result, crate::io::vtk::VtkEncoding::Ascii)
+                .unwrap();
+        }
+    }
+
+    fn has_point(mesh: &TriMesh, p: Vec3) -> bool {
+        mesh.points.iter().any(|q| norm(sub(*q, p)) < 1e-12)
+    }
+
+    // Layers 6.9 (required): layers on one side of a flat square.
+    #[test]
+    fn layers_on_one_side_of_a_square() {
+        let mut case = Case::new(square(4), 0.1);
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.01, 1.2, 5);
+        case.layer(bottom, layers);
+        let (result, check, grid) = case.run();
+        dump("one_side", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        // The points of the layers are at the heights over the grid points
+        // of the ridge, away from its ends.
+        for x in [0.3, 0.5, 0.7] {
+            for &h in &s[1..] {
+                assert!(
+                    has_point(&result.mesh, [x, h, 0.0]),
+                    "no point at ({x}, {h})"
+                );
+            }
+        }
+        // The sides next to it got grid points at the heights (6.2).
+        for x in [0.0, 1.0] {
+            let side = case.ridge(|p| p[0] == x);
+            for &h in &s[1..] {
+                assert!(
+                    grid[side].points.iter().any(|p| (p[1] - h).abs() < 1e-12),
+                    "ridge at x = {x} has no grid point at {h}"
+                );
+            }
+        }
+        let layers_check = check.layers.expect("layers");
+        assert_eq!(layers_check.not_convex, 0);
+        assert!(layers_check.max_step <= 1);
+        assert_eq!(layers_check.quads, 10 * 5, "{layers_check:#?}");
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::tests::{Case, dump, square};
+    use super::*;
+    use crate::ridge::RidgeSet;
+    use crate::surface::RidgeLayers;
+
+    fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
+        LayerSetting {
+            first_height,
+            growth,
+            layers,
+        }
+    }
+
+    fn near(mesh: &TriMesh, p: Vec3) -> bool {
+        mesh.points.iter().any(|q| norm(sub(*q, p)) < 1e-9)
+    }
+
+    /// A flat mesh of unit squares (two triangles each) at the cells
+    /// `(i, j)` that `keep` takes, scaled by `cell`.
+    fn cells(nx: usize, ny: usize, cell: f64, keep: impl Fn(usize, usize) -> bool) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        let mut index = BTreeMap::new();
+        let mut at = |mesh: &mut TriMesh, i: usize, j: usize| {
+            *index.entry((i, j)).or_insert_with(|| {
+                mesh.points.push([i as f64 * cell, j as f64 * cell, 0.0]);
+                mesh.points.len() as u32 - 1
+            })
+        };
+        for j in 0..ny {
+            for i in 0..nx {
+                if keep(i, j) {
+                    let (a, b, c, d) = (
+                        at(&mut mesh, i, j),
+                        at(&mut mesh, i + 1, j),
+                        at(&mut mesh, i + 1, j + 1),
+                        at(&mut mesh, i, j + 1),
+                    );
+                    mesh.triangles.push([a, b, c]);
+                    mesh.triangles.push([a, c, d]);
+                }
+            }
+        }
+        mesh
+    }
+
+    // Layers 6.9 (required): two sides at a right angle with different
+    // layers meet in a block.
+    #[test]
+    fn layers_at_a_right_angle_make_a_block() {
+        let mut case = Case::new(square(4), 0.1);
+        let (bottom, left) = (case.ridge(|p| p[1] == 0.0), case.ridge(|p| p[0] == 0.0));
+        let (a, b) = (setting(0.01, 1.2, 4), setting(0.02, 1.1, 3));
+        case.layer(bottom, a);
+        case.layer(left, b);
+        let (result, check, grid) = case.run();
+        dump("block", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let (sa, sb) = (a.distances(), b.distances());
+        for &h in &sa[1..] {
+            assert!(grid[left].points.iter().any(|p| (p[1] - h).abs() < 1e-12));
+        }
+        for &h in &sb[1..] {
+            assert!(grid[bottom].points.iter().any(|p| (p[0] - h).abs() < 1e-12));
+        }
+        // The block: a point at the height of each layer from both sides.
+        for &x in &sb[1..] {
+            for &y in &sa[1..] {
+                assert!(
+                    near(&result.mesh, [x, y, 0.0]),
+                    "no block point at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    // Layers 6.9 (required): two sides with layers around an outward
+    // corner of 270 degrees.
+    #[test]
+    fn layers_around_an_outward_corner() {
+        // An L: the cell (1, 1) of a 2 by 2 block is missing.
+        let mut case = Case::new(cells(2, 2, 1.0, |i, j| (i, j) != (1, 1)), 0.1);
+        let one = |x: f64| x == 1.0;
+        let a = case.ridge(|p| one(p[1]) && p[0] >= 1.0);
+        let b = case.ridge(|p| one(p[0]) && p[1] >= 1.0);
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(a, layers);
+        case.layer(b, layers);
+        let (result, check, _) = case.run();
+        dump("outward", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        // The curve from the corner halves the angle: its points are as far
+        // from both sides as the layers.
+        for &h in &layers.distances()[1..] {
+            assert!(
+                near(&result.mesh, [1.0 - h, 1.0 - h, 0.0]),
+                "no point at {h}"
+            );
+        }
+    }
+
+    // Layers 6.9 (required): layers end where their ridge goes on flat
+    // into one without layers.
+    #[test]
+    fn layers_end_on_a_flat_corner() {
+        let mesh = cells(4, 2, 0.5, |_, _| true);
+        let mut case = Case::new(mesh, 0.1);
+        // Cut the bottom at (1, 0) by a ridge across the rectangle.
+        case.ridges = RidgeSet::default();
+        let point = |x: f64, y: f64| {
+            case.mesh
+                .points
+                .iter()
+                .position(|p| p[0] == x && p[1] == y)
+                .unwrap() as u32
+        };
+        let paths = [
+            vec![point(0.0, 0.0), point(0.5, 0.0), point(1.0, 0.0)],
+            vec![point(1.0, 0.0), point(1.5, 0.0), point(2.0, 0.0)],
+            vec![point(2.0, 0.0), point(2.0, 0.5), point(2.0, 1.0)],
+            vec![
+                point(2.0, 1.0),
+                point(1.5, 1.0),
+                point(1.0, 1.0),
+                point(0.5, 1.0),
+                point(0.0, 1.0),
+            ],
+            vec![point(0.0, 1.0), point(0.0, 0.5), point(0.0, 0.0)],
+        ];
+        for path in &paths {
+            case.ridges.add(path);
+        }
+        let left = case.ridge(|p| p[1] == 0.0 && p[0] <= 1.0);
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(left, layers);
+        let (result, check, _) = case.run();
+        dump("flat_end", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let found = check.layers.unwrap();
+        assert!(found.max_step <= 1);
+        let s = layers.distances();
+        // No layer at the end; one at the grid point before it.
+        assert!(!near(&result.mesh, [1.0, s[1], 0.0]));
+        assert!(near(&result.mesh, [0.9, s[1], 0.0]));
+        assert!(!near(&result.mesh, [0.9, s[2], 0.0]));
+        assert!(near(&result.mesh, [0.5, s[4], 0.0]));
+    }
+
+    // Layers 6.9 (required): layers from two sides that face each other
+    // across a narrow gap are made fewer, without meeting, and the places
+    // are told of.
+    #[test]
+    fn layers_across_a_narrow_gap_are_fewer() {
+        let mesh = cells(10, 1, 0.1, |_, _| true);
+        let mut case = Case::new(mesh, 0.05);
+        let (bottom, top) = (case.ridge(|p| p[1] == 0.0), case.ridge(|p| p[1] == 0.1));
+        let layers = setting(0.01, 1.3, 6);
+        case.layer(bottom, layers);
+        case.layer(top, layers);
+        let (result, check, _) = case.run();
+        dump("narrow", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        assert_eq!(check.self_intersections, 0);
+        let found = check.layers.unwrap();
+        for side in &found.sides {
+            assert!(side.most < 6, "{side:?}");
+            assert!(!side.fewer.is_empty(), "{side:?}");
+        }
+        // The same every time (layers 6.9, L4).
+        let again = case.run().0;
+        assert_eq!(again, result);
+    }
+
+    // Layers 6.9 (required): different layers on the two sides of a ridge.
+    #[test]
+    fn layers_on_both_sides_of_a_ridge() {
+        let mut case = Case::new(square(4), 0.1);
+        let middle: Vec<u32> = (0..=4)
+            .map(|j| {
+                case.mesh
+                    .points
+                    .iter()
+                    .position(|p| p[0] == 0.5 && p[1] == j as f64 / 4.0)
+                    .unwrap() as u32
+            })
+            .collect();
+        case.ridges.add(&middle);
+        let r = case.ridge(|p| p[0] == 0.5);
+        let graph = case.ridges.graph(&case.mesh);
+        let sides = ridge_sides(&case.mesh, &graph);
+        assert!(sides[r][0].is_some() && sides[r][1].is_some() && sides[r][0] != sides[r][1]);
+        let (a, b) = (setting(0.01, 1.2, 4), setting(0.02, 1.1, 3));
+        let mut both = RidgeLayers::default();
+        both.set(RidgeSide::Left, Some(a));
+        both.set(RidgeSide::Right, Some(b));
+        case.ridges.set_layers(r, both);
+        let (result, check, _) = case.run();
+        dump("both_sides", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        // The ridge goes up (or down); its left is where `a` is.
+        let line = &case.ridges.lines()[r];
+        let up = case.mesh.points[line.points[1] as usize][1]
+            > case.mesh.points[line.points[0] as usize][1];
+        let (west, east) = if up { (a, b) } else { (b, a) };
+        for &h in &west.distances()[1..] {
+            assert!(
+                near(&result.mesh, [0.5 - h, 0.5, 0.0]),
+                "no point west at {h}"
+            );
+        }
+        for &h in &east.distances()[1..] {
+            assert!(
+                near(&result.mesh, [0.5 + h, 0.5, 0.0]),
+                "no point east at {h}"
+            );
+        }
+    }
+
+    /// A quarter of a cylinder of radius 1 around the z axis, between
+    /// heights 0 and 1, facing out.
+    fn quarter_cylinder(n: usize) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        for j in 0..=n {
+            for i in 0..=n {
+                let a = std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
+                mesh.points.push([a.cos(), a.sin(), j as f64 / n as f64]);
+            }
+        }
+        let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+        for j in 0..n {
+            for i in 0..n {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        mesh
+    }
+
+    // Layers 6.9 (required): layers on a curved patch lie on it.
+    #[test]
+    fn layers_on_a_curved_patch() {
+        let mut case = Case::new(quarter_cylinder(12), 0.08);
+        let bottom = case.ridge(|p| p[2] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 5));
+        let (result, check, _) = case.run();
+        dump("cylinder", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let surface = Bvh::new(
+            (0..case.mesh.triangles.len())
+                .map(|t| case.mesh.corners(t))
+                .collect(),
+        );
+        for &q in &result.layers.quads {
+            for v in result.quads.corners[q as usize] {
+                let p = result.mesh.points[v as usize];
+                let (_, d) = surface.nearest(p).unwrap();
+                assert!(d < 1e-12, "a point of the layers is {d} off the surface");
+            }
+        }
+        assert!(check.layers.unwrap().not_convex == 0);
+    }
+
+    // Layers 6.9 (required): layers stop where their height reaches the
+    // size field.
+    #[test]
+    fn layers_stop_at_the_size_field() {
+        let mut case = Case::new(square(4), 0.1);
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        case.layer(bottom, setting(0.02, 2.0, 8));
+        let (result, check, _) = case.run();
+        dump("size_field", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let side = &check.layers.unwrap().sides[0];
+        // Heights 0.02, 0.04, 0.08, 0.16: the fourth reaches the size of
+        // about 0.1 there.
+        assert_eq!(side.most, 3, "{side:?}");
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::tests::{Case, dump};
+    use super::*;
+
+    /// A tube of radius 1 around the z axis, between heights 0 and 1, open
+    /// at both ends and facing out: its ridges are two loops without
+    /// corners.
+    fn tube(n: usize, m: usize) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        for j in 0..=m {
+            for i in 0..n {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                mesh.points.push([a.cos(), a.sin(), j as f64 / m as f64]);
+            }
+        }
+        let at = |i: usize, j: usize| (j * n + i % n) as u32;
+        for j in 0..m {
+            for i in 0..n {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        mesh
+    }
+
+    #[test]
+    fn layers_along_a_loop_without_corners() {
+        let mut case = Case::new(tube(24, 6), 0.1);
+        let bottom = case.ridge(|p| p[2] == 0.0);
+        assert!(case.ridges.lines()[bottom].is_closed());
+        let layers = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 5,
+        };
+        case.layer(bottom, layers);
+        let (result, check, _) = case.run();
+        dump("tube", &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let found = check.layers.unwrap();
+        assert_eq!(
+            (found.sides[0].least, found.sides[0].most),
+            (5, 5),
+            "{found:#?}"
+        );
+        assert_eq!(found.triangles, 0);
+    }
+}

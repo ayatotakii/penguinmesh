@@ -557,13 +557,24 @@ pub fn angle_color(degrees: f32) -> [f32; 3] {
 /// A light, distinct colour per patch. Neighbouring indices get hues far
 /// apart by stepping around the colour wheel with the golden ratio.
 fn patch_color(patch: u32) -> [f32; 3] {
+    patch_srgb(patch).map(srgb_to_linear)
+}
+
+/// The colour of a patch as the view draws it, in sRGB from 0 to 1.
+fn patch_srgb(patch: u32) -> [f32; 3] {
     let hue = (patch as f32 * 0.618_034).fract();
     let (saturation, value) = (0.28, 0.92);
     let k = |n: f32| {
         let k = (n + hue * 6.0) % 6.0;
         value - value * saturation * k.min(4.0 - k).clamp(0.0, 1.0)
     };
-    [k(5.0), k(3.0), k(1.0)].map(srgb_to_linear)
+    [k(5.0), k(3.0), k(1.0)]
+}
+
+/// The colour of a patch, to show it beside its number in the panels.
+pub fn patch_swatch(patch: u32) -> eframe::egui::Color32 {
+    let [r, g, b] = patch_srgb(patch).map(|c| (c * 255.0).round() as u8);
+    eframe::egui::Color32::from_rgb(r, g, b)
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {

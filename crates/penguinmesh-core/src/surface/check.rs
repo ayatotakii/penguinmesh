@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::size_field::{MAX_GRID_CELLS, boundary_edges, size_fields};
 use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
-use super::{Face, PatchMethod, SurfaceMesh, SurfaceOptions};
+use super::{Face, PatchMethod, SideLayers, SurfaceMesh, SurfaceOptions};
 use crate::TriMesh;
 use crate::bvh::Bvh;
 use crate::math::{Vec3, cross, dot, sub};
@@ -19,8 +19,8 @@ use crate::volume::predicates::orient;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SurfaceCheck {
     pub points: usize,
-    /// Triangles, without those that are halves of quadrilaterals. The
-    /// measures of triangles below are of these.
+    /// Triangles, without those that are halves of quadrilaterals and
+    /// those of the layers. The measures of triangles below are of these.
     pub triangles: usize,
     /// R1: every grid point of every ridge is a mesh point at the same
     /// position, and consecutive grid points are joined by an edge.
@@ -52,6 +52,35 @@ pub struct SurfaceCheck {
     /// The measures of the quadrilaterals, if there are any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quads: Option<QuadCheck>,
+    /// The measures of the layers, if there are any (theory: layers 5.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayerCheck>,
+}
+
+/// Measurements of the layers along ridges (theory: layers 5.2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayerCheck {
+    pub quads: usize,
+    pub triangles: usize,
+    /// L2 (required): quadrilaterals of the layers with a corner whose
+    /// Jacobian is not positive, decided exactly.
+    pub not_convex: usize,
+    /// L3 (required): the most layers by which neighbouring growth curves
+    /// differ.
+    pub max_step: u32,
+    /// L5: what was made on every side of a ridge with layers, with the
+    /// places where growth curves have fewer layers than their ends allow.
+    pub sides: Vec<SideLayers>,
+    /// L6: the smallest and the mean `q_J` of the quadrilaterals of the
+    /// layers.
+    pub min_scaled_jacobian: f64,
+    pub mean_scaled_jacobian: f64,
+    /// L6: the height of the last layer divided by the length of the edges
+    /// of the outer edge, smallest and largest.
+    pub min_height_ratio: f64,
+    pub max_height_ratio: f64,
+    /// The smallest angle of the triangles of the layers, in degrees.
+    pub min_triangle_angle_deg: f64,
 }
 impl SurfaceCheck {
     /// Whether the properties that are required hold (guide 5.2;
@@ -63,6 +92,10 @@ impl SurfaceCheck {
             && self.self_intersections == 0
             && self.folds == 0
             && self.quads.as_ref().is_none_or(|q| q.not_convex == 0)
+            && self
+                .layers
+                .as_ref()
+                .is_none_or(|l| l.not_convex == 0 && l.max_step <= 1)
     }
 }
 
@@ -127,6 +160,9 @@ pub fn check_surface(
     options: &SurfaceOptions,
     result: &SurfaceMesh,
 ) -> SurfaceCheck {
+    // Layers 5.2, L1: the grid points include the heights of the layers.
+    let layered = super::layers::layer_grid(mesh, graph, grid, options);
+    let grid = layered.as_deref().unwrap_or(grid);
     let out = &result.mesh;
     let triangles: Vec<([u32; 3], u32)> = out
         .triangles
@@ -161,13 +197,43 @@ pub fn check_surface(
         });
 
     let boundary = boundary_edges(triangles.iter().copied(), &result.ridge_points);
-    let sizes = size_fields(
-        &out.points,
-        &triangles,
-        &boundary,
-        graph.patches.len(),
-        options,
-    );
+    // The size field, as the triangles off the layers were made with: the
+    // outer edges of the layers are borders (layers 6.6).
+    let off_layers: Vec<([u32; 3], u32)> = {
+        let mut of_layers = vec![false; out.triangles.len()];
+        for &q in &result.layers.quads {
+            for t in result.quads.triangles[q as usize] {
+                of_layers[t as usize] = true;
+            }
+        }
+        for &t in &result.layers.triangles {
+            of_layers[t as usize] = true;
+        }
+        triangles
+            .iter()
+            .zip(&of_layers)
+            .filter(|&(_, &layer)| !layer)
+            .map(|(&t, _)| t)
+            .collect()
+    };
+    let sizes = if result.layers.quads.is_empty() && result.layers.triangles.is_empty() {
+        size_fields(
+            &out.points,
+            &triangles,
+            &boundary,
+            graph.patches.len(),
+            options,
+        )
+    } else {
+        let borders = boundary_edges(off_layers.iter().copied(), &result.ridge_points);
+        size_fields(
+            &out.points,
+            &off_layers,
+            &borders,
+            graph.patches.len(),
+            options,
+        )
+    };
     let mut on_boundary = vec![false; out.points.len()];
     for &(a, b) in &boundary {
         on_boundary[a as usize] = true;
@@ -196,14 +262,23 @@ pub fn check_surface(
         let centre = scale(add(add(corners[0], corners[1]), corners[2]), 1.0 / 3.0);
         deviation = deviation.max(away(centre));
     }
+    // The triangles of the layers where the number of layers changes: they
+    // belong to the layers, whose measures are their own (layers 5.2, L6),
+    // and are left out of those of the triangles.
+    let mut of_layers = vec![false; out.triangles.len()];
+    for &t in &result.layers.triangles {
+        of_layers[t as usize] = true;
+    }
     // The edges of the faces, without the diagonals of quadrilaterals,
-    // with their patch and whether they are an edge of a quadrilateral.
+    // with their patch and whether they are an edge of a quadrilateral
+    // (or of a triangle of the layers).
     let mut face_edges: Vec<(EdgeKey, u32, bool)> = Vec::new();
     for (face, &patch) in faces.iter().zip(&face_patch) {
         match *face {
             Face::Triangle(t) => {
                 let [a, b, c] = out.triangles[t as usize];
-                face_edges.extend([(a, b), (b, c), (c, a)].map(|(u, v)| (key(u, v), patch, false)));
+                let layer = of_layers[t as usize];
+                face_edges.extend([(a, b), (b, c), (c, a)].map(|(u, v)| (key(u, v), patch, layer)));
             }
             Face::Quad(q) => {
                 let c = result.quads.corners[q as usize];
@@ -242,6 +317,11 @@ pub fn check_surface(
     let mut dominant_angle = f64::INFINITY;
     for (face, &patch) in faces.iter().zip(&face_patch) {
         match *face {
+            Face::Triangle(t) if of_layers[t as usize] => {
+                for v in out.triangles[t as usize] {
+                    in_triangle[v as usize] = true;
+                }
+            }
             Face::Triangle(t) => {
                 let corners = out.corners(t as usize);
                 let angle = triangle_min_angle_deg(&corners);
@@ -320,7 +400,49 @@ pub fn check_surface(
                 .sum()
         },
         quads,
+        layers: check_layers(result),
     }
+}
+
+/// Layers 5.2, L2, L3, L5 and L6.
+fn check_layers(result: &SurfaceMesh) -> Option<LayerCheck> {
+    let layers = &result.layers;
+    if layers.sides.is_empty() {
+        return None;
+    }
+    let mut not_convex = 0;
+    let (mut least, mut sum) = (f64::INFINITY, 0.0);
+    for &q in &layers.quads {
+        let p = result.quads.corners[q as usize].map(|v| result.mesh.points[v as usize]);
+        if !quad_corners_positive(&p) {
+            not_convex += 1;
+        }
+        let jacobian = quad_quality(&p).scaled_jacobian;
+        least = least.min(jacobian);
+        sum += jacobian;
+    }
+    let ratios = layers.tops.iter().map(|&(height, along)| height / along);
+    let min_triangle_angle_deg = layers
+        .triangles
+        .iter()
+        .map(|&t| triangle_min_angle_deg(&result.mesh.corners(t as usize)))
+        .fold(f64::INFINITY, f64::min);
+    Some(LayerCheck {
+        quads: layers.quads.len(),
+        triangles: layers.triangles.len(),
+        not_convex,
+        max_step: layers.max_step,
+        sides: layers.sides.clone(),
+        min_scaled_jacobian: if layers.quads.is_empty() { 1.0 } else { least },
+        mean_scaled_jacobian: if layers.quads.is_empty() {
+            1.0
+        } else {
+            sum / layers.quads.len() as f64
+        },
+        min_height_ratio: ratios.clone().fold(f64::INFINITY, f64::min),
+        max_height_ratio: ratios.fold(0.0, f64::max),
+        min_triangle_angle_deg,
+    })
 }
 
 /// quad-surface-meshing 5.2, P3, P8 to P10, over the quadrilaterals of a mesh.

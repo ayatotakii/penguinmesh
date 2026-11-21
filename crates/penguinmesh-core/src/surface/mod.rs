@@ -11,6 +11,8 @@
 
 mod check;
 mod dominant;
+mod layer_setting;
+mod layers;
 mod operations;
 pub(crate) mod size_field;
 mod structured;
@@ -22,9 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub use check::{
-    DominantCheck, QuadCheck, SurfaceCheck, check_surface, intersecting_triangles,
+    DominantCheck, LayerCheck, QuadCheck, SurfaceCheck, check_surface, intersecting_triangles,
     self_intersections,
 };
+pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
+use layers::LayerCorner;
+pub use layers::{SideLayers, layer_grid, ridge_sides};
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,
@@ -37,7 +42,7 @@ use working_mesh::{EdgeKey, Work, distance, key, midpoint};
 
 use crate::bvh::Bvh;
 use crate::math::Vec3;
-use crate::ridge::RidgeGraph;
+use crate::ridge::{RidgeGraph, RidgeOptions};
 use crate::spacing::RidgePoints;
 use crate::{Error, TriMesh};
 
@@ -121,6 +126,11 @@ pub struct SurfaceOptions {
     /// Rounds of smoothing of quad-dominant patches, `N_s`
     /// (quad-surface-meshing 7.6).
     pub dominant_smoothing: u32,
+    /// For every ridge, in the order of the ridges, the layers on its two
+    /// sides; empty for none (theory: layers 5.1, input 5).
+    pub layers: Vec<RidgeLayers>,
+    /// The angle by which ridges are split at corners, `φ_c` (layers 6.2).
+    pub corner_angle_deg: f64,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -151,6 +161,8 @@ impl SurfaceOptions {
             quad_smoothing: 0,
             quad_threshold: Self::DEFAULT_QUAD_THRESHOLD,
             dominant_smoothing: Self::DEFAULT_DOMINANT_SMOOTHING,
+            layers: Vec::new(),
+            corner_angle_deg: RidgeOptions::default().corner_angle_deg,
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
@@ -189,6 +201,26 @@ pub struct SurfaceMesh {
     pub ridge_points: Vec<Vec<u32>>,
     /// The quadrilaterals, each made of two triangles of `mesh`.
     pub quads: Quads,
+    /// The layers along ridges (theory: layers 6.6).
+    pub layers: SurfaceLayers,
+}
+
+/// The layers of a surface mesh (theory: layers 5.2 and 6.6).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SurfaceLayers {
+    /// What was made on every side of a ridge with layers.
+    pub sides: Vec<SideLayers>,
+    /// The quadrilaterals of the layers, as places in [`Quads`].
+    pub quads: Vec<u32>,
+    /// The triangles of the layers where the number of layers changes, as
+    /// places in the triangles of the mesh.
+    pub triangles: Vec<u32>,
+    /// The most layers by which neighbouring growth curves differ (L3).
+    pub max_step: u32,
+    /// For every growth curve with layers whose last point is on the outer
+    /// edge: the height of its last layer, and the mean length of the edges
+    /// of the outer edge there (L6).
+    pub tops: Vec<(f64, f64)>,
 }
 
 /// The quadrilaterals of a surface mesh.
@@ -336,6 +368,11 @@ pub fn generate_surface_watched(
         )));
     }
 
+    // Layers 6.2: the heights of the layers go into the grid points of the
+    // ridges where layers end against them.
+    let plan = layers::plan_ends(mesh, graph, grid, options)?;
+    let grid = &plan.grid[..];
+
     // Step 0: the original surface, per patch, for projecting points onto it.
     let mut patch_triangles: Vec<Vec<[Vec3; 3]>> = vec![Vec::new(); graph.patches.len()];
     for (t, &patch) in graph.triangle_patch.iter().enumerate() {
@@ -354,6 +391,78 @@ pub fn generate_surface_watched(
             points,
         )?);
     }
+    // Layers 6.3 to 6.6: the layers of every patch that has them. What is
+    // left of the patch, outside their outer edge, is meshed below as any
+    // other patch.
+    let mut layered = Vec::with_capacity(plan.patches.len());
+    if !plan.patches.is_empty() {
+        let triangles: Vec<([u32; 3], u32)> = (0..work.triangles.len())
+            .filter(|&t| work.alive[t])
+            .map(|t| (work.triangles[t], work.patch[t]))
+            .collect();
+        work.constrained = boundary_edges(triangles.iter().copied(), &ridge_points);
+        for &(a, b) in &work.constrained.clone() {
+            work.fixed[a as usize] = true;
+            work.fixed[b as usize] = true;
+        }
+        let plain = size_fields(
+            &work.points,
+            &triangles,
+            &work.constrained,
+            graph.patches.len(),
+            options,
+        );
+        // Layers 6.5: the triangles the outer edge is cut into are made
+        // first, as if the patches had no layers; patch by patch, at the
+        // same time, as below.
+        let parts: Vec<Mutex<Option<PatchWork>>> = plan
+            .patches
+            .iter()
+            .map(|&(patch, _)| Mutex::new(Some(PatchWork::cut_out(&work, patch))))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let threads = match options.threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
+        .clamp(1, parts.len());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let count = AtomicUsize::new(0);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = parts.get(i) else { break };
+                        let mut part = slot.lock().unwrap().take().expect("each patch once");
+                        let patch = plan.patches[i].0 as usize;
+                        part.remesh(&plain[patch], &surface[patch], options, &stop, &count);
+                        *slot.lock().unwrap() = Some(part);
+                    }
+                });
+            }
+        });
+        for (slot, &(patch, _)) in parts.into_iter().zip(&plan.patches) {
+            let part = slot.into_inner().unwrap().expect("every patch finished");
+            part.put_back(&mut work, patch);
+        }
+    }
+    for (patch, size) in &plan.patches {
+        layered.push(layers::build_patch(
+            &mut work,
+            mesh,
+            graph,
+            grid,
+            &ridge_points,
+            &plan.placed,
+            *patch,
+            size,
+            options,
+        )?);
+        if !watch(Progress::default()) {
+            return Err(Error::Cancelled);
+        }
+    }
     // quad-surface-meshing 6.3, step 1: the original triangles of the patches that
     // become structured grids, with the grid points put in.
     let quad_inputs = if quad_patches.contains(&true) {
@@ -369,8 +478,14 @@ pub fn generate_surface_watched(
         .map(|t| (work.triangles[t], work.patch[t]))
         .collect();
     work.constrained = boundary_edges(triangles.iter().copied(), &ridge_points);
+    // An edge of a ridge under layers may have no triangle left: the
+    // quadrilaterals of the layers go on it at the end.
+    let covered: BTreeSet<EdgeKey> = layered
+        .iter()
+        .flat_map(|built| built.covered.iter().copied())
+        .collect();
     for &(a, b) in &work.constrained.clone() {
-        if work.edge_triangles(a, b).is_empty() {
+        if work.edge_triangles(a, b).is_empty() && !covered.contains(&(a, b)) {
             return Err(Error::InvalidInput(
                 "the grid points of a ridge are not joined by edges of the surface".into(),
             ));
@@ -534,6 +649,13 @@ pub fn generate_surface_watched(
             }
         }
     }
+    for built in &layered {
+        for corner in built.faces.iter().flatten() {
+            if let LayerCorner::Mesh(global) = corner {
+                used[*global as usize] = true;
+            }
+        }
+    }
     let mut new_index = vec![u32::MAX; work.points.len()];
     let mut out = TriMesh::default();
     for v in 0..work.points.len() {
@@ -592,6 +714,41 @@ pub fn generate_surface_watched(
             );
         }
     }
+    // Layers 6.6: the quadrilaterals of the layers, and the triangles where
+    // the number of layers changes.
+    let mut layer_mesh = SurfaceLayers::default();
+    for built in layered {
+        let base = out.points.len() as u32;
+        out.points.extend_from_slice(&built.points);
+        let index = |corner: &LayerCorner| match *corner {
+            LayerCorner::Mesh(global) => new_index[global as usize],
+            LayerCorner::Own(k) => base + k,
+        };
+        for face in &built.faces {
+            match *face.as_slice() {
+                [a, b, c, d] => {
+                    layer_mesh.quads.push(quads.corners.len() as u32);
+                    let corners = [&a, &b, &c, &d].map(index);
+                    add_quad(
+                        &mut out,
+                        &mut triangle_patch,
+                        &mut quads,
+                        corners,
+                        built.patch,
+                    );
+                }
+                [a, b, c] => {
+                    layer_mesh.triangles.push(out.triangles.len() as u32);
+                    out.triangles.push([&a, &b, &c].map(index));
+                    triangle_patch.push(built.patch);
+                }
+                _ => unreachable!("faces of layers have three or four corners"),
+            }
+        }
+        layer_mesh.sides.extend(built.sides);
+        layer_mesh.max_step = layer_mesh.max_step.max(built.max_step);
+        layer_mesh.tops.extend(built.tops);
+    }
     for ridge in &mut ridge_points {
         for v in ridge {
             *v = new_index[*v as usize];
@@ -602,6 +759,7 @@ pub fn generate_surface_watched(
         triangle_patch,
         ridge_points,
         quads,
+        layers: layer_mesh,
     })
 }
 
@@ -822,6 +980,35 @@ impl PatchWork {
         }
     }
 
+    /// Put the triangles of the patch back into the whole mesh, in place of
+    /// those it was cut out of.
+    fn put_back(&self, whole: &mut Work, patch: u32) {
+        for t in 0..whole.triangles.len() {
+            if whole.alive[t] && whole.patch[t] == patch {
+                whole.remove_triangle(t as u32);
+            }
+        }
+        let mut map = self.global.clone();
+        for (local, &global) in self.global.iter().enumerate() {
+            if !self.work.around[local].is_empty() {
+                whole.points[global as usize] = self.work.points[local];
+            }
+        }
+        for local in self.global.len()..self.work.points.len() {
+            map.push(if self.work.around[local].is_empty() {
+                u32::MAX
+            } else {
+                whole.add_point(self.work.points[local])
+            });
+        }
+        for t in 0..self.work.triangles.len() {
+            if self.work.alive[t] {
+                let triangle = self.work.triangles[t].map(|v| map[v as usize]);
+                whole.add_triangle(triangle, patch);
+            }
+        }
+    }
+
     /// Guide 6.2, steps 2 and 3, for this patch. Returns false if `stop`
     /// was set before it finished.
     fn remesh(
@@ -934,7 +1121,20 @@ fn put_grid_points_on_ridge(
     let (grid_points, line) = split_at_grid_points(work, ridge, chain, grid)?;
     let mut kept = grid_points.clone();
     kept.sort_unstable();
+    if !collapse_along(work, &line, &kept) {
+        return Err(failed(
+            "the surface next to the ridge cannot follow its grid points; \
+             try more grid points on this ridge",
+        ));
+    }
+    Ok(grid_points)
+}
 
+/// Guide 6.2, step 1, second half: take away the points of `line` that are
+/// not in `kept` (sorted), by collapsing each along the line. The first
+/// and the last point of the line must be kept. Returns false if a point
+/// cannot be taken away.
+fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32]) -> bool {
     // A point next to both ends of the edge, other than the points opposite
     // it, stands in the way of collapsing the edge.
     let blocking = |work: &Work, v: u32, w: u32| {
@@ -977,13 +1177,10 @@ fn put_grid_points_on_ridge(
             work.split(v, blocking, middle);
         }
         if !done {
-            return Err(failed(
-                "the surface next to the ridge cannot follow its grid points; \
-                 try more grid points on this ridge",
-            ));
+            return false;
         }
     }
-    Ok(grid_points)
+    true
 }
 
 #[cfg(test)]

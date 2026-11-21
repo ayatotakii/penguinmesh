@@ -65,6 +65,30 @@ pub struct RidgePoints {
     /// index `k` of the segment from ridge point `k` to ridge point `k + 1`.
     /// A grid point on a ridge point is exactly at that point's position.
     pub segments: Vec<usize>,
+    /// How the ridge was divided, so that a part of it can be divided again
+    /// in the same way; `None` for a ridge whose grid points are its own
+    /// points.
+    pub division: Option<Division>,
+}
+
+/// How a ridge is divided into segments, after its rule and target size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Division {
+    /// The number of segments, if the rule sets one.
+    pub segments: Option<u32>,
+    /// The target length of a segment otherwise.
+    pub size: f64,
+    /// Length of the last segment divided by the length of the first.
+    pub ratio: f64,
+}
+
+impl Division {
+    /// The number of segments for a piece of the given length.
+    fn count(&self, length: f64) -> u32 {
+        self.segments
+            .unwrap_or_else(|| (length / self.size).round().clamp(1.0, 1e9) as u32)
+            .max(1)
+    }
 }
 
 /// Fewest segments that keep a closed ridge from collapsing to a line.
@@ -113,6 +137,7 @@ pub fn distribute_points_keeping(
                 .map(|&i| mesh.points[i as usize])
                 .collect(),
             segments: (0..line.points.len()).map(|k| k.min(last)).collect(),
+            division: None,
         };
     }
     Ok(all)
@@ -163,6 +188,11 @@ pub fn distribute_points_by(
             RidgePoints {
                 points: placed.iter().map(|p| p.0).collect(),
                 segments: placed.iter().map(|p| p.1).collect(),
+                division: Some(Division {
+                    segments: line.rule.segments,
+                    size: line.rule.size.unwrap_or(size),
+                    ratio: line.rule.ratio,
+                }),
             }
         })
         .collect())
@@ -233,6 +263,57 @@ fn place(line: &[Vec3], fractions: &[f64]) -> Vec<(Vec3, usize)> {
             (point, piece)
         })
         .collect()
+}
+
+/// Grid points of a ridge through `line` (the positions of its points)
+/// that start with points at the distances `start` from its start and
+/// end with points at the distances `end` from its end, both measured
+/// along the line and increasing. The part between is divided by
+/// `division` as if it were a ridge of its own (theory: layers 6.2). The
+/// distances must leave a part of positive length between them.
+pub(crate) fn divide_between_ends(
+    line: &[Vec3],
+    division: &Division,
+    start: &[f64],
+    end: &[f64],
+) -> RidgePoints {
+    let total: f64 = line.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+    let from = start.last().copied().unwrap_or(0.0);
+    let to = total - end.last().copied().unwrap_or(0.0);
+    let middle = fractions(division.count(to - from), division.ratio);
+    let mut targets = vec![0.0];
+    targets.extend_from_slice(start);
+    targets.extend(
+        middle[1..middle.len() - 1]
+            .iter()
+            .map(|f| from + f * (to - from)),
+    );
+    // The point where the middle ends, unless it is the end of the ridge.
+    if !end.is_empty() {
+        targets.push(to);
+    }
+    targets.extend(end.iter().rev().skip(1).map(|d| total - d));
+    targets.push(total);
+    // The middle starts at the last of the points from the start, which
+    // is in `targets` already, or at the start of the ridge.
+    let placed = place_at(line, &targets);
+    RidgePoints {
+        points: placed.iter().map(|p| p.0).collect(),
+        segments: placed.iter().map(|p| p.1).collect(),
+        division: Some(*division),
+    }
+}
+
+/// Points on a polyline at the given distances along it, which must
+/// increase from 0 to its length, each with the index of the segment it
+/// lies on. The first and the last are the ends of the line.
+fn place_at(line: &[Vec3], targets: &[f64]) -> Vec<(Vec3, usize)> {
+    let total: f64 = line.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
+    let fractions: Vec<f64> = targets
+        .iter()
+        .map(|t| if total > 0.0 { t / total } else { 0.0 })
+        .collect();
+    place(line, &fractions)
 }
 
 /// Distance from a point to a segment.

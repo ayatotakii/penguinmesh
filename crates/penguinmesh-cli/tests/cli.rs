@@ -1012,3 +1012,87 @@ fn patches_of_a_project_can_be_mostly_quadrilaterals() {
     assert!(error.contains("from 0 to 1"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn layers_are_set_on_sides_of_ridges_and_made() {
+    let dir = workdir("layers");
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&[
+        "project",
+        "add-box",
+        "p.pmesh.json",
+        "--min",
+        "0,0,0",
+        "--max",
+        "1,1,1",
+    ]);
+    run(&["project", "set", "p.pmesh.json", "--size", "0.2"]);
+    // A box edge has a face on each side.
+    let listing = run(&["ridges", "p.pmesh.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    let first = &report["ridges"][0];
+    assert!(first["left"].is_u64() && first["right"].is_u64(), "{first}");
+    let text = run(&[
+        "project",
+        "layers",
+        "p.pmesh.json",
+        "0",
+        "--side",
+        "left",
+        "--first-height",
+        "0.01",
+        "--growth",
+        "1.3",
+        "--layers",
+        "4",
+    ]);
+    assert!(text.contains("ridge 0 left"), "{text}");
+    fails(
+        &[
+            "project",
+            "layers",
+            "p.pmesh.json",
+            "0",
+            "--first-height",
+            "-1",
+            "--layers",
+            "4",
+        ],
+        &dir,
+    );
+    fails(
+        &[
+            "project",
+            "layers",
+            "p.pmesh.json",
+            "0",
+            "--side",
+            "up",
+            "--remove",
+        ],
+        &dir,
+    );
+    let listing = run(&["ridges", "p.pmesh.json"]);
+    assert!(listing.contains("first height"), "{listing}");
+    // The surface mesh has the layers, and says what it made.
+    let report = run(&["surface", "p.pmesh.json", "--json"]);
+    let check: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let layers = &check["layers"];
+    assert_eq!(layers["not_convex"], 0, "{layers}");
+    assert_eq!(layers["sides"][0]["wanted"], 4);
+    assert_eq!(layers["sides"][0]["most"], 4);
+    // The ridges next to it get grid points at the heights of the layers.
+    let points = run(&["points", "p.pmesh.json", "--json"]);
+    let points: serde_json::Value = serde_json::from_str(&points).unwrap();
+    let most = points["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["segments"].as_u64().unwrap())
+        .max()
+        .unwrap();
+    assert!(most > 5, "{points}");
+    run(&["project", "layers", "p.pmesh.json", "0", "--remove"]);
+    let report = run(&["surface", "p.pmesh.json", "--json"]);
+    assert!(!report.contains("\"layers\""));
+}

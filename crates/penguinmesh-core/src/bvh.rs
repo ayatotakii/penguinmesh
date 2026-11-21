@@ -10,6 +10,8 @@ const LEAF: usize = 4;
 pub struct Bvh {
     nodes: Vec<Node>,
     triangles: Vec<[Vec3; 3]>,
+    /// The place of every triangle in the list it was built from.
+    ids: Vec<u32>,
 }
 
 struct Node {
@@ -25,9 +27,11 @@ impl Bvh {
     /// Build the tree. The result depends only on the triangles and their
     /// order.
     pub fn new(triangles: Vec<[Vec3; 3]>) -> Self {
+        let ids = (0..triangles.len() as u32).collect();
         let mut bvh = Bvh {
             nodes: Vec::new(),
             triangles,
+            ids,
         };
         if !bvh.triangles.is_empty() {
             bvh.nodes.push(Node {
@@ -47,7 +51,7 @@ impl Bvh {
 
     fn split(&mut self, node: usize) {
         let (start, count) = (self.nodes[node].start, self.nodes[node].count);
-        let slice = &mut self.triangles[start..start + count];
+        let slice = &self.triangles[start..start + count];
         let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for p in slice.iter().flatten() {
             for k in 0..3 {
@@ -69,7 +73,18 @@ impl Bvh {
             })
             .unwrap();
         let centre = |t: &[Vec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
-        slice.sort_by(|a, b| centre(a).total_cmp(&centre(b)));
+        // Sorted as pairs, so that the numbers follow their triangles; the
+        // sort is stable, so the order is that of the triangles alone.
+        let mut pairs: Vec<([Vec3; 3], u32)> = slice
+            .iter()
+            .copied()
+            .zip(self.ids[start..start + count].iter().copied())
+            .collect();
+        pairs.sort_by(|a, b| centre(&a.0).total_cmp(&centre(&b.0)));
+        for (k, (triangle, id)) in pairs.into_iter().enumerate() {
+            self.triangles[start + k] = triangle;
+            self.ids[start + k] = id;
+        }
         let half = count / 2;
         let children = self.nodes.len();
         for (child_start, child_count) in [(start, half), (start + half, count - half)] {
@@ -89,14 +104,21 @@ impl Bvh {
     /// The point of the triangles nearest to `p`, and its distance.
     /// `None` when there are no triangles.
     pub fn nearest(&self, p: Vec3) -> Option<(Vec3, f64)> {
-        let mut best: Option<(Vec3, f64)> = None;
+        self.nearest_triangle(p).map(|(q, d, _)| (q, d))
+    }
+
+    /// As [`Bvh::nearest`], with the place of the triangle in the list the
+    /// tree was built from. Of triangles equally near, the one met first
+    /// in the tree is taken, so the answer depends only on the triangles.
+    pub fn nearest_triangle(&self, p: Vec3) -> Option<(Vec3, f64, u32)> {
+        let mut best: Option<(Vec3, f64, u32)> = None;
         let mut stack = vec![0usize];
         if self.nodes.is_empty() {
             return None;
         }
         while let Some(i) = stack.pop() {
             let node = &self.nodes[i];
-            if best.is_some_and(|(_, d2)| box_distance2(p, node) >= d2) {
+            if best.is_some_and(|(_, d2, _)| box_distance2(p, node) >= d2) {
                 continue;
             }
             if node.count == 0 {
@@ -113,16 +135,17 @@ impl Bvh {
                 }
                 continue;
             }
-            for triangle in &self.triangles[node.start..node.start + node.count] {
+            let range = node.start..node.start + node.count;
+            for (triangle, &id) in self.triangles[range.clone()].iter().zip(&self.ids[range]) {
                 let q = nearest_on_triangle(p, triangle);
                 let d = sub(p, q);
                 let d2 = dot(d, d);
-                if best.is_none_or(|(_, best2)| d2 < best2) {
-                    best = Some((q, d2));
+                if best.is_none_or(|(_, best2, _)| d2 < best2) {
+                    best = Some((q, d2, id));
                 }
             }
         }
-        best.map(|(q, d2)| (q, d2.sqrt()))
+        best.map(|(q, d2, id)| (q, d2.sqrt(), id))
     }
 }
 
@@ -138,42 +161,65 @@ fn box_distance2(p: Vec3, node: &Node) -> f64 {
 /// The point of a triangle nearest to `p` (Ericson, Real-Time Collision
 /// Detection, 5.1.5): decide by the signs of projections which vertex,
 /// edge or the face `p` is nearest to.
-pub fn nearest_on_triangle(p: Vec3, [a, b, c]: &[Vec3; 3]) -> Vec3 {
+pub fn nearest_on_triangle(p: Vec3, triangle: &[Vec3; 3]) -> Vec3 {
+    nearest_with_region(p, triangle).0
+}
+
+/// The part of a triangle a nearest point lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// The corner of this number.
+    Corner(usize),
+    /// The edge from corner `k` to corner `k + 1` (mod 3), between its ends.
+    Edge(usize),
+    /// Inside the triangle.
+    Face,
+}
+
+/// As [`nearest_on_triangle`], with the part of the triangle the point
+/// lies on. The part is decided by the same signs that choose the point.
+pub fn nearest_with_region(p: Vec3, [a, b, c]: &[Vec3; 3]) -> (Vec3, Region) {
     let (a, b, c) = (*a, *b, *c);
     let along = |from: Vec3, dir: Vec3, t: f64| [0, 1, 2].map(|k| from[k] + t * dir[k]);
     let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
     let (d1, d2) = (dot(ab, ap), dot(ac, ap));
     if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
+        return (a, Region::Corner(0));
     }
     let bp = sub(p, b);
     let (d3, d4) = (dot(ab, bp), dot(ac, bp));
     if d3 >= 0.0 && d4 <= d3 {
-        return b;
+        return (b, Region::Corner(1));
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return along(a, ab, d1 / (d1 - d3));
+        return (along(a, ab, d1 / (d1 - d3)), Region::Edge(0));
     }
     let cp = sub(p, c);
     let (d5, d6) = (dot(ab, cp), dot(ac, cp));
     if d6 >= 0.0 && d5 <= d6 {
-        return c;
+        return (c, Region::Corner(2));
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return along(a, ac, d2 / (d2 - d6));
+        return (along(a, ac, d2 / (d2 - d6)), Region::Edge(2));
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return along(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        return (
+            along(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))),
+            Region::Edge(1),
+        );
     }
     let sum = va + vb + vc;
     if sum == 0.0 {
-        return a; // a triangle without area
+        return (a, Region::Corner(0)); // a triangle without area
     }
     let (v, w) = (vb / sum, vc / sum);
-    [0, 1, 2].map(|k| a[k] + v * ab[k] + w * ac[k])
+    (
+        [0, 1, 2].map(|k| a[k] + v * ab[k] + w * ac[k]),
+        Region::Face,
+    )
 }
 
 #[cfg(test)]

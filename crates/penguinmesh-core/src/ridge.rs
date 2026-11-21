@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::spacing::RidgeRule;
-use crate::surface::PatchMethod;
+use crate::surface::{PatchMethod, RidgeLayers};
 use crate::topology::{Side, fold_angle, is_sharp, same_edge, sorted_sides, unit_normals};
 use crate::{BoundingBox, Error, TriMesh};
 
@@ -141,6 +141,9 @@ pub struct RidgeLine {
     pub points: Vec<u32>,
     #[serde(flatten)]
     pub rule: RidgeRule,
+    /// The layers on its two sides (theory: layers 5.1, input 5).
+    #[serde(default, skip_serializing_if = "RidgeLayers::is_empty")]
+    pub layers: RidgeLayers,
 }
 
 impl RidgeLine {
@@ -150,6 +153,7 @@ impl RidgeLine {
             name: None,
             points,
             rule: RidgeRule::default(),
+            layers: RidgeLayers::default(),
         }
     }
 
@@ -305,6 +309,11 @@ impl RidgeSet {
     /// Set how a ridge is divided into grid segments.
     pub fn set_rule(&mut self, ridge: usize, rule: RidgeRule) {
         self.0[ridge].rule = rule;
+    }
+
+    /// Set the layers on the sides of a ridge.
+    pub fn set_layers(&mut self, ridge: usize, layers: RidgeLayers) {
+        self.0[ridge].layers = layers;
     }
 
     /// Points where ridges end, in ascending order. A closed ridge that
@@ -504,6 +513,7 @@ impl RidgeSet {
         if first_starts {
             incoming.points.reverse();
             incoming.rule.ratio = 1.0 / incoming.rule.ratio;
+            incoming.layers = incoming.layers.swapped();
         }
         let mut outgoing = self.0[second].points.clone();
         if !second_starts {
@@ -573,6 +583,11 @@ impl RidgeSet {
             }
             if line.rule.segments == Some(0) {
                 return invalid(i, "a ridge needs at least one segment".into());
+            }
+            for setting in [line.layers.left, line.layers.right].into_iter().flatten() {
+                if let Err(e) = setting.check() {
+                    return invalid(i, e.to_string());
+                }
             }
             for w in line.points.windows(2) {
                 if edge_triangles(&sides, w[0], w[1]).next().is_none() {
@@ -1105,6 +1120,13 @@ pub struct RidgeInfo {
     /// Start and end corner, absent for a closed ridge.
     pub corners: Option<[u32; 2]>,
     pub patches: Vec<u32>,
+    /// The patch on its left and on its right, walking from its start on
+    /// the outside of the surface, where that side is one patch.
+    pub left: Option<u32>,
+    pub right: Option<u32>,
+    /// The layers on its sides, where they are known.
+    #[serde(skip_serializing_if = "RidgeLayers::is_empty")]
+    pub layers: RidgeLayers,
     /// Where the ridge is, to tell ridges apart without a picture.
     pub bounds: BoundingBox,
 }
@@ -1136,6 +1158,14 @@ pub struct PatchInfo {
 }
 
 impl RidgeReport {
+    /// Add the layers on the sides of every ridge, from the ridges the
+    /// graph was made of.
+    pub fn set_layers(&mut self, ridges: &RidgeSet) {
+        for (info, line) in self.ridges.iter_mut().zip(ridges.lines()) {
+            info.layers = line.layers;
+        }
+    }
+
     /// Add whether each patch can be a structured grid, from
     /// [`crate::surface::structured_grid_obstacles`].
     pub fn set_grid_obstacles(&mut self, obstacles: &[Option<String>]) {
@@ -1160,7 +1190,8 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         position: mesh.points[c.point as usize],
         ridges: ids(&c.ridges),
     });
-    let ridges = graph.ridges.iter().map(|r| {
+    let sides = crate::surface::ridge_sides(mesh, graph);
+    let ridges = graph.ridges.iter().zip(&sides).map(|(r, &[left, right])| {
         let first = mesh.points[r.points[0] as usize];
         let mut bounds = BoundingBox {
             min: first,
@@ -1177,6 +1208,9 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
             length: r.length(mesh),
             corners: r.corners,
             patches: r.patches.clone(),
+            left,
+            right,
+            layers: RidgeLayers::default(),
             bounds,
         }
     });
@@ -1378,6 +1412,50 @@ mod tests {
         assert_eq!(set.graph(&mesh).corners.len(), 4);
         for line in detected.lines() {
             ridge_with(&set, &line.points);
+        }
+    }
+
+    // A joined ridge may run the other way than one of its pieces did; its
+    // layers stay on the side of their patch.
+    #[test]
+    fn joined_ridges_keep_their_layers_on_their_side() {
+        use crate::surface::{LayerSetting, RidgeSide, ridge_sides};
+        let mesh = grid();
+        let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        assert!(set.add(&[1, 4, 7]));
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        // Layers on the side with the patch, of every piece of the border.
+        let graph = set.graph(&mesh);
+        let sides = ridge_sides(&mesh, &graph);
+        let middle = ridge_with(&set, &[1, 4, 7]);
+        for (r, patches) in sides.iter().enumerate() {
+            if r == middle {
+                continue;
+            }
+            let mut layers = RidgeLayers::default();
+            for side in RidgeSide::BOTH {
+                if patches[side.index()].is_some() {
+                    layers.set(side, Some(setting));
+                }
+            }
+            set.set_layers(r, layers);
+        }
+        set.remove(&mesh, &[middle], 45.0);
+        assert_eq!(set.len(), 4);
+        let graph = set.graph(&mesh);
+        let sides = ridge_sides(&mesh, &graph);
+        for (r, line) in set.lines().iter().enumerate() {
+            for side in RidgeSide::BOTH {
+                assert_eq!(
+                    line.layers.side(side).is_some(),
+                    sides[r][side.index()].is_some(),
+                    "ridge {r} has layers on its {side} side"
+                );
+            }
         }
     }
 

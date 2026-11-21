@@ -26,8 +26,9 @@ use penguinmesh_core::spacing::{
 use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
-    PatchMethod, Progress, SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface,
-    generate_surface_watched, structured_grid_obstacles,
+    LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck, SurfaceMesh,
+    SurfaceOptions, check_surface, generate_surface_watched, layer_grid, ridge_sides,
+    structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -148,6 +149,13 @@ pub struct Document {
     pub info: RidgeReport,
     /// Grid points on the ridges, one entry per ridge.
     pub grid: Vec<RidgePoints>,
+    /// The grid points as the surface mesh will have them: with the heights
+    /// of layers where layers end against ridges (theory: layers 6.2).
+    pub layered_grid: Vec<RidgePoints>,
+    /// Why the layers as they are set cannot be made, if they cannot.
+    pub layer_problem: Option<String>,
+    /// For every ridge, the patch on its left and on its right.
+    pub ridge_sides: Vec<[Option<u32>; 2]>,
     pub grid_info: PointsReport,
     /// For every patch, why it cannot be a structured grid with the
     /// ridges and grid points as they are; found when first asked for.
@@ -210,6 +218,8 @@ pub struct Document {
 enum Setting {
     Size,
     Rule,
+    /// The layers along ridges.
+    Layers,
     /// Where a part is placed.
     Transform(usize),
 }
@@ -270,6 +280,9 @@ impl Document {
             graph: RidgeGraph::default(),
             info: RidgeReport::default(),
             grid: Vec::new(),
+            layered_grid: Vec::new(),
+            layer_problem: None,
+            ridge_sides: Vec::new(),
             grid_info: PointsReport::default(),
             grid_obstacles: std::cell::OnceCell::new(),
             scene: Scene::new(&TriMesh::default(), &RidgeGraph::default(), Vec::new()),
@@ -371,6 +384,12 @@ impl Document {
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         self.grid_obstacles = std::cell::OnceCell::new();
+        self.ridge_sides = ridge_sides(mesh, &self.graph);
+        let layered = layer_grid(mesh, &self.graph, &self.grid, &self.surface_options());
+        (self.layered_grid, self.layer_problem) = match layered {
+            Ok(grid) => (grid, None),
+            Err(e) => (self.grid.clone(), Some(e.to_string())),
+        };
         // A surface mesh belongs to the ridges it was made from, and a
         // volume mesh to its surface mesh: from now on they are out of
         // date. What is being generated is given up.
@@ -398,7 +417,7 @@ impl Document {
             patch_opacity[patch as usize] = opacity[mesh.triangles[t][0] as usize];
         }
         self.scene = Scene::new(mesh, &self.graph, opacity);
-        self.scene.set_grid(&self.graph, &self.grid);
+        self.scene.set_grid(&self.graph, &self.layered_grid);
         if let Some(generated) = &mut self.generated {
             generated.scene = self.scene.of_surface(&generated.surface, &patch_opacity);
         }
@@ -495,6 +514,13 @@ impl Document {
             quad_smoothing: 0,
             quad_threshold: self.quad_threshold,
             dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
+            layers: self
+                .ridges()
+                .lines()
+                .iter()
+                .map(|line| line.layers)
+                .collect(),
+            corner_angle_deg: self.corner_angle,
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -910,6 +936,16 @@ impl Document {
             ResetRidges(ids) => self.reset_ridge_rules(&self.ridges_at(ids)?),
             LockRidges(ids, locked) => self.set_ridges_locked(&self.ridges_at(ids)?, *locked),
             NameRidge(id, name) => self.set_ridge_name(self.ridges_at(&[*id])?[0], name)?,
+            RidgeLayers(sides, setting) => {
+                let ids: Vec<u32> = sides.iter().map(|&(id, _)| id).collect();
+                let at = self.ridges_at(&ids)?;
+                let sides: Vec<(usize, RidgeSide)> = at
+                    .into_iter()
+                    .zip(sides)
+                    .map(|(ridge, &(_, side))| (ridge, side))
+                    .collect();
+                self.set_layers(&sides, *setting)?;
+            }
             Detect {
                 feature_angle,
                 corner_angle,
@@ -1019,6 +1055,52 @@ impl Document {
                 .setting(&format!("growth {ids:?}"), &Action::RidgeGrowth(ids, ratio));
             self.change_rules(ridges, |rule| rule.ratio = ratio);
         }
+    }
+
+    /// The layers on the sides of a ridge.
+    pub fn ridge_layers(&self, ridge: usize) -> RidgeLayers {
+        self.ridges().lines()[ridge].layers
+    }
+
+    /// Set the layers on sides of ridges (ridges by their place in the
+    /// list), or take them away. A side must have a patch of its own.
+    pub fn set_layers(
+        &mut self,
+        sides: &[(usize, RidgeSide)],
+        setting: Option<LayerSetting>,
+    ) -> Result<(), String> {
+        if let Some(setting) = setting {
+            setting.check().map_err(|e| e.to_string())?;
+        }
+        for &(ridge, side) in sides {
+            if self
+                .ridge_sides
+                .get(ridge)
+                .and_then(|s| s[side.index()])
+                .is_none()
+            {
+                return Err(format!(
+                    "ridge {} has no patch of its own on its {side} side",
+                    self.info.ridges[ridge].id
+                ));
+            }
+        }
+        let keys: Vec<(u32, RidgeSide)> = sides
+            .iter()
+            .map(|&(ridge, side)| (self.ridges().lines()[ridge].id, side))
+            .collect();
+        self.journal.setting(
+            &format!("layers {keys:?}"),
+            &Action::RidgeLayers(keys, setting),
+        );
+        self.change_ridges(Some(Setting::Layers), |all| {
+            for &(ridge, side) in sides {
+                let mut layers = all.lines()[ridge].layers;
+                layers.set(side, setting);
+                all.set_layers(ridge, layers);
+            }
+        });
+        Ok(())
     }
 
     /// Give the ridges equal segments that follow the size of the model.
@@ -1929,6 +2011,58 @@ mod tests {
         assert_eq!(doc.info.ridges[1].name.as_deref(), Some("inlet"));
         doc.set_ridge_name(1, "").unwrap();
         assert_eq!(doc.info.ridges[1].name, None);
+    }
+
+    #[test]
+    fn layers_are_set_undone_and_made() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        // Ridge 12 is the loop where the cylinder stands on the box.
+        let ridge = doc.ridges().find("12").unwrap();
+        let [left, right] = doc.ridge_sides[ridge];
+        assert!(left.is_some() && right.is_some());
+        let setting = LayerSetting {
+            first_height: 0.005,
+            growth: 1.2,
+            layers: 4,
+        };
+        doc.set_layers(&[(ridge, RidgeSide::Left)], Some(setting))
+            .unwrap();
+        // Values set one after another while dragging are one step.
+        let thicker = LayerSetting {
+            layers: 6,
+            ..setting
+        };
+        doc.set_layers(&[(ridge, RidgeSide::Left)], Some(thicker))
+            .unwrap();
+        doc.end_drag();
+        assert_eq!(doc.ridge_layers(ridge).left, Some(thicker));
+        doc.undo();
+        assert!(doc.ridge_layers(ridge).is_empty());
+        doc.redo();
+        assert_eq!(doc.ridge_layers(ridge).left, Some(thicker));
+        assert!(doc.layer_problem.is_none());
+        let bad = LayerSetting {
+            layers: 0,
+            ..setting
+        };
+        assert!(
+            doc.set_layers(&[(ridge, RidgeSide::Left)], Some(bad))
+                .is_err()
+        );
+        doc.start_surface();
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_surface() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        outcome.unwrap();
+        let check = &doc.generated.as_ref().unwrap().check;
+        assert!(check.required_hold(), "{check:?}");
+        let layers = check.layers.as_ref().unwrap();
+        assert_eq!(layers.sides[0].most, 6);
     }
 
     #[test]

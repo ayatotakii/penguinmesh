@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use penguinmesh_core::project::Source;
-use penguinmesh_core::surface::PatchMethod;
+use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
 
 use crate::journal::{quoted, quoted_path};
@@ -61,6 +61,9 @@ pub enum Action {
     LockRidges(Vec<u32>, bool),
     /// Name a ridge; an empty name takes the name away.
     NameRidge(u32, String),
+    /// Set the layers on sides of ridges, by the ridge's number and the
+    /// side, or take them away.
+    RidgeLayers(Vec<(u32, RidgeSide)>, Option<LayerSetting>),
     Detect {
         feature_angle: f64,
         corner_angle: f64,
@@ -167,6 +170,17 @@ impl fmt::Display for Action {
             LockRidges(ridges, true) => write!(f, "lock-ridges {}", list(ridges)),
             LockRidges(ridges, false) => write!(f, "unlock-ridges {}", list(ridges)),
             NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
+            RidgeLayers(sides, setting) => {
+                let sides: Vec<String> = sides
+                    .iter()
+                    .map(|(ridge, side)| format!("{ridge}:{side}"))
+                    .collect();
+                write!(f, "ridge-layers {}", sides.join(","))?;
+                match setting {
+                    Some(x) => write!(f, " {} {} {}", x.first_height, x.growth, x.layers),
+                    None => write!(f, " none"),
+                }
+            }
             Detect {
                 feature_angle,
                 corner_angle,
@@ -364,6 +378,35 @@ impl std::str::FromStr for Action {
             "lock-ridges" => LockRidges(a.list()?, true),
             "unlock-ridges" => LockRidges(a.list()?, false),
             "name-ridge" => NameRidge(a.value()?, a.text()?),
+            "ridge-layers" => {
+                let word = a.text()?;
+                let sides = word
+                    .split(',')
+                    .map(|key| {
+                        let (ridge, side) = key
+                            .split_once(':')
+                            .ok_or_else(|| format!("'{key}' is not RIDGE:SIDE"))?;
+                        Ok((
+                            ridge
+                                .parse()
+                                .map_err(|_| format!("'{key}' is not understood"))?,
+                            side.parse::<RidgeSide>().map_err(|e| e.to_string())?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let first = a.text()?;
+                let setting = match first.as_str() {
+                    "none" => None,
+                    _ => Some(LayerSetting {
+                        first_height: first
+                            .parse()
+                            .map_err(|_| format!("'{first}' is not understood"))?,
+                        growth: a.value()?,
+                        layers: a.value()?,
+                    }),
+                };
+                RidgeLayers(sides, setting)
+            }
             "detect" => Detect {
                 feature_angle: a.value()?,
                 corner_angle: a.value()?,
@@ -472,6 +515,15 @@ mod tests {
             LockRidges(vec![0], false),
             NameRidge(5, "inlet rim".into()),
             NameRidge(5, String::new()),
+            RidgeLayers(
+                vec![(3, RidgeSide::Left), (12, RidgeSide::Right)],
+                Some(LayerSetting {
+                    first_height: 0.002,
+                    growth: 1.2,
+                    layers: 8,
+                }),
+            ),
+            RidgeLayers(vec![(3, RidgeSide::Left)], None),
             Detect {
                 feature_angle: 30.0,
                 corner_angle: 45.0,

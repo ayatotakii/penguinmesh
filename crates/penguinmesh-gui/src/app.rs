@@ -13,10 +13,13 @@ use glam::Vec2;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
-use penguinmesh_core::surface::PatchMethod;
+use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
 
 use crate::action::Action;
+
+/// The colour that marks layers in the panels.
+const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
 use crate::document::{Document, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
@@ -148,6 +151,9 @@ pub struct App {
     shape: Option<(usize, Source)>,
     /// One scale factor for x, y and z.
     uniform_scale: bool,
+    /// The layers to set when a patch is ticked for ridges that have none
+    /// yet, as last edited.
+    layer_setting: Option<LayerSetting>,
     /// The name being typed for the selected ridge, and which ridge
     /// (by position and number) it was started for.
     name_input: Option<((usize, u32), String)>,
@@ -180,6 +186,7 @@ impl App {
         step: Option<Mode>,
         journal: Journal,
         capture: Option<PathBuf>,
+        select: Vec<u32>,
     ) -> Self {
         let mut app = App {
             document: None,
@@ -202,6 +209,7 @@ impl App {
             part_name: None,
             shape: None,
             uniform_scale: true,
+            layer_setting: None,
             name_input: None,
             box_start: None,
             hovered: None,
@@ -223,6 +231,12 @@ impl App {
                 document.start_surface();
                 app.volume_wanted = volume;
                 app.mode = if volume { Mode::Volume } else { Mode::Surface };
+            }
+            if let Some(document) = &app.document {
+                app.selected = select
+                    .iter()
+                    .filter_map(|id| document.info.ridges.iter().position(|r| r.id == *id))
+                    .collect();
             }
             if let Some(step) = step {
                 app.mode = step;
@@ -909,6 +923,21 @@ impl App {
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.weak(format!("{segments} seg"));
+                                        // Layers along the ridge, and into which patches.
+                                        let layers = document.ridge_layers(at);
+                                        if !layers.is_empty() {
+                                            let patches: Vec<String> = RidgeSide::BOTH
+                                                .into_iter()
+                                                .filter(|&side| layers.side(side).is_some())
+                                                .filter_map(|side| document.ridge_sides[at][side.index()])
+                                                .map(|patch| patch.to_string())
+                                                .collect();
+                                            ui.label(egui::RichText::new("≡").color(LAYER_COLOR))
+                                                .on_hover_text(format!(
+                                                    "Layers into patch {}",
+                                                    patches.join(" and ")
+                                                ));
+                                        }
                                             let mut locked = document.ridge_rule(at).locked;
                                             if padlock(ui, &mut locked)
                                                 .on_hover_text(if locked {
@@ -1806,11 +1835,39 @@ impl App {
                     ),
                     ("deviation", format!("{:.3e}", c.deviation)),
                 ];
+                // The layers along ridges (theory: layers 5.2).
+                let mut layers = Vec::new();
+                if let Some(l) = &c.layers {
+                    required.push(("layers convex", yes(l.not_convex == 0)));
+                    required.push(("layer steps", yes(l.max_step <= 1)));
+                    let least = l.sides.iter().map(|side| side.least).min().unwrap_or(0);
+                    let most = l.sides.iter().map(|side| side.most).max().unwrap_or(0);
+                    let wanted = l.sides.iter().map(|side| side.wanted).max().unwrap_or(0);
+                    let fewer: usize = l.sides.iter().map(|side| side.fewer.len()).sum();
+                    layers = vec![
+                        ("sides", l.sides.len().to_string()),
+                        ("made", format!("{least} - {most} of {wanted}")),
+                        (
+                            "fewer",
+                            if fewer == 0 {
+                                "nowhere".to_string()
+                            } else {
+                                format!("at {fewer} places")
+                            },
+                        ),
+                        ("min scaled J", format!("{:.3}", l.min_scaled_jacobian)),
+                        (
+                            "last h/edge",
+                            format!("{:.2} - {:.2}", l.min_height_ratio, l.max_height_ratio),
+                        ),
+                    ];
+                }
                 let rows = [
                     ("Mesh", counts),
                     ("Required", required),
                     ("Triangles", triangles),
                     ("Quadrilaterals", quads),
+                    ("Layers", layers),
                     ("Size and shape", size),
                 ];
                 let problem = (!c.required_hold())
@@ -2210,6 +2267,12 @@ impl App {
                 };
                 delete = ui.button(label).clicked();
             });
+            ui.separator();
+            if let Some(message) =
+                layers_ui(ui, document, &chosen, &mut self.layer_setting, &mut settled)
+            {
+                self.message = message;
+            }
             if first.is_some() {
                 if reset {
                     document.reset_ridge_rules(&chosen);
@@ -3335,6 +3398,184 @@ fn method_label(method: PatchMethod) -> &'static str {
         PatchMethod::StructuredQuads => "Quad grid",
         PatchMethod::QuadDominant => "Quad dominant",
     }
+}
+
+/// The layers along the selected ridges (theory: layers 5.1): a patch
+/// beside them is ticked to have layers along every selected ridge it
+/// lies beside, and the values apply to all sides of the selected
+/// ridges that have layers. Returns a message for the status bar.
+fn layers_ui(
+    ui: &mut egui::Ui,
+    document: &mut Document,
+    chosen: &[usize],
+    layer_setting: &mut Option<LayerSetting>,
+    settled: &mut bool,
+) -> Option<String> {
+    let mut message = None;
+    ui.horizontal(|ui| {
+        ui.strong("Layers");
+        ui.weak("rows of thin quadrilaterals along the ridge");
+    });
+    // The sides of the selected ridges, by the patch they face.
+    let mut by_patch: std::collections::BTreeMap<u32, Vec<(usize, RidgeSide)>> =
+        std::collections::BTreeMap::new();
+    for &ridge in chosen {
+        for side in RidgeSide::BOTH {
+            if let Some(patch) = document
+                .ridge_sides
+                .get(ridge)
+                .and_then(|s| s[side.index()])
+            {
+                by_patch.entry(patch).or_default().push((ridge, side));
+            }
+        }
+    }
+    let has = |document: &Document, (ridge, side): (usize, RidgeSide)| {
+        document.ridge_layers(ridge).side(side)
+    };
+    let layered: Vec<(usize, RidgeSide)> = by_patch
+        .values()
+        .flatten()
+        .copied()
+        .filter(|&key| has(document, key).is_some())
+        .collect();
+    // The values shown: those of the first side with layers, or those
+    // that a new side gets.
+    let spacing = chosen.first().map_or(document.segment_size(), |&r| {
+        document.grid_info.ridges[r].max_spacing
+    });
+    let fresh = layer_setting.unwrap_or(LayerSetting {
+        first_height: two_digits(spacing / 20.0),
+        growth: 1.2,
+        layers: 5,
+    });
+    let before = layered
+        .first()
+        .and_then(|&key| has(document, key))
+        .unwrap_or(fresh);
+    if chosen.is_empty() {
+        ui.weak("Select ridges to set layers along them.");
+    }
+    for (&patch, sides) in &by_patch {
+        let set = sides
+            .iter()
+            .filter(|&&key| has(document, key).is_some())
+            .count();
+        let mut on = set == sides.len();
+        let response = ui
+            .horizontal(|ui| {
+                let checkbox = ui.add(
+                    egui::Checkbox::new(&mut on, "").indeterminate(set > 0 && set < sides.len()),
+                );
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 2.0, crate::scene::patch_swatch(patch));
+                ui.label(format!("patch {patch}"));
+                checkbox
+            })
+            .inner
+            .on_hover_text(
+                "Layers in this patch, along every selected ridge it lies beside. \
+                 The patches are coloured so in the view with Colour by patch.",
+            );
+        if response.changed() {
+            let setting = on.then_some(before);
+            if let Err(e) = document.set_layers(sides, setting) {
+                message = Some(e);
+            }
+            *settled = true;
+        }
+    }
+    let mut setting = before;
+    ui.add_enabled_ui(!chosen.is_empty(), |ui| {
+        egui::Grid::new("layer values")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("First height");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.first_height)
+                            .speed(before.first_height * 0.01)
+                            .range(1e-12..=f64::MAX)
+                            .max_decimals(6),
+                    )
+                    .on_hover_text("The height of the first layer, next to the ridge.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Growth");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.growth)
+                            .speed(0.005)
+                            .range(0.5..=3.0)
+                            .max_decimals(3),
+                    )
+                    .on_hover_text("The height of a layer divided by that of the one below it.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Layers");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.layers)
+                            .speed(0.1)
+                            .range(1..=200),
+                    )
+                    .on_hover_text(
+                        "The most layers. Fewer are made where the layers reach the size of \
+                     the triangles beside them, leave the patch, or meet other layers; \
+                     the result tells where.",
+                    );
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Thickness");
+                ui.label(format!("{:.5}", setting.total()));
+                ui.end_row();
+                ui.label("Last layer");
+                let last = setting.height(setting.layers as usize);
+                ui.label(format!(
+                    "{last:.5}  ({:.2} of the ridge spacing)",
+                    last / spacing
+                ))
+                .on_hover_text(
+                    "The layers stop where a layer gets as high as the triangles beside \
+                     it are long; near 1, the outer layers are left out.",
+                );
+                ui.end_row();
+            });
+    });
+    if setting != before {
+        if layered.is_empty() {
+            *layer_setting = Some(setting);
+        } else if let Err(e) = document.set_layers(&layered, Some(setting)) {
+            message = Some(e);
+        }
+    }
+    ui.add_enabled_ui(!layered.is_empty(), |ui| {
+        if ui
+            .button("Remove layers")
+            .on_hover_text("Take the layers away from every side of the selected ridges.")
+            .clicked()
+        {
+            if let Err(e) = document.set_layers(&layered, None) {
+                message = Some(e);
+            }
+            *settled = true;
+        }
+    });
+    if let Some(problem) = &document.layer_problem {
+        ui.colored_label(ui.visuals().warn_fg_color, problem);
+    }
+    message
+}
+
+/// `x` rounded to two significant digits.
+fn two_digits(x: f64) -> f64 {
+    if !(x.is_finite() && x > 0.0) {
+        return x;
+    }
+    let scale = 10f64.powi(1 - x.log10().floor() as i32);
+    (x * scale).round() / scale
 }
 
 #[cfg(test)]

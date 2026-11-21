@@ -60,6 +60,10 @@ struct Args {
     /// or volume.
     #[arg(long, value_name = "STEP", value_parser = parse_step)]
     step: Option<Mode>,
+    /// Select these ridges, by their numbers, once the window is up: for
+    /// pictures of the panel of selected ridges.
+    #[arg(long, value_name = "RIDGES", value_delimiter = ',', hide = true)]
+    select: Vec<u32>,
 }
 
 fn parse_step(text: &str) -> Result<Mode, String> {
@@ -175,6 +179,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 args.step,
                 journal,
                 args.capture_window,
+                args.select,
             )))
         }),
     )?;

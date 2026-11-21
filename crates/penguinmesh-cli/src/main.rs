@@ -21,8 +21,8 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 use penguinmesh_core::surface::{
-    PatchMethod, Quads, SurfaceCheck, SurfaceOptions, check_surface, generate_surface,
-    structured_grid_obstacles,
+    LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceOptions, check_surface,
+    generate_surface, layer_grid, ridge_sides, structured_grid_obstacles,
 };
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
@@ -475,6 +475,35 @@ enum ProjectAction {
         #[arg(long, conflicts_with = "name")]
         clear: bool,
     },
+    /// Set layers along ridges: rows of thin quadrilaterals on the patch
+    /// beside a ridge, which grow in height away from it. The rest of the
+    /// patch is meshed as before, outside the layers. Where layers do not
+    /// fit, fewer are made, and `pmesh surface` tells where.
+    Layers {
+        /// Project file to change.
+        project: PathBuf,
+        /// Numbers or names of the ridges.
+        #[arg(value_delimiter = ',', required = true)]
+        ridges: Vec<String>,
+        /// The side of the ridges: left or right, as seen walking along a
+        /// ridge from its start on the outside of the surface (`pmesh
+        /// ridges` lists the patch on each side), or both.
+        #[arg(long, value_name = "SIDE", default_value = "both")]
+        side: String,
+        /// Height of the first layer, next to the ridge.
+        #[arg(long, value_name = "HEIGHT", required_unless_present = "remove")]
+        first_height: Option<f64>,
+        /// Height of a layer divided by the height of the one below it.
+        #[arg(long, value_name = "RATIO", default_value_t = 1.2)]
+        growth: f64,
+        /// The most layers. Fewer are made where they reach the size of
+        /// the triangles around them, leave the patch, or meet other layers.
+        #[arg(long, value_name = "COUNT", required_unless_present = "remove")]
+        layers: Option<u32>,
+        /// Take the layers on the side away.
+        #[arg(long, conflicts_with_all = ["first_height", "layers"])]
+        remove: bool,
+    },
     /// Set the sizes: of the whole project, of parts, and how ridges are
     /// divided into grid segments.
     Set {
@@ -641,6 +670,7 @@ fn run(cli: Cli) -> Result<()> {
                 write_ridge_lines(path, &input.mesh, &graph)?;
             }
             let mut report = describe_ridges(&input.mesh, &graph);
+            report.set_layers(&input.ridges);
             if let Some(parts) = &input.parts {
                 parts.describe_patches(&graph, &mut report);
             }
@@ -672,7 +702,22 @@ fn run(cli: Cli) -> Result<()> {
             let size = size
                 .or(input.size)
                 .ok_or("give the target segment length with --size")?;
-            let points = input.grid(size)?;
+            let mut points = input.grid(size)?;
+            // Where layers end against ridges, these have the heights of
+            // the layers as grid points (theory: layers 6.2).
+            if input
+                .ridges
+                .lines()
+                .iter()
+                .any(|line| !line.layers.is_empty())
+            {
+                let settings = SurfaceSettings {
+                    size: Some(size),
+                    ..SurfaceSettings::default()
+                };
+                let (graph, _, surface) = surface_inputs(&input, &settings)?;
+                points = layer_grid(&input.mesh, &graph, &points, &surface)?;
+            }
             let (mesh, ridges) = (&input.mesh, &input.ridges);
             if let Some(path) = &vtk {
                 write_point_lines(path, &points)?;
@@ -804,16 +849,7 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
 fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
-        let settings = SurfaceSettings {
-            size: None,
-            max_size: None,
-            growth: None,
-            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
-            quad_smoothing: 0,
-            quad_threshold: None,
-            dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
-            threads: 0,
-        };
+        let settings = SurfaceSettings::default();
         let (graph, grid, options) = surface_inputs(&input, &settings)?;
         let surface = generate_surface(&input.mesh, &graph, &grid, &options)?;
         let check = check_surface(&input.mesh, &graph, &grid, &options, &surface);
@@ -982,6 +1018,58 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
             );
         }
     }
+    if let Some(l) = &c.layers {
+        println!();
+        println!(
+            "layers              {} quadrilaterals, {} triangles where the number changes",
+            l.quads, l.triangles
+        );
+        println!("  required");
+        println!(
+            "    all corners convex  {} ({} not)",
+            yes(l.not_convex == 0),
+            l.not_convex
+        );
+        println!(
+            "    steps of one layer  {} (largest {})",
+            yes(l.max_step <= 1),
+            l.max_step
+        );
+        println!(
+            "  scaled Jacobian      {:.3}  (mean {:.3})",
+            l.min_scaled_jacobian, l.mean_scaled_jacobian
+        );
+        println!(
+            "  last height / outer edge  {:.2} to {:.2}",
+            l.min_height_ratio, l.max_height_ratio
+        );
+        println!("  ridge  side   patch  wanted  made");
+        for side in &l.sides {
+            let made = if side.least == side.most {
+                side.least.to_string()
+            } else {
+                format!("{} to {}", side.least, side.most)
+            };
+            let fewer = if side.fewer.is_empty() {
+                String::new()
+            } else {
+                format!("  fewer at {} places", side.fewer.len())
+            };
+            println!(
+                "  {:>5}  {:<5}  {:>5}  {:>6}  {}{}",
+                side.ridge, side.side, side.patch, side.wanted, made, fewer
+            );
+            for p in side.fewer.iter().take(5) {
+                println!("           at ({:.4}, {:.4}, {:.4})", p[0], p[1], p[2]);
+            }
+            if side.fewer.len() > 5 {
+                println!(
+                    "           and {} more (--json lists them all)",
+                    side.fewer.len() - 5
+                );
+            }
+        }
+    }
 }
 
 /// Write a surface; `patch` adds the patch of every triangle to a .vtk file.
@@ -1004,6 +1092,8 @@ struct Input {
     max_size: Option<f64>,
     growth: Option<f64>,
     quad_threshold: Option<f64>,
+    /// The angle by which ridges are split at corners.
+    corner_angle: f64,
     /// The parts of a project, for their own mesh sizes.
     parts: Option<Assembly>,
 }
@@ -1058,6 +1148,7 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             max_size: project.surface_max_size,
             growth: project.surface_growth,
             quad_threshold: project.quad_threshold,
+            corner_angle: options.corner_angle_deg,
             parts: Some(assembly),
         })
     } else {
@@ -1070,6 +1161,7 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             max_size: None,
             growth: None,
             quad_threshold: None,
+            corner_angle: options.corner_angle_deg,
             parts: None,
         })
     }
@@ -1086,6 +1178,21 @@ struct SurfaceSettings {
     quad_threshold: Option<f64>,
     dominant_smoothing: u32,
     threads: usize,
+}
+
+impl Default for SurfaceSettings {
+    fn default() -> Self {
+        SurfaceSettings {
+            size: None,
+            max_size: None,
+            growth: None,
+            iterations: SurfaceOptions::DEFAULT_ITERATIONS,
+            quad_smoothing: 0,
+            quad_threshold: None,
+            dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
+            threads: 0,
+        }
+    }
 }
 
 /// What a surface mesh of `input` is made from: the ridge graph, the grid
@@ -1115,6 +1222,13 @@ fn surface_inputs(
             .or(input.quad_threshold)
             .unwrap_or(SurfaceOptions::DEFAULT_QUAD_THRESHOLD),
         dominant_smoothing: settings.dominant_smoothing,
+        layers: input
+            .ridges
+            .lines()
+            .iter()
+            .map(|line| line.layers)
+            .collect(),
+        corner_angle_deg: input.corner_angle,
         gradation: settings
             .growth
             .or(input.growth)
@@ -1615,6 +1729,77 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             };
             (path, project, done)
         }
+        ProjectAction::Layers {
+            project: path,
+            ridges: keys,
+            side,
+            first_height,
+            growth,
+            layers,
+            remove,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(&keys, &ridges)?;
+            let wanted: Vec<RidgeSide> = match side.as_str() {
+                "both" => RidgeSide::BOTH.to_vec(),
+                word => vec![word.parse::<RidgeSide>()?],
+            };
+            let setting = match (first_height, layers) {
+                (Some(first_height), Some(layers)) if !remove => {
+                    let setting = LayerSetting {
+                        first_height,
+                        growth,
+                        layers,
+                    };
+                    setting.check()?;
+                    Some(setting)
+                }
+                _ => None,
+            };
+            let graph = ridges.graph(&assembly.mesh);
+            let sides = ridge_sides(&assembly.mesh, &graph);
+            let mut done = Vec::new();
+            for &r in &at {
+                let line = &ridges.lines()[r];
+                let mut layers_of = line.layers;
+                let mut any = false;
+                for &side in &wanted {
+                    let Some(patch) = sides[r][side.index()] else {
+                        if wanted.len() == 1 {
+                            return Err(format!(
+                                "ridge {} has no patch of its own on its {side} side",
+                                line.id
+                            )
+                            .into());
+                        }
+                        continue;
+                    };
+                    layers_of.set(side, setting);
+                    any = true;
+                    done.push(match setting {
+                        Some(x) => format!(
+                            "ridge {} {side} (patch {patch}): first height {}, growth {}, \
+                             at most {} layers, {} thick",
+                            line.id,
+                            x.first_height,
+                            x.growth,
+                            x.layers,
+                            x.total()
+                        ),
+                        None => format!("ridge {} {side} (patch {patch}): no layers", line.id),
+                    });
+                }
+                if !any {
+                    return Err(
+                        format!("ridge {} has no side with a patch of its own", line.id).into(),
+                    );
+                }
+                ridges.set_layers(r, layers_of);
+            }
+            project.take_ridges(&assembly, &ridges)?;
+            (path, project, done.join("\n"))
+        }
         ProjectAction::Set {
             project: path,
             size,
@@ -2001,21 +2186,53 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
 
     if !r.ridges.is_empty() {
         println!();
-        println!("ridge  segments      length  corners    patches     name");
+        println!("ridge  segments      length  corners    left  right  name");
+        let patch = |p: Option<u32>| p.map_or("-".to_string(), |p| p.to_string());
         for ridge in &r.ridges {
             let corners = match ridge.corners {
                 Some([start, end]) => format!("{start} - {end}"),
                 None => "closed".to_string(),
             };
             println!(
-                "{:>5}  {:>8}  {:>10.4}  {:<9}  {:<10}  {}",
+                "{:>5}  {:>8}  {:>10.4}  {:<9}  {:>4}  {:>5}  {}",
                 ridge.id,
                 ridge.segments,
                 ridge.length,
                 corners,
-                join(&ridge.patches),
+                patch(ridge.left),
+                patch(ridge.right),
                 ridge.name.as_deref().unwrap_or("")
             );
+        }
+        let layered: Vec<_> = r
+            .ridges
+            .iter()
+            .filter(|ridge| !ridge.layers.is_empty())
+            .collect();
+        if !layered.is_empty() {
+            println!();
+            println!("ridge  side   patch  first height  growth  layers   thickness");
+            for ridge in layered {
+                for side in RidgeSide::BOTH {
+                    let Some(x) = ridge.layers.side(side) else {
+                        continue;
+                    };
+                    let patch = match side {
+                        RidgeSide::Left => ridge.left,
+                        RidgeSide::Right => ridge.right,
+                    };
+                    println!(
+                        "{:>5}  {:<5}  {:>5}  {:>12}  {:>6}  {:>6}  {:>10.4}",
+                        ridge.id,
+                        side,
+                        patch.map_or("-".to_string(), |p| p.to_string()),
+                        x.first_height,
+                        x.growth,
+                        x.layers,
+                        x.total()
+                    );
+                }
+            }
         }
     }
 
