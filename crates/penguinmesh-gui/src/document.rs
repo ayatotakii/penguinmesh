@@ -1447,6 +1447,22 @@ impl Document {
         }
     }
 
+    /// The part a triangle of the parts side by side belongs to.
+    pub fn part_of_triangle(&self, triangle: usize) -> Option<usize> {
+        self.assembly.part_of_triangle(triangle)
+    }
+
+    /// The patches of a part.
+    pub fn patches_of_part(&self, part: usize) -> std::collections::BTreeSet<usize> {
+        let none = std::collections::BTreeSet::new();
+        self.assembly.triangles.get(part).map_or(none, |range| {
+            range
+                .clone()
+                .map(|t| self.graph.triangle_patch[t] as usize)
+                .collect()
+        })
+    }
+
     /// The middle of a part and the radius of a sphere around it that
     /// holds it, in the coordinates of the parts.
     pub fn part_sphere(&self, part: usize) -> Option<([f64; 3], f64)> {
@@ -2193,6 +2209,27 @@ mod tests {
         opened.ridges().check(opened.mesh()).unwrap();
         assert_eq!(opened.graph.ridges.len(), 6);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // A triangle tells its part, and a part its patches: a click in the
+    // view selects the part under the pointer.
+    #[test]
+    fn parts_are_found_by_their_triangles() {
+        let mut doc = sample();
+        let box_part = doc
+            .add_shape(Source::Box {
+                min: [3.0, 0.0, 0.0],
+                max: [4.0, 1.0, 1.0],
+            })
+            .unwrap();
+        let last = doc.mesh().triangles.len() - 1;
+        assert_eq!(doc.part_of_triangle(0), Some(0));
+        assert_eq!(doc.part_of_triangle(last), Some(box_part));
+        assert_eq!(doc.part_of_triangle(last + 1), None);
+        let (body, cube) = (doc.patches_of_part(0), doc.patches_of_part(box_part));
+        assert_eq!(cube.len(), 6);
+        assert!(body.is_disjoint(&cube));
+        assert_eq!(body.len() + cube.len(), doc.graph.patches.len());
     }
 
     // A line run on from an edge of the side of the cylinder, between the

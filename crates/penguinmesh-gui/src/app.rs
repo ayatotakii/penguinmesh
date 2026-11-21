@@ -2414,6 +2414,7 @@ impl App {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
                     (Mode::Surface, _) => "Click / drag: select patches · Shift: add · ",
+                    (Mode::Geometry, _) => "Click: select a part · Delete: remove it · ",
                     (Mode::Ridges, Tool::Add) => {
                         "Click points or edges: lay line · Alt: shortest path · \
                          Double-click / Enter: add ridge · Backspace: back · Esc: cancel · "
@@ -2477,6 +2478,8 @@ impl App {
             ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
         // Patches can be picked where they are drawn: not on the volume mesh.
         let pickable = self.picture() != Picture::VolumeMesh;
+        // Parts can be picked where they are drawn.
+        let parts_shown = self.picture() == Picture::Parts;
         // In the Surface step, and with the Select tool of the Ridges step,
         // a left drag draws a selection rectangle.
         let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
@@ -2516,6 +2519,22 @@ impl App {
                 None => {
                     self.hovered = None;
                     self.hovered_target = None;
+                    // In the Geometry step, a click selects the part under
+                    // the pointer, as its row in the outliner does.
+                    if self.mode == Mode::Geometry && parts_shown && response.clicked() {
+                        self.part = pointer
+                            .as_ref()
+                            .and_then(|pointer| pick_triangle(document.mesh(), pointer))
+                            .and_then(|t| document.part_of_triangle(t));
+                        self.part_name = None;
+                        self.shape = None;
+                        self.message = match self.part {
+                            Some(part) => {
+                                format!("Selected part {}", document.project().parts[part].name)
+                            }
+                            None => "No part selected".into(),
+                        };
+                    }
                     if self.mode == Mode::Surface && pickable {
                         if response.clicked() {
                             let triangle = pointer
@@ -2801,7 +2820,15 @@ impl App {
                     .set_overlay(&render_state.device, &lines, &points);
                 view.marks = Some((self.marks_version, marked));
             }
-            let bits = patch_bits(patches_of(&document.graph, &self.patch_triangles));
+            // The selected part in the Geometry step is drawn as selected
+            // patches are.
+            let chosen = if self.mode == Mode::Geometry {
+                self.part
+                    .map_or(BTreeSet::new(), |part| document.patches_of_part(part))
+            } else {
+                patches_of(&document.graph, &self.patch_triangles)
+            };
+            let bits = patch_bits(chosen);
             if view.patch_bits.as_ref() != Some(&bits) {
                 view.renderer.set_selected_patches(
                     &render_state.device,
@@ -2816,9 +2843,12 @@ impl App {
             dark: ui.visuals().dark_mode,
             mesh_points: self.mode == Mode::Ridges && self.tool == Tool::Add,
             hovered: self.hovered,
-            patch_selection: picks_patches
+            patch_selection: (picks_patches
                 && !self.patch_triangles.is_empty()
-                && picture != Picture::VolumeMesh,
+                && picture != Picture::VolumeMesh)
+                || (self.mode == Mode::Geometry
+                    && self.part.is_some()
+                    && picture == Picture::Parts),
             pixels_per_point,
             // The colours of the volume mesh tell its quality: they are
             // not the colours of faces, which can be switched off.
