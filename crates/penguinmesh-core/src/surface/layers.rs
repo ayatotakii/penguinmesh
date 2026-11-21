@@ -570,68 +570,42 @@ pub(super) fn plan_ends(
     if layered.is_empty() {
         return Ok(out);
     }
-    let sides = ridge_sides(mesh, graph);
-    // (ridge, end) -> (the heights, the ridge they come from)
-    let mut ends: BTreeMap<(usize, usize), (Vec<f64>, u32)> = BTreeMap::new();
-    for &patch in layered.keys() {
-        let shape = Shape::new(mesh, graph, patch);
-        let loops = border_loops(&shape, graph, &sides, patch)
-            .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
-        for border in &loops {
-            let n = border.walks.len();
-            for (s, angle) in border.angles.iter().enumerate() {
-                let Some(angle) = *angle else { continue };
-                let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
-                let (la, lb) = (
-                    setting_of(options, a.ridge, a.side()),
-                    setting_of(options, b.ridge, b.side()),
-                );
-                let ending = Ending::at(
-                    angle,
-                    options.corner_angle_deg,
-                    (la, graph.ridges[a.ridge].id),
-                    (lb, graph.ridges[b.ridge].id),
-                );
-                // (the setting whose heights go, the side they go on, the end of its ridge)
-                let mut puts = Vec::new();
-                match ending {
-                    Ending::Against { owner_arriving } | Ending::Block { owner_arriving } => {
-                        let block = matches!(ending, Ending::Block { .. });
-                        if owner_arriving || block {
-                            puts.push((la.expect("layered"), a.ridge, b.ridge, b.start_end()));
-                        }
-                        if !owner_arriving || block {
-                            puts.push((lb.expect("layered"), b.ridge, a.ridge, a.finish_end()));
-                        }
-                    }
-                    _ => {}
-                }
-                for (setting, from, on, end) in puts {
-                    let heights = setting.distances()[1..].to_vec();
-                    let id = graph.ridges[from].id;
-                    match ends.get(&(on, end)) {
-                        Some((old, old_id)) if *old != heights => {
-                            return Err(Error::InvalidInput(format!(
-                                "the layers of ridges {old_id} and {id} end on the same end of \
-                                 ridge {} with different heights; give them the same setting",
-                                graph.ridges[on].id
-                            )));
-                        }
-                        Some(_) => {}
-                        None => {
-                            ends.insert((on, end), (heights, id));
-                        }
-                    }
+    // (ridge, end) -> (the setting whose heights go on it, the ridge it is of)
+    let mut ends: BTreeMap<(usize, usize), (LayerSetting, u32)> = BTreeMap::new();
+    for meeting in layer_ends(mesh, graph, options, layered.keys().copied())? {
+        let id = graph.ridges[meeting.ridge].id;
+        let setting = meeting.setting;
+        match ends.get_mut(&(meeting.on, meeting.end)) {
+            // Layers 6.2: layers from both sides of a ridge that differ in
+            // their number only share the heights of the one with more.
+            Some((old, old_id))
+                if old.first_height == setting.first_height && old.growth == setting.growth =>
+            {
+                if setting.layers > old.layers {
+                    (*old, *old_id) = (setting, id);
                 }
             }
+            Some((_, old_id)) => {
+                return Err(Error::InvalidInput(format!(
+                    "the layers of ridges {old_id} and {id} end on the same end of ridge {} \
+                     with different first heights or growths; give them the same",
+                    graph.ridges[meeting.on].id
+                )));
+            }
+            None => {
+                ends.insert((meeting.on, meeting.end), (setting, id));
+            }
         }
-        out.patches.push(patch);
     }
+    out.patches = layered.keys().copied().collect();
     // Layers 6.2: the heights from the two ends must leave the ridge
     // between them; the higher end gives way, one height at a time.
     for r in 0..graph.ridges.len() {
-        let start = ends.get(&(r, 0)).map(|(h, _)| h.clone());
-        let end = ends.get(&(r, 1)).map(|(h, _)| h.clone());
+        let heights = |end: usize| {
+            ends.get(&(r, end))
+                .map(|(setting, _)| setting.distances()[1..].to_vec())
+        };
+        let (start, end) = (heights(0), heights(1));
         if start.is_none() && end.is_none() {
             continue;
         }
@@ -676,6 +650,104 @@ pub(super) fn plan_ends(
         out.grid[r] = divide_between_ends(&line, &division, &start, &end);
     }
     Ok(out)
+}
+
+/// A place where the layers on a side of a ridge end against another
+/// ridge at an inward corner, and put their heights on it (layers 6.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerEnd {
+    /// The ridge with the layers, and the side they are on.
+    pub ridge: usize,
+    pub side: RidgeSide,
+    pub setting: LayerSetting,
+    /// The ridge the heights go on, and which end of it: 0 for its start.
+    pub on: usize,
+    pub end: usize,
+}
+
+/// Layers 6.2: every place where the layers of the `patches` end against a
+/// ridge at an inward corner, in the order of the patches and of their
+/// borders.
+fn layer_ends(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    options: &SurfaceOptions,
+    patches: impl Iterator<Item = u32>,
+) -> Result<Vec<LayerEnd>, Error> {
+    let sides = ridge_sides(mesh, graph);
+    let mut found = Vec::new();
+    for patch in patches {
+        let shape = Shape::new(mesh, graph, patch);
+        let loops = border_loops(&shape, graph, &sides, patch)
+            .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
+        for border in &loops {
+            let n = border.walks.len();
+            for (s, angle) in border.angles.iter().enumerate() {
+                let Some(angle) = *angle else { continue };
+                let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
+                let (la, lb) = (
+                    setting_of(options, a.ridge, a.side()),
+                    setting_of(options, b.ridge, b.side()),
+                );
+                let ending = Ending::at(
+                    angle,
+                    options.corner_angle_deg,
+                    (la, graph.ridges[a.ridge].id),
+                    (lb, graph.ridges[b.ridge].id),
+                );
+                if let Ending::Against { owner_arriving } | Ending::Block { owner_arriving } =
+                    ending
+                {
+                    let block = matches!(ending, Ending::Block { .. });
+                    if owner_arriving || block {
+                        found.push(LayerEnd {
+                            ridge: a.ridge,
+                            side: a.side(),
+                            setting: la.expect("layered"),
+                            on: b.ridge,
+                            end: b.start_end(),
+                        });
+                    }
+                    if !owner_arriving || block {
+                        found.push(LayerEnd {
+                            ridge: b.ridge,
+                            side: b.side(),
+                            setting: lb.expect("layered"),
+                            on: a.ridge,
+                            end: a.finish_end(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The sides of ridges whose layers end on the same end of a ridge as the
+/// layers of `side` do, from either side of it (layers 6.2): their first
+/// heights and growths must be the same.
+pub fn meeting_layers(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    options: &SurfaceOptions,
+    side: (usize, RidgeSide),
+) -> Result<Vec<(usize, RidgeSide)>, Error> {
+    let layered = layered_patches(mesh, graph, options)?;
+    let ends = layer_ends(mesh, graph, options, layered.keys().copied())?;
+    let places: Vec<(usize, usize)> = ends
+        .iter()
+        .filter(|e| (e.ridge, e.side) == side)
+        .map(|e| (e.on, e.end))
+        .collect();
+    let mut sides: Vec<(usize, RidgeSide)> = ends
+        .iter()
+        .filter(|e| places.contains(&(e.on, e.end)) && (e.ridge, e.side) != side)
+        .map(|e| (e.ridge, e.side))
+        .collect();
+    sides.sort_by_key(|&(ridge, side)| (ridge, side.index()));
+    sides.dedup();
+    Ok(sides)
 }
 
 /// The grid points of the ridges of `graph` with the heights of the
@@ -3343,5 +3415,74 @@ mod loop_tests {
             "{found:#?}"
         );
         assert_eq!(found.triangles, 0);
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::tests::Case;
+    use super::*;
+    use crate::spacing::distribute_points;
+    use crate::surface::generate_surface;
+
+    fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
+        LayerSetting {
+            first_height,
+            growth,
+            layers,
+        }
+    }
+
+    // Layers 6.2: layers that end on the same end of a ridge, from its two
+    // sides, may differ in their number of layers; the ridge gets the
+    // heights of the one with more. Their first heights and growths must
+    // be the same.
+    #[test]
+    fn layers_meeting_on_a_ridge_may_differ_in_number_only() {
+        // Fine enough for the spacing along the upright edge to grow from
+        // the heights of the layers on (ROADMAP: fine grid points next to
+        // a long segment of a ridge).
+        let mut case = Case::new(crate::testutil::cube(), 0.05);
+        // Two edges of the bottom, and the upright edge between their
+        // other faces: the layers of both end on its bottom end.
+        let along_x = case.ridge(|p| p[1] == 0.0 && p[2] == 0.0);
+        let along_y = case.ridge(|p| p[0] == 0.0 && p[2] == 0.0);
+        let upright = case.ridge(|p| p[0] == 0.0 && p[1] == 0.0);
+        let five = setting(0.01, 1.2, 5);
+        case.layer(along_x, five);
+        case.layer(along_y, setting(0.01, 1.2, 3));
+        let (_, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        // The grid points of the upright edge from its bottom: the heights
+        // of the five layers come first.
+        let mut heights: Vec<f64> = grid[upright].points.iter().map(|p| p[2]).collect();
+        heights.sort_by(f64::total_cmp);
+        let wanted = &five.distances()[1..];
+        for (z, s) in heights[1..].iter().zip(wanted) {
+            assert!((z - s).abs() < 1e-12, "{heights:?}");
+        }
+        // The layers of either edge meet those of the other there.
+        let graph = case.ridges.graph(&case.mesh);
+        let mut options = SurfaceOptions::new(case.size);
+        options.layers = case.ridges.lines().iter().map(|l| l.layers).collect();
+        let meeting: Vec<(usize, RidgeSide)> = RidgeSide::BOTH
+            .into_iter()
+            .flat_map(|side| meeting_layers(&case.mesh, &graph, &options, (along_x, side)).unwrap())
+            .collect();
+        assert!(
+            meeting.iter().any(|&(ridge, _)| ridge == along_y),
+            "{meeting:?}"
+        );
+
+        // Another first height is refused.
+        case.layer(along_y, setting(0.02, 1.2, 3));
+        let graph = case.ridges.graph(&case.mesh);
+        let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+        options.layers = case.ridges.lines().iter().map(|l| l.layers).collect();
+        let error = generate_surface(&case.mesh, &graph, &grid, &options).unwrap_err();
+        assert!(
+            error.to_string().contains("different first heights"),
+            "{error}"
+        );
     }
 }

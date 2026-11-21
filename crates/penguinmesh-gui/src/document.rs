@@ -31,7 +31,7 @@ use penguinmesh_core::transform::Transform;
 use penguinmesh_core::surface::{
     LayerPreview, LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck,
     SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, layer_preview,
-    ridge_sides, structured_grid_obstacles,
+    meeting_layers, ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -1036,6 +1036,9 @@ impl Document {
             ResetRidges(ids) => self.reset_ridge_rules(&self.ridges_at(ids)?),
             LockRidges(ids, locked) => self.set_ridges_locked(&self.ridges_at(ids)?, *locked),
             NameRidge(id, name) => self.set_ridge_name(self.ridges_at(&[*id])?[0], name)?,
+            AlignLayers(ids) => {
+                self.align_layers(&self.ridges_at(ids)?)?;
+            }
             RidgeLayers(sides, setting) => {
                 let ids: Vec<u32> = sides.iter().map(|&(id, _)| id).collect();
                 let at = self.ridges_at(&ids)?;
@@ -1224,6 +1227,52 @@ impl Document {
             }
         });
         Ok(())
+    }
+
+    /// Give the layers that end on the same end of a ridge as the layers of
+    /// `ridges` do, from its other side (layers 6.2), the same first height
+    /// and growth as theirs, each keeping its number of layers. This can
+    /// be undone. Returns how many sides changed.
+    pub fn align_layers(&mut self, ridges: &[usize]) -> Result<usize, String> {
+        let ids: Vec<u32> = ridges
+            .iter()
+            .map(|&r| self.ridges().lines()[r].id)
+            .collect();
+        self.journal.action(&Action::AlignLayers(ids));
+        let options = self.surface_options();
+        let mut changes: Vec<(usize, RidgeSide, LayerSetting)> = Vec::new();
+        for &ridge in ridges {
+            for side in RidgeSide::BOTH {
+                let Some(source) = self.ridge_layers(ridge).side(side) else {
+                    continue;
+                };
+                let meeting =
+                    meeting_layers(&self.assembly.mesh, &self.graph, &options, (ridge, side))
+                        .map_err(|e| e.to_string())?;
+                for (other, other_side) in meeting {
+                    let Some(own) = self.ridge_layers(other).side(other_side) else {
+                        continue;
+                    };
+                    let aligned = LayerSetting {
+                        first_height: source.first_height,
+                        growth: source.growth,
+                        layers: own.layers,
+                    };
+                    if aligned != own && !changes.iter().any(|c| (c.0, c.1) == (other, other_side))
+                    {
+                        changes.push((other, other_side, aligned));
+                    }
+                }
+            }
+        }
+        self.change_ridges(None, |all| {
+            for &(ridge, side, setting) in &changes {
+                let mut layers = all.lines()[ridge].layers;
+                layers.set(side, Some(setting));
+                all.set_layers(ridge, layers);
+            }
+        });
+        Ok(changes.len())
     }
 
     /// Give the ridges equal segments that follow the size of the model.
@@ -2130,6 +2179,57 @@ mod tests {
         assert!(doc.remove_part(0));
         assert_eq!(doc.project().parts[0].name, "farfield");
         assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    // Layers that end on the same end of a ridge from its two sides must
+    // have the same first height and growth; aligning gives them those of
+    // the selected ridge, each keeping its number of layers (layers 6.2).
+    #[test]
+    fn meeting_layers_are_aligned_with_undo() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/cases/cube.stl");
+        let mut doc = Document::open(Path::new(path)).unwrap();
+        doc.set_segment_size(0.05);
+        let mesh = doc.mesh().clone();
+        let ridge = |on: &dyn Fn([f64; 3]) -> bool| {
+            doc.graph
+                .ridges
+                .iter()
+                .position(|r| r.points.iter().all(|&v| on(mesh.points[v as usize])))
+                .unwrap()
+        };
+        let along_x = ridge(&|p| p[1] == 0.0 && p[2] == 0.0);
+        let along_y = ridge(&|p| p[0] == 0.0 && p[2] == 0.0);
+        let sides = |r: usize| -> Vec<(usize, RidgeSide)> {
+            RidgeSide::BOTH.into_iter().map(|side| (r, side)).collect()
+        };
+        let five = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 5,
+        };
+        let other = LayerSetting {
+            first_height: 0.02,
+            growth: 1.3,
+            layers: 3,
+        };
+        doc.set_layers(&sides(along_x), Some(five)).unwrap();
+        doc.set_layers(&sides(along_y), Some(other)).unwrap();
+        assert!(doc.layer_problem.is_some());
+        assert!(doc.align_layers(&[along_x]).unwrap() > 0);
+        assert!(doc.layer_problem.is_none(), "{:?}", doc.layer_problem);
+        // The side that ends on the upright edge where the layers of the
+        // other edge end too is aligned; the side on the bottom meets them
+        // in a block at the corner, which needs no alignment, and stays.
+        let after = doc.ridge_layers(along_y);
+        let mut values: Vec<(f64, f64, u32)> = RidgeSide::BOTH
+            .into_iter()
+            .map(|side| after.side(side).unwrap())
+            .map(|s| (s.first_height, s.growth, s.layers))
+            .collect();
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(values, [(0.01, 1.2, 3), (0.02, 1.3, 3)]);
+        doc.undo();
+        assert!(doc.layer_problem.is_some());
     }
 
     // A part can leave its surface mesh on its flat triangles, with undo.

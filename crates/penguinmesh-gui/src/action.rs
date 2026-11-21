@@ -68,6 +68,9 @@ pub enum Action {
     /// Set the layers on sides of ridges, by the ridge's number and the
     /// side, or take them away.
     RidgeLayers(Vec<(u32, RidgeSide)>, Option<LayerSetting>),
+    /// Give the layers that end on the same end of a ridge as the layers of
+    /// these ridges do the same first height and growth as theirs.
+    AlignLayers(Vec<u32>),
     Detect {
         feature_angle: f64,
         corner_angle: f64,
@@ -184,6 +187,7 @@ impl fmt::Display for Action {
             LockRidges(ridges, true) => write!(f, "lock-ridges {}", list(ridges)),
             LockRidges(ridges, false) => write!(f, "unlock-ridges {}", list(ridges)),
             NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
+            AlignLayers(ridges) => write!(f, "align-layers {}", list(ridges)),
             RidgeLayers(sides, setting) => {
                 let sides: Vec<String> = sides
                     .iter()
@@ -394,6 +398,7 @@ impl std::str::FromStr for Action {
             "ridge-size" => RidgeSize(a.list()?, a.value()?),
             "ridge-growth" => RidgeGrowth(a.list()?, a.value()?),
             "reset-ridges" => ResetRidges(a.list()?),
+            "align-layers" => AlignLayers(a.list()?),
             "lock-ridges" => LockRidges(a.list()?, true),
             "unlock-ridges" => LockRidges(a.list()?, false),
             "name-ridge" => NameRidge(a.value()?, a.text()?),
@@ -544,6 +549,7 @@ mod tests {
                 }),
             ),
             RidgeLayers(vec![(3, RidgeSide::Left)], None),
+            AlignLayers(vec![7, 9]),
             Detect {
                 feature_angle: 30.0,
                 corner_angle: 45.0,

@@ -31,7 +31,9 @@ pub use check::{
 use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
-pub use layers::{LayerPreview, SideLayers, layer_grid, layer_preview, ridge_sides};
+pub use layers::{
+    LayerEnd, LayerPreview, SideLayers, layer_grid, layer_preview, meeting_layers, ridge_sides,
+};
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,

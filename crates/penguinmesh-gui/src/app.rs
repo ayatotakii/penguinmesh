@@ -4085,6 +4085,22 @@ fn layers_ui(
     });
     if let Some(problem) = &document.layer_problem {
         ui.colored_label(ui.visuals().warn_fg_color, problem);
+        if !layered.is_empty()
+            && ui
+                .button("Align the layers they meet")
+                .on_hover_text(
+                    "Give the layers that end on the same end of a ridge as the layers of \
+                     the selected ridges, from its other side, the same first height and \
+                     growth as theirs. Their numbers of layers stay.",
+                )
+                .clicked()
+        {
+            message = Some(match document.align_layers(chosen) {
+                Ok(0) => "No layers meet the layers of the selected ridges".to_string(),
+                Ok(n) => format!("Aligned the layers of {n} sides of ridges"),
+                Err(e) => e,
+            });
+        }
     }
     message
 }
