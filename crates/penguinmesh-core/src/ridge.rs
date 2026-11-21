@@ -406,6 +406,80 @@ impl RidgeSet {
         true
     }
 
+    /// The line a ridge through the mesh edge `a`-`b` takes when it is run
+    /// on from both ends of the edge: at every point, along the edge that
+    /// turns least from the way it came, until it reaches a ridge, itself
+    /// (it closes into a loop through the edge), or a point where every
+    /// edge on turns by more than `options.corner_angle_deg` (a corner, or
+    /// the end of a border). With `crease`, a feature angle, the edges
+    /// folded by at least it (and the border) are taken first, so that the
+    /// line keeps to a crease it meets; without, the line goes as straight
+    /// as the edges allow. Empty if the edge is part of a ridge already.
+    pub fn line_through_edge(
+        &self,
+        net: &EdgeNet,
+        mesh: &TriMesh,
+        (a, b): Edge,
+        corner_angle_deg: f64,
+        crease: Option<f64>,
+    ) -> Vec<u32> {
+        if self
+            .0
+            .iter()
+            .any(|line| line.edges().any(|e| e == edge(a, b)))
+        {
+            return Vec::new();
+        }
+        let on_ridge: BTreeSet<u32> = self
+            .0
+            .iter()
+            .flat_map(|line| line.points.iter().copied())
+            .collect();
+        let most = corner_angle_deg.to_radians();
+        let creased = crease.map(|angle| magnet_factor(Some(angle.to_radians())));
+        let mut visited: BTreeSet<u32> = [a, b].into();
+        // Run a line on from its last point until it stops.
+        let run = |line: &mut Vec<u32>, visited: &mut BTreeSet<u32>| loop {
+            let (u, v) = (line[line.len() - 2], line[line.len() - 1]);
+            if on_ridge.contains(&v) {
+                return;
+            }
+            let p = |i: u32| mesh.points[i as usize];
+            let came = sub(p(v), p(u));
+            let onward = net
+                .links_from(v)
+                .filter(|link| link.to != u)
+                .filter_map(|link| {
+                    let on = sub(p(link.to), p(v));
+                    let turn = norm(cross(came, on)).atan2(dot(came, on));
+                    let crease = creased.is_some_and(|limit| link.magnet <= limit);
+                    (turn <= most).then_some((!crease, turn, link.to))
+                })
+                .min_by(|x, y| {
+                    (x.0, x.1)
+                        .partial_cmp(&(y.0, y.1))
+                        .expect("angles are numbers")
+                });
+            let Some((_, _, w)) = onward else {
+                return;
+            };
+            line.push(w);
+            if !visited.insert(w) {
+                return; // it touches itself
+            }
+        };
+        let mut forward = vec![a, b];
+        run(&mut forward, &mut visited);
+        if forward.last() == Some(&a) {
+            return forward; // a loop
+        }
+        let mut backward = vec![b, a];
+        run(&mut backward, &mut visited);
+        let mut line: Vec<u32> = backward.into_iter().rev().collect();
+        line.extend_from_slice(&forward[2..]);
+        line
+    }
+
     /// Split ridges where one of the given points, or the end of another
     /// ridge, lies in their middle.
     fn split_at(&mut self, points: &BTreeSet<u32>) {
@@ -1539,6 +1613,67 @@ mod tests {
         left.check(&mesh).unwrap();
         ridge_with(&left, &[3, 2, 0, 1]);
         ridge_with(&left, &[1, 3]);
+    }
+
+    // A line run on from an edge goes as straight as it can, and stops at
+    // ridges, at corners and where it closes into a loop.
+    #[test]
+    fn a_line_runs_on_from_an_edge_until_it_stops() {
+        // Across the middle of a flat grid, from border ridge to border
+        // ridge.
+        let mesh = grid();
+        let set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let net = EdgeNet::new(&mesh);
+        assert_eq!(
+            set.line_through_edge(&net, &mesh, (3, 4), 45.0, Some(30.0)),
+            [3, 4, 5]
+        );
+        assert_eq!(
+            set.line_through_edge(&net, &mesh, (4, 5), 45.0, None),
+            [3, 4, 5]
+        );
+        // An edge of a ridge gives nothing.
+        assert!(
+            set.line_through_edge(&net, &mesh, (0, 1), 45.0, None)
+                .is_empty()
+        );
+        // An edge of a cube without ridges: both ends are corners.
+        let mesh = cube();
+        let net = EdgeNet::new(&mesh);
+        let none = RidgeSet::default();
+        assert_eq!(
+            none.line_through_edge(&net, &mesh, (0, 1), 45.0, Some(30.0)),
+            [0, 1]
+        );
+        // Round a tube of 16 sides it closes into a loop.
+        let (n, rings) = (16u32, 3u32);
+        let mut tube = TriMesh::default();
+        for j in 0..rings {
+            for i in 0..n {
+                let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                tube.points.push([angle.cos(), angle.sin(), f64::from(j)]);
+            }
+        }
+        let at = |i: u32, j: u32| j * n + i % n;
+        for j in 0..rings - 1 {
+            for i in 0..n {
+                tube.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                tube.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        let set = RidgeSet::detect(&tube, &RidgeOptions::default());
+        let net = EdgeNet::new(&tube);
+        let line = set.line_through_edge(&net, &tube, (at(0, 1), at(1, 1)), 45.0, Some(30.0));
+        assert_eq!(line.len() as u32, n + 1);
+        assert_eq!(line.first(), line.last());
+        assert!(line.iter().all(|&v| v / n == 1), "{line:?}");
+        // Turning by more than the corner angle at every step, it stops.
+        assert_eq!(
+            set.line_through_edge(&net, &tube, (at(0, 1), at(1, 1)), 10.0, None),
+            [at(0, 1), at(1, 1)]
+        );
     }
 
     #[test]

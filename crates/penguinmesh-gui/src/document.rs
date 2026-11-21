@@ -1244,6 +1244,21 @@ impl Document {
         Some((path, search.cost_to(&self.net, mesh, to)?))
     }
 
+    /// The line a ridge through the mesh edge `a`-`b` would take, run on
+    /// from both its ends until it meets a ridge or itself, or turns by more
+    /// than the corner angle; with `magnet` it keeps to the creases it meets
+    /// (see [`RidgeSet::line_through_edge`]). Empty if the edge is part of a
+    /// ridge.
+    pub fn line_through_edge(&self, a: u32, b: u32, magnet: bool) -> Vec<u32> {
+        self.ridges().line_through_edge(
+            &self.net,
+            self.mesh(),
+            (a, b),
+            self.corner_angle,
+            magnet.then_some(self.feature_angle),
+        )
+    }
+
     /// Every edge of the mesh once, with the smaller point first.
     pub fn edges(&self) -> impl Iterator<Item = Edge> + '_ {
         self.net.edges()
@@ -2178,6 +2193,32 @@ mod tests {
         opened.ridges().check(opened.mesh()).unwrap();
         assert_eq!(opened.graph.ridges.len(), 6);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // A line run on from an edge of the side of the cylinder, between the
+    // circles at its ends, stops at both; added, the circles start there.
+    #[test]
+    fn a_ridge_is_run_on_from_an_edge() {
+        let mut doc = sample();
+        let (bottom, top) = (
+            doc.ridges().find("12").unwrap(),
+            doc.ridges().find("13").unwrap(),
+        );
+        let on =
+            |doc: &Document, ridge: usize, v: u32| doc.ridges().lines()[ridge].points.contains(&v);
+        let (a, b) = doc
+            .edges()
+            .find(|&(a, b)| {
+                on(&doc, bottom, a) && on(&doc, top, b) || on(&doc, top, a) && on(&doc, bottom, b)
+            })
+            .expect("an edge from circle to circle");
+        let line = doc.line_through_edge(a, b, true);
+        assert_eq!(line, [a, b]);
+        let before = doc.ridges().len();
+        assert!(doc.add_ridge(&line));
+        assert_eq!(doc.ridges().len(), before + 1);
+        doc.ridges().check(doc.mesh()).unwrap();
+        assert!(doc.line_through_edge(a, b, true).is_empty());
     }
 
     #[test]

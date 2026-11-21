@@ -29,7 +29,7 @@ use crate::icons::{
 };
 use crate::journal::Journal;
 use crate::pick::{
-    Pointer, pick_patches_in_rect, pick_point_or_edge, pick_ridge, pick_ridges_in_rect,
+    Pointer, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge, pick_ridges_in_rect,
     pick_triangle,
 };
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
@@ -44,6 +44,9 @@ enum Tool {
     /// Click mesh points one after another to lay a line through them;
     /// finishing the line makes it a ridge.
     Add,
+    /// Point at a mesh edge to see the line run on from it both ways; a
+    /// click makes it a ridge.
+    Extend,
 }
 
 /// The step of the work that the window is showing: the settings on the
@@ -1586,6 +1589,24 @@ impl App {
                     self.tool = Tool::Add;
                     self.selected.clear();
                 }
+                if ui
+                    .selectable_label(self.tool == Tool::Extend, "Extend")
+                    .on_hover_text(
+                        "Point at a mesh edge: the line runs on from it both ways, along \
+                         the edge that turns least, until it meets a ridge or itself, or \
+                         turns by more than the corner angle at a corner. It keeps to the \
+                         creases it meets; hold Alt to go straight on, whatever the \
+                         creases. A click makes the line a ridge.",
+                    )
+                    .clicked()
+                {
+                    self.tool = Tool::Extend;
+                    self.selected.clear();
+                    self.stroke.clear();
+                    self.hovered_target = None;
+                    self.preview.clear();
+                    self.marks_version += 1;
+                }
             });
             if self.tool == Tool::Select {
                 ui.horizontal(|ui| {
@@ -2397,6 +2418,10 @@ impl App {
                         "Click points or edges: lay line · Alt: shortest path · \
                          Double-click / Enter: add ridge · Backspace: back · Esc: cancel · "
                     }
+                    (Mode::Ridges, Tool::Extend) => {
+                        "Point at an edge: line run on from it · Click: add ridge · \
+                         Alt: straight, whatever the creases · "
+                    }
                     _ => "",
                 };
                 ui.weak(format!(
@@ -2669,6 +2694,40 @@ impl App {
                     // A double click is two clicks: the first one has added
                     // the point, the second one finishes the line there.
                     finish = response.double_clicked() || response.secondary_clicked();
+                }
+                Some(Tool::Extend) => {
+                    self.hovered = None;
+                    // Alt goes straight on instead of keeping to creases.
+                    let cost = if alt {
+                        PathCost::Shortest
+                    } else {
+                        PathCost::Magnet
+                    };
+                    if let Some(pointer) = &pointer {
+                        let target = pick_edge(document.mesh(), document.edges(), pointer)
+                            .map(|target| (target, cost));
+                        if target != self.hovered_target {
+                            self.hovered_target = target;
+                            self.preview = match target {
+                                Some((PointOrEdge::Edge { near, far }, cost)) => {
+                                    document.line_through_edge(near, far, cost == PathCost::Magnet)
+                                }
+                                _ => Vec::new(),
+                            };
+                            self.marks_version += 1;
+                        }
+                    }
+                    if response.clicked() && self.hovered_target.is_some() {
+                        let line = std::mem::take(&mut self.preview);
+                        self.message = if line.len() >= 2 && document.add_ridge(&line) {
+                            format!("Added a ridge along {} edges", line.len() - 1)
+                        } else {
+                            "That edge is part of a ridge already; nothing was added.".into()
+                        };
+                        // The line is found again for the new ridges.
+                        self.hovered_target = None;
+                        self.marks_version += 1;
+                    }
                 }
             }
         }

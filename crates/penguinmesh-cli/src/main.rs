@@ -441,12 +441,30 @@ enum ProjectAction {
         #[arg(long)]
         part: String,
         /// Indices of the points of the part to pass, in order.
-        #[arg(long, value_name = "POINTS", value_delimiter = ',', required = true)]
+        #[arg(
+            long,
+            value_name = "POINTS",
+            value_delimiter = ',',
+            required_unless_present = "along",
+            conflicts_with = "along"
+        )]
         through: Vec<u32>,
         /// Join the points by the shortest path along mesh edges instead,
         /// whatever the creases.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "along")]
         shortest: bool,
+        /// Instead of --through: the two points of a mesh edge of the part.
+        /// The line runs on from the edge both ways, along the edge that
+        /// turns least, until it meets a ridge or itself, or every edge on
+        /// turns by more than the corner angle (45 degrees); it keeps to
+        /// the creases it meets (edges folded by 30 degrees or more, and
+        /// the border).
+        #[arg(long, value_name = "A,B", value_delimiter = ',', num_args = 1)]
+        along: Vec<u32>,
+        /// With --along, go as straight as the edges allow, whatever the
+        /// creases.
+        #[arg(long, requires = "along")]
+        straight: bool,
     },
     /// Remove ridges, given by number or name as listed by `pmesh ridges`.
     RemoveRidge {
@@ -1644,35 +1662,59 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             part,
             through,
             shortest,
+            along,
+            straight,
         } => {
             let (mut project, assembly) = open_project(&path)?;
             let part = find_parts(std::slice::from_ref(&part), &project)?[0];
             let range = assembly.points[part].clone();
-            if through.len() < 2 {
-                return Err("a line needs at least two points".into());
+            let given = if along.is_empty() { &through } else { &along };
+            if given.len() < 2 || (!along.is_empty() && along.len() != 2) {
+                return Err("a line needs at least two points, an edge two".into());
             }
-            if let Some(p) = through.iter().find(|&&p| p >= range.end - range.start) {
+            if let Some(p) = given.iter().find(|&&p| p >= range.end - range.start) {
                 return Err(format!("part '{}' has no point {p}", project.parts[part].name).into());
             }
-            let through: Vec<u32> = through.iter().map(|&p| p + range.start).collect();
+            let given: Vec<u32> = given.iter().map(|&p| p + range.start).collect();
             let mesh = &assembly.mesh;
             let net = EdgeNet::new(mesh);
-            let cost = if shortest {
-                PathCost::Shortest
+            let line = if along.is_empty() {
+                let cost = if shortest {
+                    PathCost::Shortest
+                } else {
+                    PathCost::Magnet
+                };
+                let mut line = vec![given[0]];
+                for pair in given.windows(2) {
+                    let piece = net.path(mesh, pair[0], pair[1], cost).ok_or_else(|| {
+                        format!(
+                            "points {} and {} are not connected by mesh edges",
+                            pair[0] - range.start,
+                            pair[1] - range.start
+                        )
+                    })?;
+                    line.extend_from_slice(&piece[1..]);
+                }
+                line
             } else {
-                PathCost::Magnet
-            };
-            let mut line = vec![through[0]];
-            for pair in through.windows(2) {
-                let piece = net.path(mesh, pair[0], pair[1], cost).ok_or_else(|| {
-                    format!(
-                        "points {} and {} are not connected by mesh edges",
-                        pair[0] - range.start,
-                        pair[1] - range.start
+                let (a, b) = (given[0], given[1]);
+                if net.path(mesh, a, b, PathCost::Shortest).map(|p| p.len()) != Some(2) {
+                    return Err(format!(
+                        "points {} and {} are not the ends of a mesh edge",
+                        along[0], along[1]
                     )
-                })?;
-                line.extend_from_slice(&piece[1..]);
-            }
+                    .into());
+                }
+                let options = RidgeOptions::default();
+                let crease = (!straight).then_some(options.feature_angle_deg);
+                assembly.ridges.line_through_edge(
+                    &net,
+                    mesh,
+                    (a, b),
+                    options.corner_angle_deg,
+                    crease,
+                )
+            };
             let mut ridges = assembly.ridges.clone();
             let before = ridges.len();
             if !ridges.add(&line) {

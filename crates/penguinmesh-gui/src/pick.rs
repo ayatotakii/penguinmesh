@@ -101,7 +101,7 @@ pub fn pick_point_or_edge(
 
 /// The visible mesh edge nearest to the pointer, within reach, with its
 /// end nearer to the pointer first.
-fn pick_edge(
+pub fn pick_edge(
     mesh: &TriMesh,
     edges: impl IntoIterator<Item = Edge>,
     pointer: &Pointer,

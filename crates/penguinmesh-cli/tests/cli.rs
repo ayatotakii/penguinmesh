@@ -1137,3 +1137,64 @@ fn the_surface_of_a_volume_mesh_comes_in_as_a_part() {
     assert_eq!(report["triangles"], 0, "{report}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// A ridge run on from a mesh edge: across a flat grid of 3 by 3 points,
+// from border to border; an edge of a ridge adds nothing.
+#[test]
+fn a_ridge_runs_on_from_an_edge() {
+    let dir = workdir("along");
+    let mut text = String::new();
+    for i in 0..9 {
+        text += &format!("v {} {} 0\n", i % 3, i / 3);
+    }
+    for i in [0, 1, 3, 4] {
+        // 1-based: the triangles i, i+1, i+4 and i, i+4, i+3.
+        text += &format!("f {} {} {}\n", i + 1, i + 2, i + 5);
+        text += &format!("f {} {} {}\n", i + 1, i + 5, i + 4);
+    }
+    std::fs::write(dir.join("grid.obj"), text).unwrap();
+    ok(&["project", "import", "p.pmesh.json", "grid.obj"], &dir);
+    // The points are numbered as the faces first use them: the middle row
+    // is 3, 2, 5.
+    let done = ok(
+        &[
+            "project",
+            "add-ridge",
+            "p.pmesh.json",
+            "--part",
+            "grid",
+            "--along",
+            "3,2",
+        ],
+        &dir,
+    );
+    // The new ridge, and the two sides it ends on split in two.
+    assert!(done.contains("7 ridges, was 4"), "{done}");
+    let error = fails(
+        &[
+            "project",
+            "add-ridge",
+            "p.pmesh.json",
+            "--part",
+            "grid",
+            "--along",
+            "0,1",
+        ],
+        &dir,
+    );
+    assert!(error.contains("nothing to add"), "{error}");
+    let error = fails(
+        &[
+            "project",
+            "add-ridge",
+            "p.pmesh.json",
+            "--part",
+            "grid",
+            "--along",
+            "0,8",
+        ],
+        &dir,
+    );
+    assert!(error.contains("not the ends of a mesh edge"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
