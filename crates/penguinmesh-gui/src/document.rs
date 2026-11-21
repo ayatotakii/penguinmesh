@@ -2,7 +2,7 @@
 //! follows from them. All changes go through the core; nothing here
 //! depends on egui.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -181,6 +181,11 @@ pub struct Document {
     search: Option<PathSearch>,
     /// The opacity of the part of each patch, 0 for a hidden part.
     patch_opacity: Vec<f32>,
+    /// Patches whose faces are not drawn in the surface mesh, each by its
+    /// part and a triangle of the part's own surface, as patch settings
+    /// are kept (ADR 0011). It is only how the mesh is looked at: it is not
+    /// saved, written to the log or undone.
+    hidden_patches: BTreeSet<(usize, u32)>,
     /// The part of each patch.
     patch_part: Vec<usize>,
     /// The segment length every ridge follows unless it has a rule of its
@@ -311,6 +316,7 @@ impl Document {
             net: EdgeNet::new(&assembly.mesh),
             search: None,
             patch_opacity: Vec::new(),
+            hidden_patches: BTreeSet::new(),
             patch_part: Vec::new(),
             ridge_targets: Vec::new(),
             built: surfaces.clone(),
@@ -372,8 +378,12 @@ impl Document {
             .iter()
             .map(|part| part.transform)
             .collect();
-        if !same_surfaces(&self.built, &self.state.surfaces) || self.built_transforms != transforms
-        {
+        let same = same_surfaces(&self.built, &self.state.surfaces);
+        if !same {
+            // The triangles of the parts may be numbered again.
+            self.hidden_patches.clear();
+        }
+        if !same || self.built_transforms != transforms {
             let mesh = &self.assembly.mesh;
             self.net = EdgeNet::new(mesh);
             self.search = None;
@@ -445,11 +455,64 @@ impl Document {
         self.scene.set_grid(&self.graph, &self.layered_grid);
         self.scene
             .set_layers(&self.layer_preview.faces, &patch_opacity);
-        if let Some(generated) = &mut self.generated {
-            generated.scene = self.scene.of_surface(&generated.surface, &patch_opacity);
-        }
         self.patch_opacity = patch_opacity;
+        let scene = self
+            .generated
+            .as_ref()
+            .map(|g| self.surface_scene(&g.surface));
+        if let (Some(generated), Some(scene)) = (&mut self.generated, scene) {
+            generated.scene = scene;
+        }
         self.scene_version += 1;
+    }
+
+    /// The picture of a surface mesh, with the patches that are shown.
+    fn surface_scene(&self, surface: &SurfaceMesh) -> Scene {
+        self.scene
+            .of_surface(surface, &self.surface_patch_opacity())
+    }
+
+    /// The opacity of every patch in the surface mesh: that of its part, or
+    /// 0 where the patch is hidden.
+    fn surface_patch_opacity(&self) -> Vec<f32> {
+        let mut opacity = self.patch_opacity.clone();
+        for patch in self.hidden_patch_numbers() {
+            opacity[patch] = 0.0;
+        }
+        opacity
+    }
+
+    /// The patches hidden in the surface mesh, by their numbers.
+    fn hidden_patch_numbers(&self) -> BTreeSet<usize> {
+        self.hidden_patches
+            .iter()
+            .filter_map(|&(part, t)| self.assembly.patch_of_key(&self.graph, part, t))
+            .collect()
+    }
+
+    /// Whether the faces of a patch are drawn in the surface mesh.
+    pub fn surface_patch_shown(&self, patch: usize) -> bool {
+        !self.hidden_patch_numbers().contains(&patch)
+    }
+
+    /// Draw the faces of patches in the surface mesh, or not.
+    pub fn show_surface_patches(&mut self, patches: &[usize], shown: bool) {
+        if shown {
+            let (assembly, graph) = (&self.assembly, &self.graph);
+            self.hidden_patches.retain(|&(part, t)| {
+                assembly
+                    .patch_of_key(graph, part, t)
+                    .is_none_or(|patch| !patches.contains(&patch))
+            });
+        } else {
+            let keys: Vec<(usize, u32)> = patches
+                .iter()
+                .filter_map(|&patch| self.graph.patches.get(patch)?.triangles.first())
+                .filter_map(|&t| self.part_triangle(t as usize))
+                .collect();
+            self.hidden_patches.extend(keys);
+        }
+        self.rebuild_scene();
     }
 
     /// Change the state. Returns whether anything changed; a change can be
@@ -614,7 +677,7 @@ impl Document {
             Err(e) => self.journal.note(&format!("surface mesh failed: {e}")),
         }
         Some(outcome.map(|(surface, check)| {
-            let scene = self.scene.of_surface(&surface, &self.patch_opacity);
+            let scene = self.surface_scene(&surface);
             // The volume mesh was made from the surface mesh before this.
             self.volume_stale = self.volume.is_some();
             self.volume_job = None;
@@ -2057,6 +2120,52 @@ mod tests {
         assert!(doc.remove_part(0));
         assert_eq!(doc.project().parts[0].name, "farfield");
         assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    // A patch hidden in the surface mesh stays hidden while the ridges
+    // change elsewhere, and is shown again on asking.
+    #[test]
+    fn patches_of_the_surface_mesh_are_shown_or_hidden() {
+        let mut doc = sample();
+        assert!(doc.surface_patch_shown(2));
+        doc.show_surface_patches(&[2], false);
+        assert!(!doc.surface_patch_shown(2));
+        assert_eq!(doc.surface_patch_opacity()[2], 0.0);
+        assert_eq!(doc.surface_patch_opacity()[1], 1.0);
+        // Not something to undo.
+        assert!(!doc.can_undo());
+        doc.set_segment_size(0.05);
+        assert!(!doc.surface_patch_shown(2));
+        doc.show_surface_patches(&[2], true);
+        assert!(doc.surface_patch_shown(2));
+        assert_eq!(doc.surface_patch_opacity()[2], 1.0);
+        // All patches of a part at once: the surface mesh then draws
+        // nothing. It never draws the ridges and their grid points.
+        doc.start_surface();
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_surface() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        outcome.unwrap();
+        let drawn = |doc: &Document| {
+            let scene = &doc.generated.as_ref().unwrap().scene;
+            (
+                scene.surface.len(),
+                scene.lines.len(),
+                scene.grid_points.len(),
+            )
+        };
+        let (faces, lines, points) = drawn(&doc);
+        assert!(faces > 0);
+        assert_eq!((lines, points), (0, 0));
+        let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        doc.show_surface_patches(&all, false);
+        assert!(doc.surface_patch_opacity().iter().all(|&a| a == 0.0));
+        assert_eq!(drawn(&doc), (0, 0, 0));
+        doc.show_surface_patches(&all, true);
+        assert_eq!(drawn(&doc), (faces, lines, points));
     }
 
     // The connected faces of a triangle are removed from its part, with

@@ -107,9 +107,10 @@ struct View {
     target: Option<Target>,
     /// The target's image as an egui texture.
     texture: Option<egui::TextureId>,
-    /// `Document::scene_version` of the uploaded scene, and which of the
-    /// pictures it is: the parts, the surface mesh or the volume mesh.
-    scene_version: Option<(u64, Picture)>,
+    /// `Document::scene_version` of the uploaded scene, which of the
+    /// pictures it is (the parts, the surface mesh or the volume mesh), and
+    /// whether the surface mesh is drawn with the volume mesh.
+    scene_version: Option<(u64, Picture, bool)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
     /// The selected patches as uploaded, one bit each.
@@ -212,7 +213,7 @@ impl App {
             path_input: String::new(),
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
-            mode: Mode::Ridges,
+            mode: Mode::Geometry,
             tool: Tool::Select,
             show_surface: false,
             show_volume: false,
@@ -314,6 +315,8 @@ impl App {
         self.show_volume = false;
         self.path_input = path.display().to_string();
         self.document = Some(document);
+        // The work starts from its first step.
+        self.set_mode(Mode::Geometry);
         self.part = None;
         self.clear_patches();
         self.clear_interaction();
@@ -704,14 +707,15 @@ impl App {
             self.tool = Tool::Select;
         }
         // What is shown follows the step; the eyes in the outliner change
-        // it from there.
+        // it from there. The volume mesh is shown without the surface mesh,
+        // which would hide where it is cut open.
         let (surface, volume) = self.document.as_ref().map_or((false, false), |d| {
             (d.generated.is_some(), d.volume.is_some())
         });
         (self.show_surface, self.show_volume) = match mode {
             Mode::Geometry | Mode::Ridges => (false, false),
             Mode::Surface => (surface, false),
-            Mode::Volume => (surface, volume),
+            Mode::Volume => (surface && !volume, volume),
         };
     }
 
@@ -1132,8 +1136,10 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add_enabled_ui(document.generated.is_some(), |ui| {
-                eye(ui, &mut self.show_surface)
-                    .on_hover_text("Show the surface mesh instead of the parts.");
+                eye(ui, &mut self.show_surface).on_hover_text(
+                    "Show the surface mesh instead of the parts, or with the volume mesh \
+                     when that is shown.",
+                );
             });
             icon(ui, Icon::SurfaceMesh);
             if ui
@@ -1152,6 +1158,55 @@ impl App {
             ui.add_space(50.0);
             ui.weak(egui::RichText::new(note).small());
         });
+        // The parts of the surface mesh and their patches, each of which
+        // can be shown or hidden in it.
+        let mut patches_shown: Option<(Vec<usize>, bool)> = None;
+        if document.generated.is_some() {
+            ui.indent("surface mesh", |ui| {
+                for (i, part) in parts.iter().enumerate() {
+                    let patches: Vec<usize> = order
+                        .iter()
+                        .copied()
+                        .filter(|&patch| document.part_of_patch(patch) == Some(i))
+                        .collect();
+                    let id = ui.make_persistent_id(("surface mesh part", i));
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        false,
+                    )
+                    .show_header(ui, |ui| {
+                        // Open while any of its patches is shown.
+                        let mut shown = patches.iter().any(|&p| document.surface_patch_shown(p));
+                        if eye(ui, &mut shown)
+                            .on_hover_text(
+                                "Show the faces of all patches of the part in the surface mesh.",
+                            )
+                            .changed()
+                        {
+                            patches_shown = Some((patches.clone(), shown));
+                        }
+                        ui.label(&part.name);
+                    })
+                    .body(|ui| {
+                        for &patch in &patches {
+                            ui.horizontal(|ui| {
+                                let mut shown = document.surface_patch_shown(patch);
+                                if eye(ui, &mut shown)
+                                    .on_hover_text(
+                                        "Show the faces of the patch in the surface mesh.",
+                                    )
+                                    .changed()
+                                {
+                                    patches_shown = Some((vec![patch], shown));
+                                }
+                                ui.label(format!("patch {patch}"));
+                            });
+                        }
+                    });
+                }
+            });
+        }
         // The volume mesh.
         let state = match (&document.volume, document.is_filling()) {
             (_, true) => MeshState::Generating,
@@ -1173,8 +1228,10 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add_enabled_ui(document.volume.is_some(), |ui| {
-                eye(ui, &mut self.show_volume)
-                    .on_hover_text("Show the volume mesh, cut open, instead of the surfaces.");
+                eye(ui, &mut self.show_volume).on_hover_text(
+                    "Show the volume mesh, cut open, instead of the parts; the surface mesh \
+                     is shown with it if its eye is open.",
+                );
             });
             icon(ui, Icon::VolumeMesh);
             if ui
@@ -1209,6 +1266,9 @@ impl App {
                 .filter_map(|&p| triangle_of(&document.graph, p))
                 .collect();
             self.patch_anchor = anchor.and_then(|p| triangle_of(&document.graph, p));
+        }
+        if let Some((patches, shown)) = patches_shown {
+            document.show_surface_patches(&patches, shown);
         }
         if let Some(mode) = go_to {
             self.set_mode(mode);
@@ -2463,6 +2523,8 @@ impl App {
                 ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
                 if picture != Picture::VolumeMesh {
                     ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
+                }
+                if ridges_drawn(mode) {
                     ui.checkbox(&mut self.style.ridges, "Ridges");
                     ui.checkbox(&mut self.style.corners, "Corners");
                     ui.checkbox(&mut self.style.grid_points, "Grid points");
@@ -2909,13 +2971,20 @@ impl App {
         }
 
         if let Some(document) = &self.document {
-            let shown = match (picture, &document.volume, &document.generated) {
-                (Picture::VolumeMesh, Some(volume), _) => &volume.scene,
-                (Picture::SurfaceMesh, _, Some(generated)) => &generated.scene,
-                _ => &document.scene,
-            };
-            let scene_key = (document.scene_version, picture);
+            // The surface mesh can be drawn with the volume mesh, where
+            // their faces lie on each other too.
+            let both =
+                picture == Picture::VolumeMesh && self.show_surface && document.generated.is_some();
+            let scene_key = (document.scene_version, picture, both);
             if view.scene_version != Some(scene_key) {
+                let shown = match (picture, &document.volume, &document.generated) {
+                    (Picture::VolumeMesh, Some(volume), Some(generated)) if both => {
+                        &volume.scene.with_faces_of(&generated.scene)
+                    }
+                    (Picture::VolumeMesh, Some(volume), _) => &volume.scene,
+                    (Picture::SurfaceMesh, _, Some(generated)) => &generated.scene,
+                    _ => &document.scene,
+                };
                 view.renderer.set_scene(&render_state.device, shown);
                 view.scene_version = Some(scene_key);
                 view.marks = None;
@@ -2997,6 +3066,9 @@ impl App {
             // The colours of the volume mesh tell its quality: they are
             // not the colours of faces, which can be switched off.
             patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
+            ridges: self.style.ridges && ridges_drawn(self.mode),
+            corners: self.style.corners && ridges_drawn(self.mode),
+            grid_points: self.style.grid_points && ridges_drawn(self.mode),
             ..self.style
         };
         let (Some(target), Some(texture)) = (&view.target, view.texture) else {
@@ -3127,6 +3199,7 @@ impl eframe::App for App {
                 match outcome {
                     Ok(()) => {
                         self.show_volume = true;
+                        self.show_surface = false;
                         let check = document.volume.as_ref().map(|v| &v.check);
                         let tetrahedra = check.map_or(0, |c| c.tetrahedra);
                         self.message = match check.and_then(|c| c.pyramids.as_ref()) {
@@ -3176,9 +3249,14 @@ impl eframe::App for App {
                     }
                 });
             });
+        // The settings scroll when they are longer than the window.
         egui::Panel::right("step")
             .default_size(290.0)
-            .show(ui, |ui| self.mode_panel(ui));
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| self.mode_panel(ui));
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
@@ -3459,6 +3537,12 @@ fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> 
         .filter_map(|&t| graph.triangle_patch.get(t as usize))
         .map(|&p| p as usize)
         .collect()
+}
+
+/// Whether the 3D view draws ridges, corners and grid points in a step:
+/// they are what the steps before the meshes work on.
+fn ridges_drawn(mode: Mode) -> bool {
+    matches!(mode, Mode::Geometry | Mode::Ridges)
 }
 
 /// The selected connected faces, given as in [`App::faces`], as triangles

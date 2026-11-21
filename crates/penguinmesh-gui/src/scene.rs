@@ -92,8 +92,6 @@ pub struct Scene {
     /// part, which hides nothing from picking. Empty if every part is
     /// opaque.
     pub opacity: Vec<f32>,
-    /// Whether each ridge of the graph is drawn; empty if every one is.
-    ridge_shown: Vec<bool>,
 }
 
 impl Scene {
@@ -200,11 +198,6 @@ impl Scene {
             mesh_points,
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
-            ridge_shown: graph
-                .ridges
-                .iter()
-                .map(|ridge| is_shown(ridge.points[0]))
-                .collect(),
             opacity,
         }
     }
@@ -244,10 +237,11 @@ impl Scene {
         self.opacity(point) > 0.0
     }
 
-    /// The scene of a generated surface mesh, in the frame of the scene of
-    /// the surface it was made from, so that the view does not jump.
-    /// `patch_opacity` gives for every patch the opacity of its part; the
-    /// ridges are drawn where this scene draws them.
+    /// The scene of a generated surface mesh: its faces, without the
+    /// ridges and their grid points, which belong to the steps before it.
+    /// It is in the frame of the scene of the surface it was made from, so
+    /// that the view does not jump. `patch_opacity` gives the opacity of
+    /// every patch, 0 for one not drawn.
     pub fn of_surface(&self, surface: &SurfaceMesh, patch_opacity: &[f32]) -> Scene {
         let mesh = &surface.mesh;
         let local = |i: u32| self.to_local(mesh.points[i as usize]);
@@ -290,54 +284,35 @@ impl Scene {
                 });
             }
         }
-        let mut lines = Vec::new();
-        let mut ends: Vec<u32> = Vec::new();
-        let mut grid_points = Vec::new();
-        for (id, ridge) in surface.ridge_points.iter().enumerate() {
-            if !self.ridge_shown.get(id).copied().unwrap_or(true) {
-                continue;
-            }
-            for segment in ridge.windows(2) {
-                lines.push(LineInstance {
-                    a: local(segment[0]).to_array(),
-                    b: local(segment[1]).to_array(),
-                    ridge: id as f32,
-                });
-            }
-            let closed = ridge.first() == ridge.last();
-            if !closed {
-                ends.extend([ridge[0], ridge[ridge.len() - 1]]);
-            }
-            let inner = if closed {
-                0..ridge.len() - 1
-            } else {
-                1..ridge.len() - 1
-            };
-            grid_points.extend(ridge[inner].iter().map(|&v| PointInstance {
-                position: local(v).to_array(),
-                kind: PointInstance::GRID_POINT,
-            }));
-        }
-        ends.sort_unstable();
-        ends.dedup();
         Scene {
             origin: self.origin,
             radius: self.radius,
             surface: triangles,
             transparent,
-            lines,
-            corners: ends
-                .into_iter()
-                .map(|v| PointInstance {
-                    position: local(v).to_array(),
-                    kind: PointInstance::CORNER,
-                })
-                .collect(),
+            lines: Vec::new(),
+            corners: Vec::new(),
             mesh_points: Vec::new(),
-            grid_points,
+            grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity: Vec::new(),
-            ridge_shown: Vec::new(),
+        }
+    }
+
+    /// This scene with the faces of `other`, which is in the same frame,
+    /// drawn together; the lines and points of `other` are left out.
+    /// Nothing of the result is picked.
+    pub fn with_faces_of(&self, other: &Scene) -> Scene {
+        Scene {
+            origin: self.origin,
+            radius: self.radius.max(other.radius),
+            surface: [&self.surface[..], &other.surface[..]].concat(),
+            transparent: [&self.transparent[..], &other.transparent[..]].concat(),
+            lines: self.lines.clone(),
+            corners: self.corners.clone(),
+            mesh_points: self.mesh_points.clone(),
+            grid_points: self.grid_points.clone(),
+            layer_lines: self.layer_lines.clone(),
+            opacity: Vec::new(),
         }
     }
 
@@ -521,7 +496,6 @@ impl Scene {
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity: Vec::new(),
-            ridge_shown: Vec::new(),
         }
     }
 
