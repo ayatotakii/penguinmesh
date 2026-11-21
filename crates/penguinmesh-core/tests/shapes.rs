@@ -9,6 +9,11 @@
 //! made as structured grids, `"methods"` maps patch numbers, or `"all"`,
 //! to a method by its name in project files (`"quad_dominant"`).
 //!
+//! The points go onto the curved surface made from the input (guide 6.4)
+//! unless the case says `"curved": false`. A shape that is a unit sphere
+//! says `"exact": "unit_sphere"`, and the distance of the mesh from the
+//! sphere is measured.
+//!
 //! A case may draw ridges after the detection, as the draw tool does:
 //! `"add_ridges"` lists them, each by the points of the mesh it passes.
 //!
@@ -44,6 +49,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut pyramids = Vec::new();
     let mut dominant = Vec::new();
     let mut layers = Vec::new();
+    let mut exact = Vec::new();
     println!(
         "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
@@ -111,6 +117,9 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         let max_size = case["max_size"].as_f64().unwrap_or(size);
         let mut options = SurfaceOptions::new(max_size);
         options.layers = ridges.lines().iter().map(|line| line.layers).collect();
+        if case["curved"].as_bool() == Some(false) {
+            options.patch_curved = vec![false; graph.patches.len()];
+        }
         if let Some(patches) = case["quads"].as_array() {
             options.patch_method = vec![PatchMethod::Triangles; graph.patches.len()];
             for patch in patches {
@@ -174,6 +183,27 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             }
         };
         let check = check_surface(&mesh, &graph, &grid, &options, &result);
+        // Guide 6.4 (measured): the distance from the true shape, at the
+        // points, the middles of the edges and the centres of the
+        // triangles.
+        if case["exact"].as_str() == Some("unit_sphere") {
+            let out = &result.mesh;
+            let off = |p: [f64; 3]| (1.0 - p.iter().map(|x| x * x).sum::<f64>().sqrt()).abs();
+            let mut worst = out.points.iter().map(|&p| off(p)).fold(0.0, f64::max);
+            for t in 0..out.triangles.len() {
+                let c = out.corners(t);
+                let at = |w: [f64; 3]| [0, 1, 2].map(|k| (0..3).map(|i| w[i] * c[i][k]).sum());
+                for w in [
+                    [0.5, 0.5, 0.0],
+                    [0.0, 0.5, 0.5],
+                    [0.5, 0.0, 0.5],
+                    [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+                ] {
+                    worst = worst.max(off(at(w)));
+                }
+            }
+            exact.push(format!("{name:<14} {worst:>9.2e}"));
+        }
         println!(
             "{name:<14} {:>7} {:>9.2} {:>9.2} {:>9.3} {:>9.3} {:>9.2e}",
             check.triangles,
@@ -413,6 +443,10 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         {
             failures.push(format!("{name}: a second run gave a different mesh"));
         }
+    }
+    println!("\n{:<14} {:>9}", "true shape", "distance");
+    for line in &exact {
+        println!("{line}");
     }
     println!(
         "\n{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",

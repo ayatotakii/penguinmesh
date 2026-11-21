@@ -2,7 +2,7 @@
 type: theory-manual
 title: 表面メッシュ生成
 status: reviewed
-revision: 6
+revision: 7
 authors:
   - Ayato Takii
   - Claude Fable 5.2 (AI)
@@ -34,16 +34,20 @@ verified:
     at: 2026-11-19
     revision: 6
     scope: all
+  - by: Ayato Takii
+    at: 2026-11-21
+    revision: 7
+    scope: "3.4, 5.2, 6.2, 6.4"
 ---
 
 # 理論マニュアル: 表面メッシュ生成
 
 | | |
 |---|---|
-| 状態 | 第 6 版 |
+| 状態 | 第 7 版 |
 | 著者 | Ayato Takii、AI(Claude Fable 5.2) |
 | 初稿 | AI(Claude Fable 5.2)、2026-11-17 |
-| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-17、第 2 版から第 4 版 2026-11-18、第 5 版と第 6 版 2026-11-19) |
+| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-17、第 2 版から第 4 版 2026-11-18、第 5 版と第 6 版 2026-11-19)。第 7 版で改めた 3.4 節、5.2 節、6.2 節、6.4 節を確認済み(Ayato Takii、2026-11-21) |
 
 表面メッシュ生成が基づく理論と、採用するアルゴリズムの仕様をまとめる。
 
@@ -172,6 +176,27 @@ $g$ は「距離 1 進むごとに、大きさが最大でどれだけ増えて�
 ![サイズ場と勾配の制限](figures/size-field.svg)
 
 任意に与えたサイズ場から、この条件を満たす最大のサイズ場を作る操作を、**勾配の制限**という [Persson 2006]。同じ目的で、隣り合う辺の大きさの比を調べ、比が大きすぎる所の大きさを小さく補正する方法もある [Borouchaki ほか 1998]。
+
+### 3.4 三角形の集まりから曲面を作る
+
+STL や OBJ の形は、平らな三角形の集まり(多面体)である。直接法で新しい点を $S$ に載せると(3.1 節)、点は多面体の上に載る。入力の三角形が粗いと、メッシュをどれだけ細かくしても、円柱や球が多面体のまま残る。これを改めるには、$S$ から曲面を作り、点をその上に載せる。作り方には、次の 3 つの系統がある。
+
+- **三角形ごとの局所補間**: 三角形の 3 つの頂点の位置と法線だけから、その三角形の上に曲面の片を作る。3 次のベジエ三角形を作る PN triangles [Vlachos ほか 2001] と、2 次の長田のパッチ [Nagata 2005] がある。共有する辺の曲線は、その辺の両端の位置と法線だけで決まるので、隣り合う片は隙間なくつながる(C0)。接平面は、継ぎ目では一般にはつながらない [Vlachos ほか 2001]。メッシュ生成では、Mmg がこの系統の 3 次の曲面を使う [Dapogny ほか 2014]。
+- **接平面までつながる曲面(G1)**: 4 次のベジエ三角形を、Walton の方法で、継ぎ目で接平面がつながるように作る。CUBIT [Owen ほか 2002] と YAMS が使う [Jiao & Wang 2010]。
+- **局所的な多項式の当てはめ**: 頂点ごとに、周りの点へ多項式を最小二乗で当てはめ、三角形の中で混ぜる [Jiao & Wang 2010]。
+
+**滑らかさと精度は別である。** 接平面がつながる Walton の方法は、トーラスで、誤差が辺の長さの 1 乗でしか減らず、細かいメッシュでは平らな三角形より誤差が大きい [Jiao & Wang 2010]。一方、C0 の局所補間のうち PN triangles と長田のパッチは、入力の法線が与える接平面を正確に再現し、正確な法線を与えた球とトーラスでは、三角形を細かくするにつれて誤差が速く減る [Boschiroli ほか 2011]。C0 の高次の方法の誤差は、継ぎ目の不連続が目に付かないほど小さい [Jiao & Wang 2010]。接平面がつながっても、見た目が良くなるとは限らない [Vlachos ほか 2001]。
+
+**局所補間どうしの比較** [Boschiroli ほか 2011]:
+- 正確な法線を与えた球とトーラスでは、長田のパッチの誤差が最も小さく、PN triangles がそれに続く。
+- 長田のパッチは、辺の両端の法線がほぼ平行だと、辺の中央の制御点が遠くへ行き、曲面が大きく膨らむ。抑えるには、しきい値で曲がりを打ち切る必要がある。実際のメッシュでは、しきい値をかなり大きくしないと、使える結果にならない。
+- 実際のメッシュでは、PN triangles が、隣の片との接平面の角が最も小さい。
+
+**頂点の法線**: 局所補間の精度は、頂点の法線で決まる。入力が法線を持たない場合は、頂点に集まる三角形の法線の重み付き平均で求める。
+- 重みには、等しい重み、三角形の頂点での角度 [Thürmer & Wüthrich 1998]、面積、Max の重み [Max 1999] などがある。三角形の法線の平均で求めた法線は、一般に 1 次の精度しかない [Jiao & Zha 2008]。
+- 角度の重みは、三角形の分け方によらない。同じ形をどのように三角形に分けても、頂点の法線が変わらない [Thürmer & Wüthrich 1998]。
+- Max の重みは、球に内接する多面体で正確な法線を与える。乱数で作った 3 次曲面の上の点では、ほかの重みより誤差が小さい。同じ比較で、角度の重みは、多くの場合に等しい重みより誤差が大きい [Max 1999]。
+- いくつもの種類の形で比べると、最も良い重みは形によって変わる。三角関数で規則的に分けた球とトーラスでは、Max の重みと面積の重みが最も正確で、角度の重みはわずかに劣る。それ以外の多くの形では、角度の重みが良いことが最も多い [Jin ほか 2005]。
 
 ---
 
@@ -365,7 +390,7 @@ $V_i$ は点 $\mathbf{x}_i$ のボロノイ領域、$\rho$ は「どこを密に
 | 番号 | 性質 | 内容 | 測る量 | 扱い |
 |---|---|---|---|---|
 | R1 | 縁を守る | 稜線上の格子点が、指定どおりの位置と順序で $M$ の頂点になる | すべての格子点が一致するか | 必須 |
-| R2 | 形に忠実 | $M$ が $S$ から離れていない | $d_H(M,S) = \max_{\mathbf{p} \in M} \min_{\mathbf{q} \in S} \lVert \mathbf{p} - \mathbf{q} \rVert$ | 測定 |
+| R2 | 形に忠実 | $M$ が $\tilde S$ から離れていない | $d_H(M,\tilde S) = \max_{\mathbf{p} \in M} \min_{\mathbf{q} \in \tilde S} \lVert \mathbf{p} - \mathbf{q} \rVert$ | 測定 |
 | R3 | 要素の質 | 最も質の悪い三角形でも、形が崩れていない | 最小角の最小値。形状指標 $q$ の最小値。内側の頂点のうち、次数が 6 であるものの割合 | 測定 |
 | R4 | 大きさ | 辺の長さがサイズ場に近く、急に変わらない | 辺の長さ ÷ サイズ場の値の、最小値と最大値 | 測定 |
 | R5 | つながり | 隙間も重なりもなく、表と裏がそろい、折り返しがない | 向きが一致するか。1 本の辺を共有する三角形が 2 枚までか。自己交差がないか。面パッチの内側の辺で、両側の三角形の法線が 90° を超えて開いていないか($S$ のその面パッチに、そのような辺がない場合) | 必須 |
@@ -374,6 +399,7 @@ $V_i$ は点 $\mathbf{x}_i$ のボロノイ領域、$\rho$ は「どこを密に
 - 「必須」の性質を満たさない結果は、正しい結果として扱わない。
 - 「測定」の量は、測って報告する。どの値であれば十分かは、用途によって異なるので、この文書では定めない。
 - 最小角と形状指標は 1.2 節、次数は 4.4 節で定義した。
+- $\tilde S$ は、$S$ から作る曲面である(6.4 節)。曲面を作らない場合は $\tilde S = S$ とする。$\tilde S$ の上の最も近い点の代わりに、$S$ の上の最も近い点を $\tilde S$ へ移した点を使って測る。
 
 ### 5.3 各方法の適否
 
@@ -485,6 +511,9 @@ $V_i$ は点 $\mathbf{x}_i$ のボロノイ領域、$\rho$ は「どこを密に
 
 **手順 3: 仕上げ**
 - 辺の入れ替えを、今度は「2 枚の三角形の最小角が大きくなるなら行う」という基準(ドロネーの基準)で当てる。入れ替えが起きなくなるまで繰り返す。繰り返しの回数には、上限 $N_f$ を置く。
+
+**手順 4: 曲面へ移す**
+- メッシュの頂点を、$S$ から作る曲面 $\tilde S$ の上へ移す(6.4 節)。
 - 5.2 節の量を測る。
 
 **決定性の規則**(R6)
@@ -516,13 +545,75 @@ $$ h(\mathbf{x}) = \min\Bigl(H(\mathbf{x}),\ \min_i \bigl( h_i + g\,\lVert \math
 
 曲率と近接によるサイズ場(3.2 節の 2 と 3)は、この版では扱わない。
 
-### 6.4 面への投影
+### 6.4 面への投影と、曲面への移し替え
 
-新しい頂点や動かした頂点を、$S$ の上に戻す操作である。
+新しい頂点や動かした頂点を $S$ の上に戻す操作と、できたメッシュの頂点を、$S$ から作る曲面 $\tilde S$ の上へ移す操作である。
+
+**$S$ への投影**
 
 - **方法**: BVH を使って、その点に最も近い $S$ の三角形と、その三角形の上で最も近い点を求める。
 - **探す範囲**: 探す対象を、その頂点が属する面パッチの三角形に限る。稜線の向こう側の面に点が移ってしまうのを防ぐためである。
-- **既知の限界**: STL は平らな三角形の集まりなので、円柱のような面では、頂点は「本来の曲面」ではなく「それを粗く近似した多面体」の上に載る。改善するには、$S$ の三角形の上に、頂点の位置と法線に合う曲がった面を当てはめる方法がある [Vlachos ほか 2001]。これは、稜線をスプラインで補間する問題と共通の課題である。
+
+**曲面 $\tilde S$ の作り方**
+
+$S$ の三角形ごとに、3 次のベジエ三角形を作る(3.4 節の局所補間)[Vlachos ほか 2001]。三角形 $T$ の頂点を $\mathbf{P}_1, \mathbf{P}_2, \mathbf{P}_3$、その法線を $\mathbf{N}_1, \mathbf{N}_2, \mathbf{N}_3$ とする。重心座標 $(w, u, v)$(それぞれ $\mathbf{P}_1, \mathbf{P}_2, \mathbf{P}_3$ の重み、$w = 1 - u - v$)の点は
+
+$$ \mathbf{b}(u, v) = \sum_{i+j+k=3} \frac{3!}{i!\,j!\,k!}\, w^i u^j v^k\, \mathbf{b}_{ijk} $$
+
+である。制御点 $\mathbf{b}_{ijk}$ は、次のとおりに決める [Vlachos ほか 2001, 3.1 節]。
+
+- **頂点**: $\mathbf{b}_{300} = \mathbf{P}_1$、$\mathbf{b}_{030} = \mathbf{P}_2$、$\mathbf{b}_{003} = \mathbf{P}_3$。
+- **辺**: 辺の上の 2 つの制御点は、辺の 1/3 と 2/3 の点を、近いほうの頂点の接平面へ射影した点とする。$\mathbf{P}_i$ から $\mathbf{P}_j$ への辺の、$\mathbf{P}_i$ に近い制御点は
+$$ \frac{2\mathbf{P}_i + \mathbf{P}_j - w_{ij}\mathbf{N}_i}{3}, \qquad w_{ij} = (\mathbf{P}_j - \mathbf{P}_i)\cdot\mathbf{N}_i $$
+である。
+- **中央**: 辺の 6 つの制御点の平均を $\mathbf{E}$、3 つの頂点の平均を $\mathbf{V}$ として、$\mathbf{b}_{111} = \mathbf{E} + (\mathbf{E} - \mathbf{V})/2$ とする。
+
+この曲面は、次の性質を持つ [Vlachos ほか 2001, 3.2 節]。
+- 3 つの頂点を通る。
+- 辺の曲線は、その辺の両端の位置と法線だけで決まる。隣の三角形と同じ法線を使えば、同じ曲線になり、隙間なくつながる。
+- 3 つの頂点の法線が三角形の法線と一致すれば、すべての制御点が三角形の平面の上にあり、曲面は平らな三角形そのものになる。
+
+**頂点の法線**
+
+頂点 $\mathbf{P}$ の法線は、$\mathbf{P}$ に集まる三角形のうち、$T$ と同じ面パッチの三角形だけから、角度の重み付き平均で求める [Thürmer & Wüthrich 1998]。
+
+$$ \mathbf{N} = \frac{\sum_t \alpha_t \mathbf{n}_t}{\lVert \sum_t \alpha_t \mathbf{n}_t \rVert} $$
+
+$\alpha_t$ は三角形 $t$ の $\mathbf{P}$ での角、$\mathbf{n}_t$ は $t$ の単位法線である。稜線の上の頂点は、面パッチごとに別の法線を持つ。稜線の両側は、別々の曲面になる [Owen ほか 2002, 4.1 節]。
+
+- 角度の重みを選ぶ理由: CAD から書き出した STL は、同じ形を、細長い三角形や、四角形を 2 つに分けた三角形など、さまざまに分ける。角度の重みは、分け方によらない(3.4 節)。
+- 規則的に分けた球やトーラスでは、Max の重みのほうが正確である(3.4 節)。
+
+**[独自の処置] 面パッチの縁は直線のままにする**
+
+- 面パッチの縁の辺(稜線の辺と、面が途切れる縁の辺)では、辺の 2 つの制御点を、辺の 1/3 と 2/3 の点とする。縁は、$S$ のとおりの折れ線になる。
+- 理由: 稜線の両側では法線が違うので、両側の三角形が作る辺の曲線は一般に一致せず、隙間ができる。両側で同じ曲線になるのは、両端の法線が直線を示す場合だけである [Vlachos ほか 2001, 3.4 節]。稜線を曲線にするには、稜線を 1 本の曲線として、面とは別に扱う必要がある(稜線のスプライン補間)。この版では扱わない。
+
+**[独自の処置] 平らな所は動かさない**
+
+- 頂点 $\mathbf{P}$ に集まる、ある面パッチの三角形の頂点が、すべて 1 つの平面の上にあるとき、$\mathbf{P}$ をその面パッチの**平らな頂点**とよぶ。平面の上にあるかは、厳密な述語で判定する [Shewchuk 1997]。
+- 3 つの頂点がすべて平らな頂点である三角形の上の点は、曲面へ移さない。
+- 理由: 平らな頂点の法線は、厳密に計算すれば三角形の法線と一致し、曲面は平らな三角形そのものになる。しかし、法線の平均と制御点の計算には丸め誤差が入り、移した点は平面からわずかに外れる。メッシュを使う後の処理には、点が同じ平面にあるかを厳密な述語で判定するものがある(体積メッシュのピラミッドなど)。平らな面の点は、元のとおり平面の上に残す。
+
+**曲面へ移す**
+
+- 6.2 節の手順 4 で、メッシュ $M$ の頂点を $\tilde S$ の上へ移す。頂点ごとに、$S$ への投影と同じく、その面パッチの中で最も近い $S$ の三角形 $T$ と、その上の最も近い点を求め、その点の $T$ での重心座標で、$T$ の曲面の点を求める。
+- 次の頂点は動かさない。固定された頂点(稜線と面パッチの縁の上の頂点)。元の面をそのまま使う面パッチの頂点。平らな頂点だけでできた三角形の上の頂点。
+- **[独自の処置]** 曲面へ移すのは、最後に 1 回だけとする。6.2 節の 4 つの操作は、これまでどおり $S$ の上で行う。
+  - 理由: 6.2 節の操作と、その判定、決定性の規則を、そのまま使える。移す量は、曲面と平らな三角形の隔たりに限られる。PN triangles の曲面は、平らな三角形から、縁で $L/8$、中央で $L/6$ 以内にある($L$ は三角形の最も長い辺)[Vlachos ほか 2001, 3.2 節]。
+  - 短所: 三角形の形は $S$ の上で整えたものなので、移すと少し変わる。5.2 節の量は、移した後に測る。移した後の形が問題になる場合は、分割と平滑化のたびに曲面の上へ点を置く方法 [Dapogny ほか 2014, 4.1.1 節と 4.1.4 節] に改める。
+
+**検証**
+- 平らな面だけでできた形では、移す前と後でメッシュが一致する(必須)。
+- 稜線の上の格子点は動かない(R1、必須)。
+- 真の形が分かる形(円柱、球、トーラス)では、真の面からの距離を、移す前と後で測る(測定)。
+
+**既知の限界**
+- 稜線と面パッチの縁は、折れ線のまま残る。円柱の端の円のような稜線は、多角形のままである。
+- 平らな面と曲面が、稜線なしで滑らかに接する所では、接する頂点が平らな頂点にならず、平均した法線が平面から傾く。平らな側の三角形も、わずかに曲がる。
+- 稜線を置いていない鋭い折れ目は、面パッチの中の滑らかな所とみなされ、丸まる。そのような所には稜線を置くか、曲面を作らない。
+- 精度は、頂点の法線で決まる。三角形の法線の平均は一般に 1 次の精度しかなく(3.4 節)、不規則に分けた入力では、曲面の誤差も減りにくい。改めるには、多項式の当てはめで法線を求める方法がある [Jiao & Zha 2008]。
+- 曲面は、継ぎ目で接平面がつながらない(C0)。出力は平らな三角形の集まりなので、これを問題としない(3.4 節)。
 
 ### 6.5 第 2 段階: 前進フロント型の点配置(必要な場合)
 
@@ -557,6 +648,17 @@ $$ h(\mathbf{x}) = \min\Bigl(H(\mathbf{x}),\ \min_i \bigl( h_i + g\,\lVert \math
 - [Persson 2006] P.-O. Persson, "Mesh size functions for implicit geometries and PDE-based gradient limiting," Engineering with Computers 22(2), pp. 95–109, 2006. [DOI](https://doi.org/10.1007/s00366-006-0014-1)
 - [Remacle ほか 2010] J.-F. Remacle, C. Geuzaine, G. Compère, E. Marchandise, "High-quality surface remeshing using harmonic maps," Int. J. Numer. Methods Eng. 83(4), pp. 403–425, 2010. [DOI](https://doi.org/10.1002/nme.2824)
 
+### 三角形の集まりから作る曲面(3.4、6.4)
+- [Vlachos ほか 2001] A. Vlachos, J. Peters, C. Boyd, J. L. Mitchell, "Curved PN triangles," ACM Symposium on Interactive 3D Graphics, pp. 159–166, 2001. [DOI](https://doi.org/10.1145/364338.364387)
+- [Nagata 2005] T. Nagata, "Simple local interpolation of surfaces using normal vectors," Computer Aided Geometric Design 22(4), pp. 327–347, 2005. [DOI](https://doi.org/10.1016/j.cagd.2005.01.004)
+- [Owen ほか 2002] S. J. Owen, D. R. White, T. J. Tautges, "Facet-based surfaces for 3D mesh generation," Proc. 11th International Meshing Roundtable, 2002.
+- [Jiao & Wang 2010] X. Jiao, D. Wang, "Reconstructing high-order surfaces for meshing," Proc. 19th International Meshing Roundtable, Springer, pp. 143–160, 2010. [DOI](https://doi.org/10.1007/978-3-642-15414-0_9)
+- [Boschiroli ほか 2011] M. Boschiroli, C. Fünfzig, L. Romani, G. Albrecht, "A comparison of local parametric C⁰ Bézier interpolants for triangular meshes," Computers & Graphics 35(1), pp. 20–34, 2011. [DOI](https://doi.org/10.1016/j.cag.2010.09.011)
+- [Thürmer & Wüthrich 1998] G. Thürmer, C. A. Wüthrich, "Computing vertex normals from polygonal facets," Journal of Graphics Tools 3(1), pp. 43–46, 1998. [DOI](https://doi.org/10.1080/10867651.1998.10487487)
+- [Max 1999] N. Max, "Weights for computing vertex normals from facet normals," Journal of Graphics Tools 4(2), pp. 1–6, 1999. [DOI](https://doi.org/10.1080/10867651.1999.10487501)
+- [Jin ほか 2005] S. Jin, R. R. Lewis, D. West, "A comparison of algorithms for vertex normal computation," The Visual Computer 21, pp. 71–82, 2005. [DOI](https://doi.org/10.1007/s00371-004-0271-1)
+- [Jiao & Zha 2008] X. Jiao, H. Zha, "Consistent computation of first- and second-order differential quantities for surface meshes," ACM Solid and Physical Modeling Symposium, pp. 159–170, 2008. [arXiv:0803.2331](https://arxiv.org/abs/0803.2331)
+
 ### ドロネー細分化(4.1)
 - [Chew 1993] L. P. Chew, "Guaranteed-quality mesh generation for curved surfaces," Proc. 9th Annual Symposium on Computational Geometry, ACM, pp. 274–280, 1993. [DOI](https://doi.org/10.1145/160985.161150)
 - [Bern ほか 1994] M. Bern, D. Eppstein, J. Gilbert, "Provably good mesh generation," J. Comput. Syst. Sci. 48(3), pp. 384–409, 1994. [DOI](https://doi.org/10.1016/S0022-0000(05)80059-5)
@@ -583,7 +685,6 @@ $$ h(\mathbf{x}) = \min\Bigl(H(\mathbf{x}),\ \min_i \bigl( h_i + g\,\lVert \math
 - [Dunyach ほか 2013] M. Dunyach, D. Vanderhaeghe, L. Barthe, M. Botsch, "Adaptive remeshing for real-time mesh deformation," Eurographics 2013 Short Papers, pp. 29–32, 2013. [著者版](https://cg.cs.tu-dortmund.de/publications/2013-remeshing.pdf)。しきい値は著者版の表記に従う。出版された版では $\frac{4}{5}$ と $\frac{4}{3}$ が入れ替わって印刷されている。
 - [Dapogny ほか 2014] C. Dapogny, C. Dobrzynski, P. Frey, "Three-dimensional adaptive domain remeshing, implicit domain meshing, and applications to free and moving boundary problems," J. Comput. Phys. 262, pp. 358–378, 2014. [DOI](https://doi.org/10.1016/j.jcp.2014.01.005)
 - [Bern 2020] "Remeshing," 3D Geometry Processing 講義スライド, University of Bern, 2020. [スライド](https://slides.cgg.unibe.ch/GP20/09_Remeshing.html)
-- [Vlachos ほか 2001] A. Vlachos, J. Peters, C. Boyd, J. L. Mitchell, "Curved PN triangles," ACM Symposium on Interactive 3D Graphics, pp. 159–166, 2001. [DOI](https://doi.org/10.1145/364338.364387)
 
 ### 変分法(4.5)
 - [Lloyd 1982] S. P. Lloyd, "Least squares quantization in PCM," IEEE Trans. Inf. Theory 28(2), pp. 129–137, 1982. [DOI](https://doi.org/10.1109/TIT.1982.1056489)

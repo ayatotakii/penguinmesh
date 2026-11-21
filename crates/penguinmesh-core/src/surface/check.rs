@@ -8,7 +8,7 @@ use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
 use super::{Face, PatchMethod, SideLayers, SurfaceMesh, SurfaceOptions};
 use crate::TriMesh;
 use crate::bvh::Bvh;
-use crate::math::{Vec3, cross, dot, sub};
+use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::quality::{quad_corners_positive, quad_quality, triangle_min_angle_deg, triangle_shape};
 use crate::ridge::RidgeGraph;
 use crate::spacing::RidgePoints;
@@ -242,8 +242,19 @@ pub fn check_surface(
     let faces = result.faces();
     let face_patch = result.face_patches(&faces);
 
+    // Guide 5.2, R2: the distance to the curved surface made from the
+    // input, measured at the point of it over the nearest point of the
+    // input; to the input itself where it is not curved.
     let whole = Bvh::new((0..mesh.triangles.len()).map(|t| mesh.corners(t)).collect());
-    let away = |p: Vec3| whole.nearest(p).map_or(0.0, |(_, d)| d);
+    let curved = super::curved::CurvedSurface::new(mesh, graph, |patch| options.is_curved(patch));
+    let away = |p: Vec3| {
+        whole
+            .nearest_triangle(p)
+            .map_or(0.0, |(q, d, t)| match curved.lift(mesh, t as usize, q) {
+                Some(on) => norm(sub(p, on)),
+                None => d,
+            })
+    };
     let mut deviation: f64 = out.points.iter().map(|&p| away(p)).fold(0.0, f64::max);
     // Every edge of the triangles samples the surface at its middle; the
     // diagonals of quadrilaterals too.

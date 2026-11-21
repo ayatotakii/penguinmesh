@@ -606,6 +606,7 @@ impl Document {
                 .assembly
                 .patch_max_sizes(&self.graph, self.surface_max_size),
             patch_method: self.assembly.patch_methods(&self.graph),
+            patch_curved: self.assembly.patch_curved(&self.graph),
             quad_smoothing: 0,
             quad_threshold: self.quad_threshold,
             dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
@@ -994,6 +995,7 @@ impl Document {
             }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
+            PartCurved(part, curved) => self.set_part_curved(self.has_part(*part)?, *curved),
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
             PartTransform(part, transform) => {
@@ -1725,6 +1727,14 @@ impl Document {
         }
     }
 
+    /// Put the points of a part's surface mesh onto the curved surface made
+    /// from its triangles, or leave them on the flat triangles (guide 6.4).
+    /// This can be undone.
+    pub fn set_part_curved(&mut self, part: usize, curved: bool) {
+        self.journal.action(&Action::PartCurved(part, curved));
+        self.change(None, |state| state.project.set_curved(part, curved));
+    }
+
     /// Move, turn, scale or mirror a part (ADR 0012). This can be undone;
     /// dragging a value is one undo step.
     pub fn set_part_transform(&mut self, part: usize, transform: Transform) -> Result<(), String> {
@@ -2120,6 +2130,19 @@ mod tests {
         assert!(doc.remove_part(0));
         assert_eq!(doc.project().parts[0].name, "farfield");
         assert_eq!(doc.mesh().triangles.len(), 12);
+    }
+
+    // A part can leave its surface mesh on its flat triangles, with undo.
+    #[test]
+    fn a_part_can_stay_flat_with_undo() {
+        let mut doc = sample();
+        assert!(doc.project().parts[0].curved);
+        assert!(doc.surface_options().patch_curved.iter().all(|&c| c));
+        doc.set_part_curved(0, false);
+        assert!(!doc.project().parts[0].curved);
+        assert!(doc.surface_options().patch_curved.iter().all(|&c| !c));
+        doc.undo();
+        assert!(doc.project().parts[0].curved);
     }
 
     // A patch hidden in the surface mesh stays hidden while the ridges

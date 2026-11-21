@@ -2843,12 +2843,19 @@ mod tests {
         pub mesh: TriMesh,
         pub ridges: RidgeSet,
         pub size: f64,
+        /// Whether the points go onto the curved surface (guide 6.4).
+        pub curved: bool,
     }
 
     impl Case {
         pub fn new(mesh: TriMesh, size: f64) -> Self {
             let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
-            Case { mesh, ridges, size }
+            Case {
+                mesh,
+                ridges,
+                size,
+                curved: true,
+            }
         }
 
         /// The ridge whose points all satisfy `on`, and the side of it with
@@ -2882,6 +2889,10 @@ mod tests {
         fn options(&self) -> SurfaceOptions {
             let mut options = SurfaceOptions::new(self.size);
             options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            if !self.curved {
+                let patches = self.ridges.graph(&self.mesh).patches.len();
+                options.patch_curved = vec![false; patches];
+            }
             options
         }
 
@@ -3226,6 +3237,9 @@ mod more_tests {
     #[test]
     fn layers_on_a_curved_patch() {
         let mut case = Case::new(quarter_cylinder(12), 0.08);
+        // The layers are made on the input surface; the points go onto the
+        // curved surface only after (guide 6.4).
+        case.curved = false;
         let bottom = case.ridge(|p| p[2] == 0.0);
         case.layer(bottom, setting(0.01, 1.2, 5));
         let (result, check, _) = case.run();

@@ -1301,3 +1301,45 @@ fn connected_faces_are_removed_from_a_part() {
     assert!(error.contains("imported parts only"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// The surface mesh of a part goes onto its curved surface unless that is
+// turned off; the project file says so only when it is off.
+#[test]
+fn a_part_can_stay_on_its_flat_triangles() {
+    let dir = workdir("flat_triangles");
+    ok(&["project", "import", "p.pmesh.json", "tetra.stl"], &dir);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!text.contains("\"curved\""), "{text}");
+    let done = ok(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--part",
+            "tetra",
+            "--curved",
+            "false",
+        ],
+        &dir,
+    );
+    assert!(done.contains("stays on their flat triangles"), "{done}");
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"curved\": false"), "{text}");
+    ok(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--part",
+            "tetra",
+            "--curved",
+            "true",
+        ],
+        &dir,
+    );
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!text.contains("\"curved\""), "{text}");
+    let error = fails(&["project", "set", "p.pmesh.json", "--part", "tetra"], &dir);
+    assert!(error.contains("--curved"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -75,8 +75,9 @@
     "name": "no_ridges",
     "file": "../../samples/box_cylinder.stl",
     "ridges": "none",
+    "curved": false,
     "size": 0.036,
-    "checks": "corners and creases without ridges: a collapse turned triangles on the corners by just under a right angle, and later moves folded them over",
+    "checks": "corners and creases without ridges: a collapse turned triangles on the corners by just under a right angle, and later moves folded them over. The points stay on the flat input: without ridges its creases count as smooth, and the curved surface would round the box off",
     "limits": {
       "min_angle_deg": 25.0,
       "size_ratio": [0.5, 1.5]
@@ -101,6 +102,7 @@
   {
     "name": "sphere",
     "file": "sphere.stl",
+    "exact": "unit_sphere",
     "size": 0.1,
     "checks": "a closed surface without ridges",
     "limits": {
@@ -322,10 +324,10 @@
       "size_ratio": [0.5, 1.5]
     },
     "volume": {
-      "dihedral_deg": [27.0, 140.0],
+      "dihedral_deg": [27.0, 147.0],
       "size_ratio": [0.2, 3.0],
       "pyramid_deg": [26.0, 152.0],
-      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle; an apex there is moved to mend the tetrahedra next to it (volume meshing 7.3 step P4)"
+      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle; an apex there is moved to mend the tetrahedra next to it (volume meshing 7.3 step P4). With the points on the curved surface (guide 6.4), the side of the cylinder bulges a little just below its rims, which stay polygons; the largest dihedral angle, at the top rim, went from 138.4 to 145.8 degrees"
     },
     "dominant_limits": {
       "min_quad_share": 0.85,
@@ -336,6 +338,7 @@
   {
     "name": "dominant_sphere",
     "file": "sphere.stl",
+    "exact": "unit_sphere",
     "size": 0.1,
     "methods": {
       "all": "quad_dominant"

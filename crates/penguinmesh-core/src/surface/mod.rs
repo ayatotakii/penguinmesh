@@ -10,6 +10,7 @@
 //! they make good ones (chapter 7).
 
 mod check;
+mod curved;
 mod dominant;
 mod layer_setting;
 mod layers;
@@ -27,6 +28,7 @@ pub use check::{
     DominantCheck, LayerCheck, QuadCheck, SurfaceCheck, check_surface, intersecting_triangles,
     self_intersections,
 };
+use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
 pub use layers::{LayerPreview, SideLayers, layer_grid, layer_preview, ridge_sides};
@@ -147,6 +149,10 @@ pub struct SurfaceOptions {
     /// The quadrilaterals of the input surface, as pairs of its triangles:
     /// a patch kept as it is keeps them.
     pub quads: Quads,
+    /// For each patch, in the order of the patches, whether the points of
+    /// the mesh go onto the curved surface made from the triangles of the
+    /// input (guide 6.4); empty for every patch.
+    pub patch_curved: Vec<bool>,
     /// For every ridge, in the order of the ridges, the layers on its two
     /// sides; empty for none (theory: layers 5.1, input 5).
     pub layers: Vec<RidgeLayers>,
@@ -182,12 +188,19 @@ impl SurfaceOptions {
             quad_threshold: Self::DEFAULT_QUAD_THRESHOLD,
             dominant_smoothing: Self::DEFAULT_DOMINANT_SMOOTHING,
             quads: Quads::default(),
+            patch_curved: Vec::new(),
             layers: Vec::new(),
             corner_angle_deg: RidgeOptions::default().corner_angle_deg,
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,
         }
+    }
+
+    /// Whether the points of a patch go onto the curved surface (guide
+    /// 6.4). Those of a patch kept as it is do not.
+    pub fn is_curved(&self, patch: usize) -> bool {
+        !self.is_kept(patch) && self.patch_curved.get(patch).copied().unwrap_or(true)
     }
 
     /// Whether the faces of a patch are kept as they are.
@@ -381,10 +394,13 @@ pub fn generate_surface_watched(
     let plan = layers::plan_ends(mesh, graph, grid, options)?;
     let grid = &plan.grid[..];
 
-    // Step 0: the original surface, per patch, for projecting points onto it.
+    // Step 0: the original surface, per patch, for projecting points onto
+    // it, with the number of every triangle in the surface.
     let mut patch_triangles: Vec<Vec<[Vec3; 3]>> = vec![Vec::new(); graph.patches.len()];
+    let mut patch_ids: Vec<Vec<u32>> = vec![Vec::new(); graph.patches.len()];
     for (t, &patch) in graph.triangle_patch.iter().enumerate() {
         patch_triangles[patch as usize].push(mesh.corners(t));
+        patch_ids[patch as usize].push(t as u32);
     }
     let surface: Vec<Bvh> = patch_triangles.into_iter().map(Bvh::new).collect();
 
@@ -767,6 +783,16 @@ pub fn generate_surface_watched(
             *v = new_index[*v as usize];
         }
     }
+    // Step 4: the points go onto the curved surface (guide 6.4).
+    let curved = CurvedSurface::new(mesh, graph, |patch| options.is_curved(patch));
+    if curved.any() {
+        let place = |patch: u32, p: Vec3| {
+            let (q, _, local) = surface[patch as usize].nearest_triangle(p)?;
+            let t = patch_ids[patch as usize][local as usize] as usize;
+            curved.lift(mesh, t, q)
+        };
+        lift_points(&mut out, &triangle_patch, &ridge_points, place);
+    }
     Ok(SurfaceMesh {
         mesh: out,
         triangle_patch,
@@ -774,6 +800,45 @@ pub fn generate_surface_watched(
         quads,
         layers: layer_mesh,
     })
+}
+
+/// Move the points of `mesh`, a surface mesh whose triangles are in the
+/// patches `triangle_patch`, to where `place` puts them, given the patch of
+/// the point. The points on the border of a patch, on the border of the
+/// surface or on a ridge stay where they are (guide 6.4).
+fn lift_points(
+    mesh: &mut TriMesh,
+    triangle_patch: &[u32],
+    ridge_points: &[Vec<u32>],
+    place: impl Fn(u32, Vec3) -> Option<Vec3>,
+) {
+    let mut patch_of: Vec<Option<u32>> = vec![None; mesh.points.len()];
+    let mut fixed = vec![false; mesh.points.len()];
+    for (corners, &patch) in mesh.triangles.iter().zip(triangle_patch) {
+        for &v in corners {
+            match patch_of[v as usize] {
+                None => patch_of[v as usize] = Some(patch),
+                Some(other) if other != patch => fixed[v as usize] = true,
+                Some(_) => {}
+            }
+        }
+    }
+    for &v in ridge_points.iter().flatten() {
+        fixed[v as usize] = true;
+    }
+    for edge in crate::topology::sorted_sides(mesh).chunk_by(crate::topology::same_edge) {
+        if edge.len() != 2 {
+            fixed[edge[0].0 as usize] = true;
+            fixed[edge[0].1 as usize] = true;
+        }
+    }
+    for v in 0..mesh.points.len() {
+        if let (Some(patch), false) = (patch_of[v], fixed[v])
+            && let Some(p) = place(patch, mesh.points[v])
+        {
+            mesh.points[v] = p;
+        }
+    }
 }
 
 /// Put the structured grid of a patch into the surface mesh: its new
@@ -1301,6 +1366,16 @@ mod tests {
                 assert_eq!(placed, grid.points);
             }
         }
+    }
+
+    // Guide 6.4 (required): a shape of flat faces gives the same mesh,
+    // whether its points go onto the curved surface or not.
+    #[test]
+    fn flat_faces_stay_where_they_are() {
+        let curved = case(cube(), 0.2);
+        let mut flat = case(cube(), 0.2);
+        flat.options.patch_curved = vec![false; flat.graph.patches.len()];
+        assert_eq!(curved.run().0, flat.run().0);
     }
 
     // Guide 5.2, R5 (required): manifold, oriented, without self-intersections.

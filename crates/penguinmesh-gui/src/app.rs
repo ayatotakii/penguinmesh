@@ -1384,12 +1384,12 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut none).desired_width(140.0));
                     });
                     let mut off = false;
-                    ui.checkbox(&mut off, "Use as the surface mesh");
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut off, "Mesh size");
                         let mut size = document.segment_size();
                         ui.add(egui::DragValue::new(&mut size).max_decimals(6));
                     });
+                    ui.checkbox(&mut off, "Curved surface");
                     ui.horizontal(|ui| {
                         ui.label("Opacity");
                         let mut opacity = 1.0;
@@ -1451,6 +1451,20 @@ impl App {
                             changed = true;
                         }
                     });
+                }
+                let mut curved = part.curved;
+                if ui
+                    .checkbox(&mut curved, "Curved surface")
+                    .on_hover_text(
+                        "Put the points of the surface mesh on a curved surface through the \
+                         part's points, made from the normals of its triangles (PN triangles), \
+                         instead of on its flat triangles. Flat faces and ridges stay as they \
+                         are; creases that are not ridges come out rounded.",
+                    )
+                    .changed()
+                {
+                    document.set_part_curved(i, curved);
+                    changed = true;
                 }
                 ui.horizontal(|ui| {
                     ui.label("Opacity");

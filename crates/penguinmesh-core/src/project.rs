@@ -109,6 +109,11 @@ pub struct Part {
     /// source puts it (ADR 0012).
     #[serde(default, skip_serializing_if = "Transform::is_identity")]
     pub transform: Transform,
+    /// Whether the points of the surface mesh go onto the curved surface
+    /// made from the part's triangles, rather than onto its flat triangles
+    /// (guide 6.4). On unless turned off.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub curved: bool,
     /// Size of the surface when the part was made: ridges refer to its
     /// points by number, so a file that changed since is detected.
     pub geometry: GeometrySize,
@@ -240,6 +245,8 @@ pub struct Assembly {
     pub triangles: Vec<Range<usize>>,
     /// For every part, its own mesh size if it has one.
     pub mesh_sizes: Vec<Option<f64>>,
+    /// For every part, whether its points go onto the curved surface.
+    pub curved: Vec<bool>,
     /// For every part, how the faces of its patches are made.
     pub patch_settings: Vec<Vec<PatchSetting>>,
     /// The quadrilaterals of the parts' files, as pairs of triangles of
@@ -273,6 +280,26 @@ impl Assembly {
             }
         }
         sizes
+    }
+
+    /// For every patch of `graph`, the ridge graph of the assembled surface,
+    /// whether its points go onto the curved surface: whether its part's
+    /// do (guide 6.4).
+    pub fn patch_curved(&self, graph: &RidgeGraph) -> Vec<bool> {
+        let mut curved = vec![true; graph.patches.len()];
+        for (range, _) in self
+            .triangles
+            .iter()
+            .zip(&self.curved)
+            .filter(|(_, c)| !**c)
+        {
+            for t in range.clone() {
+                if let Some(&patch) = graph.triangle_patch.get(t) {
+                    curved[patch as usize] = false;
+                }
+            }
+        }
+        curved
     }
 
     /// For every ridge of `graph`, a ridge graph of the assembled surface,
@@ -437,6 +464,7 @@ impl Project {
             opacity: 1.0,
             mesh_size: None,
             transform: Transform::IDENTITY,
+            curved: true,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),
@@ -465,6 +493,12 @@ impl Project {
             .collect();
         self.parts[part].ridges = RidgeSet::from_lines(lines);
         Ok(())
+    }
+
+    /// Put the points of a part's surface mesh onto the curved surface made
+    /// from its triangles, or leave them on the flat triangles (guide 6.4).
+    pub fn set_curved(&mut self, part: usize, curved: bool) {
+        self.parts[part].curved = curved;
     }
 
     /// Give a part a mesh size of its own, or take it away with `None`.
@@ -830,6 +864,7 @@ impl Project {
             points,
             triangles,
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
+            curved: self.parts.iter().map(|part| part.curved).collect(),
             patch_settings: self
                 .parts
                 .iter()

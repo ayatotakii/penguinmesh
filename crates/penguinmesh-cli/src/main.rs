@@ -552,8 +552,8 @@ enum ProjectAction {
         /// way to it, except on locked ridges.
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
-        /// Names or numbers of the parts that --mesh-size and
-        /// --no-mesh-size apply to.
+        /// Names or numbers of the parts that --mesh-size, --no-mesh-size
+        /// and --curved apply to.
         #[arg(long, value_name = "PARTS", value_delimiter = ',')]
         part: Vec<String>,
         /// Target edge length on the parts: the segment length of their
@@ -594,6 +594,12 @@ enum ProjectAction {
         /// Let the parts follow the sizes of the project again.
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
+        /// Whether the points of the parts' surface mesh go onto the curved
+        /// surface made from their triangles (true, as parts start), or
+        /// stay on the flat triangles (false). Ridges and flat faces stay as
+        /// they are either way.
+        #[arg(long, value_name = "true|false", requires = "part")]
+        curved: Option<bool>,
         /// Largest edge length in the patches of parts without a mesh size
         /// of their own, for `pmesh surface` and the GUI.
         #[arg(long, value_name = "LENGTH")]
@@ -1160,6 +1166,15 @@ impl Input {
             None => Vec::new(),
         }
     }
+
+    /// Whether the points of every patch go onto the curved surface, as
+    /// the project says; everywhere for a surface file.
+    fn patch_curved(&self, graph: &RidgeGraph) -> Vec<bool> {
+        match &self.parts {
+            Some(parts) => parts.patch_curved(graph),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A project file gives all its parts side by side with their ridges; a
@@ -1238,6 +1253,7 @@ fn surface_inputs(
         max_size,
         patch_max_size: input.patch_max_sizes(&graph, max_size),
         patch_method: input.patch_methods(&graph),
+        patch_curved: input.patch_curved(&graph),
         quad_smoothing: settings.quad_smoothing,
         quad_threshold: settings
             .quad_threshold
@@ -1894,6 +1910,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             part,
             mesh_size,
             no_mesh_size,
+            curved,
             patch,
             patch_method,
             surface_max_size,
@@ -1912,13 +1929,16 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         } => {
             let (mut project, mut assembly) = open_project(&path)?;
             let sized = mesh_size.is_some() || no_mesh_size;
-            if !part.is_empty() && !sized {
-                return Err("give --mesh-size or --no-mesh-size for the parts".into());
+            if !part.is_empty() && !sized && curved.is_none() {
+                return Err("give --mesh-size, --no-mesh-size or --curved for the parts".into());
             }
             for part in find_parts(&part, &project)? {
                 if sized {
                     project.set_mesh_size(part, mesh_size)?;
                     assembly.mesh_sizes[part] = mesh_size;
+                }
+                if let Some(curved) = curved {
+                    project.set_curved(part, curved);
                 }
             }
             if let Some(size) = surface_max_size {
@@ -2084,6 +2104,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             project.take_ridges(&assembly, &ridges)?;
             let mut done = format!("set the sizes; {} ridges changed", ridge.len());
+            match curved {
+                Some(true) => done += "; the parts' surface mesh goes onto their curved surface",
+                Some(false) => done += "; the parts' surface mesh stays on their flat triangles",
+                None => {}
+            }
             if !patches_set.is_empty() {
                 done = format!("{done}; {}", patches_set.join(", "));
             }
