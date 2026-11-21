@@ -528,14 +528,6 @@ enum ProjectAction {
             conflicts_with = "no_mesh_size"
         )]
         mesh_size: Option<f64>,
-        /// Take the triangles of the parts into the surface mesh as they
-        /// are, instead of making them anew: for parts that are surface
-        /// meshes already.
-        #[arg(long, requires = "part", conflicts_with = "remesh")]
-        keep_mesh: bool,
-        /// Make the triangles of the parts anew again.
-        #[arg(long, requires = "part")]
-        remesh: bool,
         /// Patches that --patch-method applies to: their numbers as
         /// `pmesh ridges` lists them, or PART:TRIANGLE for the patch that
         /// holds a triangle of a part's own surface, which stays the same
@@ -548,9 +540,12 @@ enum ProjectAction {
         )]
         patch: Vec<String>,
         /// How the faces of the patches are made: triangles,
-        /// structured-quads for a structured grid of quadrilaterals, or
+        /// structured-quads for a structured grid of quadrilaterals,
         /// quad-dominant for mostly quadrilaterals, made by merging
-        /// triangles two by two where they make good ones. A grid needs a
+        /// triangles two by two where they make good ones, or keep for the
+        /// faces of the surface as they are, for a surface that is a mesh
+        /// already; the ridges around a kept patch then have their own
+        /// points as grid points. A grid needs a
         /// patch whose border is exactly four ridges, the opposite ones
         /// with the same number of segments; a patch that cannot be a grid
         /// as the ridges are is refused with the reason, and nothing is
@@ -1108,7 +1103,7 @@ impl Input {
             None => vec![size; self.ridges.len()],
         };
         let kept = match &self.parts {
-            Some(parts) => parts.ridges_kept(&self.ridges),
+            Some(parts) => parts.ridges_kept(&self.ridges.graph(&self.mesh)),
             None => Vec::new(),
         };
         Ok(distribute_points_keeping(
@@ -1212,10 +1207,6 @@ fn surface_inputs(
     let options = SurfaceOptions {
         max_size,
         patch_max_size: input.patch_max_sizes(&graph, max_size),
-        patch_kept: input
-            .parts
-            .as_ref()
-            .map_or(Vec::new(), |parts| parts.patches_kept(&graph)),
         patch_method: input.patch_methods(&graph),
         quad_smoothing: settings.quad_smoothing,
         quad_threshold: settings
@@ -1808,8 +1799,6 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             part,
             mesh_size,
             no_mesh_size,
-            keep_mesh,
-            remesh,
             patch,
             patch_method,
             surface_max_size,
@@ -1828,20 +1817,13 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         } => {
             let (mut project, mut assembly) = open_project(&path)?;
             let sized = mesh_size.is_some() || no_mesh_size;
-            if !part.is_empty() && !sized && !keep_mesh && !remesh {
-                return Err(
-                    "give --mesh-size, --no-mesh-size, --keep-mesh or --remesh for the parts"
-                        .into(),
-                );
+            if !part.is_empty() && !sized {
+                return Err("give --mesh-size or --no-mesh-size for the parts".into());
             }
             for part in find_parts(&part, &project)? {
                 if sized {
                     project.set_mesh_size(part, mesh_size)?;
                     assembly.mesh_sizes[part] = mesh_size;
-                }
-                if keep_mesh || remesh {
-                    project.parts[part].keep_mesh = keep_mesh;
-                    assembly.kept[part] = keep_mesh;
                 }
             }
             if let Some(size) = surface_max_size {
@@ -1952,7 +1934,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let obstacles = match project.segment_size {
                 Some(size) if any_grid => {
                     let sizes = assembly.ridge_sizes(&ridges, size);
-                    let kept = assembly.ridges_kept(&ridges);
+                    let kept = assembly.ridges_kept(&graph);
                     let grid = distribute_points_keeping(mesh, &ridges, &sizes, &kept)?;
                     Some(structured_grid_obstacles(mesh, &graph, &grid)?)
                 }

@@ -291,10 +291,13 @@ pub fn check_surface(
     let (mut min_ratio, mut max_ratio) = (f64::INFINITY, 0.0f64);
     let (mut quad_min_ratio, mut quad_max_ratio) = (f64::INFINITY, 0.0f64);
     let mut edges_at = vec![0usize; out.points.len()];
+    // The faces of patches kept as they are have the size and shape they
+    // came with, and are left out of the measures.
+    let kept = |patch: u32| options.is_kept(patch as usize);
     for &((a, b), patch, of_quad) in &face_edges {
         edges_at[a as usize] += 1;
         edges_at[b as usize] += 1;
-        if !boundary.contains(&(a, b)) {
+        if !boundary.contains(&(a, b)) && !kept(patch) {
             let (pa, pb) = (out.points[a as usize], out.points[b as usize]);
             let ratio = distance(pa, pb) / sizes[patch as usize].at(midpoint(pa, pb));
             let (low, high) = if of_quad {
@@ -317,7 +320,7 @@ pub fn check_surface(
     let mut dominant_angle = f64::INFINITY;
     for (face, &patch) in faces.iter().zip(&face_patch) {
         match *face {
-            Face::Triangle(t) if of_layers[t as usize] => {
+            Face::Triangle(t) if of_layers[t as usize] || kept(patch) => {
                 for v in out.triangles[t as usize] {
                     in_triangle[v as usize] = true;
                 }

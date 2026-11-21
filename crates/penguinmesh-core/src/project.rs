@@ -21,7 +21,7 @@ use crate::math::Vec3;
 use crate::primitive::{box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
-use crate::surface::PatchMethod;
+use crate::surface::{PatchMethod, kept_ridges};
 use crate::transform::Transform;
 use crate::{Error, TriMesh};
 
@@ -104,11 +104,6 @@ pub struct Part {
     /// its patches. Without it, the part follows the sizes of the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_size: Option<f64>,
-    /// Whether the triangles of the part are taken into the surface mesh
-    /// as they are, instead of being made anew: for a part that is a
-    /// surface mesh already.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub keep_mesh: bool,
     /// How the surface is moved, turned, scaled or mirrored from where its
     /// source puts it (ADR 0012).
     #[serde(default, skip_serializing_if = "Transform::is_identity")]
@@ -141,9 +136,6 @@ fn shown() -> bool {
 }
 fn is_shown(visible: &bool) -> bool {
     *visible
-}
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 fn opaque() -> f64 {
@@ -217,8 +209,6 @@ pub struct Assembly {
     pub triangles: Vec<Range<usize>>,
     /// For every part, its own mesh size if it has one.
     pub mesh_sizes: Vec<Option<f64>>,
-    /// For every part, whether its triangles are kept as they are.
-    pub kept: Vec<bool>,
     /// For every part, how the faces of its patches are made.
     pub patch_settings: Vec<Vec<PatchSetting>>,
 }
@@ -251,26 +241,11 @@ impl Assembly {
         sizes
     }
 
-    /// For every one of `ridges`, ridges of the assembled surface, whether
-    /// it belongs to a part whose triangles are kept as they are.
-    pub fn ridges_kept(&self, ridges: &RidgeSet) -> Vec<bool> {
-        ridges
-            .lines()
-            .iter()
-            .map(|line| self.is_kept_point(line.points[0]))
-            .collect()
-    }
-
-    /// For every patch of `graph`, a ridge graph of the assembled surface,
-    /// whether it belongs to a part whose triangles are kept as they are.
-    pub fn patches_kept(&self, graph: &RidgeGraph) -> Vec<bool> {
-        let mut kept = vec![false; graph.patches.len()];
-        for (t, &patch) in graph.triangle_patch.iter().enumerate() {
-            if self.is_kept_point(self.mesh.triangles[t][0]) {
-                kept[patch as usize] = true;
-            }
-        }
-        kept
+    /// For every ridge of `graph`, a ridge graph of the assembled surface,
+    /// whether it keeps its own points as grid points: whether a patch
+    /// beside it is kept as it is.
+    pub fn ridges_kept(&self, graph: &RidgeGraph) -> Vec<bool> {
+        kept_ridges(graph, &self.patch_methods(graph))
     }
 
     /// How the faces of every patch of `graph`, a ridge graph of the
@@ -320,11 +295,6 @@ impl Assembly {
                 info.part_triangle = Some(triangle);
             }
         }
-    }
-
-    fn is_kept_point(&self, point: u32) -> bool {
-        self.part_of_point(point)
-            .is_some_and(|part| self.kept[part])
     }
 
     fn size_of_point(&self, point: u32) -> Option<f64> {
@@ -432,7 +402,6 @@ impl Project {
             visible: true,
             opacity: 1.0,
             mesh_size: None,
-            keep_mesh: false,
             transform: Transform::IDENTITY,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
@@ -669,7 +638,6 @@ impl Project {
             points,
             triangles,
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
-            kept: self.parts.iter().map(|part| part.keep_mesh).collect(),
             patch_settings: self
                 .parts
                 .iter()

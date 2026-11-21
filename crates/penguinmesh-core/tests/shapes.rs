@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 
 use penguinmesh_core::io::read_surface;
 use penguinmesh_core::ridge::{RidgeOptions, RidgeSet};
-use penguinmesh_core::spacing::distribute_points;
+use penguinmesh_core::spacing::distribute_points_keeping;
 use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, RidgeLayers, RidgeSide, SurfaceOptions, check_surface,
-    generate_surface, ridge_sides, structured_grid_obstacles,
+    generate_surface, kept_ridges, ridge_sides, structured_grid_obstacles,
 };
 use penguinmesh_core::volume::{VolumeOptions, check_volume_with_quads, fill_with_quads};
 use serde_json::Value;
@@ -106,7 +106,6 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 ridges.set_layers(r, both);
             }
         }
-        let grid = distribute_points(&mesh, &ridges, size).unwrap();
         let graph = ridges.graph(&mesh);
         // The faces may have a limit of their own, apart from the ridges.
         let max_size = case["max_size"].as_f64().unwrap_or(size);
@@ -132,6 +131,10 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 }
             }
         }
+        // The ridges around patches kept as they are keep their own points.
+        let kept = kept_ridges(&graph, &options.patch_method);
+        let grid =
+            distribute_points_keeping(&mesh, &ridges, &vec![size; ridges.len()], &kept).unwrap();
         // A patch that cannot be a structured grid is refused with the
         // reason, by the generation and when asked beforehand
         // (quad-surface-meshing 5.2, P2, and 6.1).

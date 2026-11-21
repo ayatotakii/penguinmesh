@@ -149,6 +149,9 @@ pub struct Document {
     pub info: RidgeReport,
     /// Grid points on the ridges, one entry per ridge.
     pub grid: Vec<RidgePoints>,
+    /// For every ridge, whether its grid points are its own points because
+    /// a patch beside it is kept as it is.
+    pub ridge_kept: Vec<bool>,
     /// The grid points as the surface mesh will have them: with the heights
     /// of layers where layers end against ridges (theory: layers 6.2).
     pub layered_grid: Vec<RidgePoints>,
@@ -291,6 +294,7 @@ impl Document {
             graph: RidgeGraph::default(),
             info: RidgeReport::default(),
             grid: Vec::new(),
+            ridge_kept: Vec::new(),
             layered_grid: Vec::new(),
             ridge_problem: None,
             layer_problem: None,
@@ -392,8 +396,8 @@ impl Document {
         self.patch_part = patch_part;
         let sizes = self.assembly.ridge_sizes(ridges, size);
         self.ridge_targets = sizes.clone();
-        let kept = self.assembly.ridges_kept(ridges);
-        self.grid = distribute_points_keeping(mesh, ridges, &sizes, &kept)
+        self.ridge_kept = self.assembly.ridges_kept(&self.graph);
+        self.grid = distribute_points_keeping(mesh, ridges, &sizes, &self.ridge_kept)
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         self.grid_obstacles = std::cell::OnceCell::new();
@@ -534,7 +538,6 @@ impl Document {
             patch_max_size: self
                 .assembly
                 .patch_max_sizes(&self.graph, self.surface_max_size),
-            patch_kept: self.assembly.patches_kept(&self.graph),
             patch_method: self.assembly.patch_methods(&self.graph),
             quad_smoothing: 0,
             quad_threshold: self.quad_threshold,
@@ -923,7 +926,6 @@ impl Document {
             }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
-            PartKept(part, keep) => self.set_part_kept(self.has_part(*part)?, *keep),
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
             PartTransform(part, transform) => {
@@ -1551,13 +1553,6 @@ impl Document {
         }
         self.change(None, |state| state.project = project);
         Ok(())
-    }
-
-    /// Take the triangles of a part into the surface mesh as they are, or
-    /// make them anew. This can be undone.
-    pub fn set_part_kept(&mut self, part: usize, keep: bool) {
-        self.journal.action(&Action::PartKept(part, keep));
-        self.change(None, |state| state.project.parts[part].keep_mesh = keep);
     }
 
     /// Give a part a mesh size of its own, or let it follow the sizes of

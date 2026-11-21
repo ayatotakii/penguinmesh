@@ -60,13 +60,17 @@ pub enum PatchMethod {
     /// they make good ones; triangles stay elsewhere
     /// (quad-surface-meshing 7).
     QuadDominant,
+    /// The faces of the surface as they are; the ridges around keep their
+    /// own points as grid points.
+    Keep,
 }
 
 impl PatchMethod {
-    pub const ALL: [PatchMethod; 3] = [
+    pub const ALL: [PatchMethod; 4] = [
         PatchMethod::Triangles,
         PatchMethod::StructuredQuads,
         PatchMethod::QuadDominant,
+        PatchMethod::Keep,
     ];
 
     /// The word for the method on the command line and in logs.
@@ -75,6 +79,7 @@ impl PatchMethod {
             PatchMethod::Triangles => "triangles",
             PatchMethod::StructuredQuads => "structured-quads",
             PatchMethod::QuadDominant => "quad-dominant",
+            PatchMethod::Keep => "keep",
         }
     }
 }
@@ -102,6 +107,22 @@ impl std::str::FromStr for PatchMethod {
     }
 }
 
+/// For every ridge of `graph`, whether it keeps its own points as grid
+/// points: whether a patch beside it is kept as it is. `methods` is how
+/// the faces of every patch are made.
+pub fn kept_ridges(graph: &RidgeGraph, methods: &[PatchMethod]) -> Vec<bool> {
+    graph
+        .ridges
+        .iter()
+        .map(|ridge| {
+            ridge
+                .patches
+                .iter()
+                .any(|&p| methods.get(p as usize) == Some(&PatchMethod::Keep))
+        })
+        .collect()
+}
+
 /// Settings of the surface mesh generation (guide 6.2, 6.3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceOptions {
@@ -110,13 +131,10 @@ pub struct SurfaceOptions {
     /// Upper limit of the size field for each patch, in the order of the
     /// patches; empty for `max_size` everywhere (guide 6.3).
     pub patch_max_size: Vec<f64>,
-    /// For each patch, in the order of the patches, whether its triangles
-    /// are kept as they are; empty for none. The ridges around such a
-    /// patch must have their own points as grid points
-    /// ([`crate::spacing::distribute_points_keeping`]).
-    pub patch_kept: Vec<bool>,
     /// For each patch, in the order of the patches, how its faces are
     /// made; empty for triangles everywhere (quad-surface-meshing 5.1, input 5).
+    /// The ridges around a patch kept as it is must have their own points
+    /// as grid points ([`kept_ridges`]).
     pub patch_method: Vec<PatchMethod>,
     /// Rounds of smoothing of structured grids, `N_w` (quad-surface-meshing 6.6).
     pub quad_smoothing: u32,
@@ -156,7 +174,6 @@ impl SurfaceOptions {
         SurfaceOptions {
             max_size,
             patch_max_size: Vec::new(),
-            patch_kept: Vec::new(),
             patch_method: Vec::new(),
             quad_smoothing: 0,
             quad_threshold: Self::DEFAULT_QUAD_THRESHOLD,
@@ -169,9 +186,9 @@ impl SurfaceOptions {
         }
     }
 
-    /// Whether the triangles of a patch are kept as they are.
+    /// Whether the faces of a patch are kept as they are.
     pub fn is_kept(&self, patch: usize) -> bool {
-        self.patch_kept.get(patch).copied().unwrap_or(false)
+        self.method_of(patch) == PatchMethod::Keep
     }
 
     /// How the faces of a patch are made.
@@ -354,19 +371,6 @@ pub fn generate_surface_watched(
     let quad_patches: Vec<bool> = (0..graph.patches.len())
         .map(|patch| options.method_of(patch) == PatchMethod::StructuredQuads)
         .collect();
-    let both: Vec<String> = (0..graph.patches.len())
-        .filter(|&patch| {
-            options.method_of(patch) != PatchMethod::Triangles && options.is_kept(patch)
-        })
-        .map(|patch| patch.to_string())
-        .collect();
-    if !both.is_empty() {
-        return Err(Error::InvalidInput(format!(
-            "patches {} are to keep their triangles and to be quadrilaterals at once; \
-             take one of the two settings away",
-            both.join(", ")
-        )));
-    }
 
     // Layers 6.2: the heights of the layers go into the grid points of the
     // ridges where layers end against them.
@@ -1364,6 +1368,37 @@ mod tests {
         assert_eq!(one, run(0));
     }
 
+    // One face of a cube kept as it is, the others made anew: the ridges
+    // around it keep their own points, and the face its two triangles.
+    #[test]
+    fn a_kept_patch_keeps_its_faces_and_its_ridges_their_points() {
+        use crate::spacing::distribute_points_keeping;
+        let mesh = cube();
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let graph = ridges.graph(&mesh);
+        let mut methods = vec![PatchMethod::Triangles; graph.patches.len()];
+        methods[0] = PatchMethod::Keep;
+        let kept = kept_ridges(&graph, &methods);
+        assert_eq!(kept.iter().filter(|&&k| k).count(), 4);
+        let sizes = vec![0.25; ridges.len()];
+        let grid = distribute_points_keeping(&mesh, &ridges, &sizes, &kept).unwrap();
+        let options = SurfaceOptions {
+            patch_method: methods,
+            ..SurfaceOptions::new(0.25)
+        };
+        let result = generate_surface(&mesh, &graph, &grid, &options).unwrap();
+        let check = check_surface(&mesh, &graph, &grid, &options, &result);
+        assert!(check.required_hold(), "{check:#?}");
+        let kept_faces: Vec<[u32; 3]> = (0..result.mesh.triangles.len())
+            .filter(|&t| result.triangle_patch[t] == 0)
+            .map(|t| result.mesh.triangles[t])
+            .collect();
+        assert_eq!(kept_faces.len(), 2);
+        assert!(result.mesh.triangles.len() > 12 * 4);
+        // The long edges of the kept face are not measured against the size.
+        assert!(check.max_size_ratio < 2.0, "{check:#?}");
+    }
+
     #[test]
     fn a_patch_that_is_kept_comes_out_as_it_went_in() {
         use crate::spacing::distribute_points_keeping;
@@ -1375,7 +1410,7 @@ mod tests {
         let grid =
             distribute_points_keeping(&mesh, &ridges, &sizes, &vec![true; ridges.len()]).unwrap();
         let options = SurfaceOptions {
-            patch_kept: vec![true; graph.patches.len()],
+            patch_method: vec![PatchMethod::Keep; graph.patches.len()],
             ..SurfaceOptions::new(0.25)
         };
         let result = generate_surface(&mesh, &graph, &grid, &options).unwrap();
@@ -1598,9 +1633,5 @@ mod tests {
         // The other faces are fine.
         let others: Vec<usize> = (0..6).filter(|p| !unequal.contains(p)).collect();
         assert!(generate_surface(&mesh, &graph, &grid, &quads(&others)).is_ok());
-        // Keeping the triangles and making quadrilaterals at once is refused.
-        let mut both = quads(&others);
-        both.patch_kept = vec![true; 6];
-        assert!(generate_surface(&mesh, &graph, &grid, &both).is_err());
     }
 }

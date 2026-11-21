@@ -34,7 +34,6 @@ pub enum Action {
     RemovePart(usize),
     RenamePart(usize, String),
     PartMeshSize(usize, Option<f64>),
-    PartKept(usize, bool),
     PartVisible(usize, bool),
     PartOpacity(usize, f64),
     /// Move, turn, scale or mirror a part (ADR 0012).
@@ -139,7 +138,6 @@ impl fmt::Display for Action {
             RemovePart(part) => write!(f, "remove-part {part}"),
             RenamePart(part, name) => write!(f, "rename-part {part} {}", quoted(name)),
             PartMeshSize(part, size) => write!(f, "part-mesh-size {part} {}", optional(size)),
-            PartKept(part, keep) => write!(f, "part-kept {part} {keep}"),
             PartVisible(part, visible) => write!(f, "part-visible {part} {visible}"),
             PartOpacity(part, opacity) => write!(f, "part-opacity {part} {opacity}"),
             PartTransform(part, t) => write!(
@@ -333,7 +331,6 @@ impl std::str::FromStr for Action {
             "remove-part" => RemovePart(a.value()?),
             "rename-part" => RenamePart(a.value()?, a.text()?),
             "part-mesh-size" => PartMeshSize(a.value()?, a.optional()?),
-            "part-kept" => PartKept(a.value()?, a.value()?),
             "part-visible" => PartVisible(a.value()?, a.value()?),
             "part-opacity" => PartOpacity(a.value()?, a.value()?),
             "part-transform" => PartTransform(
@@ -480,7 +477,6 @@ mod tests {
             RenamePart(1, "#1".into()),
             PartMeshSize(0, Some(0.1 + 0.2)),
             PartMeshSize(0, None),
-            PartKept(3, true),
             PartVisible(0, false),
             PartOpacity(1, 0.35),
             PartTransform(

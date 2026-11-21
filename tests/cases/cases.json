@@ -250,6 +250,19 @@
     }
   },
   {
+    "name": "kept_patch",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.06,
+    "methods": {
+      "5": "keep"
+    },
+    "checks": "the side of the cylinder kept as it is, the other patches made anew; the circles around it keep their own points",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
     "name": "dominant_slender",
     "file": "slender_plane.stl",
     "size": 0.05,

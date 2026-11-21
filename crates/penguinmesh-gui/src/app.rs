@@ -847,10 +847,6 @@ impl App {
                         document.set_part_visible(i, visible);
                     }
                     let (kind, what) = match part.source {
-                        _ if part.keep_mesh => (
-                            Icon::SurfaceMesh,
-                            "Used as the surface mesh as it is: its triangles are not made anew.",
-                        ),
                         Source::File(_) => (Icon::File, "Read from a file."),
                         Source::Box { .. } => (Icon::Box, "A box made here."),
                         Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
@@ -1304,20 +1300,7 @@ impl App {
                         changed = true;
                     }
                 });
-                let mut keep = part.keep_mesh;
-                if ui
-                    .checkbox(&mut keep, "Use as the surface mesh")
-                    .on_hover_text(
-                        "Take the triangles of this part into the surface mesh as they are, \
-                         instead of making them anew: for a part that is a surface mesh \
-                         already. Its ridges and sizes are not used then.",
-                    )
-                    .changed()
                 {
-                    document.set_part_kept(i, keep);
-                    changed = true;
-                }
-                ui.add_enabled_ui(!part.keep_mesh, |ui| {
                     ui.horizontal(|ui| {
                         let mut own = part.mesh_size.is_some();
                         let toggled = ui
@@ -1344,7 +1327,7 @@ impl App {
                             changed = true;
                         }
                     });
-                });
+                }
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
                     let mut opacity = part.opacity;
@@ -2218,6 +2201,17 @@ impl App {
                 .map(|&ridge| document.ridge_rule(ridge).locked)
                 .collect();
             let all_locked = !locks.is_empty() && locks.iter().all(|&locked| locked);
+            // The ridges beside a kept patch have their own points as grid
+            // points, whatever their division.
+            let kept = chosen.iter().filter(|&&r| document.ridge_kept[r]).count();
+            let all_kept = kept > 0 && kept == chosen.len();
+            if kept > 0 {
+                ui.weak(if all_kept {
+                    "Grid points: its own points, as a patch beside it is kept"
+                } else {
+                    "Some keep their own points, as a patch beside them is kept"
+                });
+            }
             let some_locked = locks.iter().any(|&locked| locked) && !all_locked;
             let was_locked = all_locked;
             // Whether the selected ridges differ in a setting: its field
@@ -2234,7 +2228,7 @@ impl App {
             let smallest = f64::from(document.scene.radius) * 1e-4;
             // A change leaves the locked ridges alone, so the settings can
             // be changed as long as one of the selected ridges is not locked.
-            ui.add_enabled_ui(first.is_some() && !all_locked, |ui| {
+            ui.add_enabled_ui(first.is_some() && !all_locked && !all_kept, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Segments");
                     let field = ui
@@ -3389,8 +3383,11 @@ fn patch_selection_ui(
             .response
             .on_hover_text(
                 "How the faces of all the selected patches are made: triangles, a \
-                 structured grid of quadrilaterals, or mostly quadrilaterals (quad \
-                 dominant). A grid can be chosen only if every selected patch can be one.",
+                 structured grid of quadrilaterals, mostly quadrilaterals (quad \
+                 dominant), or the faces of the surface as they are (keep), for a \
+                 surface that is a mesh already. A grid can be chosen only if every \
+                 selected patch can be one. The ridges around a kept patch have their \
+                 own points as grid points.",
             );
     });
     (chosen, clear)
@@ -3471,6 +3468,7 @@ fn method_label(method: PatchMethod) -> &'static str {
         PatchMethod::Triangles => "Triangles",
         PatchMethod::StructuredQuads => "Quad grid",
         PatchMethod::QuadDominant => "Quad dominant",
+        PatchMethod::Keep => "Keep",
     }
 }
 
