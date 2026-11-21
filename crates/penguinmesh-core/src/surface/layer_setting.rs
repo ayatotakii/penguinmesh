@@ -12,8 +12,8 @@ pub struct LayerSetting {
     pub first_height: f64,
     /// The height of a layer divided by the height of the one below, `r`.
     pub growth: f64,
-    /// The most layers, `n`: fewer are made where they do not fit
-    /// (layers 6.4).
+    /// The number of layers, `n`: fewer are made only where they do not
+    /// fit (layers 6.4).
     pub layers: u32,
 }
 

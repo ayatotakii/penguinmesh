@@ -496,8 +496,9 @@ enum ProjectAction {
         /// Height of a layer divided by the height of the one below it.
         #[arg(long, value_name = "RATIO", default_value_t = 1.2)]
         growth: f64,
-        /// The most layers. Fewer are made where they reach the size of
-        /// the triangles around them, leave the patch, or meet other layers.
+        /// The number of layers. Fewer are made only where they would
+        /// leave the patch, make a quadrilateral that is not valid, or meet
+        /// other layers.
         #[arg(long, value_name = "COUNT", required_unless_present = "remove")]
         layers: Option<u32>,
         /// Take the layers on the side away.

@@ -3600,9 +3600,9 @@ fn layers_ui(
                             .range(1..=200),
                     )
                     .on_hover_text(
-                        "The most layers. Fewer are made where the layers reach the size of \
-                     the triangles beside them, leave the patch, or meet other layers; \
-                     the result tells where.",
+                        "The number of layers. Fewer are made only where they would leave \
+                         the patch, make a face that is not valid, or meet other layers; \
+                         the result tells where.",
                     );
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
@@ -3646,9 +3646,9 @@ fn layers_ui(
         .response
         .on_hover_text(
             "The layers drawn in the view, as the surface mesh will make them. \
-             Fewer are made where they reach the size of the triangles beside them, \
-             leave the patch, or would make a face that is not valid; where they \
-             meet other layers, the surface mesh makes fewer still.",
+             Fewer are made where they would leave the patch or make a face that is \
+             not valid; where they meet other layers, the surface mesh makes fewer \
+             still.",
         );
     }
     ui.horizontal(|ui| {
@@ -3705,8 +3705,8 @@ fn layers_ui(
 }
 
 /// The layers of `setting` stacked on the ridge, next to a square as long
-/// as the triangles beside the ridge (`spacing`): the layers stop where a
-/// layer gets as high as they are long (theory: layers 6.4, condition 1).
+/// as the triangles beside the ridge (`spacing`), to compare the last layer
+/// with them (theory: layers 5.2, L6).
 fn stack_ui(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
     let heights: Vec<f64> = (1..=setting.layers as usize)
         .map(|k| setting.height(k))
@@ -3754,28 +3754,24 @@ fn stack_ui(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
         ui.vertical(|ui| {
             ui.label(format!("Last layer  {last:.5}"));
             ui.label(format!("Ridge spacing  {spacing:.5}"));
-            let (text, color) = if ratio < 0.8 {
-                (
-                    format!("Last / spacing  {ratio:.2}"),
-                    ui.visuals().text_color(),
-                )
+            let (taller, warn) = (ratio > 1.0, ui.visuals().warn_fg_color);
+            let color = if taller {
+                warn
             } else {
-                (
-                    format!("Last / spacing  {ratio:.2}"),
-                    ui.visuals().warn_fg_color,
-                )
+                ui.visuals().text_color()
             };
-            ui.colored_label(color, text);
-            if ratio >= 1.0 {
-                ui.colored_label(ui.visuals().warn_fg_color, "outer layers left out");
+            ui.colored_label(color, format!("Last / spacing  {ratio:.2}"));
+            if taller {
+                ui.colored_label(warn, "last layer taller than the spacing");
             }
         });
     })
     .response
     .on_hover_text(
         "The layers on the ridge, and a square as long as the shortest spacing of \
-         its grid points: the triangles beside the ridge are about as long. The \
-         layers stop where a layer gets as high as the triangles beside it are long.",
+         its grid points: the triangles beside the ridge are about as long. Layers \
+         taller than that are made all the same, but they are no flatter than the \
+         triangles beside them.",
     );
 }
 

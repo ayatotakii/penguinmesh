@@ -418,7 +418,7 @@ pub fn generate_surface_watched(
         let parts: Vec<Mutex<Option<PatchWork>>> = plan
             .patches
             .iter()
-            .map(|&(patch, _)| Mutex::new(Some(PatchWork::cut_out(&work, patch))))
+            .map(|&patch| Mutex::new(Some(PatchWork::cut_out(&work, patch))))
             .collect();
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
@@ -435,19 +435,19 @@ pub fn generate_surface_watched(
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(slot) = parts.get(i) else { break };
                         let mut part = slot.lock().unwrap().take().expect("each patch once");
-                        let patch = plan.patches[i].0 as usize;
+                        let patch = plan.patches[i] as usize;
                         part.remesh(&plain[patch], &surface[patch], options, &stop, &count);
                         *slot.lock().unwrap() = Some(part);
                     }
                 });
             }
         });
-        for (slot, &(patch, _)) in parts.into_iter().zip(&plan.patches) {
+        for (slot, &patch) in parts.into_iter().zip(&plan.patches) {
             let part = slot.into_inner().unwrap().expect("every patch finished");
             part.put_back(&mut work, patch);
         }
     }
-    for (patch, size) in &plan.patches {
+    for &patch in &plan.patches {
         layered.push(layers::build_patch(
             &mut work,
             mesh,
@@ -455,8 +455,7 @@ pub fn generate_surface_watched(
             grid,
             &ridge_points,
             &plan.placed,
-            *patch,
-            size,
+            patch,
             options,
         )?);
         if !watch(Progress::default()) {

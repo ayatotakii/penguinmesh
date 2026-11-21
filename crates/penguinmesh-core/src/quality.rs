@@ -166,7 +166,7 @@ pub(crate) fn normals_sign([a, b, c]: [Vec3; 3], [d, e, f]: [Vec3; 3]) -> std::c
 /// Whether a quadrilateral faces the way a triangle does: the sign of the
 /// dot product of the quadrilateral's normal (the cross product of its
 /// diagonals, quad-surface-meshing 1.3) and the triangle's normal, decided
-/// exactly (theory: layers 6.4, condition 3).
+/// exactly (theory: layers 6.4, condition 2).
 pub(crate) fn quad_faces(p: &[Vec3; 4], [a, b, c]: [Vec3; 3]) -> std::cmp::Ordering {
     cross_dot_sign([p[2], p[0], p[3], p[1]], [b, a, c, a])
 }

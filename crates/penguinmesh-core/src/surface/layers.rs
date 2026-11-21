@@ -15,7 +15,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::layer_setting::{LayerSetting, RidgeSide};
-use super::size_field::SizeField;
 use super::working_mesh::{EdgeKey, Work, area_normal, key, midpoint};
 use super::{PatchMethod, SurfaceOptions};
 use crate::bvh::{Bvh, Region, nearest_with_region};
@@ -182,7 +181,7 @@ struct Projected {
     at: Vec3,
     /// The triangle it lies on, as a place in `Shape::triangles`.
     triangle: u32,
-    /// Whether it lies on the border of the patch (layers 6.4, condition 2).
+    /// Whether it lies on the border of the patch (layers 6.4, condition 1).
     on_border: bool,
 }
 
@@ -550,72 +549,8 @@ impl Ending {
 pub(super) struct LayerGrid {
     pub grid: Vec<RidgePoints>,
     pub placed: Vec<[usize; 2]>,
-    /// The patches with layers, and the size fields they had before the
-    /// heights were put in (layers 6.4, condition 1).
-    pub patches: Vec<(u32, SizeField)>,
-}
-
-/// The size field of a patch from the grid points of its ridges (guide
-/// 6.3), as [`super::size_field::size_fields`] makes it from the edges
-/// between them.
-fn plain_size_field(
-    graph: &RidgeGraph,
-    grid: &[RidgePoints],
-    patch: u32,
-    options: &SurfaceOptions,
-) -> SizeField {
-    let bits = |p: Vec3| p.map(f64::to_bits);
-    let mut spacing: BTreeMap<[u64; 3], (Vec3, f64, u32)> = BTreeMap::new();
-    for points in grid {
-        for w in points.points.windows(2) {
-            let length = norm(sub(w[1], w[0]));
-            for p in [w[0], w[1]] {
-                let entry = spacing.entry(bits(p)).or_insert((p, 0.0, 0));
-                entry.1 += length;
-                entry.2 += 1;
-            }
-        }
-    }
-    let mut border = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &r in &graph.patches[patch as usize].ridges {
-        for &p in &grid[r as usize].points {
-            if seen.insert(bits(p)) {
-                let (_, total, count) = spacing[&bits(p)];
-                border.push((p, total / f64::from(count)));
-            }
-        }
-    }
-    SizeField::new(
-        border,
-        options.gradation,
-        options.max_size_of(patch as usize),
-    )
-}
-
-/// The distance along a line of points from its start, at every point.
-fn along(line: &[Vec3]) -> Vec<f64> {
-    let mut at = vec![0.0];
-    for w in line.windows(2) {
-        at.push(at[at.len() - 1] + norm(sub(w[1], w[0])));
-    }
-    at
-}
-
-/// The point at a distance along a line of points.
-fn point_along(line: &[Vec3], at: &[f64], distance: f64) -> Option<Vec3> {
-    let i = at.partition_point(|&a| a <= distance);
-    if i == 0 || i >= line.len() {
-        return None;
-    }
-    let (a, b) = (line[i - 1], line[i]);
-    let length = at[i] - at[i - 1];
-    let t = if length > 0.0 {
-        (distance - at[i - 1]) / length
-    } else {
-        0.0
-    };
-    Some(add(a, scale(sub(b, a), t)))
+    /// The patches with layers.
+    pub patches: Vec<u32>,
 }
 
 /// Layers 6.2: the heights of the layers put on the ridges at the corners
@@ -636,13 +571,12 @@ pub(super) fn plan_ends(
         return Ok(out);
     }
     let sides = ridge_sides(mesh, graph);
-    // (ridge, end) -> (the heights, how many of them fit, the ridge they come from)
-    let mut ends: BTreeMap<(usize, usize), (Vec<f64>, usize, u32)> = BTreeMap::new();
+    // (ridge, end) -> (the heights, the ridge they come from)
+    let mut ends: BTreeMap<(usize, usize), (Vec<f64>, u32)> = BTreeMap::new();
     for &patch in layered.keys() {
         let shape = Shape::new(mesh, graph, patch);
         let loops = border_loops(&shape, graph, &sides, patch)
             .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
-        let size = plain_size_field(graph, grid, patch, options);
         for border in &loops {
             let n = border.walks.len();
             for (s, angle) in border.angles.iter().enumerate() {
@@ -673,58 +607,31 @@ pub(super) fn plan_ends(
                     _ => {}
                 }
                 for (setting, from, on, end) in puts {
-                    let s = setting.distances();
-                    let mut line: Vec<Vec3> = graph.ridges[on]
-                        .points
-                        .iter()
-                        .map(|&v| mesh.points[v as usize])
-                        .collect();
-                    if end == 1 {
-                        line.reverse();
-                    }
-                    let at = along(&line);
-                    let length = at[at.len() - 1];
-                    // Layers 6.2: only the heights below the size field there.
-                    let mut fit = 0;
-                    for (k, &distance) in s.iter().enumerate().skip(1) {
-                        if distance >= length {
-                            break;
-                        }
-                        let Some(p) = point_along(&line, &at, distance) else {
-                            break;
-                        };
-                        if setting.height(k) >= size.at(p) {
-                            break;
-                        }
-                        fit = k;
-                    }
-                    let heights = s[1..].to_vec();
+                    let heights = setting.distances()[1..].to_vec();
                     let id = graph.ridges[from].id;
-                    match ends.get_mut(&(on, end)) {
-                        Some((old, old_fit, old_id)) => {
-                            if *old != heights {
-                                return Err(Error::InvalidInput(format!(
-                                    "the layers of ridges {old_id} and {id} end on the same end of \
-                                     ridge {} with different heights; give them the same setting",
-                                    graph.ridges[on].id
-                                )));
-                            }
-                            *old_fit = (*old_fit).min(fit);
+                    match ends.get(&(on, end)) {
+                        Some((old, old_id)) if *old != heights => {
+                            return Err(Error::InvalidInput(format!(
+                                "the layers of ridges {old_id} and {id} end on the same end of \
+                                 ridge {} with different heights; give them the same setting",
+                                graph.ridges[on].id
+                            )));
                         }
+                        Some(_) => {}
                         None => {
-                            ends.insert((on, end), (heights, fit, id));
+                            ends.insert((on, end), (heights, id));
                         }
                     }
                 }
             }
         }
-        out.patches.push((patch, size));
+        out.patches.push(patch);
     }
     // Layers 6.2: the heights from the two ends must leave the ridge
     // between them; the higher end gives way, one height at a time.
     for r in 0..graph.ridges.len() {
-        let start = ends.get(&(r, 0)).map(|(h, fit, _)| h[..*fit].to_vec());
-        let end = ends.get(&(r, 1)).map(|(h, fit, _)| h[..*fit].to_vec());
+        let start = ends.get(&(r, 0)).map(|(h, _)| h.clone());
+        let end = ends.get(&(r, 1)).map(|(h, _)| h.clone());
         if start.is_none() && end.is_none() {
             continue;
         }
@@ -833,7 +740,7 @@ struct CurvePoint {
 }
 
 /// A growth curve: its points from the border outwards, and the most
-/// layers it can have by layers 6.4, conditions 1 and 2.
+/// layers it can have by layers 6.4, condition 1.
 #[derive(Debug, Clone)]
 struct Curve {
     points: Vec<CurvePoint>,
@@ -963,12 +870,11 @@ pub struct SideLayers {
 
 struct Builder<'a> {
     shape: Shape<'a>,
-    size: &'a SizeField,
     loops: Vec<LoopData>,
     curves: BTreeMap<CurveKey, Curve>,
     blocks: BTreeMap<(usize, usize), BlockGrid>,
     /// Whether the quadrilateral or triangle with these corners is valid
-    /// (layers 6.4, condition 3).
+    /// (layers 6.4, condition 2).
     valid: BTreeMap<Vec<PointKey>, bool>,
     /// Pairs of neighbouring grid points: the edges of the border.
     segments: BTreeSet<EdgeKey>,
@@ -1280,17 +1186,37 @@ impl<'a> Builder<'a> {
         let Some(d) = direction else {
             return curve;
         };
-        for k in 1..=setting.layers as usize {
-            let h = setting.height(k);
+        let steps: Vec<f64> = (1..=setting.layers as usize)
+            .map(|k| setting.height(k))
+            .collect();
+        self.grow(&mut curve, key, d, &steps);
+        curve
+    }
+
+    /// Layers 6.3: add points to `curve` (its grid point, so far), first
+    /// towards `d` and then towards `d` projected on the triangle of the
+    /// point before, the given lengths apart. It ends where a point falls
+    /// on the border of the patch or the direction is lost (layers 6.4,
+    /// condition 1).
+    fn grow(&self, curve: &mut Curve, key: CurveKey, mut d: Vec3, steps: &[f64]) {
+        for (k, &step) in (1..).zip(steps) {
             let from = curve.points[k - 1];
+            if k > 1 {
+                let Some(n) = unit(area_normal(self.shape.corners(from.triangle))) else {
+                    break;
+                };
+                let Some(renewed) = unit(sub(d, scale(n, dot(d, n)))) else {
+                    break;
+                };
+                d = renewed;
+            }
             let Some(p) = self
                 .shape
-                .project_from(add(from.at, scale(d, h)), from.triangle)
+                .project_from(add(from.at, scale(d, step)), from.triangle)
             else {
                 break;
             };
-            // Layers 6.4, conditions 2 and 1.
-            if p.on_border || h >= self.size.at(p.at) {
+            if p.on_border {
                 break;
             }
             curve.points.push(CurvePoint {
@@ -1300,7 +1226,6 @@ impl<'a> Builder<'a> {
             });
             curve.max = k;
         }
-        curve
     }
 
     /// Layers 6.3: the growth curve from a corner where layers go on past
@@ -1329,30 +1254,13 @@ impl<'a> Builder<'a> {
         let Some(d) = direction else {
             return curve;
         };
+        // The distance of layer k from the two sides is the smaller s_k.
         let (sa, sb) = (la.distances(), lb.distances());
-        for k in 1..=la.layers.min(lb.layers) as usize {
-            let distance = sa[k].min(sb[k]) / half;
-            if !distance.is_finite() {
-                break;
-            }
-            let h = la.height(k).min(lb.height(k));
-            let start = curve.points[k - 1].triangle;
-            let Some(p) = self
-                .shape
-                .project_from(add(v.at, scale(d, distance)), start)
-            else {
-                break;
-            };
-            if p.on_border || h >= self.size.at(p.at) {
-                break;
-            }
-            curve.points.push(CurvePoint {
-                at: p.at,
-                key: PointKey::Curve(key, k),
-                triangle: p.triangle,
-            });
-            curve.max = k;
-        }
+        let steps: Vec<f64> = (1..=la.layers.min(lb.layers) as usize)
+            .map(|k| (sa[k].min(sb[k]) - sa[k - 1].min(sb[k - 1])) / half)
+            .take_while(|step| step.is_finite())
+            .collect();
+        self.grow(&mut curve, key, d, &steps);
         curve
     }
 
@@ -1361,8 +1269,6 @@ impl<'a> Builder<'a> {
     fn block_grid(&self, l: usize, s: usize) -> BlockGrid {
         let (alpha_max, beta_max) = self.loops[l].reach[s];
         let (r, q) = self.corner_points(l, s);
-        let (owner, other) = self.owner_and_other(l, s);
-        let (owner, other) = (owner.expect("layers"), other.expect("layers"));
         let mut b = vec![vec![Self::point_of(r[0]); alpha_max + 1]; beta_max + 1];
         let mut bad = vec![vec![false; alpha_max + 1]; beta_max + 1];
         for k in 0..=alpha_max {
@@ -1392,17 +1298,17 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // Layers 6.4, conditions 1 and 2, for the curves of both sides.
+        // Layers 6.4, condition 1, for the curves of both sides.
         let mut owner_max = vec![alpha_max; beta_max + 1];
         for (j, most) in owner_max.iter_mut().enumerate().skip(1) {
             *most = (1..=alpha_max)
-                .find(|&k| bad[j][k] || owner.height(k) >= self.size.at(b[j][k].at))
+                .find(|&k| bad[j][k])
                 .map_or(alpha_max, |k| k - 1);
         }
         let mut other_max = vec![beta_max; alpha_max + 1];
         for (k, most) in other_max.iter_mut().enumerate().skip(1) {
             *most = (1..=beta_max)
-                .find(|&j| bad[j][k] || other.height(j) >= self.size.at(b[j][k].at))
+                .find(|&j| bad[j][k])
                 .map_or(beta_max, |j| j - 1);
         }
         BlockGrid {
@@ -1471,7 +1377,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The number of layers a curve would have from the ends of the layers
-    /// alone (layers 6.2 and 6.3), before conditions 1 to 3 and 5 of 6.4.
+    /// alone (layers 6.2 and 6.3), before conditions 1, 2 and 4 of 6.4.
     fn wanted(&self, key: CurveKey) -> usize {
         match key {
             CurveKey::Normal { l, s, .. } => {
@@ -1507,7 +1413,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether a face of the layers is valid (layers 6.4, condition 3):
+    /// Whether a face of the layers is valid (layers 6.4, condition 2):
     /// a quadrilateral with every corner Jacobian positive, facing as the
     /// triangle of the patch under `facing` does; a triangle facing so.
     fn face_valid(&mut self, corners: &[CurvePoint], facing: CurvePoint) -> bool {
@@ -1532,9 +1438,9 @@ impl<'a> Builder<'a> {
     }
 
     /// One round of layers 6.4: the most layers of every curve
-    /// (conditions 1 and 2), then condition 3, then condition 4. Returns
+    /// (condition 1), then condition 2, then condition 3. Returns
     /// whether a number of layers was lowered; the caller goes on until it
-    /// is not. With `plan`, only condition 4 is used, from the numbers the
+    /// is not. With `plan`, only condition 3 is used, from the numbers the
     /// ends allow.
     fn round(&mut self, state: &mut State, plan: bool) -> bool {
         let sequences = self.sequences(state);
@@ -1597,7 +1503,7 @@ impl<'a> Builder<'a> {
                 return true;
             }
         }
-        // Condition 4: neighbouring curves differ by one layer at most.
+        // Condition 3: neighbouring curves differ by one layer at most.
         for seq in &sequences {
             for (a, b) in seq.pairs() {
                 let (ma, mb) = (state.count(a), state.count(b));
@@ -2546,8 +2452,7 @@ const MAX_ATTEMPTS: usize = 1 << 16;
 /// triangles of the patch are replaced by those of the rest of it, outside
 /// the outer edge of the layers. `grid` and `ridge_points` are the grid
 /// points with the heights of the layers in them (layers 6.2), `placed`
-/// how many heights every ridge got at its ends, `size` the size field of
-/// the patch before the heights were put in.
+/// how many heights every ridge got at its ends.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_patch(
     work: &mut Work,
@@ -2557,19 +2462,9 @@ pub(super) fn build_patch(
     ridge_points: &[Vec<u32>],
     placed: &[[usize; 2]],
     patch: u32,
-    size: &SizeField,
     options: &SurfaceOptions,
 ) -> Result<PatchLayers, Error> {
-    let (mut builder, start) = prepare(
-        mesh,
-        graph,
-        grid,
-        ridge_points,
-        placed,
-        patch,
-        size,
-        options,
-    )?;
+    let (mut builder, start) = prepare(mesh, graph, grid, ridge_points, placed, patch, options)?;
     let mut state = start.clone();
     let mut carved = None;
     for _ in 0..MAX_ATTEMPTS {
@@ -2580,7 +2475,7 @@ pub(super) fn build_patch(
                 break;
             }
             Err(blame) => {
-                // Layers 6.4, condition 5: one layer less where they met.
+                // Layers 6.4, condition 4: one layer less where they met.
                 let mut lowered = false;
                 for item in blame {
                     let count = state.count(item);
@@ -2664,7 +2559,6 @@ fn prepare<'a>(
     ridge_points: &[Vec<u32>],
     placed: &[[usize; 2]],
     patch: u32,
-    size: &'a SizeField,
     options: &SurfaceOptions,
 ) -> Result<(Builder<'a>, State), Error> {
     let shape = Shape::new(mesh, graph, patch);
@@ -2758,7 +2652,6 @@ fn prepare<'a>(
     }
     let builder = Builder {
         shape,
-        size,
         loops: data,
         curves: BTreeMap::new(),
         blocks: BTreeMap::new(),
@@ -2854,7 +2747,7 @@ pub struct LayerPreview {
 
 /// The layers of `options`, found as the surface mesh finds them (theory:
 /// layers 6.2 to 6.4) but without cutting their outer edge into the
-/// patches (6.5): where layers meet other layers (6.4, condition 5), the
+/// patches (6.5): where layers meet other layers (6.4, condition 4), the
 /// surface mesh makes fewer than these.
 pub fn layer_preview(
     mesh: &TriMesh,
@@ -2892,27 +2785,26 @@ pub fn layer_preview(
                 .collect()
         })
         .collect();
-    for (patch, size) in &plan.patches {
+    for &patch in &plan.patches {
         let (mut builder, start) = prepare(
             mesh,
             graph,
             &plan.grid,
             &ridge_points,
             &plan.placed,
-            *patch,
-            size,
+            patch,
             options,
         )?;
         let mut state = start.clone();
         while builder.round(&mut state, false) {}
         for element in builder.elements(&state) {
             out.faces.push((
-                *patch,
+                patch,
                 element.corners.iter().map(|corner| corner.at).collect(),
             ));
         }
         out.sides
-            .extend(builder.report(start, &state, graph, *patch).0);
+            .extend(builder.report(start, &state, graph, patch).0);
     }
     out.grid = plan.grid;
     Ok(out)
@@ -3354,20 +3246,37 @@ mod more_tests {
         assert!(check.layers.unwrap().not_convex == 0);
     }
 
-    // Layers 6.9 (required): layers stop where their height reaches the
-    // size field.
+    // Layers 6.9 (required): layers as thick as a curved patch is round
+    // follow it. They grow from a straight edge of a quarter of a cylinder of
+    // radius 1 round it, to 0.83; their ends lie on the arcs at the bottom
+    // and the top.
     #[test]
-    fn layers_stop_at_the_size_field() {
-        let mut case = Case::new(square(4), 0.1);
-        let bottom = case.ridge(|p| p[1] == 0.0);
-        case.layer(bottom, setting(0.02, 2.0, 8));
+    fn thick_layers_follow_a_curved_patch() {
+        let mut case = Case::new(quarter_cylinder(12), 0.1);
+        let edge = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.05, 1.2, 8);
+        case.layer(edge, layers);
         let (result, check, _) = case.run();
-        dump("size_field", &result);
+        dump("thick_cylinder", &result);
         assert!(check.required_hold(), "{check:#?}");
         let side = &check.layers.unwrap().sides[0];
-        // Heights 0.02, 0.04, 0.08, 0.16: the fourth reaches the size of
-        // about 0.1 there.
-        assert_eq!(side.most, 3, "{side:?}");
+        assert_eq!((side.least, side.most), (8, 8), "{side:?}");
+        // Every point of the layers is about s_k round the cylinder from the
+        // edge. A step h in the plane of a triangle comes to about h - h^3/3
+        // round it (h < 0.18 here), so 0.02 is ample for the eight; going
+        // straight on from the edge would fall 0.13 short at the last.
+        let s = layers.distances();
+        for &q in &result.layers.quads {
+            for v in result.quads.corners[q as usize] {
+                let p = result.mesh.points[v as usize];
+                let round = p[1].atan2(p[0]);
+                let off = s
+                    .iter()
+                    .map(|&d| (round - d).abs())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 0.02, "a point at {round} round, {off} from a height");
+            }
+        }
     }
 }
 
