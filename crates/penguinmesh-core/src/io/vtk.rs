@@ -1,9 +1,10 @@
 //! Legacy VTK (`.vtk`) files, readable by ParaView: writing surfaces and
-//! lines, and reading back the surfaces this program writes.
+//! lines, and reading surfaces, also the surfaces of volume meshes.
 
 use std::io::Write;
 
-use crate::math::{Vec3, norm, sub};
+use super::cells::{CellKind, surface};
+use crate::math::Vec3;
 use crate::surface::Quads;
 use crate::{Error, TriMesh};
 
@@ -233,9 +234,15 @@ pub struct VtkSurface {
     pub cell_data: Vec<(String, Vec<f64>)>,
 }
 
-/// Read a legacy VTK unstructured grid of triangles and quadrilaterals,
-/// ASCII or binary, as [`write_vtk_faces`] writes it: points, cells and
-/// scalar cell data.
+/// Read a legacy VTK unstructured grid, ASCII or binary, as a surface.
+///
+/// A grid of triangles and quadrilaterals, as [`write_vtk_faces`] writes
+/// it, is the surface as it is, with its scalar cell data. A grid with
+/// tetrahedra, pyramids, prisms (wedges) or hexahedra is a volume mesh: its
+/// surface is the faces that belong to one cell only, facing out of it, on
+/// the points they use; the faces between two cells are inside, and the
+/// cell data, which belongs to the cells, is left out. Vertices and lines
+/// are left out, and so is what follows the cells that is not cell data.
 pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
     let mut r = VtkReader { bytes, at: 0 };
     let bad = |what: String| Error::Format(format!("VTK: {what}"));
@@ -251,11 +258,10 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
     if r.line()?.trim() != "DATASET UNSTRUCTURED_GRID" {
         return Err(bad("only unstructured grids are read".into()));
     }
-    let mut mesh = TriMesh::default();
-    let mut quads = Quads::default();
+    let mut points: Vec<Vec3> = Vec::new();
+    let mut cells: Vec<Vec<u32>> = Vec::new();
+    let mut types: Vec<i64> = Vec::new();
     let mut cell_data = Vec::new();
-    let mut cells = 0;
-    let mut sizes = Vec::new();
     while let Some(line) = r.next_line()? {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
@@ -263,69 +269,42 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
             ["POINTS", n, kind] => {
                 let n: usize = number(n)?;
                 let values = r.reals(3 * n, kind, binary)?;
-                mesh.points = values.chunks(3).map(|p| [p[0], p[1], p[2]]).collect();
+                points = values.chunks(3).map(|p| [p[0], p[1], p[2]]).collect();
             }
             ["CELLS", n, size] => {
-                cells = number(n)?;
+                let n: usize = number(n)?;
                 let values = r.integers(number(size)?, binary)?;
-                let point = |i: i64| {
-                    u32::try_from(i)
-                        .ok()
-                        .filter(|&p| (p as usize) < mesh.points.len())
-                        .ok_or_else(|| bad(format!("there is no point {i}")))
-                };
                 let mut at = 0;
                 while at < values.len() {
-                    let corners = match values[at] {
-                        3 => 3,
-                        4 => 4,
-                        _ => return Err(bad("only triangles and quadrilaterals are read".into())),
-                    };
+                    let corners = usize::try_from(values[at])
+                        .map_err(|_| bad("a cell has no corners".into()))?;
                     let cell = values
                         .get(at + 1..at + 1 + corners)
                         .ok_or_else(|| bad("a cell is cut short".into()))?;
                     let ids = cell
                         .iter()
-                        .map(|&i| point(i))
+                        .map(|&i| {
+                            u32::try_from(i)
+                                .ok()
+                                .filter(|&p| (p as usize) < points.len())
+                                .ok_or_else(|| bad(format!("there is no point {i}")))
+                        })
                         .collect::<Result<Vec<u32>, _>>()?;
-                    sizes.push(corners);
-                    if let [a, b, c] = ids[..] {
-                        mesh.triangles.push([a, b, c]);
-                    } else {
-                        let c = [ids[0], ids[1], ids[2], ids[3]];
-                        let p = c.map(|v| mesh.points[v as usize]);
-                        let length = |u: usize, v: usize| norm(sub(p[u], p[v]));
-                        let first = mesh.triangles.len() as u32;
-                        if length(0, 2) <= length(1, 3) {
-                            mesh.triangles
-                                .extend([[c[0], c[1], c[2]], [c[0], c[2], c[3]]]);
-                        } else {
-                            mesh.triangles
-                                .extend([[c[0], c[1], c[3]], [c[1], c[2], c[3]]]);
-                        }
-                        quads.corners.push(c);
-                        quads.triangles.push([first, first + 1]);
-                    }
+                    cells.push(ids);
                     at += corners + 1;
+                }
+                if cells.len() != n {
+                    return Err(bad("the cells are missing".into()));
                 }
             }
             ["CELL_TYPES", n] => {
-                let types = r.integers(number(n)?, binary)?;
-                let expected = |corners: &usize| {
-                    i64::from(if *corners == 3 {
-                        VTK_TRIANGLE
-                    } else {
-                        VTK_QUAD
-                    })
-                };
-                if types.len() != sizes.len()
-                    || types.iter().zip(&sizes).any(|(&t, s)| t != expected(s))
-                {
-                    return Err(bad("only triangles and quadrilaterals are read".into()));
+                types = r.integers(number(n)?, binary)?;
+                if types.len() != cells.len() {
+                    return Err(bad("the cell types are not those of the cells".into()));
                 }
             }
             ["CELL_DATA", n] => {
-                if number::<usize>(n)? != cells {
+                if number::<usize>(n)? != cells.len() {
                     return Err(bad("cell data for another number of cells".into()));
                 }
             }
@@ -337,21 +316,60 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
                 if r.line()?.split_whitespace().next() != Some("LOOKUP_TABLE") {
                     return Err(bad(format!("'{name}' has no lookup table")));
                 }
-                let values = r.reals(cells, kind, binary)?;
+                let values = r.reals(cells.len(), kind, binary)?;
                 cell_data.push((name, values));
             }
+            // What follows the cells and is not read, as point data.
+            _ if !types.is_empty() => break,
             other => return Err(bad(format!("cannot read '{}'", other.join(" ")))),
         }
     }
-    if sizes.len() != cells {
-        return Err(bad("the cells are missing".into()));
+    if types.len() != cells.len() {
+        return Err(bad("the cell types are missing".into()));
     }
+    // The cells as the surface takes them; vertices and lines are left
+    // out.
+    let mut kinds = Vec::with_capacity(cells.len());
+    for (cell, &code) in cells.into_iter().zip(&types) {
+        let kind = match code {
+            1..=4 => continue,
+            VTK_TRIANGLE_TYPE => CellKind::Triangle,
+            VTK_QUAD_TYPE => CellKind::Quad,
+            VTK_TETRA_TYPE => CellKind::Tetra,
+            VTK_PYRAMID_TYPE => CellKind::Pyramid,
+            VTK_WEDGE_TYPE => CellKind::Wedge,
+            VTK_HEXAHEDRON_TYPE => CellKind::Hexahedron,
+            other => return Err(bad(format!("cells of type {other} are not read"))),
+        };
+        if cell.len() != kind.corners() {
+            return Err(bad(format!(
+                "a cell of type {code} has {} corners, not {}",
+                cell.len(),
+                kind.corners()
+            )));
+        }
+        kinds.push((kind, cell));
+    }
+    // The cell data belongs to the cells: it goes with the surface only
+    // where the cells are its faces.
+    if kinds.len() != types.len() || kinds.iter().any(|(kind, _)| kind.is_volume()) {
+        cell_data.clear();
+    }
+    let (mesh, quads) = surface(points, &kinds);
     Ok(VtkSurface {
         mesh,
         quads,
         cell_data,
     })
 }
+
+/// Cell types of VTK that are read.
+const VTK_TRIANGLE_TYPE: i64 = VTK_TRIANGLE as i64;
+const VTK_QUAD_TYPE: i64 = VTK_QUAD as i64;
+const VTK_TETRA_TYPE: i64 = VTK_TETRA as i64;
+const VTK_PYRAMID_TYPE: i64 = VTK_PYRAMID as i64;
+const VTK_WEDGE_TYPE: i64 = 13;
+const VTK_HEXAHEDRON_TYPE: i64 = 12;
 
 fn number<T: std::str::FromStr>(word: &str) -> Result<T, Error> {
     word.parse()
@@ -529,7 +547,105 @@ fn write_cell_data(w: &mut impl Write, cell_data: &[CellData], cells: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::sub;
     use crate::testutil::cube;
+
+    /// An ASCII grid of these points and cells, each cell with its VTK type.
+    fn grid(points: &[Vec3], cells: &[(i32, &[u32])], after: &str) -> Vec<u8> {
+        let mut text =
+            String::from("# vtk DataFile Version 3.0\nt\nASCII\nDATASET UNSTRUCTURED_GRID\n");
+        text += &format!("POINTS {} double\n", points.len());
+        for [x, y, z] in points {
+            text += &format!("{x} {y} {z}\n");
+        }
+        let size: usize = cells.iter().map(|(_, c)| c.len() + 1).sum();
+        text += &format!("CELLS {} {size}\n", cells.len());
+        for (_, cell) in cells {
+            let ids: Vec<String> = cell.iter().map(u32::to_string).collect();
+            text += &format!("{} {}\n", cell.len(), ids.join(" "));
+        }
+        text += &format!("CELL_TYPES {}\n", cells.len());
+        for (kind, _) in cells {
+            text += &format!("{kind}\n");
+        }
+        text += after;
+        text.into_bytes()
+    }
+
+    /// The volume a closed surface encloses, positive if it faces out.
+    fn enclosed(mesh: &TriMesh) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|&[a, b, c]| {
+                let [p, q, r] = [a, b, c].map(|v| mesh.points[v as usize]);
+                crate::math::dot(p, crate::math::cross(q, r)) / 6.0
+            })
+            .sum()
+    }
+
+    // The surface of a volume mesh: the faces of one cell only, facing
+    // out, on the points they use; quadrilateral faces stay quadrilaterals.
+    #[test]
+    fn the_surface_of_a_volume_mesh_is_read() {
+        // Two tetrahedra on either side of the face 1-2-3, and the point 5
+        // that no cell uses.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [9.0, 9.0, 9.0],
+        ];
+        let tets: &[(i32, &[u32])] = &[(10, &[0, 1, 2, 3]), (10, &[1, 2, 3, 4]), (1, &[5])];
+        let read = read_vtk(&grid(&points, tets, "POINT_DATA 6\nSCALARS a double 1\n")).unwrap();
+        assert_eq!(read.mesh.triangles.len(), 6);
+        assert_eq!(read.mesh.points.len(), 5);
+        assert!(read.quads.corners.is_empty());
+        assert!((enclosed(&read.mesh) - (1.0 / 6.0 + 1.0 / 3.0)).abs() < 1e-12);
+        // The same with every cell going round the other way.
+        let turned: &[(i32, &[u32])] = &[(10, &[1, 0, 2, 3]), (10, &[2, 1, 3, 4])];
+        let read = read_vtk(&grid(&points, turned, "")).unwrap();
+        assert!((enclosed(&read.mesh) - (1.0 / 6.0 + 1.0 / 3.0)).abs() < 1e-12);
+
+        // A unit cube as a hexahedron, a prism on top of it and a pyramid
+        // beside it.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.5, 0.0, 2.0],
+            [0.5, 1.0, 2.0],
+            [2.0, 0.5, 0.5],
+        ];
+        let cells: &[(i32, &[u32])] = &[
+            (12, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            (13, &[4, 5, 8, 7, 6, 9]),
+            (14, &[1, 2, 6, 5, 10]),
+        ];
+        let read = read_vtk(&grid(&points, cells, "")).unwrap();
+        // The cube has 4 faces of its own, the prism 2 triangles and 2
+        // quadrilaterals, the pyramid 4 triangles.
+        assert_eq!(read.quads.corners.len(), 4 + 2);
+        assert_eq!(read.mesh.triangles.len(), 2 * 6 + 2 + 4);
+        let volume = 1.0 + 0.5 + 1.0 / 3.0;
+        assert!(
+            (enclosed(&read.mesh) - volume).abs() < 1e-12,
+            "{}",
+            enclosed(&read.mesh)
+        );
+        assert!(read.cell_data.is_empty());
+
+        let error = read_vtk(&grid(&points, &[(42, &[0, 1, 2])], "")).unwrap_err();
+        assert!(error.to_string().contains("type 42"), "{error}");
+        let error = read_vtk(&grid(&points, &[(10, &[0, 1, 2])], "")).unwrap_err();
+        assert!(error.to_string().contains("not 4"), "{error}");
+    }
 
     #[test]
     fn writes_points_cells_and_data() {

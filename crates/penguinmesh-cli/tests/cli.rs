@@ -1097,3 +1097,43 @@ fn layers_are_set_on_sides_of_ridges_and_made() {
     let report = run(&["surface", "p.pmesh.json", "--json"]);
     assert!(!report.contains("\"layers\""));
 }
+
+// A volume mesh comes in as a part by its surface; kept as it is, its
+// quadrilateral faces stay quadrilaterals.
+#[test]
+fn the_surface_of_a_volume_mesh_comes_in_as_a_part() {
+    let dir = workdir("volume_part");
+    let mut text = String::from(
+        "# vtk DataFile Version 3.0\ncube\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 8 double\n",
+    );
+    for p in [
+        "0 0 0", "1 0 0", "1 1 0", "0 1 0", "0 0 1", "1 0 1", "1 1 1", "0 1 1",
+    ] {
+        text += p;
+        text += "\n";
+    }
+    text += "CELLS 1 9\n8 0 1 2 3 4 5 6 7\nCELL_TYPES 1\n12\n";
+    std::fs::write(dir.join("cube.vtk"), text).unwrap();
+    let info: serde_json::Value =
+        serde_json::from_str(&ok(&["info", "cube.vtk", "--json"], &dir)).unwrap();
+    assert_eq!(info["triangles"], 12);
+    ok(&["project", "import", "p.pmesh.json", "cube.vtk"], &dir);
+    ok(&["project", "set", "p.pmesh.json", "--size", "0.5"], &dir);
+    ok(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--patch",
+            "0,1,2,3,4,5",
+            "--patch-method",
+            "keep",
+        ],
+        &dir,
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&ok(&["surface", "p.pmesh.json", "--json"], &dir)).unwrap();
+    assert_eq!(report["quads"]["quads"], 6, "{report}");
+    assert_eq!(report["triangles"], 0, "{report}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

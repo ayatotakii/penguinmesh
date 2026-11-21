@@ -144,6 +144,9 @@ pub struct SurfaceOptions {
     /// Rounds of smoothing of quad-dominant patches, `N_s`
     /// (quad-surface-meshing 7.6).
     pub dominant_smoothing: u32,
+    /// The quadrilaterals of the input surface, as pairs of its triangles:
+    /// a patch kept as it is keeps them.
+    pub quads: Quads,
     /// For every ridge, in the order of the ridges, the layers on its two
     /// sides; empty for none (theory: layers 5.1, input 5).
     pub layers: Vec<RidgeLayers>,
@@ -178,6 +181,7 @@ impl SurfaceOptions {
             quad_smoothing: 0,
             quad_threshold: Self::DEFAULT_QUAD_THRESHOLD,
             dominant_smoothing: Self::DEFAULT_DOMINANT_SMOOTHING,
+            quads: Quads::default(),
             layers: Vec::new(),
             corner_angle_deg: RidgeOptions::default().corner_angle_deg,
             gradation: Self::DEFAULT_GRADATION,
@@ -507,7 +511,13 @@ pub fn generate_surface_watched(
     // are fixed, so patches do not affect each other and can be done at the
     // same time. The result does not depend on how many threads do it.
     let jobs: Vec<Mutex<Option<PatchWork>>> = (0..graph.patches.len() as u32)
-        .map(|patch| Mutex::new(Some(PatchWork::cut_out(&work, patch))))
+        .map(|patch| {
+            let mut job = PatchWork::cut_out(&work, patch);
+            if options.is_kept(patch as usize) {
+                job.merged.quads = job.kept_quads(&work, patch, &options.quads);
+            }
+            Mutex::new(Some(job))
+        })
         .collect();
     // Largest patches first, so that the threads finish close together.
     let mut order: Vec<usize> = (0..jobs.len()).collect();
@@ -934,6 +944,48 @@ struct PatchWork {
     merged: dominant::Merged,
 }
 impl PatchWork {
+    /// The quadrilaterals of the input surface (`quads`, as pairs of its
+    /// triangles) in this patch, which is kept as it is, as points and
+    /// triangles of the patch: those with both triangles in it as they were.
+    /// The triangles of a kept patch keep their numbers in `whole`, and
+    /// come into the patch in their order (see [`PatchWork::cut_out`]).
+    fn kept_quads(&self, whole: &Work, patch: u32, quads: &Quads) -> Vec<([u32; 4], [u32; 2])> {
+        let mut local = vec![u32::MAX; whole.triangles.len()];
+        let mut next = 0;
+        for t in 0..whole.triangles.len() {
+            if whole.alive[t] && whole.patch[t] == patch {
+                local[t] = next;
+                next += 1;
+            }
+        }
+        let point = |v: u32| self.global.binary_search(&v).ok().map(|i| i as u32);
+        quads
+            .corners
+            .iter()
+            .zip(&quads.triangles)
+            .filter_map(|(corners, halves)| {
+                let triangles = halves.map(|t| local.get(t as usize).copied().unwrap_or(u32::MAX));
+                let unchanged = halves.iter().all(|&t| {
+                    whole.triangles[t as usize]
+                        .iter()
+                        .all(|v| corners.contains(v))
+                });
+                if triangles.contains(&u32::MAX) || !unchanged {
+                    return None;
+                }
+                Some((
+                    [
+                        point(corners[0])?,
+                        point(corners[1])?,
+                        point(corners[2])?,
+                        point(corners[3])?,
+                    ],
+                    triangles,
+                ))
+            })
+            .collect()
+    }
+
     fn cut_out(whole: &Work, patch: u32) -> Self {
         let triangles: Vec<[u32; 3]> = (0..whole.triangles.len())
             .filter(|&t| whole.alive[t] && whole.patch[t] == patch)
@@ -1397,6 +1449,53 @@ mod tests {
         assert!(result.mesh.triangles.len() > 12 * 4);
         // The long edges of the kept face are not measured against the size.
         assert!(check.max_size_ratio < 2.0, "{check:#?}");
+    }
+
+    // The surface of a volume mesh of one hexahedron, kept as it is,
+    // comes out as its six quadrilaterals.
+    #[test]
+    fn a_kept_patch_keeps_the_quadrilaterals_of_its_file() {
+        use crate::spacing::distribute_points_keeping;
+        let mut text = String::from(
+            "# vtk DataFile Version 3.0\ncube\nASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS 8 double\n",
+        );
+        for [x, y, z] in [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ] {
+            text += &format!("{x} {y} {z}\n");
+        }
+        text += "CELLS 1 9\n8 0 1 2 3 4 5 6 7\nCELL_TYPES 1\n12\n";
+        let read = crate::io::vtk::read_vtk(text.as_bytes()).unwrap();
+        let mesh = read.mesh;
+        let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        let graph = ridges.graph(&mesh);
+        let options = SurfaceOptions {
+            patch_method: vec![PatchMethod::Keep; graph.patches.len()],
+            quads: read.quads,
+            ..SurfaceOptions::new(0.25)
+        };
+        let kept = kept_ridges(&graph, &options.patch_method);
+        let grid =
+            distribute_points_keeping(&mesh, &ridges, &vec![0.25; ridges.len()], &kept).unwrap();
+        let result = generate_surface(&mesh, &graph, &grid, &options).unwrap();
+        assert_eq!(result.quads.corners.len(), 6);
+        assert_eq!(result.mesh.triangles.len(), 12);
+        assert!(check_surface(&mesh, &graph, &grid, &options, &result).required_hold());
+        // Made anew instead, the faces are triangles.
+        let anew = SurfaceOptions {
+            quads: options.quads.clone(),
+            ..SurfaceOptions::new(0.25)
+        };
+        let grid = crate::spacing::distribute_points(&mesh, &ridges, 0.25).unwrap();
+        let result = generate_surface(&mesh, &graph, &grid, &anew).unwrap();
+        assert!(result.quads.corners.is_empty());
     }
 
     #[test]

@@ -312,7 +312,7 @@ pub fn check_surface(
     let (mut min_angle, mut angle_sum, mut min_shape) = (f64::INFINITY, 0.0, f64::INFINITY);
     let mut in_quad = vec![0usize; out.points.len()];
     let mut in_triangle = vec![false; out.points.len()];
-    let mut triangle_faces = 0;
+    let (mut triangle_faces, mut measured) = (0, 0);
     // The faces of the quad-dominant patches (quad-surface-meshing 5.2).
     let dominant_patch =
         |patch: u32| options.method_of(patch as usize) == PatchMethod::QuadDominant;
@@ -324,6 +324,10 @@ pub fn check_surface(
                 for v in out.triangles[t as usize] {
                     in_triangle[v as usize] = true;
                 }
+                // Triangles kept as they are count, but are not measured.
+                if kept(patch) {
+                    triangle_faces += 1;
+                }
             }
             Face::Triangle(t) => {
                 let corners = out.corners(t as usize);
@@ -332,6 +336,7 @@ pub fn check_surface(
                 angle_sum += angle;
                 min_shape = min_shape.min(triangle_shape(&corners));
                 triangle_faces += 1;
+                measured += 1;
                 for v in out.triangles[t as usize] {
                     in_triangle[v as usize] = true;
                 }
@@ -379,7 +384,7 @@ pub fn check_surface(
         ridge_points_kept,
         deviation,
         min_angle_deg: min_angle,
-        mean_min_angle_deg: angle_sum / triangle_faces.max(1) as f64,
+        mean_min_angle_deg: angle_sum / f64::from(measured.max(1)),
         min_shape,
         regular_points: if inner.is_empty() {
             1.0

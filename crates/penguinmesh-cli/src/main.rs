@@ -858,16 +858,8 @@ fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
         }
         return Ok((surface.mesh, surface.quads));
     }
-    let is_vtk = file
-        .extension()
-        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("vtk"));
-    if is_vtk {
-        let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let read = penguinmesh_core::io::vtk::read_vtk(&bytes)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-        return Ok((read.mesh, read.quads));
-    }
-    Ok((read_surface(file)?, Quads::default()))
+    penguinmesh_core::io::read_surface_with_quads(file)
+        .map_err(|e| format!("{}: {e}", file.display()).into())
 }
 
 fn print_volume_check(file: &Path, c: &VolumeCheck) {
@@ -1214,6 +1206,10 @@ fn surface_inputs(
             .or(input.quad_threshold)
             .unwrap_or(SurfaceOptions::DEFAULT_QUAD_THRESHOLD),
         dominant_smoothing: settings.dominant_smoothing,
+        quads: input
+            .parts
+            .as_ref()
+            .map_or(Quads::default(), |parts| parts.quads.clone()),
         layers: input
             .ridges
             .lines()
@@ -1635,10 +1631,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             for &part in &parts {
                 // Ridges are found on the part as it is placed: scaling
                 // differently along the axes changes the angles.
-                let placed = project.parts[part].transform.apply(&surfaces[part]);
+                let placed = project.parts[part].transform.apply(&surfaces[part].mesh);
                 let ridges = RidgeSet::detect(&placed, &options);
                 count += ridges.len();
-                project.set_ridges(part, &surfaces[part], ridges)?;
+                project.set_ridges(part, &surfaces[part].mesh, ridges)?;
             }
             let done = format!("detected {count} ridges on {} parts", parts.len());
             (path, project, done)
@@ -2013,7 +2009,7 @@ fn add_shape(
     source: Source,
     mesh_size: Option<f64>,
 ) -> Result<usize> {
-    let mesh = source.surface(Path::new("."))?;
+    let mesh = source.surface(Path::new("."))?.mesh;
     let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
     let size = mesh_size.or(source.suggested_mesh_size());
     let part = project.add(name, source, &mesh, ridges)?;

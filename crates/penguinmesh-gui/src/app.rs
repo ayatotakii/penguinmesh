@@ -11,6 +11,7 @@ use eframe::wgpu;
 use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
+use penguinmesh_core::io::{SURFACE_EXTENSIONS, VOLUME_EXTENSIONS};
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
@@ -574,11 +575,20 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
+        let mut extensions = vec!["json".to_string()];
+        extensions.extend(both_cases(&SURFACE_EXTENSIONS));
         let chosen = rfd::FileDialog::new()
             .set_title("Open a project or a surface")
             .add_filter(
-                "Project or surface (.pmesh.json, STL, OBJ)",
-                &["json", "stl", "STL", "obj", "OBJ"],
+                format!(
+                    "Project or surface (.pmesh.json, {})",
+                    names(&SURFACE_EXTENSIONS)
+                ),
+                &extensions,
+            )
+            .add_filter(
+                format!("Volume mesh ({})", names(&VOLUME_EXTENSIONS)),
+                &both_cases(&VOLUME_EXTENSIONS),
             )
             .pick_file();
         if let Some(path) = chosen {
@@ -589,7 +599,14 @@ impl App {
     fn import_dialog(&mut self) {
         let chosen = rfd::FileDialog::new()
             .set_title("Import surfaces as parts")
-            .add_filter("Surface (STL, OBJ)", &["stl", "STL", "obj", "OBJ"])
+            .add_filter(
+                format!("Surface ({})", names(&SURFACE_EXTENSIONS)),
+                &both_cases(&SURFACE_EXTENSIONS),
+            )
+            .add_filter(
+                format!("Volume mesh ({})", names(&VOLUME_EXTENSIONS)),
+                &both_cases(&VOLUME_EXTENSIONS),
+            )
             .pick_files();
         if let Some(paths) = chosen {
             self.take_files(&paths);
@@ -3036,6 +3053,21 @@ fn existing(selected: &BTreeSet<usize>, count: usize) -> Vec<usize> {
         .copied()
         .filter(|&ridge| ridge < count)
         .collect()
+}
+
+/// Extensions of files, in lower and upper case, for the file dialogs.
+fn both_cases(extensions: &[&str]) -> Vec<String> {
+    extensions
+        .iter()
+        .flat_map(|e| [e.to_string(), e.to_uppercase()])
+        .collect()
+}
+
+/// The names of the formats of these extensions, for the file dialogs:
+/// "STL, OBJ, VTK".
+fn names(extensions: &[&str]) -> String {
+    let names: Vec<String> = extensions.iter().map(|e| e.to_uppercase()).collect();
+    names.join(", ")
 }
 
 /// Ask where to write a surface. The format follows the extension; a name

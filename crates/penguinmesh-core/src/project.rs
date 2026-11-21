@@ -21,7 +21,7 @@ use crate::math::Vec3;
 use crate::primitive::{box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
-use crate::surface::{PatchMethod, kept_ridges};
+use crate::surface::{PatchMethod, Quads, kept_ridges};
 use crate::transform::Transform;
 use crate::{Error, TriMesh};
 
@@ -158,17 +158,36 @@ pub enum Source {
     Sphere { center: Vec3, radius: f64 },
 }
 
+/// The surface of a part: its triangles, some of which may pair up into
+/// the quadrilaterals of the file (each as two of the triangles, as a
+/// surface mesh has them, ADR 0011).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartSurface {
+    pub mesh: TriMesh,
+    pub quads: Quads,
+}
+
+impl From<TriMesh> for PartSurface {
+    fn from(mesh: TriMesh) -> Self {
+        PartSurface {
+            mesh,
+            quads: Quads::default(),
+        }
+    }
+}
+
 impl Source {
     /// The surface it describes. `folder` is the folder of the project file.
-    pub fn surface(&self, folder: &Path) -> Result<TriMesh, Error> {
+    pub fn surface(&self, folder: &Path) -> Result<PartSurface, Error> {
         match self {
             Source::File(path) => {
                 let path = folder.join(path);
-                crate::io::read_surface(&path)
-                    .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))
+                let (mesh, quads) = crate::io::read_surface_with_quads(&path)
+                    .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
+                Ok(PartSurface { mesh, quads })
             }
-            Source::Box { min, max } => box_surface(*min, *max),
-            Source::Sphere { center, radius } => sphere_surface(*center, *radius),
+            Source::Box { min, max } => Ok(box_surface(*min, *max)?.into()),
+            Source::Sphere { center, radius } => Ok(sphere_surface(*center, *radius)?.into()),
         }
     }
 
@@ -211,6 +230,9 @@ pub struct Assembly {
     pub mesh_sizes: Vec<Option<f64>>,
     /// For every part, how the faces of its patches are made.
     pub patch_settings: Vec<Vec<PatchSetting>>,
+    /// The quadrilaterals of the parts' files, as pairs of triangles of
+    /// `mesh`.
+    pub quads: Quads,
 }
 
 impl Assembly {
@@ -563,12 +585,12 @@ impl Project {
     /// The surfaces of all parts, in order. `folder` is the folder of the
     /// project file. Fails if a file no longer has the size its part
     /// recorded. The ridges are not checked (see [`Project::check_ridges`]).
-    pub fn surfaces(&self, folder: &Path) -> Result<Vec<TriMesh>, Error> {
+    pub fn surfaces(&self, folder: &Path) -> Result<Vec<PartSurface>, Error> {
         self.parts
             .iter()
             .map(|part| {
-                let mesh = part.source.surface(folder)?;
-                let size = GeometrySize::of(&mesh);
+                let surface = part.source.surface(folder)?;
+                let size = GeometrySize::of(&surface.mesh);
                 if size != part.geometry {
                     return Err(Error::InvalidInput(format!(
                         "part '{}' was made from a surface with {} points and {} triangles, \
@@ -580,17 +602,17 @@ impl Project {
                         size.triangles
                     )));
                 }
-                Ok(mesh)
+                Ok(surface)
             })
             .collect()
     }
 
     /// Fail unless the ridges of every part are valid for its surface, one
     /// of `surfaces` as [`Project::surfaces`] gives them.
-    pub fn check_ridges(&self, surfaces: &[TriMesh]) -> Result<(), Error> {
-        for (part, mesh) in self.parts.iter().zip(surfaces) {
+    pub fn check_ridges(&self, surfaces: &[PartSurface]) -> Result<(), Error> {
+        for (part, surface) in self.parts.iter().zip(surfaces) {
             part.ridges
-                .check(mesh)
+                .check(&surface.mesh)
                 .map_err(|e| Error::InvalidInput(format!("part '{}': {e}", part.name)))?;
         }
         Ok(())
@@ -600,12 +622,16 @@ impl Project {
     /// side by side into one surface, each moved by the transform of its
     /// part. Points are not joined, so the parts stay apart even where they
     /// touch.
-    pub fn assemble<M: Borrow<TriMesh>>(&self, surfaces: &[M]) -> Assembly {
+    pub fn assemble<M: Borrow<PartSurface>>(&self, surfaces: &[M]) -> Assembly {
         assert_eq!(surfaces.len(), self.parts.len(), "one surface per part");
         let mut mesh = TriMesh::default();
+        let mut quads = Quads::default();
         let (mut points, mut triangles, mut lines) = (Vec::new(), Vec::new(), Vec::new());
         for (part, surface) in self.parts.iter().zip(surfaces) {
-            let surface: &TriMesh = surface.borrow();
+            let PartSurface {
+                mesh: surface,
+                quads: own,
+            } = surface.borrow();
             let offset = mesh.points.len() as u32;
             let transform = &part.transform;
             mesh.points
@@ -620,8 +646,17 @@ impl Project {
             points.push(offset..mesh.points.len() as u32);
             triangles.push(first..mesh.triangles.len());
             // A mirror turns the triangles over, so that the patch left of a
-            // ridge in the part's own surface is right of it here.
+            // ridge in the part's own surface is right of it here; and the
+            // quadrilaterals with them.
             let mirrors = transform.mirrors();
+            for (corners, halves) in own.corners.iter().zip(&own.triangles) {
+                let mut corners = corners.map(|v| v + offset);
+                if mirrors {
+                    corners.reverse();
+                }
+                quads.corners.push(corners);
+                quads.triangles.push(halves.map(|t| t + first as u32));
+            }
             lines.extend(part.ridges.lines().iter().map(|line| RidgeLine {
                 points: line.points.iter().map(|&v| v + offset).collect(),
                 layers: if mirrors {
@@ -643,6 +678,7 @@ impl Project {
                 .iter()
                 .map(|part| part.patch_methods.clone())
                 .collect(),
+            quads,
         }
     }
 
@@ -808,15 +844,15 @@ mod tests {
     use crate::ridge::RidgeOptions;
     use crate::testutil::cube;
 
-    fn two_boxes() -> (Project, Vec<TriMesh>) {
+    fn two_boxes() -> (Project, Vec<PartSurface>) {
         let mut project = Project::new();
         let mut surfaces = Vec::new();
         for (min, max) in [([0.0; 3], [1.0; 3]), ([-5.0; 3], [5.0; 3])] {
             let source = Source::Box { min, max };
-            let mesh = source.surface(Path::new(".")).unwrap();
-            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
-            project.add(None, source, &mesh, ridges).unwrap();
-            surfaces.push(mesh);
+            let surface = source.surface(Path::new(".")).unwrap();
+            let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
+            project.add(None, source, &surface.mesh, ridges).unwrap();
+            surfaces.push(surface);
         }
         (project, surfaces)
     }
@@ -879,6 +915,35 @@ mod tests {
         let text = project.to_json();
         assert!(text.contains("\"mesh_size\": 2.0"), "{text}");
         assert_eq!(Project::from_json(&text).unwrap(), project);
+    }
+
+    // The quadrilaterals of a part's file come into the assembly with its
+    // points and triangles, and turn over with them in a mirror.
+    #[test]
+    fn quadrilaterals_of_a_part_are_assembled_with_it() {
+        let (mut project, mut surfaces) = two_boxes();
+        // Two triangles of the first box make a quadrilateral.
+        let [a, b, c] = surfaces[1].mesh.triangles[0];
+        let [_, _, d] = surfaces[1].mesh.triangles[1];
+        surfaces[1].quads = Quads {
+            corners: vec![[a, b, c, d]],
+            triangles: vec![[0, 1]],
+        };
+        let assembly = project.assemble(&surfaces);
+        let (points, triangles) = (assembly.points[1].start, assembly.triangles[1].start as u32);
+        assert_eq!(assembly.quads.corners, [[a, b, c, d].map(|v| v + points)]);
+        assert_eq!(assembly.quads.triangles, [[triangles, triangles + 1]]);
+        project
+            .set_transform(
+                1,
+                Transform {
+                    scale: [-1.0, 1.0, 1.0],
+                    ..Transform::IDENTITY
+                },
+            )
+            .unwrap();
+        let mirrored = project.assemble(&surfaces);
+        assert_eq!(mirrored.quads.corners, [[d, c, b, a].map(|v| v + points)]);
     }
 
     #[test]
@@ -1088,7 +1153,7 @@ mod tests {
         let source = Source::File("cube.stl".into());
         let mesh = source.surface(&folder).unwrap();
         project
-            .add(None, source, &mesh, RidgeSet::default())
+            .add(None, source, &mesh.mesh, RidgeSet::default())
             .unwrap();
         assert_eq!(project.parts[0].name, "cube");
         assert_eq!(project.surfaces(&folder).unwrap()[0], mesh);

@@ -10,7 +10,7 @@ use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::spacing::RidgePoints;
-use penguinmesh_core::surface::SurfaceMesh;
+use penguinmesh_core::surface::{Quads, SurfaceMesh};
 use penguinmesh_core::volume::VolumeMesh;
 use penguinmesh_core::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg};
 
@@ -101,6 +101,17 @@ impl Scene {
     /// point the opacity of its part (see [`Scene::opacity`]); an empty
     /// list draws everything opaque.
     pub fn new(mesh: &TriMesh, graph: &RidgeGraph, opacity: Vec<f32>) -> Self {
+        Self::with_quads(mesh, &Quads::default(), graph, opacity)
+    }
+
+    /// [`Scene::new`], with the quadrilaterals of the surface, each as two
+    /// of its triangles, drawn without their diagonals.
+    pub fn with_quads(
+        mesh: &TriMesh,
+        quads: &Quads,
+        graph: &RidgeGraph,
+        opacity: Vec<f32>,
+    ) -> Self {
         let (origin, radius) = match mesh.bounding_box() {
             Some(bb) => {
                 let (min, max) = (DVec3::from(bb.min), DVec3::from(bb.max));
@@ -115,6 +126,7 @@ impl Scene {
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut surface = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut transparent = Vec::new();
+        let diagonal = diagonal_corners(mesh, quads);
         for (t, tri) in mesh.triangles.iter().enumerate() {
             let a = alpha(tri[0]);
             if a <= 0.0 {
@@ -132,7 +144,10 @@ impl Scene {
                 &mut surface
             };
             let patch = graph.triangle_patch[t] as f32;
-            for (corner, bary) in corners.iter().zip(BARY) {
+            for (corner, mut bary) in corners.iter().zip(BARY) {
+                if let Some(k) = diagonal[t] {
+                    bary[k] = 1.0;
+                }
                 list.push(SurfaceVertex {
                     position: corner.to_array(),
                     normal: normal.to_array(),
@@ -239,16 +254,7 @@ impl Scene {
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut transparent = Vec::new();
-        // A quadrilateral is drawn as its two triangles, without the edge
-        // between them: the barycentric coordinate that is zero on that
-        // edge is set to one at all three corners.
-        let quad_of = surface.triangle_quads();
-        let hidden = |t: usize| -> Option<usize> {
-            let q = quad_of[t]? as usize;
-            let [first, second] = surface.quads.triangles[q];
-            let other = mesh.triangles[if first as usize == t { second } else { first } as usize];
-            mesh.triangles[t].iter().position(|v| !other.contains(v))
-        };
+        let hidden = diagonal_corners(mesh, &surface.quads);
         for (t, (tri, &patch)) in mesh
             .triangles
             .iter()
@@ -270,7 +276,7 @@ impl Scene {
             } else {
                 &mut triangles
             };
-            let diagonal = hidden(t);
+            let diagonal = hidden[t];
             for (corner, mut bary) in corners.iter().zip(BARY) {
                 if let Some(k) = diagonal {
                     bary[k] = 1.0;
@@ -583,6 +589,23 @@ impl Scene {
     pub fn to_local(&self, point: [f64; 3]) -> Vec3 {
         (DVec3::from(point) - self.origin).as_vec3()
     }
+}
+
+/// A quadrilateral is drawn as its two triangles, without the edge between
+/// them: the barycentric coordinate that is zero on that edge is set to
+/// one at all three corners. For every triangle that is half of one of
+/// `quads`, the corner of that coordinate: the one off the diagonal.
+fn diagonal_corners(mesh: &TriMesh, quads: &Quads) -> Vec<Option<usize>> {
+    let mut corner = vec![None; mesh.triangles.len()];
+    for &[first, second] in &quads.triangles {
+        for (t, other) in [(first, second), (second, first)] {
+            let other = mesh.triangles[other as usize];
+            corner[t as usize] = mesh.triangles[t as usize]
+                .iter()
+                .position(|v| !other.contains(v));
+        }
+    }
+    corner
 }
 
 /// The colour for a tetrahedron whose smallest dihedral angle is `degrees`:

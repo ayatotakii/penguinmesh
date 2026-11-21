@@ -6,16 +6,21 @@ use std::path::Path;
 
 use crate::math::{cross, norm, sub};
 use crate::quality::{quad_quality, triangle_min_angle_deg, triangle_quality, triangle_shape};
-use crate::surface::{Face, SurfaceMesh};
+use crate::surface::{Face, Quads, SurfaceMesh};
 use crate::{Error, TriMesh};
 use vtk::{CellData, VtkEncoding};
 
+pub mod cells;
 pub mod obj;
 pub mod stl;
 pub mod vtk;
 
 /// Extensions of the surface files that can be read, lower case.
-pub const SURFACE_EXTENSIONS: [&str; 2] = ["stl", "obj"];
+pub const SURFACE_EXTENSIONS: [&str; 3] = ["stl", "obj", "vtk"];
+
+/// Extensions of the volume mesh files whose surface can be read, lower
+/// case (see [`read_surface_with_quads`]). A VTK file is either.
+pub const VOLUME_EXTENSIONS: [&str; 1] = ["vtk"];
 
 /// Extensions of the surface files that can be written, lower case.
 pub const SURFACE_OUTPUTS: [&str; 3] = ["vtk", "obj", "stl"];
@@ -184,19 +189,44 @@ fn output_extension(path: &Path) -> Result<String, Error> {
     Ok(extension)
 }
 
-/// Read a surface file; the format follows the extension (.stl or .obj).
+/// Read a surface file; the format follows the extension (.stl, .obj or
+/// .vtk). A quadrilateral of a .vtk file is two of the triangles (see
+/// [`read_surface_with_quads`]).
 pub fn read_surface(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
+    Ok(read_surface_with_quads(path)?.0)
+}
+
+/// Read a surface file with its quadrilaterals, each as two of the
+/// triangles. A file of a mesh of cells may also be a volume mesh: its
+/// surface is read (see [`cells::surface`]). A .stl or .obj file has no
+/// quadrilaterals. A reader of another format of cells makes them
+/// [`cells::CellKind`]s and adds its extension here and to
+/// [`SURFACE_EXTENSIONS`] or [`VOLUME_EXTENSIONS`].
+pub fn read_surface_with_quads(path: impl AsRef<Path>) -> Result<(TriMesh, Quads), Error> {
     let path = path.as_ref();
     let extension = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match extension.as_str() {
-        "stl" => stl::read_stl(path),
-        "obj" => obj::read_obj(path),
-        other => Err(Error::InvalidInput(format!(
-            "unsupported surface format '.{other}' (supported: .stl, .obj)"
-        ))),
+        "stl" => Ok((stl::read_stl(path)?, Quads::default())),
+        "obj" => Ok((obj::read_obj(path)?, Quads::default())),
+        "vtk" => {
+            let read = vtk::read_vtk(&std::fs::read(path)?)?;
+            Ok((read.mesh, read.quads))
+        }
+        other => {
+            let mut known: Vec<&str> = SURFACE_EXTENSIONS.to_vec();
+            for extension in VOLUME_EXTENSIONS {
+                if !known.contains(&extension) {
+                    known.push(extension);
+                }
+            }
+            Err(Error::InvalidInput(format!(
+                "unsupported surface format '.{other}' (supported: .{})",
+                known.join(", .")
+            )))
+        }
     }
 }
 

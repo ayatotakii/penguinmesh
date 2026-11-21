@@ -8,11 +8,12 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use penguinmesh_core::TriMesh;
-use penguinmesh_core::io::read_surface;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_volume;
 use penguinmesh_core::io::{write_surface, write_surface_mesh};
-use penguinmesh_core::project::{Assembly, Project, SavedView, Source, is_project_path};
+use penguinmesh_core::project::{
+    Assembly, PartSurface, Project, SavedView, Source, is_project_path,
+};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     Edge, EdgeNet, PathCost, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
@@ -111,7 +112,7 @@ struct State {
     project: Project,
     /// The surface of every part, in the order of the parts. Surfaces are
     /// shared between states: undo does not read files again.
-    surfaces: Vec<Arc<TriMesh>>,
+    surfaces: Vec<Arc<PartSurface>>,
 }
 
 impl PartialEq for State {
@@ -120,7 +121,7 @@ impl PartialEq for State {
     }
 }
 
-fn same_surfaces(a: &[Arc<TriMesh>], b: &[Arc<TriMesh>]) -> bool {
+fn same_surfaces(a: &[Arc<PartSurface>], b: &[Arc<PartSurface>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
@@ -136,7 +137,7 @@ pub struct Document {
     /// The surfaces of all parts side by side, with their ridges.
     assembly: Assembly,
     /// The surfaces `assembly` was made from, and how they were placed.
-    built: Vec<Arc<TriMesh>>,
+    built: Vec<Arc<PartSurface>>,
     built_transforms: Vec<Transform>,
     pub report: SurfaceReport,
     /// Angle used by the next automatic detection.
@@ -249,23 +250,24 @@ impl Document {
             document.ridge_problem = problem.map(|e| e.to_string());
             Ok(document)
         } else {
-            let mesh = read_surface(path).map_err(|e| context(&e))?;
-            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let source = Source::File(file);
+            let surface = source.surface(Path::new("")).map_err(|e| context(&e))?;
+            let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
             let mut project = Project::new();
             project
-                .add(None, Source::File(file), &mesh, ridges)
+                .add(None, source, &surface.mesh, ridges)
                 .map_err(|e| context(&e))?;
-            Self::from_project(project, vec![mesh], None)
+            Self::from_project(project, vec![surface], None)
         }
     }
 
     fn from_project(
         mut project: Project,
-        surfaces: Vec<TriMesh>,
+        surfaces: Vec<PartSurface>,
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let surfaces: Vec<Arc<TriMesh>> = surfaces.into_iter().map(Arc::new).collect();
+        let surfaces: Vec<Arc<PartSurface>> = surfaces.into_iter().map(Arc::new).collect();
         let assembly = project.assemble(&surfaces);
         let size = match project.segment_size {
             Some(size) => size,
@@ -437,7 +439,7 @@ impl Document {
         for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
             patch_opacity[patch as usize] = opacity[mesh.triangles[t][0] as usize];
         }
-        self.scene = Scene::new(mesh, &self.graph, opacity);
+        self.scene = Scene::with_quads(mesh, &self.assembly.quads, &self.graph, opacity);
         self.scene.set_grid(&self.graph, &self.layered_grid);
         self.scene
             .set_layers(&self.layer_preview.faces, &patch_opacity);
@@ -542,6 +544,7 @@ impl Document {
             quad_smoothing: 0,
             quad_threshold: self.quad_threshold,
             dominant_smoothing: SurfaceOptions::DEFAULT_DOMINANT_SMOOTHING,
+            quads: self.assembly.quads.clone(),
             layers: self
                 .ridges()
                 .lines()
@@ -847,7 +850,7 @@ impl Document {
             .action(&Action::ExportPart(part, path.to_path_buf()));
         let placed = self.state.project.parts[part]
             .transform
-            .apply(&self.state.surfaces[part]);
+            .apply(&self.state.surfaces[part].mesh);
         write_surface(path, &placed, None, encoding).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -1337,15 +1340,16 @@ impl Document {
         let mut names = Vec::new();
         for path in paths {
             let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-            let mesh = read_surface(path).map_err(|e| context(&e))?;
-            let ridges = RidgeSet::detect(&mesh, &options);
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let source = Source::File(file);
+            let surface = source.surface(Path::new("")).map_err(|e| context(&e))?;
+            let ridges = RidgeSet::detect(&surface.mesh, &options);
             let part = state
                 .project
-                .add(None, Source::File(file), &mesh, ridges)
+                .add(None, source, &surface.mesh, ridges)
                 .map_err(|e| context(&e))?;
             names.push(state.project.parts[part].name.clone());
-            state.surfaces.push(Arc::new(mesh));
+            state.surfaces.push(Arc::new(surface));
         }
         self.change(None, |current| *current = state);
         Ok(names)
@@ -1355,7 +1359,10 @@ impl Document {
     /// be undone. Returns the position of the new part.
     pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
         self.journal.action(&Action::AddShape(source.clone()));
-        let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
+        let mesh = source
+            .surface(Path::new(""))
+            .map_err(|e| e.to_string())?
+            .mesh;
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         let size = source.suggested_mesh_size();
         let mut state = self.state.clone();
@@ -1367,7 +1374,7 @@ impl Document {
             .project
             .set_mesh_size(part, size)
             .map_err(|e| e.to_string())?;
-        state.surfaces.push(Arc::new(mesh));
+        state.surfaces.push(Arc::new(mesh.into()));
         self.change(None, |current| *current = state);
         Ok(part)
     }
@@ -1379,7 +1386,10 @@ impl Document {
         if matches!(source, Source::File(_)) {
             return Err("only boxes and spheres can be changed".into());
         }
-        let mesh = source.surface(Path::new("")).map_err(|e| e.to_string())?;
+        let mesh = source
+            .surface(Path::new(""))
+            .map_err(|e| e.to_string())?
+            .mesh;
         // Ridges are found on the shape as it is placed: scaling
         // differently along the axes changes the angles.
         let placed = self.state.project.parts[part].transform.apply(&mesh);
@@ -1392,7 +1402,7 @@ impl Document {
             .project
             .set_ridges(part, &mesh, ridges)
             .map_err(|e| e.to_string())?;
-        state.surfaces[part] = Arc::new(mesh);
+        state.surfaces[part] = Arc::new(mesh.into());
         self.change(None, |current| *current = state);
         Ok(())
     }
@@ -2036,7 +2046,13 @@ mod tests {
         // A part is written as it was read.
         let file = std::env::temp_dir().join(format!("pmesh-gui-part-{}.obj", std::process::id()));
         doc.export_part(1, &file, VtkEncoding::Binary).unwrap();
-        assert_eq!(read_surface(&file).unwrap().triangles.len(), 12);
+        assert_eq!(
+            penguinmesh_core::io::read_surface(&file)
+                .unwrap()
+                .triangles
+                .len(),
+            12
+        );
         std::fs::remove_file(file).unwrap();
         assert_eq!(doc.project().parts.len(), 2);
     }
