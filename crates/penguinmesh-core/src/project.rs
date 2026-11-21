@@ -12,6 +12,7 @@
 //! are unique in the whole project, so they mean the same in both.
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -149,9 +150,11 @@ fn is_opaque(opacity: &f64) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// A surface file (.stl or .obj). A relative path is taken from the
-    /// folder of the project file.
-    File(PathBuf),
+    /// A surface file read once, when it was imported: the surface is kept
+    /// in the geometry file of the project (see [`crate::geom`]) by its
+    /// number `id`, which parts may share. `from` only tells where it came
+    /// from; the file is not read again.
+    Imported { id: u32, from: PathBuf },
     /// A box between two opposite corners.
     Box { min: Vec3, max: Vec3 },
     /// A sphere.
@@ -176,27 +179,36 @@ impl From<TriMesh> for PartSurface {
     }
 }
 
+impl PartSurface {
+    /// Read the surface of a file to be imported (see
+    /// [`crate::io::SURFACE_EXTENSIONS`] and
+    /// [`crate::io::VOLUME_EXTENSIONS`]).
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let (mesh, quads) = crate::io::read_surface_with_quads(path)
+            .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
+        Ok(PartSurface { mesh, quads })
+    }
+}
+
 impl Source {
-    /// The surface it describes. `folder` is the folder of the project file.
-    pub fn surface(&self, folder: &Path) -> Result<PartSurface, Error> {
+    /// The surface of a box or a sphere. That of an imported part is in the
+    /// geometry file of its project (see [`Project::surfaces`]).
+    pub fn surface(&self) -> Result<PartSurface, Error> {
         match self {
-            Source::File(path) => {
-                let path = folder.join(path);
-                let (mesh, quads) = crate::io::read_surface_with_quads(&path)
-                    .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
-                Ok(PartSurface { mesh, quads })
-            }
             Source::Box { min, max } => Ok(box_surface(*min, *max)?.into()),
             Source::Sphere { center, radius } => Ok(sphere_surface(*center, *radius)?.into()),
+            Source::Imported { .. } => Err(Error::InvalidInput(
+                "the surface of an imported part is in the geometry file of its project".into(),
+            )),
         }
     }
 
     /// A mesh size for a new box or sphere: a fifteenth of its largest
-    /// extent, rounded to two digits. A surface file gets none and follows
-    /// the sizes of the project.
+    /// extent, rounded to two digits. An imported surface gets none and
+    /// follows the sizes of the project.
     pub fn suggested_mesh_size(&self) -> Option<f64> {
         let extent = match self {
-            Source::File(_) => return None,
+            Source::Imported { .. } => return None,
             Source::Box { min, max } => (0..3).map(|k| max[k] - min[k]).fold(0.0, f64::max),
             Source::Sphere { radius, .. } => 2.0 * radius,
         };
@@ -206,7 +218,7 @@ impl Source {
     /// The name a new part gets from it unless one is given.
     fn default_name(&self) -> String {
         match self {
-            Source::File(path) => path
+            Source::Imported { from: path, .. } => path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
@@ -455,28 +467,6 @@ impl Project {
         Ok(())
     }
 
-    /// Take the paths of surface files from `folder`: a relative path
-    /// becomes `folder` joined with it. Used when a project is opened.
-    pub fn files_from(&mut self, folder: &Path) {
-        for part in &mut self.parts {
-            if let Source::File(path) = &mut part.source {
-                *path = folder.join(&*path);
-            }
-        }
-    }
-
-    /// Write the paths of surface files relative to `folder` where they
-    /// can be, so that a project moves together with its files. Used when
-    /// a project is saved.
-    pub fn files_relative_to(&mut self, folder: &Path) -> Result<(), Error> {
-        for part in &mut self.parts {
-            if let Source::File(path) = &mut part.source {
-                *path = relative_path(path, folder)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Give a part a mesh size of its own, or take it away with `None`.
     pub fn set_mesh_size(&mut self, part: usize, size: Option<f64>) -> Result<(), Error> {
         if let Some(size) = size
@@ -582,14 +572,32 @@ impl Project {
         self.parts.remove(part)
     }
 
-    /// The surfaces of all parts, in order. `folder` is the folder of the
-    /// project file. Fails if a file no longer has the size its part
-    /// recorded. The ridges are not checked (see [`Project::check_ridges`]).
-    pub fn surfaces(&self, folder: &Path) -> Result<Vec<PartSurface>, Error> {
+    /// The surfaces of all parts, in order, for the project file at
+    /// `project`: imported surfaces are in its geometry file. Fails if a
+    /// surface does not have the size its part recorded. The ridges are not
+    /// checked (see [`Project::check_ridges`]).
+    pub fn surfaces(&self, project: &Path) -> Result<Vec<PartSurface>, Error> {
+        let imported = self
+            .parts
+            .iter()
+            .any(|part| matches!(part.source, Source::Imported { .. }));
+        let stored = if imported {
+            crate::geom::read(&crate::geom::path_of(project))?
+        } else {
+            BTreeMap::new()
+        };
         self.parts
             .iter()
             .map(|part| {
-                let surface = part.source.surface(folder)?;
+                let surface = match &part.source {
+                    Source::Imported { id, .. } => stored.get(id).cloned().ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "part '{}': the geometry file has no surface {id}",
+                            part.name
+                        ))
+                    })?,
+                    source => source.surface()?,
+                };
                 let size = GeometrySize::of(&surface.mesh);
                 if size != part.geometry {
                     return Err(Error::InvalidInput(format!(
@@ -605,6 +613,39 @@ impl Project {
                 Ok(surface)
             })
             .collect()
+    }
+
+    /// Write the surfaces of the imported parts (`surfaces`, one for every
+    /// part, as [`Project::surfaces`] gives them) to the geometry file of
+    /// the project file at `project`. Surfaces no part uses any more are
+    /// left out; without imported parts, nothing is written.
+    pub fn write_geometry<M: Borrow<PartSurface>>(
+        &self,
+        project: &Path,
+        surfaces: &[M],
+    ) -> Result<(), Error> {
+        let mut stored = BTreeMap::new();
+        for (part, surface) in self.parts.iter().zip(surfaces) {
+            if let Source::Imported { id, .. } = part.source {
+                stored.entry(id).or_insert(surface.borrow());
+            }
+        }
+        if stored.is_empty() {
+            return Ok(());
+        }
+        crate::geom::write(&crate::geom::path_of(project), &stored)
+    }
+
+    /// A number for the surface of a part imported next.
+    pub fn next_import_id(&self) -> u32 {
+        self.parts
+            .iter()
+            .filter_map(|part| match part.source {
+                Source::Imported { id, .. } => Some(id + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Fail unless the ridges of every part are valid for its surface, one
@@ -798,29 +839,6 @@ fn round_to_two_digits(x: f64) -> f64 {
     (x / unit).round() * unit
 }
 
-/// `file` as a path from `folder`. Absolute if the two have nothing but the
-/// root in common.
-pub fn relative_path(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
-    let real = |path: &Path| {
-        path.canonicalize()
-            .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))
-    };
-    let (file, folder) = (real(file)?, real(folder)?);
-    let (a, b): (Vec<_>, Vec<_>) = (file.components().collect(), folder.components().collect());
-    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    if common <= 1 {
-        return Ok(file);
-    }
-    let mut relative = PathBuf::new();
-    for _ in common..b.len() {
-        relative.push("..");
-    }
-    for part in &a[common..] {
-        relative.push(part);
-    }
-    Ok(relative)
-}
-
 /// A part name is not empty, not a number (numbers refer to parts by
 /// position) and has no comma, quote or space at either end.
 fn check_part_name(name: &str) -> Result<(), Error> {
@@ -849,7 +867,7 @@ mod tests {
         let mut surfaces = Vec::new();
         for (min, max) in [([0.0; 3], [1.0; 3]), ([-5.0; 3], [5.0; 3])] {
             let source = Source::Box { min, max };
-            let surface = source.surface(Path::new(".")).unwrap();
+            let surface = source.surface().unwrap();
             let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
             project.add(None, source, &surface.mesh, ridges).unwrap();
             surfaces.push(surface);
@@ -1141,24 +1159,28 @@ mod tests {
         assert_eq!(project.find("body"), Some(0));
     }
 
+    // An imported surface is kept in the geometry file of the project, and
+    // one that does not have the size its part recorded is reported.
     #[test]
-    fn a_changed_file_is_reported() {
+    fn imported_surfaces_are_kept_and_checked() {
         let folder = std::env::temp_dir().join(format!("pmesh-project-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join("cube.stl");
-        let mut out = std::fs::File::create(&file).unwrap();
-        crate::io::stl::write_stl_binary(&mut out, &cube()).unwrap();
-        drop(out);
         let mut project = Project::new();
-        let source = Source::File("cube.stl".into());
-        let mesh = source.surface(&folder).unwrap();
+        let surface = PartSurface::from(cube());
+        let source = Source::Imported {
+            id: project.next_import_id(),
+            from: "cube.stl".into(),
+        };
         project
-            .add(None, source, &mesh.mesh, RidgeSet::default())
+            .add(None, source, &surface.mesh, RidgeSet::default())
             .unwrap();
         assert_eq!(project.parts[0].name, "cube");
-        assert_eq!(project.surfaces(&folder).unwrap()[0], mesh);
+        assert_eq!(project.next_import_id(), 1);
+        let path = folder.join("p.pmesh.json");
+        project.write_geometry(&path, &[&surface]).unwrap();
+        assert_eq!(project.surfaces(&path).unwrap(), [surface]);
         project.parts[0].geometry.triangles = 10;
-        let error = project.surfaces(&folder).unwrap_err().to_string();
+        let error = project.surfaces(&path).unwrap_err().to_string();
         assert!(
             error.contains("now has 8 points and 12 triangles"),
             "{error}"

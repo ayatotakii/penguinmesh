@@ -681,7 +681,8 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
         .map(|part| part["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["body", "farfield", "outer"]);
-    assert_eq!(listed[0]["source"]["file"], "tetra.stl");
+    let from = listed[0]["source"]["imported"]["from"].as_str().unwrap();
+    assert!(from.ends_with("tetra.stl"), "{from}");
     assert_eq!(
         listed[1]["source"]["box"]["max"],
         serde_json::json!([3.0, 3.0, 3.0])
@@ -1196,5 +1197,24 @@ fn a_ridge_runs_on_from_an_edge() {
         &dir,
     );
     assert!(error.contains("not the ends of a mesh edge"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// An imported file is read once: the project keeps its surface in its
+// geometry file, and opens without the file.
+#[test]
+fn an_imported_surface_is_kept_by_the_project() {
+    let dir = workdir("kept_surface");
+    ok(&["project", "import", "p.pmesh.json", "tetra.stl"], &dir);
+    assert!(dir.join("p.pmesh.geom").exists());
+    std::fs::remove_file(dir.join("tetra.stl")).unwrap();
+    let ridges = ok(&["ridges", "p.pmesh.json"], &dir);
+    assert!(ridges.contains("ridges   6"), "{ridges}");
+    // Another file imported later keeps the first surface.
+    std::fs::write(dir.join("again.stl"), TETRAHEDRON).unwrap();
+    ok(&["project", "import", "p.pmesh.json", "again.stl"], &dir);
+    let listed = ok(&["project", "list", "p.pmesh.json"], &dir);
+    assert!(listed.contains("parts         2"), "{listed}");
+    ok(&["ridges", "p.pmesh.json"], &dir);
     std::fs::remove_dir_all(dir).unwrap();
 }

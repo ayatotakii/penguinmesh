@@ -867,7 +867,10 @@ impl App {
                         document.set_part_visible(i, visible);
                     }
                     let (kind, what) = match part.source {
-                        Source::File(_) => (Icon::File, "Read from a file."),
+                        Source::Imported { .. } => (
+                            Icon::File,
+                            "Imported from a file: the project keeps its surface.",
+                        ),
                         Source::Box { .. } => (Icon::Box, "A box made here."),
                         Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
                     };
@@ -1362,9 +1365,12 @@ impl App {
                         document.set_part_opacity(i, opacity);
                     }
                 });
-                if let Source::File(path) = &part.source {
-                    ui.label(format!("File: {}", path.display()))
-                        .on_hover_text(path.display().to_string());
+                if let Source::Imported { from, .. } = &part.source {
+                    ui.label(format!("Imported from: {}", from.display()))
+                        .on_hover_text(format!(
+                            "{}\nThe project keeps the surface; the file is not read again.",
+                            from.display()
+                        ));
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!(
@@ -1401,7 +1407,7 @@ impl App {
                         remove = Some(i);
                     }
                 });
-                if !matches!(part.source, Source::File(_)) {
+                if matches!(part.source, Source::Box { .. } | Source::Sphere { .. }) {
                     let (_, shape) = self.shape.get_or_insert_with(|| (i, part.source.clone()));
                     let speed = f64::from(document.scene.radius) * 0.005;
                     let coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
@@ -1429,7 +1435,7 @@ impl App {
                                 );
                             });
                         }
-                        Source::File(_) => {}
+                        Source::Imported { .. } => {}
                     }
                     let edited = *shape != part.source;
                     if ui

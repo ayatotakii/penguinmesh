@@ -125,14 +125,16 @@ impl fmt::Display for Action {
                 write!(f, "add-sphere {} {radius}", list(center))
             }
             // Files are added by `import`.
-            AddShape(Source::File(file)) => write!(f, "import 30 45 {}", quoted_path(file)),
+            AddShape(Source::Imported { from: file, .. }) => {
+                write!(f, "import 30 45 {}", quoted_path(file))
+            }
             SetShape(part, Source::Box { min, max }) => {
                 write!(f, "set-box {part} {} {}", list(min), list(max))
             }
             SetShape(part, Source::Sphere { center, radius }) => {
                 write!(f, "set-sphere {part} {} {radius}", list(center))
             }
-            SetShape(part, Source::File(file)) => {
+            SetShape(part, Source::Imported { from: file, .. }) => {
                 write!(f, "set-file {part} {}", quoted_path(file))
             }
             RemovePart(part) => write!(f, "remove-part {part}"),
@@ -327,7 +329,13 @@ impl std::str::FromStr for Action {
                     radius: a.value()?,
                 },
             ),
-            "set-file" => SetShape(a.value()?, Source::File(a.path()?)),
+            "set-file" => SetShape(
+                a.value()?,
+                Source::Imported {
+                    id: 0,
+                    from: a.path()?,
+                },
+            ),
             "remove-part" => RemovePart(a.value()?),
             "rename-part" => RenamePart(a.value()?, a.text()?),
             "part-mesh-size" => PartMeshSize(a.value()?, a.optional()?),

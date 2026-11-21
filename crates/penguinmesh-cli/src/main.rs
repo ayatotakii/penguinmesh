@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
-use penguinmesh_core::project::{Assembly, Project, Source, is_project_path};
+use penguinmesh_core::project::{Assembly, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
@@ -226,8 +226,9 @@ enum ProjectAction {
     Import {
         /// Project file to change (.pmesh.json).
         project: PathBuf,
-        /// Surface files (.stl or .obj). The project stores where they are,
-        /// relative to its own folder.
+        /// Files to import; a volume mesh gives its surface. They are read
+        /// once: the project keeps the surfaces in its geometry file
+        /// (.pmesh.geom next to it).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Name of the part, when one file is given. Default: the file name.
@@ -1245,14 +1246,6 @@ fn surface_inputs(
     Ok((graph, grid, options))
 }
 
-/// The folder a project's relative paths start from.
-fn folder_of(project: &Path) -> &Path {
-    project
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
 fn read_project(path: &Path) -> Result<Project> {
     if !is_project_path(path) {
         return Err(format!("{}: a project file ends with .pmesh.json", path.display()).into());
@@ -1264,7 +1257,7 @@ fn read_project(path: &Path) -> Result<Project> {
 fn open_project(path: &Path) -> Result<(Project, Assembly)> {
     let project = read_project(path)?;
     let surfaces = project
-        .surfaces(folder_of(path))
+        .surfaces(path)
         .and_then(|surfaces| project.check_ridges(&surfaces).map(|()| surfaces))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let assembly = project.assemble(&surfaces);
@@ -1280,12 +1273,6 @@ fn read_or_new_project(path: &Path) -> Result<Project> {
     } else {
         Err(format!("{}: a project file ends with .pmesh.json", path.display()).into())
     }
-}
-
-/// `file` as a path from `folder`, so that a project can be moved together
-/// with its surface files.
-fn relative_path(file: &Path, folder: &Path) -> Result<PathBuf> {
-    Ok(penguinmesh_core::project::relative_path(file, folder)?)
 }
 
 /// Positions of the parts given by name or number.
@@ -1391,9 +1378,13 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 feature_angle_deg: feature_angle,
                 corner_angle_deg: corner_angle,
             };
+            // The project keeps the surfaces of the files it imports.
+            let mut surfaces = project
+                .surfaces(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut added = Vec::new();
             for file in &files {
-                let mesh = read_surface(file)?;
+                let PartSurface { mesh, quads } = PartSurface::read(file)?;
                 let ridges = match &recipe {
                     Some(recipe_path) => {
                         let recipe = read_recipe(recipe_path, &mesh)?;
@@ -1404,7 +1395,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     }
                     None => RidgeSet::detect(&mesh, &options),
                 };
-                let source = Source::File(relative_path(file, folder_of(&path))?);
+                let source = Source::Imported {
+                    id: project.next_import_id(),
+                    from: std::path::absolute(file)
+                        .map_err(|e| format!("{}: {e}", file.display()))?,
+                };
                 let part = project.add(name.as_deref(), source, &mesh, ridges)?;
                 added.push(format!(
                     "'{}' ({} triangles, {} ridges)",
@@ -1412,7 +1407,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     mesh.triangles.len(),
                     project.parts[part].ridges.len()
                 ));
+                surfaces.push(PartSurface { mesh, quads });
             }
+            project
+                .write_geometry(&path, &surfaces)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             (path, project, format!("added {}", added.join(", ")))
         }
         ProjectAction::AddBox {
@@ -1634,7 +1633,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         } => {
             let mut project = read_project(&path)?;
             let surfaces = project
-                .surfaces(folder_of(&path))
+                .surfaces(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let parts = if part.is_empty() {
                 (0..project.parts.len()).collect()
@@ -2051,7 +2050,7 @@ fn add_shape(
     source: Source,
     mesh_size: Option<f64>,
 ) -> Result<usize> {
-    let mesh = source.surface(Path::new("."))?.mesh;
+    let mesh = source.surface()?.mesh;
     let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
     let size = mesh_size.or(source.suggested_mesh_size());
     let part = project.add(name, source, &mesh, ridges)?;
@@ -2079,7 +2078,7 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
     println!("part  name              triangles  ridges  shown  mesh size  source");
     for part in parts {
         let source = match part.source {
-            Source::File(path) => format!("file {}", path.display()),
+            Source::Imported { from, .. } => format!("imported from {}", from.display()),
             Source::Box { min, max } => format!("box {min:?} to {max:?}"),
             Source::Sphere { center, radius } => format!("sphere at {center:?}, radius {radius}"),
         };

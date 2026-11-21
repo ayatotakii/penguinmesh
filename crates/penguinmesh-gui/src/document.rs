@@ -240,9 +240,8 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         if is_project_path(path) {
-            let mut project = Project::read(path).map_err(|e| context(&e))?;
-            project.files_from(folder_of(path));
-            let surfaces = project.surfaces(Path::new("")).map_err(|e| context(&e))?;
+            let project = Project::read(path).map_err(|e| context(&e))?;
+            let surfaces = project.surfaces(path).map_err(|e| context(&e))?;
             // Ridges that break the rules are opened all the same, to be
             // put right here.
             let problem = project.check_ridges(&surfaces).err();
@@ -251,8 +250,9 @@ impl Document {
             Ok(document)
         } else {
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
-            let source = Source::File(file);
-            let surface = source.surface(Path::new("")).map_err(|e| context(&e))?;
+            let surface = PartSurface::read(&file).map_err(|e| context(&e))?;
+            // The file is read once: the project keeps the surface.
+            let source = Source::Imported { id: 0, from: file };
             let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
             let mut project = Project::new();
             project
@@ -1306,7 +1306,7 @@ impl Document {
         }
         let first = self.state.project.parts.first();
         let folder = match first.map(|part| &part.source) {
-            Some(Source::File(file)) => file.parent().map(Path::to_path_buf),
+            Some(Source::Imported { from, .. }) => from.parent().map(Path::to_path_buf),
             _ => None,
         };
         let name = first.map_or("project", |part| part.name.as_str());
@@ -1316,8 +1316,8 @@ impl Document {
         ))
     }
 
-    /// Save the project. Paths of surface files are written relative to the
-    /// project file where they can be.
+    /// Save the project, with the surfaces of its imported parts in the
+    /// geometry file next to it.
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         self.journal.action(&Action::Save(path.to_path_buf()));
         let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -1331,8 +1331,9 @@ impl Document {
         project.view = self.view;
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
+        // The surfaces first: the project file names them.
         project
-            .files_relative_to(folder_of(path))
+            .write_geometry(path, &self.state.surfaces)
             .map_err(|e| context(&e))?;
         project.write(path).map_err(|e| context(&e))?;
         self.path = Some(path.to_path_buf());
@@ -1356,8 +1357,12 @@ impl Document {
         for path in paths {
             let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
-            let source = Source::File(file);
-            let surface = source.surface(Path::new("")).map_err(|e| context(&e))?;
+            let surface = PartSurface::read(&file).map_err(|e| context(&e))?;
+            // The file is read once: the project keeps the surface.
+            let source = Source::Imported {
+                id: state.project.next_import_id(),
+                from: file,
+            };
             let ridges = RidgeSet::detect(&surface.mesh, &options);
             let part = state
                 .project
@@ -1374,10 +1379,7 @@ impl Document {
     /// be undone. Returns the position of the new part.
     pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
         self.journal.action(&Action::AddShape(source.clone()));
-        let mesh = source
-            .surface(Path::new(""))
-            .map_err(|e| e.to_string())?
-            .mesh;
+        let mesh = source.surface().map_err(|e| e.to_string())?.mesh;
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         let size = source.suggested_mesh_size();
         let mut state = self.state.clone();
@@ -1398,13 +1400,10 @@ impl Document {
     /// again. This can be undone.
     pub fn set_shape(&mut self, part: usize, source: Source) -> Result<(), String> {
         self.journal.action(&Action::SetShape(part, source.clone()));
-        if matches!(source, Source::File(_)) {
+        if matches!(source, Source::Imported { .. }) {
             return Err("only boxes and spheres can be changed".into());
         }
-        let mesh = source
-            .surface(Path::new(""))
-            .map_err(|e| e.to_string())?
-            .mesh;
+        let mesh = source.surface().map_err(|e| e.to_string())?.mesh;
         // Ridges are found on the shape as it is placed: scaling
         // differently along the axes changes the angles.
         let placed = self.state.project.parts[part].transform.apply(&mesh);
@@ -1720,14 +1719,6 @@ impl Document {
             .bounding_box()
             .map_or(([0.0; 3], [1.0; 3]), |bb| (bb.min, bb.max))
     }
-}
-
-/// The folder a project's relative paths start from.
-fn folder_of(project: &Path) -> &Path {
-    project
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
 }
 
 /// Half the diagonal of the box around a mesh.
@@ -2188,6 +2179,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("pmesh-gui-rules-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("wing.pmesh.json");
+        project.write_geometry(&file, &doc.state.surfaces).unwrap();
         project.write(&file).unwrap();
         let mut opened = Document::open(&file).unwrap();
         assert!(opened.ridge_problem.is_some());
@@ -2330,7 +2322,7 @@ mod tests {
                 .is_err()
         );
 
-        // Saving writes the project file and nothing else: a generated
+        // Saving writes the project file and its geometry, and nothing else: a generated
         // mesh is written only where the user exports it. The settings of
         // the meshes are saved.
         let folder = std::env::temp_dir().join(format!("pmesh-gui-save-{}", std::process::id()));
@@ -2345,11 +2337,14 @@ mod tests {
         doc.volume_max_size = Some(0.4);
         doc.volume_growth = 0.1;
         doc.save(&project).unwrap();
-        let written: Vec<_> = std::fs::read_dir(&folder)
+        let mut written: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(written, ["case.pmesh.json"]);
+        written.sort();
+        // The project file, and the surface of the part imported from a
+        // file, which the project keeps.
+        assert_eq!(written, ["case.pmesh.geom", "case.pmesh.json"]);
         let opened = Document::open(&project).unwrap();
         assert!(opened.generated.is_none());
         assert_eq!(opened.view, doc.view);

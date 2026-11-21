@@ -5,6 +5,7 @@
 
 pub mod bvh;
 mod exact;
+pub mod geom;
 pub mod io;
 pub mod math;
 pub mod mesh;
