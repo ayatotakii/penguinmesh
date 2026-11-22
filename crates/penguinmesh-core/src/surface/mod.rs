@@ -637,18 +637,18 @@ pub fn generate_surface_watched(
     // (ADR 0011); every such patch is told of.
     let mut made: Vec<Option<Grid>> = Vec::with_capacity(grids.len());
     let mut refused = Vec::new();
-    for slot in grids {
+    for (patch, slot) in grids.into_iter().enumerate() {
         match slot.into_inner().unwrap() {
             Some(Ok(grid)) => made.push(Some(grid)),
             Some(Err(message)) => {
-                refused.push(message);
+                refused.push((patch as u32, message));
                 made.push(None);
             }
             None => made.push(None),
         }
     }
     if !refused.is_empty() {
-        return Err(Error::InvalidInput(refused.join("\n")));
+        return Err(Error::Patches(refused));
     }
     let grids = made;
 
@@ -987,7 +987,6 @@ fn quad_inputs(
         on_ridges.sort_unstable();
         on_ridges.dedup();
         inputs.push(Some(structured::Input {
-            patch: patch as u32,
             points: global
                 .iter()
                 .map(|&v| original.points[v as usize])

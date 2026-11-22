@@ -197,6 +197,20 @@ pub fn warning(ui: &mut Ui) -> Response {
     response
 }
 
+/// An error mark: a red circle with an exclamation mark, drawn as the
+/// warning mark is.
+pub fn error(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let red = Color32::from_rgb(220, 76, 70);
+    let painter = ui.painter();
+    painter.circle_stroke(c, 6.0, Stroke::new(1.3, red));
+    painter.line_segment([at(0.0, -3.4), at(0.0, 1.0)], Stroke::new(1.4, red));
+    painter.circle_filled(at(0.0, 3.0), 0.8, red);
+    response
+}
+
 /// A dot that tells the state of a mesh.
 pub fn state_dot(ui: &mut Ui, state: MeshState) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());

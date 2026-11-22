@@ -38,6 +38,27 @@ pub enum Error {
     Cancelled,
     /// A computation could not reach a correct result and stopped.
     Failed(String),
+    /// Patches of the surface could not be made as they are set: for each
+    /// one, its number as the ridge graph counts patches, and what is wrong
+    /// with it, which reads after the patch's name ("cannot be a
+    /// structured grid: ..."). [`Error::describe`] names the patches as
+    /// the caller knows them, with their part.
+    Patches(Vec<(u32, String)>),
+}
+
+impl Error {
+    /// The message, with every patch it is about named by `name` instead
+    /// of by its number alone.
+    pub fn describe(&self, name: impl Fn(u32) -> String) -> String {
+        match self {
+            Error::Patches(patches) => patches
+                .iter()
+                .map(|(patch, what)| format!("{} {what}", name(*patch)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -46,6 +67,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Format(msg) | Error::InvalidInput(msg) | Error::Failed(msg) => f.write_str(msg),
             Error::Cancelled => f.write_str("cancelled"),
+            Error::Patches(_) => f.write_str(&self.describe(|patch| format!("patch {patch}"))),
         }
     }
 }
@@ -54,7 +76,11 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
-            Error::Format(_) | Error::InvalidInput(_) | Error::Cancelled | Error::Failed(_) => None,
+            Error::Format(_)
+            | Error::InvalidInput(_)
+            | Error::Cancelled
+            | Error::Failed(_)
+            | Error::Patches(_) => None,
         }
     }
 }

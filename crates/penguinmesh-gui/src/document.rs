@@ -90,7 +90,9 @@ impl Drop for VolumeJob {
 
 type VolumeResult = Result<(VolumeMesh, VolumeCheck), String>;
 
-type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), String>;
+/// The error is told in words when it arrives, with the patches named by
+/// the parts as they are then.
+type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), penguinmesh_core::Error>;
 
 /// A surface mesh being generated in the background.
 struct Job {
@@ -559,7 +561,9 @@ impl Document {
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         // Ridges that break the rules cannot be meshed: say why.
         let ridges = self.ridges().check(&mesh).map_err(|e| {
-            format!("{e}. Drawing a ridge splits ridges where others end in their middle")
+            penguinmesh_core::Error::InvalidInput(format!(
+                "{e}. Drawing a ridge splits ridges where others end in their middle"
+            ))
         });
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(Progress::default()));
@@ -573,12 +577,12 @@ impl Document {
                 !stop.load(Ordering::Relaxed)
             };
             let result = ridges.and_then(|()| {
-                generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch)
-                    .map(|surface| {
+                generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch).map(
+                    |surface| {
                         let check = check_surface(&mesh, &graph, &grid, &options, &surface);
                         (surface, check)
-                    })
-                    .map_err(|e| e.to_string())
+                    },
+                )
             });
             // Nobody listens any more if the ridges changed meanwhile.
             let _ = sender.send(result);
@@ -646,7 +650,7 @@ impl Document {
     /// once, when it arrives.
     pub fn poll_surface(&mut self) -> Option<Result<(), String>> {
         let outcome = match self.job.as_ref()?.result.try_recv() {
-            Ok(outcome) => outcome,
+            Ok(outcome) => outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize))),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
@@ -1665,6 +1669,12 @@ impl Document {
             .filter(|&part| part != usize::MAX)
     }
 
+    /// How messages name a patch: its number, as the outliner lists it
+    /// under its part, with the name of the part.
+    pub fn patch_name(&self, patch: usize) -> String {
+        self.assembly.patch_name(&self.graph, patch)
+    }
+
     /// How the faces of a patch are made.
     pub fn patch_method(&self, patch: usize) -> PatchMethod {
         self.info
@@ -1705,7 +1715,8 @@ impl Document {
             && let Some(reason) = self.grid_obstacle(patch)
         {
             return Err(format!(
-                "patch {patch} cannot be a structured grid: {reason}"
+                "{} cannot be a structured grid: {reason}",
+                self.patch_name(patch)
             ));
         }
         let mut project = self.state.project.clone();
@@ -1741,14 +1752,15 @@ impl Document {
                 .iter()
                 .filter_map(|&patch| {
                     self.grid_obstacle(patch)
-                        .map(|reason| format!("patch {patch}: {reason}"))
+                        .map(|reason| format!("{}: {reason}", self.patch_name(patch)))
                 })
                 .collect();
             if !refused.is_empty() {
+                // One patch a line: the reasons have semicolons of their own.
                 return Err(format!(
-                    "{} of the patches cannot be a structured grid ({})",
+                    "{} of the patches cannot be a structured grid:\n{}",
                     refused.len(),
-                    refused.join("; ")
+                    refused.join("\n")
                 ));
             }
         }
@@ -2737,7 +2749,11 @@ mod tests {
             .set_patch_methods(&patches, PatchMethod::StructuredQuads)
             .unwrap_err();
         assert!(refused.contains("cannot be a structured grid"), "{refused}");
-        assert!(refused.contains("patch 5:"), "{refused}");
+        let part = &doc.project().parts[0].name;
+        assert!(
+            refused.contains(&format!("\npatch 5 of part '{part}': its border")),
+            "{refused}"
+        );
         assert!(
             patches
                 .iter()
@@ -2834,9 +2850,11 @@ mod tests {
         let error = doc
             .set_patch_method(6, PatchMethod::StructuredQuads)
             .unwrap_err();
+        // The message names the patch with its part, as the outliner lists it.
+        let part = before.parts[0].name.clone();
         assert_eq!(
             error,
-            format!("patch 6 cannot be a structured grid: {reason}")
+            format!("patch 6 of part '{part}' cannot be a structured grid: {reason}")
         );
         assert_eq!(doc.project(), &before);
         assert_eq!(doc.patch_method(6), PatchMethod::Triangles);
@@ -2858,7 +2876,7 @@ mod tests {
         };
         assert_eq!(
             outcome.unwrap_err(),
-            format!("patch 0 cannot be a structured grid: {reason}")
+            format!("patch 0 of part '{part}' cannot be a structured grid: {reason}")
         );
         assert!(doc.generated.is_none());
         // It can be set back to triangles, and is a grid again after undo

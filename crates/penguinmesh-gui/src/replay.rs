@@ -193,8 +193,9 @@ mod tests {
             2
         );
         assert!(
-            told.iter()
-                .any(|line| line.starts_with("  failed: patch 6 cannot be a structured grid")),
+            told.iter().any(|line| line.starts_with(
+                "  failed: patch 6 of part 'box_cylinder' cannot be a structured grid"
+            )),
             "{told:?}"
         );
 

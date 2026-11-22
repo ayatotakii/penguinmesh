@@ -679,7 +679,7 @@ fn layer_ends(
     for patch in patches {
         let shape = Shape::new(mesh, graph, patch);
         let loops = border_loops(&shape, graph, &sides, patch)
-            .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
+            .map_err(|why| Error::Patches(vec![(patch, format!("cannot have layers: {why}"))]))?;
         for border in &loops {
             let n = border.walks.len();
             for (s, angle) in border.angles.iter().enumerate() {
@@ -2556,17 +2556,19 @@ pub(super) fn build_patch(
                     }
                 }
                 if !lowered {
-                    return Err(Error::Failed(format!(
-                        "patch {patch}: the outer edge of the layers cannot be cut into it"
-                    )));
+                    return Err(Error::Patches(vec![(
+                        patch,
+                        "cannot have the outer edge of its layers cut into it".into(),
+                    )]));
                 }
             }
         }
     }
     let Some(carved) = carved else {
-        return Err(Error::Failed(format!(
-            "patch {patch}: the layers did not settle"
-        )));
+        return Err(Error::Patches(vec![(
+            patch,
+            "has layers that did not settle".into(),
+        )]));
     };
     let map = carved.local.write_back(work, patch);
     // The faces, by points of the mesh or points of their own.
@@ -2636,7 +2638,7 @@ fn prepare<'a>(
     let shape = Shape::new(mesh, graph, patch);
     let sides = ridge_sides(mesh, graph);
     let loops = border_loops(&shape, graph, &sides, patch)
-        .map_err(|why| Error::InvalidInput(format!("patch {patch}: no layers: {why}")))?;
+        .map_err(|why| Error::Patches(vec![(patch, format!("cannot have layers: {why}"))]))?;
     let mut segments = BTreeSet::new();
     let mut data = Vec::with_capacity(loops.len());
     for border in loops {

@@ -802,7 +802,8 @@ fn run(cli: Cli) -> Result<()> {
             };
             let (graph, grid, options) = surface_inputs(&input, &settings)?;
             let mesh = &input.mesh;
-            let result = generate_surface(mesh, &graph, &grid, &options)?;
+            let result = generate_surface(mesh, &graph, &grid, &options)
+                .map_err(|e| input.describe(&graph, &e))?;
             let check = check_surface(mesh, &graph, &grid, &options, &result);
             if let Some(path) = &output {
                 penguinmesh_core::io::write_surface_mesh(path, &result, encoding(ascii))
@@ -891,7 +892,8 @@ fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
         let input = read_input(file, &RidgeOptions::default())?;
         let settings = SurfaceSettings::default();
         let (graph, grid, options) = surface_inputs(&input, &settings)?;
-        let surface = generate_surface(&input.mesh, &graph, &grid, &options)?;
+        let surface = generate_surface(&input.mesh, &graph, &grid, &options)
+            .map_err(|e| input.describe(&graph, &e))?;
         let check = check_surface(&input.mesh, &graph, &grid, &options, &surface);
         if !check.required_hold() {
             return Err(format!(
@@ -1173,6 +1175,15 @@ impl Input {
         match &self.parts {
             Some(parts) => parts.patch_curved(graph),
             None => Vec::new(),
+        }
+    }
+
+    /// The message of `error`, with the patches it is about named with
+    /// their parts where the input is a project.
+    fn describe(&self, graph: &RidgeGraph, error: &penguinmesh_core::Error) -> String {
+        match &self.parts {
+            Some(parts) => error.describe(|patch| parts.patch_name(graph, patch as usize)),
+            None => error.to_string(),
         }
     }
 }
@@ -2067,7 +2078,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         .iter()
                         .filter_map(|&at| {
                             let reason = obstacles[at].as_ref()?;
-                            Some(format!("patch {at} cannot be a structured grid: {reason}"))
+                            Some(format!(
+                                "{} cannot be a structured grid: {reason}",
+                                assembly.patch_name(&graph, at)
+                            ))
                         })
                         .collect();
                     if !refused.is_empty() {
@@ -2096,8 +2110,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         && let Some(reason) = &obstacles[at]
                     {
                         broken.push(format!(
-                            "warning: patch {at} is set to structured-quads and cannot be a \
-                             structured grid: {reason}"
+                            "warning: {} is set to structured-quads and cannot be a \
+                             structured grid: {reason}",
+                            assembly.patch_name(&graph, at)
                         ));
                     }
                 }

@@ -29,6 +29,7 @@ use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
+use crate::messages::Messages;
 use crate::pick::{
     Pointer, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge, pick_ridges_in_rect,
     pick_triangle,
@@ -121,9 +122,11 @@ pub struct App {
     document: Option<Document>,
     /// Outcome of the last action, shown in the status bar.
     message: String,
-    /// Something that went wrong and must not be overlooked, such as a
-    /// file that could not be opened. Shown over the 3D view until it is
-    /// dismissed.
+    /// The errors and warnings, in full, for the section under the
+    /// outliner.
+    messages: Messages,
+    /// A file that could not be opened, shown over the 3D view until it is
+    /// dismissed: nothing else happened, so it must not be overlooked.
     problem: Option<String>,
     path_input: String,
     camera: Camera,
@@ -209,6 +212,7 @@ impl App {
         let mut app = App {
             document: None,
             message: String::new(),
+            messages: Messages::default(),
             problem: None,
             path_input: String::new(),
             camera: Camera::fit(1.0),
@@ -278,7 +282,9 @@ impl App {
             Ok(document) => self.adopt(path, document),
             Err(e) => {
                 self.journal.note(&format!("open failed: {e}"));
-                self.message = format!("Could not open {}", file_name(path));
+                self.message = self
+                    .messages
+                    .fail(format!("Could not open {}", file_name(path)), e.clone());
                 self.problem = Some(e);
             }
         }
@@ -308,7 +314,15 @@ impl App {
         if let Some(problem) = &document.ridge_problem {
             self.journal
                 .note(&format!("the ridges break the rules: {problem}"));
-            self.message += &format!(". The ridges break the rules: {problem}");
+            self.message += ". The ridges break the rules (see Messages)";
+            self.messages.warn(
+                "Ridges",
+                format!(
+                    "The ridges of {} break the rules: {problem}. Drawing a ridge splits ridges \
+                     where others end in their middle.",
+                    file_name(path)
+                ),
+            );
         }
         self.problem = None;
         self.show_surface = false;
@@ -349,7 +363,7 @@ impl App {
         };
         self.message = match document.import(paths) {
             Ok(names) => format!("Added {}", names.join(", ")),
-            Err(e) => e,
+            Err(e) => self.messages.fail("Import failed", e),
         };
         self.clear_interaction();
     }
@@ -396,7 +410,7 @@ impl App {
             });
             self.message = match document.save(&path) {
                 Ok(()) => format!("Saved {}", file_name(&path)),
-                Err(e) => e,
+                Err(e) => self.messages.fail("Save failed", e),
             };
         }
     }
@@ -495,7 +509,7 @@ impl App {
         }
         self.message = match document.remove_connected_faces(&triangles) {
             Ok(removed) => format!("Removed {removed} faces"),
-            Err(e) => e,
+            Err(e) => self.messages.fail("Could not remove the faces", e),
         };
         // The triangles of the parts are numbered again.
         self.clear_patches();
@@ -1285,7 +1299,7 @@ impl App {
             && let Some(document) = &mut self.document
             && let Err(e) = document.set_patch_method(patch, method)
         {
-            self.message = e;
+            self.message = self.messages.fail("Could not set the patch", e);
         }
         if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
@@ -1350,7 +1364,7 @@ impl App {
                             self.shape = None;
                             format!("Added {}", document.project().parts[part].name)
                         }
-                        Err(e) => e,
+                        Err(e) => self.messages.fail("Could not add the shape", e),
                     };
                     changed = true;
                 }
@@ -1418,7 +1432,7 @@ impl App {
                         let typed = typed.clone();
                         self.message = match document.rename_part(i, &typed) {
                             Ok(()) => format!("Renamed {} to {}", part.name, typed.trim()),
-                            Err(e) => e,
+                            Err(e) => self.messages.fail("Could not rename the part", e),
                         };
                         self.part_name = None;
                         changed = true;
@@ -1501,7 +1515,7 @@ impl App {
                     {
                         self.message = match document.export_part(i, &path, encoding) {
                             Ok(()) => format!("Exported {}", file_name(&path)),
-                            Err(e) => e,
+                            Err(e) => self.messages.fail("Export failed", e),
                         };
                     }
                     if ui
@@ -1561,7 +1575,7 @@ impl App {
                         let shape = shape.clone();
                         self.message = match document.set_shape(i, shape) {
                             Ok(()) => format!("Changed {}", part.name),
-                            Err(e) => e,
+                            Err(e) => self.messages.fail("Could not change the shape", e),
                         };
                         self.shape = None;
                         changed = true;
@@ -1589,7 +1603,7 @@ impl App {
                     if t != part.transform {
                         self.message = match document.set_part_transform(i, t) {
                             Ok(()) => format!("Placed {}", part.name),
-                            Err(e) => e,
+                            Err(e) => self.messages.fail("Could not place the part", e),
                         };
                         changed = true;
                     }
@@ -1608,7 +1622,7 @@ impl App {
                     self.shape = None;
                     format!("Added {}", document.project().parts[copy].name)
                 }
-                Err(e) => e,
+                Err(e) => self.messages.fail("Could not duplicate the part", e),
             };
             self.clear_interaction();
             return true;
@@ -1928,7 +1942,10 @@ impl App {
                 .collect();
             let (method, clear) = patch_selection_ui(ui, document, &patches);
             if let Some(method) = method {
-                self.message = set_methods(document, &patches, method);
+                self.message = match set_methods(document, &patches, method) {
+                    Ok(done) => done,
+                    Err(e) => self.messages.fail("Could not set the patches", e),
+                };
             }
             if clear {
                 self.patch_triangles.clear();
@@ -1965,7 +1982,7 @@ impl App {
                 {
                     self.message = match document.export_surface(&path, encoding) {
                         Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => e,
+                        Err(e) => self.messages.fail("Export failed", e),
                     };
                 }
             });
@@ -2152,7 +2169,7 @@ impl App {
                 {
                     self.message = match document.start_volume() {
                         Ok(()) => "Generating the volume mesh…".into(),
-                        Err(e) => e,
+                        Err(e) => self.messages.fail("Volume mesh failed", e),
                     };
                 }
                 if filling {
@@ -2174,7 +2191,7 @@ impl App {
                 {
                     self.message = match document.export_volume(&path, encoding) {
                         Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => e,
+                        Err(e) => self.messages.fail("Export failed", e),
                     };
                 }
             });
@@ -2291,7 +2308,10 @@ impl App {
                 .collect();
             let (method, clear) = patch_selection_ui(ui, document, &patches);
             if let Some(method) = method {
-                self.message = set_methods(document, &patches, method);
+                self.message = match set_methods(document, &patches, method) {
+                    Ok(done) => done,
+                    Err(e) => self.messages.fail("Could not set the patches", e),
+                };
             }
             if clear {
                 self.patch_triangles.clear();
@@ -2510,7 +2530,10 @@ impl App {
             if let Some(message) =
                 layers_ui(ui, document, &chosen, &mut self.layer_setting, &mut settled)
             {
-                self.message = message;
+                self.message = match message {
+                    Ok(done) => done,
+                    Err(e) => self.messages.fail("Could not set the layers", e),
+                };
             }
             if first.is_some() {
                 if reset {
@@ -2556,7 +2579,7 @@ impl App {
         }
         if let Some((ridge, name)) = rename {
             if let Err(e) = document.set_ridge_name(ridge, &name) {
-                self.message = e;
+                self.message = self.messages.fail("Could not rename the ridge", e);
             }
             self.name_input = None;
         }
@@ -2568,6 +2591,25 @@ impl App {
         }
     }
 
+    /// Select a patch, as a click on its row in the outliner does.
+    fn select_patch(&mut self, patch: usize) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let Some(triangle) = triangle_of(&document.graph, patch) else {
+            return;
+        };
+        if self.mode == Mode::Ridges {
+            self.tool = Tool::Select;
+            self.select_patches = true;
+        }
+        self.patch_triangles = BTreeSet::from([triangle]);
+        self.patch_anchor = Some(triangle);
+    }
+
+    /// The line at the bottom: the outcome of the last action, cut short
+    /// where it does not fit. Errors and warnings are in full under the
+    /// outliner.
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3199,14 +3241,15 @@ impl eframe::App for App {
                             ),
                             None => format!("Generated a surface mesh of {triangles} triangles"),
                         };
+                        self.messages.settle("Surface mesh failed");
                     }
-                    Err(e) => self.message = format!("Surface mesh: {e}"),
+                    Err(e) => self.message = self.messages.fail("Surface mesh failed", e),
                 }
             }
             if self.volume_wanted && document.generated.is_some() && !document.is_generating() {
                 self.volume_wanted = false;
                 if let Err(e) = document.start_volume() {
-                    self.message = e;
+                    self.message = self.messages.fail("Volume mesh failed", e);
                 }
             }
             if let Some(outcome) = document.poll_volume() {
@@ -3223,8 +3266,9 @@ impl eframe::App for App {
                             ),
                             None => format!("Generated a volume mesh of {tetrahedra} tetrahedra"),
                         };
+                        self.messages.settle("Volume mesh failed");
                     }
-                    Err(e) => self.message = format!("Volume mesh: {e}"),
+                    Err(e) => self.message = self.messages.fail("Volume mesh failed", e),
                 }
             }
             if document.is_generating() || document.is_filling() {
@@ -3248,10 +3292,25 @@ impl eframe::App for App {
             self.toolbar(ui);
             ui.add_space(2.0);
         });
+        // The warnings are found again every frame, so that each goes when
+        // what it tells of is put right.
+        let warnings = self
+            .document
+            .as_ref()
+            .map_or_else(Vec::new, crate::messages::warnings);
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        let mut select = None;
         egui::Panel::left("outliner")
             .default_size(240.0)
             .show(ui, |ui| {
+                // The errors and warnings in full, under the outliner, up to
+                // almost half its height.
+                let most = 0.45 * ui.available_height();
+                egui::Panel::bottom("messages")
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        select = crate::messages::section(ui, &mut self.messages, &warnings, most);
+                    });
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.document.is_none() {
                         ui.label("Nothing is open.");
@@ -3274,7 +3333,11 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
-        // Something went wrong: say so where it cannot be overlooked.
+        if let Some(patch) = select {
+            self.select_patch(patch);
+        }
+        // A file that could not be opened: said where it cannot be
+        // overlooked, as nothing else happened.
         if let Some(problem) = &self.problem {
             let mut dismissed = false;
             egui::Area::new(egui::Id::unique("problem"))
@@ -3781,9 +3844,13 @@ fn patch_selection_ui(
 }
 
 /// Set how the faces of the patches are made, and say so.
-fn set_methods(document: &mut Document, patches: &[usize], method: PatchMethod) -> String {
-    match document.set_patch_methods(patches, method) {
-        Ok(()) => format!(
+fn set_methods(
+    document: &mut Document,
+    patches: &[usize],
+    method: PatchMethod,
+) -> Result<String, String> {
+    document.set_patch_methods(patches, method).map(|()| {
+        format!(
             "Set {} {} to {}",
             patches.len(),
             if patches.len() == 1 {
@@ -3792,9 +3859,8 @@ fn set_methods(document: &mut Document, patches: &[usize], method: PatchMethod) 
                 "patches"
             },
             method_label(method)
-        ),
-        Err(e) => e,
-    }
+        )
+    })
 }
 
 /// A click in the view on `triangle` of the assembled surface, or off it:
@@ -3869,7 +3935,7 @@ fn layers_ui(
     chosen: &[usize],
     layer_setting: &mut Option<LayerSetting>,
     settled: &mut bool,
-) -> Option<String> {
+) -> Option<Result<String, String>> {
     let mut message = None;
     ui.horizontal(|ui| {
         ui.strong("Layers");
@@ -3945,7 +4011,7 @@ fn layers_ui(
         if response.changed() {
             let setting = on.then_some(before);
             if let Err(e) = document.set_layers(sides, setting) {
-                message = Some(e);
+                message = Some(Err(e));
             }
             *settled = true;
         }
@@ -4001,7 +4067,7 @@ fn layers_ui(
         if layered.is_empty() {
             *layer_setting = Some(setting);
         } else if let Err(e) = document.set_layers(&layered, Some(setting)) {
-            message = Some(e);
+            message = Some(Err(e));
         }
     }
     // The layers as the surface mesh will make them, on the selected sides.
@@ -4044,7 +4110,7 @@ fn layers_ui(
                 .clicked()
             {
                 if let Err(e) = document.set_layers(&layered, None) {
-                    message = Some(e);
+                    message = Some(Err(e));
                 }
                 *settled = true;
             }
@@ -4073,7 +4139,7 @@ fn layers_ui(
                 }
                 if let Some(targets) = targets {
                     if let Err(e) = document.set_layers(&targets, Some(before)) {
-                        message = Some(e);
+                        message = Some(Err(e));
                     }
                     *settled = true;
                     ui.close();
@@ -4095,11 +4161,10 @@ fn layers_ui(
                 )
                 .clicked()
         {
-            message = Some(match document.align_layers(chosen) {
-                Ok(0) => "No layers meet the layers of the selected ridges".to_string(),
-                Ok(n) => format!("Aligned the layers of {n} sides of ridges"),
-                Err(e) => e,
-            });
+            message = Some(document.align_layers(chosen).map(|n| match n {
+                0 => "No layers meet the layers of the selected ridges".to_string(),
+                n => format!("Aligned the layers of {n} sides of ridges"),
+            }));
         }
     }
     message

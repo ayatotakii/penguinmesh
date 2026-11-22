@@ -881,9 +881,11 @@ fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
         ],
         &dir,
     );
+    // The patch is named with its part.
     assert!(
         error.contains(
-            "patch 6 cannot be a structured grid: its border is 2 loops with 5 ridges in all"
+            "patch 6 of part 'box_cylinder' cannot be a structured grid: its border is 2 loops \
+             with 5 ridges in all"
         ),
         "{error}"
     );
@@ -908,8 +910,9 @@ fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
     ]);
     let reason = format!("ridge {ridge} has 7 segments and the opposite ridge");
     assert!(
-        text.contains("warning: patch 0 is set to structured-quads and cannot be")
-            && text.contains(&reason),
+        text.contains(
+            "warning: patch 0 of part 'box_cylinder' is set to structured-quads and cannot be"
+        ) && text.contains(&reason),
         "{text}"
     );
     let listed = run(&["ridges", "p.pmesh.json"]);
@@ -919,7 +922,8 @@ fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
     );
     let error = fails(&["surface", "p.pmesh.json"], &dir);
     assert!(
-        error.contains("patch 0 cannot be a structured grid") && error.contains(&reason),
+        error.contains("patch 0 of part 'box_cylinder' cannot be a structured grid")
+            && error.contains(&reason),
         "{error}"
     );
     run(&[

@@ -7,6 +7,7 @@ mod document;
 mod headless;
 mod icons;
 mod journal;
+mod messages;
 mod pick;
 mod renderer;
 mod replay;

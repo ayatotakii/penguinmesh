@@ -243,6 +243,8 @@ pub struct Assembly {
     /// For every part, its points and triangles in `mesh`.
     pub points: Vec<Range<u32>>,
     pub triangles: Vec<Range<usize>>,
+    /// For every part, its name.
+    pub names: Vec<String>,
     /// For every part, its own mesh size if it has one.
     pub mesh_sizes: Vec<Option<f64>>,
     /// For every part, whether its points go onto the curved surface.
@@ -333,6 +335,18 @@ impl Assembly {
         let first = *graph.patches.get(patch)?.triangles.first()? as usize;
         let part = self.part_of_triangle(first)?;
         Some((part, (first - self.triangles[part].start) as u32))
+    }
+
+    /// How messages name a patch of `graph`: its number, with the part it
+    /// lies on, as in `patch 2 of part 'body'`.
+    pub fn patch_name(&self, graph: &RidgeGraph, patch: usize) -> String {
+        match self
+            .patch_key(graph, patch)
+            .and_then(|(part, _)| self.names.get(part))
+        {
+            Some(name) => format!("patch {patch} of part '{name}'"),
+            None => format!("patch {patch}"),
+        }
     }
 
     /// The patch of `graph` that holds a triangle of a part's own surface.
@@ -863,6 +877,7 @@ impl Project {
             ridges: RidgeSet::from_lines(lines),
             points,
             triangles,
+            names: self.parts.iter().map(|part| part.name.clone()).collect(),
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
             curved: self.parts.iter().map(|part| part.curved).collect(),
             patch_settings: self
@@ -1113,6 +1128,32 @@ mod tests {
             .unwrap();
         let mirrored = project.assemble(&surfaces);
         assert_eq!(mirrored.quads.corners, [[d, c, b, a].map(|v| v + points)]);
+    }
+
+    #[test]
+    fn messages_name_a_patch_with_its_part() {
+        let (project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        // The first patch of each box.
+        let first = format!("patch 0 of part '{}'", project.parts[0].name);
+        let second = format!("patch 6 of part '{}'", project.parts[1].name);
+        assert_eq!(assembly.patch_name(&graph, 0), first);
+        assert_eq!(assembly.patch_name(&graph, 6), second);
+        assert_eq!(assembly.patch_name(&graph, 99), "patch 99");
+        // An error about patches says which, named as the caller names them.
+        let error = Error::Patches(vec![
+            (0, "cannot be a structured grid: why".into()),
+            (6, "cannot have layers: why".into()),
+        ]);
+        assert_eq!(
+            error.to_string(),
+            "patch 0 cannot be a structured grid: why\npatch 6 cannot have layers: why"
+        );
+        assert_eq!(
+            error.describe(|patch| assembly.patch_name(&graph, patch as usize)),
+            format!("{first} cannot be a structured grid: why\n{second} cannot have layers: why")
+        );
     }
 
     #[test]

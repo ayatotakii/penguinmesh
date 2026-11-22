@@ -43,8 +43,6 @@ pub(super) enum Vertex {
 /// What a patch is made from: its original triangles, with the grid
 /// points of its ridges put in as points (quad-surface-meshing 6.3, step 1).
 pub(super) struct Input {
-    /// Number of the patch, for messages.
-    pub patch: u32,
     pub points: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
     /// For every point that is a grid point of a ridge, its number in the
@@ -66,15 +64,15 @@ pub(super) struct Grid {
 }
 
 /// Make the structured grid of a patch (quad-surface-meshing 6.1 to 6.6), or say
-/// why it cannot be made. `surface` holds the original triangles of the
+/// why it cannot be made, as what reads after the patch's name ("cannot be
+/// a structured grid: ..."). `surface` holds the original triangles of the
 /// patch, for putting smoothed points back on it; `smoothing` is `N_w`.
 pub(super) fn structured_grid(
     input: &Input,
     surface: &Bvh,
     smoothing: u32,
 ) -> Result<Grid, String> {
-    let patch = input.patch;
-    let fail = |what: String| format!("patch {patch} cannot be a structured grid: {what}");
+    let fail = |what: String| format!("cannot be a structured grid: {what}");
     let sides = conditions(input).map_err(fail)?;
     let flat = map_to_square(input, &sides).map_err(fail)?;
     let mut grid = grid_in_square(input, &sides, &flat).map_err(fail)?;
@@ -921,7 +919,6 @@ mod tests {
             .collect();
         ridge_edges.sort_unstable();
         Input {
-            patch: 0,
             points,
             triangles,
             shared,
@@ -1104,7 +1101,7 @@ mod tests {
         let error = structured_grid(&input, &surface_of(&input), 0).unwrap_err();
         assert_eq!(
             error,
-            "patch 0 cannot be a structured grid: its border has 3 ridges (ridges 0, 1 and 2), \
+            "cannot be a structured grid: its border has 3 ridges (ridges 0, 1 and 2), \
              and a structured grid needs a border of exactly four ridges, one for each side"
         );
         // A square with a corner of the ridge graph in the middle of its
@@ -1213,10 +1210,7 @@ mod tests {
             "{reason}"
         );
         let error = structured_grid(&input, &surface_of(&input), 0).unwrap_err();
-        assert_eq!(
-            error,
-            format!("patch 0 cannot be a structured grid: {reason}")
-        );
+        assert_eq!(error, format!("cannot be a structured grid: {reason}"));
         // Without the condition, the map would have a flat triangle.
         let border = border_loop(&input).unwrap();
         let sides = sides_of(&input, &border.points).unwrap();
