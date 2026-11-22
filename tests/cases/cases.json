@@ -323,7 +323,7 @@
       "dihedral_deg": [27.0, 149.0],
       "size_ratio": [0.2, 3.0],
       "pyramid_deg": [26.0, 152.0],
-      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle; an apex there is moved to mend the tetrahedra next to it (volume meshing 7.3 step P4). With the points on the curved surface (guide 6.4), the side of the cylinder bulges a little just below its rims, which stay polygons; the largest dihedral angle, at the top rim, went from 138.4 to 145.8 degrees"
+      "why": "pyramids on quadrilaterals that lie askew to the edge where the side and the top of the box meet at a right angle; an apex there is moved to mend the tetrahedra next to it (volume meshing 7.3 step P4). With the points on the curved surface (guide 6.4), the side of the cylinder bulges a little just below its rims, which stay polygons; the largest dihedral angle, at the top rim, went from 138.4 to 145.8 degrees. Mapping the grids through triangles made for their patches (quad-surface-meshing 6.3) moved their points by rounding only, in the plane of the faces; the volume mesh made from them changed with them, its largest dihedral angle from 145.8 to 147.9 degrees and its smallest from 28.9 to 29.8"
     },
     "dominant_limits": {
       "min_quad_share": 0.85,
