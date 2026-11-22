@@ -679,15 +679,21 @@ impl App {
         }
     }
 
-    /// Turn the view to the part that is selected in the outliner, or to
-    /// everything that is shown. The direction of the view stays.
+    /// Turn the view to what is selected: in the step shown, the ridges,
+    /// patches or connected faces; else the part selected in the outliner;
+    /// else everything that is shown. The direction of the view stays.
     fn fit_view(&mut self) {
         let Some(document) = &self.document else {
             return;
         };
         let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
-        let part = self.part.and_then(|part| document.part_sphere(part));
-        self.camera = match part {
+        let sphere = match self.selection_points(document) {
+            Some(points) => {
+                bounding_sphere(points.iter().map(|&v| document.mesh().points[v as usize]))
+            }
+            None => self.part.and_then(|part| document.part_sphere(part)),
+        };
+        self.camera = match sphere {
             Some((middle, radius)) => {
                 let scene = &document.scene;
                 let middle = (glam::DVec3::from(middle) - scene.origin).as_vec3();
@@ -701,6 +707,51 @@ impl App {
         };
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
+    }
+
+    /// The points of the assembled surface under what is selected in the
+    /// step shown, the kind the step selects first: `None` when nothing of
+    /// these kinds is selected. Another kind of selection is another list
+    /// here.
+    fn selection_points(&self, document: &Document) -> Option<Vec<u32>> {
+        let graph = &document.graph;
+        let corners_of = |triangles: &mut dyn Iterator<Item = u32>| -> Vec<u32> {
+            triangles
+                .flat_map(|t| document.mesh().triangles[t as usize])
+                .collect()
+        };
+        let ridges = || -> Vec<u32> {
+            self.selected
+                .iter()
+                .filter_map(|&r| graph.ridges.get(r))
+                .flat_map(|ridge| ridge.points.iter().copied())
+                .collect()
+        };
+        let patches = || -> Vec<u32> {
+            let chosen: BTreeSet<u32> = self
+                .patch_triangles
+                .iter()
+                .filter_map(|&t| graph.triangle_patch.get(t as usize).copied())
+                .collect();
+            corners_of(
+                &mut chosen
+                    .iter()
+                    .filter_map(|&p| graph.patches.get(p as usize))
+                    .flat_map(|patch| patch.triangles.iter().copied()),
+            )
+        };
+        let faces = || corners_of(&mut selected_faces(document, &self.faces).into_iter());
+        let kinds: Vec<&dyn Fn() -> Vec<u32>> = match self.mode {
+            Mode::Geometry => vec![&faces],
+            Mode::Ridges if self.select_patches => vec![&patches, &ridges],
+            Mode::Ridges => vec![&ridges, &patches],
+            Mode::Surface => vec![&patches, &ridges],
+            Mode::Volume => vec![],
+        };
+        kinds
+            .into_iter()
+            .map(|points| points())
+            .find(|points| !points.is_empty())
     }
 
     /// Go to another step of the work, and show what belongs to it.
@@ -868,8 +919,9 @@ impl App {
                 if ui
                     .button("Fit view")
                     .on_hover_text(
-                        "Show the whole of the selected part, or of everything that is \
-                         shown if no part is selected. The direction of the view stays.",
+                        "Show the whole of what is selected: the ridges, patches or faces \
+                         selected in this step, else the part selected in the outliner, else \
+                         everything that is shown. The direction of the view stays.",
                     )
                     .clicked()
                 {
@@ -3653,6 +3705,25 @@ fn selected_faces(document: &Document, faces: &BTreeSet<(usize, u32)>) -> Vec<u3
         return Vec::new();
     }
     connected_faces(document.mesh(), &seeds)
+}
+
+/// The middle of the box around `points` and the radius of a sphere
+/// around it that holds them; `None` for no points.
+fn bounding_sphere(mut points: impl Iterator<Item = [f64; 3]>) -> Option<([f64; 3], f64)> {
+    let first = points.next()?;
+    let (min, max) = points.fold((first, first), |(min, max), p| {
+        (
+            std::array::from_fn(|k| min[k].min(p[k])),
+            std::array::from_fn(|k| max[k].max(p[k])),
+        )
+    });
+    let middle = std::array::from_fn(|k| 0.5 * (min[k] + max[k]));
+    let radius = 0.5
+        * (0..3)
+            .map(|k| (max[k] - min[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+    Some((middle, radius))
 }
 
 /// The patches that hold some of `faces`, triangles of the assembled
