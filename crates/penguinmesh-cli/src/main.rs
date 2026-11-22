@@ -522,7 +522,11 @@ enum ProjectAction {
     /// Set layers along ridges: rows of thin quadrilaterals on the patch
     /// beside a ridge, which grow in height away from it. The rest of the
     /// patch is meshed as before, outside the layers. Where layers do not
-    /// fit, fewer are made, and `pmesh surface` tells where.
+    /// fit, fewer are made, and `pmesh surface` tells where. On a patch made
+    /// as a structured grid, the lines of the grid along the ridge pass at
+    /// the heights of the layers, which are the quadrilaterals between; a
+    /// grid cannot have fewer layers in places, so layers that do not fit
+    /// there are refused.
     Layers {
         /// Project file to change.
         project: PathBuf,

@@ -141,12 +141,6 @@ fn layered_patches(
                         .into(),
                 ));
             };
-            // Layers 6.6: a structured grid is not made with layers.
-            if options.method_of(patch as usize) == PatchMethod::StructuredQuads {
-                return Err(refuse(format!(
-                    "patch {patch} is to be a structured grid, which the rest of it would not be"
-                )));
-            }
             if options.is_kept(patch as usize) {
                 return Err(refuse(format!(
                     "patch {patch} keeps its triangles as they are"
@@ -516,13 +510,16 @@ enum Ending {
 impl Ending {
     /// Layers 6.2 and 6.3: how the layers end at a corner of angle
     /// `angle`, with the settings of the arriving and the leaving side.
+    /// In a structured grid (`grid`) the layers end against the other
+    /// ridge at every corner, whatever its angle (layers 6.6).
     fn at(
         angle: f64,
         corner_angle: f64,
+        grid: bool,
         arriving: (Option<LayerSetting>, u32),
         leaving: (Option<LayerSetting>, u32),
     ) -> Ending {
-        let inward = angle <= 180.0 - corner_angle;
+        let inward = grid || angle <= 180.0 - corner_angle;
         match (arriving.0.is_some(), leaving.0.is_some(), inward) {
             (false, false, _) => Ending::Nothing,
             (true, false, false) => Ending::Taper { arriving: true },
@@ -572,7 +569,16 @@ pub(super) fn plan_ends(
     }
     // (ridge, end) -> (the setting whose heights go on it, the ridge it is of)
     let mut ends: BTreeMap<(usize, usize), (LayerSetting, u32)> = BTreeMap::new();
+    // The ends whose heights are the layers of a structured grid, with the
+    // patch: all of them must fit (layers 6.6).
+    let mut of_grids: BTreeMap<(usize, usize), (u32, u32)> = BTreeMap::new();
     for meeting in layer_ends(mesh, graph, options, layered.keys().copied())? {
+        if let Some(patch) = meeting.grid {
+            let most = of_grids
+                .entry((meeting.on, meeting.end))
+                .or_insert((patch, 0));
+            most.1 = most.1.max(meeting.setting.layers);
+        }
         let id = graph.ridges[meeting.ridge].id;
         let setting = meeting.setting;
         match ends.get_mut(&(meeting.on, meeting.end)) {
@@ -597,7 +603,13 @@ pub(super) fn plan_ends(
             }
         }
     }
-    out.patches = layered.keys().copied().collect();
+    // Layers 6.6: in a structured grid the lines of the grid pass at the
+    // heights of the layers; nothing is built for them apart from it.
+    out.patches = layered
+        .keys()
+        .copied()
+        .filter(|&patch| options.method_of(patch as usize) != PatchMethod::StructuredQuads)
+        .collect();
     // Layers 6.2: the heights from the two ends must leave the ridge
     // between them; the higher end gives way, one height at a time.
     for r in 0..graph.ridges.len() {
@@ -633,6 +645,22 @@ pub(super) fn plan_ends(
             }
         }
         out.placed[r] = [start.len(), end.len()];
+        // Layers 6.6: a grid cannot have fewer layers in places.
+        for (e, kept) in [(0, start.len()), (1, end.len())] {
+            if let Some(&(patch, layers)) = of_grids.get(&(r, e))
+                && kept < layers as usize
+            {
+                return Err(Error::Patches(vec![(
+                    patch,
+                    format!(
+                        "cannot have its layers as a structured grid: ridge {} is too short \
+                         for the {layers} layers that end on it, with what ends on its other \
+                         end; a grid cannot have fewer layers in places",
+                        graph.ridges[r].id
+                    ),
+                )]));
+            }
+        }
         if start.is_empty() && end.is_empty() {
             continue;
         }
@@ -663,6 +691,9 @@ pub struct LayerEnd {
     /// The ridge the heights go on, and which end of it: 0 for its start.
     pub on: usize,
     pub end: usize,
+    /// The patch of the layers if it is a structured grid, whose lines then
+    /// pass at their heights (layers 6.6).
+    pub grid: Option<u32>,
 }
 
 /// Layers 6.2: every place where the layers of the `patches` end against a
@@ -680,6 +711,8 @@ fn layer_ends(
         let shape = Shape::new(mesh, graph, patch);
         let loops = border_loops(&shape, graph, &sides, patch)
             .map_err(|why| Error::Patches(vec![(patch, format!("cannot have layers: {why}"))]))?;
+        let grid =
+            (options.method_of(patch as usize) == PatchMethod::StructuredQuads).then_some(patch);
         for border in &loops {
             let n = border.walks.len();
             for (s, angle) in border.angles.iter().enumerate() {
@@ -692,6 +725,7 @@ fn layer_ends(
                 let ending = Ending::at(
                     angle,
                     options.corner_angle_deg,
+                    grid.is_some(),
                     (la, graph.ridges[a.ridge].id),
                     (lb, graph.ridges[b.ridge].id),
                 );
@@ -706,6 +740,7 @@ fn layer_ends(
                             setting: la.expect("layered"),
                             on: b.ridge,
                             end: b.start_end(),
+                            grid,
                         });
                     }
                     if !owner_arriving || block {
@@ -715,6 +750,7 @@ fn layer_ends(
                             setting: lb.expect("layered"),
                             on: a.ridge,
                             end: a.finish_end(),
+                            grid,
                         });
                     }
                 }
@@ -2687,9 +2723,11 @@ fn prepare<'a>(
         for s in 0..n {
             let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
             let ending = border.angles[s].map(|angle| {
+                // The patches built here are not structured grids (6.6).
                 Ending::at(
                     angle,
                     options.corner_angle_deg,
+                    false,
                     (settings[(s + n - 1) % n], graph.ridges[a.ridge].id),
                     (settings[s], graph.ridges[b.ridge].id),
                 )
@@ -2919,6 +2957,8 @@ mod tests {
         pub size: f64,
         /// Whether the points go onto the curved surface (guide 6.4).
         pub curved: bool,
+        /// The patches made as structured grids (quad-surface-meshing 6).
+        pub grids: Vec<usize>,
     }
 
     impl Case {
@@ -2929,6 +2969,7 @@ mod tests {
                 ridges,
                 size,
                 curved: true,
+                grids: Vec::new(),
             }
         }
 
@@ -2960,13 +3001,19 @@ mod tests {
             self.ridges.set_layers(r, layers);
         }
 
-        fn options(&self) -> SurfaceOptions {
+        pub fn options(&self) -> SurfaceOptions {
             let mut options = SurfaceOptions::new(self.size);
             options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            let patches = self.ridges.graph(&self.mesh).patches.len();
             if !self.curved {
-                let patches = self.ridges.graph(&self.mesh).patches.len();
                 options.patch_curved = vec![false; patches];
                 options.ridge_curved = vec![false; self.ridges.len()];
+            }
+            if !self.grids.is_empty() {
+                options.patch_method = vec![PatchMethod::Triangles; patches];
+                for &patch in &self.grids {
+                    options.patch_method[patch] = PatchMethod::StructuredQuads;
+                }
             }
             options
         }
@@ -3487,5 +3534,93 @@ mod meeting_tests {
             error.to_string().contains("different first heights"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::tests::{Case, square};
+    use super::*;
+    use crate::spacing::distribute_points;
+    use crate::surface::generate_surface;
+
+    fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
+        LayerSetting {
+            first_height,
+            growth,
+            layers,
+        }
+    }
+
+    // Layers 6.6 (required): on a side of a structured grid, the lines of
+    // the grid along the ridge pass at the heights of the layers. The
+    // ridges beside get grid points at those heights at that end, and the
+    // lines join them across the patch.
+    #[test]
+    fn the_lines_of_a_structured_grid_pass_at_the_heights_of_its_layers() {
+        let mut case = Case::new(square(4), 0.1);
+        case.curved = false;
+        case.grids = vec![0];
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.01, 1.2, 5);
+        case.layer(bottom, layers);
+        let (result, check, layered) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let quads = check.quads.as_ref().unwrap();
+        assert_eq!(quads.not_convex, 0);
+        assert!(quads.min_scaled_jacobian > 0.999, "{quads:?}");
+        // Nothing is built for the layers apart from the grid.
+        assert!(result.layers.quads.is_empty());
+        // The sides got the heights at their bottom ends.
+        let heights = layers.distances();
+        for r in [case.ridge(|p| p[0] == 0.0), case.ridge(|p| p[0] == 1.0)] {
+            for &s in &heights {
+                assert!(
+                    layered[r].points.iter().any(|p| (p[1] - s).abs() < 1e-12),
+                    "ridge {r} has no grid point at {s}"
+                );
+            }
+        }
+        // Every line of the layers runs across the square at its height:
+        // as many points at each height as at the bottom.
+        let columns = result
+            .mesh
+            .points
+            .iter()
+            .filter(|p| p[1].abs() < 1e-12)
+            .count();
+        assert_eq!(columns, 11);
+        for &s in &heights[1..] {
+            let line = result
+                .mesh
+                .points
+                .iter()
+                .filter(|p| (p[1] - s).abs() < 1e-12)
+                .count();
+            assert_eq!(line, columns, "the line at {s}");
+        }
+    }
+
+    // Layers 6.6 (required): a grid cannot have fewer layers in places, so
+    // layers that do not fit on a ridge beside are refused with the reason.
+    #[test]
+    fn layers_too_high_for_a_structured_grid_are_refused() {
+        let mut case = Case::new(square(4), 0.1);
+        case.curved = false;
+        case.grids = vec![0];
+        let (bottom, top) = (case.ridge(|p| p[1] == 0.0), case.ridge(|p| p[1] == 1.0));
+        // 0.2 (1 + 1.5 + ... + 1.5^4) = 2.6, higher than the square.
+        case.layer(bottom, setting(0.2, 1.5, 5));
+        case.layer(top, setting(0.2, 1.5, 5));
+        let graph = case.ridges.graph(&case.mesh);
+        let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+        let error = generate_surface(&case.mesh, &graph, &grid, &case.options())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("patch 0 cannot have its layers as a structured grid"),
+            "{error}"
+        );
+        assert!(error.contains("fewer layers in places"), "{error}");
     }
 }
