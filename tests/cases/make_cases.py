@@ -204,6 +204,40 @@ def arched_block(segments, height):
     return tris
 
 
+def twisted_prism(across, up, twist, height):
+    """A square prism, side 1 and `height` high along z, whose square turns
+    by `twist` degrees about the z axis from the bottom to the top, as a
+    blade is twisted. Its four sides are not flat and cannot be laid flat
+    without stretching; each is cut into `across` by `up` cells of two
+    triangles, and its corners are lines turning round the axis. The top
+    and bottom are flat squares, cut into a fan of triangles from their
+    centre to the points of the sides on their border."""
+    corners = [(0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5)]
+
+    def at(k, u, j):
+        (x0, y0), (x1, y1) = corners[k % 4], corners[(k + 1) % 4]
+        x, y = x0 + u * (x1 - x0), y0 + u * (y1 - y0)
+        a = math.radians(twist * j / up)
+        return (x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a), height * j / up)
+
+    tris = []
+    for k in range(4):
+        for j in range(up):
+            for i in range(across):
+                a0, b0 = at(k, i / across, j), at(k, (i + 1) / across, j)
+                a1, b1 = at(k, i / across, j + 1), at(k, (i + 1) / across, j + 1)
+                tris.append((a0, b0, b1))
+                tris.append((a0, b1, a1))
+    # The border of the top and of the bottom, counter-clockwise seen from +z.
+    for j, up_facing in ((0, False), (up, True)):
+        ring = [at(k, i / across, j) for k in range(4) for i in range(across)]
+        centre = (0.0, 0.0, height * j / up)
+        for i in range(len(ring)):
+            a, b = ring[i], ring[(i + 1) % len(ring)]
+            tris.append((centre, a, b) if up_facing else (centre, b, a))
+    return tris
+
+
 def normal(a, b, c):
     u = [b[k] - a[k] for k in range(3)]
     v = [c[k] - a[k] for k in range(3)]
@@ -237,6 +271,7 @@ def main():
     write("naca_wing", naca_wing(40, 0.5))
     write("quarter_cylinder", quarter_cylinder(24))
     write("arched_block", arched_block(8, 0.5))
+    write("twisted_prism", twisted_prism(8, 24, 90.0, 2.0))
 
 
 if __name__ == "__main__":

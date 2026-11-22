@@ -43,7 +43,7 @@ use operations::{
 };
 use serde::{Deserialize, Serialize};
 use size_field::{SizeField, boundary_edges, size_fields};
-use structured::{Grid, Vertex, structured_grid};
+use structured::{Along, Grid, Vertex, structured_grid};
 use working_mesh::{EdgeKey, Work, distance, key, midpoint};
 
 use crate::bvh::Bvh;
@@ -528,24 +528,33 @@ pub fn generate_surface_watched(
     }
     // The edges between the grid points of the ridges, with their ridge,
     // and which points are grid points: for the background triangles of
-    // the structured grids (quad-surface-meshing 6.3, step 1).
-    let mut grid_edges: Vec<(EdgeKey, u32)> = Vec::new();
+    // the structured grids (quad-surface-meshing 6.3, step 1). In a grid
+    // with layers, the outer edge of the layers is a border of the rest,
+    // and its points are grid points of it (layers 6.6).
+    let mut grid_edges: Vec<(EdgeKey, Along)> = Vec::new();
     let mut grid_point = vec![false; work.points.len()];
     if quad_patches.contains(&true) {
         for (ridge, points) in graph.ridges.iter().zip(&ridge_points) {
             for pair in points.windows(2) {
                 if pair[0] != pair[1] {
-                    grid_edges.push((key(pair[0], pair[1]), ridge.id));
+                    grid_edges.push((key(pair[0], pair[1]), Along::Ridge(ridge.id)));
                 }
             }
             if let (true, Some(&first), Some(&last)) =
                 (ridge.corners.is_none(), points.first(), points.last())
                 && first != last
             {
-                grid_edges.push((key(first, last), ridge.id));
+                grid_edges.push((key(first, last), Along::Ridge(ridge.id)));
             }
             for &v in points {
                 grid_point[v as usize] = true;
+            }
+        }
+        for built in &layered {
+            for &((a, b), id) in &built.outer {
+                grid_edges.push(((a, b), Along::Layers(id)));
+                grid_point[a as usize] = true;
+                grid_point[b as usize] = true;
             }
         }
         grid_edges.sort_unstable();
@@ -1024,13 +1033,13 @@ fn quad_inputs(
     // (point of `original`, its number as a grid point)
     let mut same: Vec<(u32, u32)> = Vec::new();
     // The edges of `original` on the ridges, with their ridge.
-    let mut ridge_edges: Vec<(EdgeKey, u32)> = Vec::new();
+    let mut ridge_edges: Vec<(EdgeKey, Along)> = Vec::new();
     for (ridge, points) in graph.ridges.iter().zip(grid) {
         let (placed, line) = split_at_grid_points(&mut original, ridge.id, &ridge.points, points)?;
         same.extend(placed.iter().map(|&v| (v, v)));
         for pair in line.windows(2) {
             if pair[0] != pair[1] {
-                ridge_edges.push((key(pair[0], pair[1]), ridge.id));
+                ridge_edges.push((key(pair[0], pair[1]), Along::Ridge(ridge.id)));
             }
         }
     }
@@ -1063,7 +1072,7 @@ fn quad_inputs(
                     .map(|i| same[i].1)
             })
             .collect();
-        let mut on_ridges: Vec<(EdgeKey, u32)> = triangles
+        let mut on_ridges: Vec<(EdgeKey, Along)> = triangles
             .iter()
             .flat_map(|&[a, b, c]| [key(a, b), key(b, c), key(c, a)])
             .filter_map(|edge| {
@@ -1080,7 +1089,7 @@ fn quad_inputs(
                 .collect(),
             triangles: triangles.iter().map(|t| t.map(local)).collect(),
             shared,
-            ridge_edges: on_ridges,
+            border_edges: on_ridges,
         }));
     }
     Ok(inputs)
@@ -1102,7 +1111,11 @@ impl PatchWork {
     /// `grid_edges` are the edges between grid points of ridges, by their
     /// numbers in the whole mesh, with their ridge; `grid_point` says
     /// which points of the whole mesh are grid points.
-    fn background(&self, grid_edges: &[(EdgeKey, u32)], grid_point: &[bool]) -> structured::Input {
+    fn background(
+        &self,
+        grid_edges: &[(EdgeKey, Along)],
+        grid_point: &[bool],
+    ) -> structured::Input {
         let triangles: Vec<[u32; 3]> = (0..self.work.triangles.len())
             .filter(|&t| self.work.alive[t])
             .map(|t| self.work.triangles[t])
@@ -1112,7 +1125,7 @@ impl PatchWork {
         used.dedup();
         let local = |v: u32| used.binary_search(&v).expect("the point is used") as u32;
         let global = |v: u32| self.global.get(v as usize).copied();
-        let mut ridge_edges: Vec<(EdgeKey, u32)> = triangles
+        let mut border_edges: Vec<(EdgeKey, Along)> = triangles
             .iter()
             .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)])
             .filter_map(|(a, b)| {
@@ -1121,8 +1134,8 @@ impl PatchWork {
                 Some((key(local(a), local(b)), grid_edges[at].1))
             })
             .collect();
-        ridge_edges.sort_unstable();
-        ridge_edges.dedup();
+        border_edges.sort_unstable();
+        border_edges.dedup();
         structured::Input {
             points: used.iter().map(|&v| self.work.points[v as usize]).collect(),
             shared: used
@@ -1130,7 +1143,7 @@ impl PatchWork {
                 .map(|&v| global(v).filter(|&g| grid_point[g as usize]))
                 .collect(),
             triangles: triangles.iter().map(|t| t.map(local)).collect(),
-            ridge_edges,
+            border_edges,
         }
     }
 

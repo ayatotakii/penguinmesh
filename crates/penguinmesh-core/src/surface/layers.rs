@@ -603,13 +603,7 @@ pub(super) fn plan_ends(
             }
         }
     }
-    // Layers 6.6: in a structured grid the lines of the grid pass at the
-    // heights of the layers; nothing is built for them apart from it.
-    out.patches = layered
-        .keys()
-        .copied()
-        .filter(|&patch| options.method_of(patch as usize) != PatchMethod::StructuredQuads)
-        .collect();
+    out.patches = layered.keys().copied().collect();
     // Layers 6.2: the heights from the two ends must leave the ridge
     // between them; the higher end gives way, one height at a time.
     for r in 0..graph.ridges.len() {
@@ -691,8 +685,8 @@ pub struct LayerEnd {
     /// The ridge the heights go on, and which end of it: 0 for its start.
     pub on: usize,
     pub end: usize,
-    /// The patch of the layers if it is a structured grid, whose lines then
-    /// pass at their heights (layers 6.6).
+    /// The patch of the layers if it is a structured grid, which cannot
+    /// have fewer layers in places (layers 6.6).
     pub grid: Option<u32>,
 }
 
@@ -948,6 +942,10 @@ pub(super) struct PatchLayers {
     pub tops: Vec<(f64, f64)>,
     /// The edges of the border under the layers, as edges of the mesh.
     pub covered: Vec<EdgeKey>,
+    /// For a structured grid, the edges of the outer edge as edges of the
+    /// mesh, with the number of the ridge whose layers they bound: the
+    /// sides of the rest of the patch (layers 6.6). Sorted.
+    pub outer: Vec<(EdgeKey, u32)>,
 }
 
 /// A corner of a face of the layers.
@@ -2647,6 +2645,48 @@ pub(super) fn build_patch(
         }
     }
     let (sides, max_step) = builder.report(start, &state, graph, patch);
+    // Layers 6.6: the rest of a structured grid is a grid too. That needs
+    // all the layers everywhere, and the outer edge divided into the sides
+    // of the rest, by the ridges whose layers it bounds.
+    let mut outer = Vec::new();
+    if options.method_of(patch as usize) == PatchMethod::StructuredQuads {
+        if let Some(side) = sides.iter().find(|side| side.least < side.wanted) {
+            return Err(Error::Patches(vec![(
+                patch,
+                format!(
+                    "cannot have its layers with the rest of it as a structured grid: the \
+                     layers on the {} side of ridge {} come down to {} of the {} set in \
+                     places; a structured grid needs all of them everywhere",
+                    side.side, side.ridge, side.least, side.wanted
+                ),
+            )]));
+        }
+        let point = |k: PointKey| match k {
+            PointKey::Grid(g) => Some(g),
+            key => carved.inserted.get(&key).map(|&v| map[v as usize]),
+        };
+        for &(a, b, _) in &carved.frontier {
+            // The curve of one end, at least, starts inside a side.
+            let ridge = [a, b].into_iter().find_map(|k| match k {
+                PointKey::Curve(CurveKey::Normal { l, s, .. }, _) => {
+                    Some(builder.loops[l].walks[s].ridge)
+                }
+                _ => None,
+            });
+            match (point(a), point(b), ridge) {
+                (Some(p), Some(q), Some(r)) => outer.push((key(p, q), graph.ridges[r].id)),
+                _ => {
+                    return Err(Error::Patches(vec![(
+                        patch,
+                        "cannot have the rest of it as a structured grid: a ridge with \
+                         layers has no grid point outside the corners of its layers"
+                            .into(),
+                    )]));
+                }
+            }
+        }
+        outer.sort_unstable();
+    }
     Ok(PatchLayers {
         patch,
         faces,
@@ -2655,6 +2695,7 @@ pub(super) fn build_patch(
         max_step,
         tops,
         covered: carved.covered.iter().map(|&(a, b)| key(a, b)).collect(),
+        outer,
     })
 }
 
@@ -2671,6 +2712,8 @@ fn prepare<'a>(
     patch: u32,
     options: &SurfaceOptions,
 ) -> Result<(Builder<'a>, State), Error> {
+    // Layers 6.6: every corner of a structured grid is an inward one.
+    let grid_patch = options.method_of(patch as usize) == PatchMethod::StructuredQuads;
     let shape = Shape::new(mesh, graph, patch);
     let sides = ridge_sides(mesh, graph);
     let loops = border_loops(&shape, graph, &sides, patch)
@@ -2723,11 +2766,10 @@ fn prepare<'a>(
         for s in 0..n {
             let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
             let ending = border.angles[s].map(|angle| {
-                // The patches built here are not structured grids (6.6).
                 Ending::at(
                     angle,
                     options.corner_angle_deg,
-                    false,
+                    grid_patch,
                     (settings[(s + n - 1) % n], graph.ridges[a.ridge].id),
                     (settings[s], graph.ridges[b.ridge].id),
                 )
@@ -3335,7 +3377,7 @@ mod more_tests {
 
     /// A quarter of a cylinder of radius 1 around the z axis, between
     /// heights 0 and 1, facing out.
-    fn quarter_cylinder(n: usize) -> TriMesh {
+    pub(super) fn quarter_cylinder(n: usize) -> TriMesh {
         let mut mesh = TriMesh::default();
         for j in 0..=n {
             for i in 0..=n {
@@ -3552,12 +3594,11 @@ mod grid_tests {
         }
     }
 
-    // Layers 6.6 (required): on a side of a structured grid, the lines of
-    // the grid along the ridge pass at the heights of the layers. The
-    // ridges beside get grid points at those heights at that end, and the
-    // lines join them across the patch.
+    // Layers 6.6 (required): on a side of a structured grid, the layers are
+    // made as on any patch, and the rest of the patch is a structured grid:
+    // the patch is quadrilaterals only.
     #[test]
-    fn the_lines_of_a_structured_grid_pass_at_the_heights_of_its_layers() {
+    fn layers_on_a_structured_grid_are_made_and_the_rest_is_a_grid() {
         let mut case = Case::new(square(4), 0.1);
         case.curved = false;
         case.grids = vec![0];
@@ -3569,8 +3610,18 @@ mod grid_tests {
         let quads = check.quads.as_ref().unwrap();
         assert_eq!(quads.not_convex, 0);
         assert!(quads.min_scaled_jacobian > 0.999, "{quads:?}");
-        // Nothing is built for the layers apart from the grid.
-        assert!(result.layers.quads.is_empty());
+        // Five layers over the ten segments of the bottom, and nothing but
+        // quadrilaterals: the rest is a grid of whole ten-wide rows.
+        assert_eq!(result.layers.quads.len(), 5 * 10);
+        assert!(result.layers.triangles.is_empty());
+        assert_eq!(result.mesh.triangles.len(), 2 * result.quads.corners.len());
+        let rest = result.quads.corners.len() - result.layers.quads.len();
+        assert!(
+            rest > 0 && rest % 10 == 0,
+            "{rest} quadrilaterals in the rest"
+        );
+        let side = &check.layers.as_ref().unwrap().sides[0];
+        assert_eq!((side.least, side.most), (5, 5), "{side:?}");
         // The sides got the heights at their bottom ends.
         let heights = layers.distances();
         for r in [case.ridge(|p| p[0] == 0.0), case.ridge(|p| p[0] == 1.0)] {
@@ -3581,23 +3632,63 @@ mod grid_tests {
                 );
             }
         }
-        // Every line of the layers runs across the square at its height:
-        // as many points at each height as at the bottom.
-        let columns = result
-            .mesh
-            .points
-            .iter()
-            .filter(|p| p[1].abs() < 1e-12)
-            .count();
-        assert_eq!(columns, 11);
-        for &s in &heights[1..] {
-            let line = result
+        // At every height of the layers, as many points as at the bottom.
+        let at = |s: f64| {
+            result
                 .mesh
                 .points
                 .iter()
                 .filter(|p| (p[1] - s).abs() < 1e-12)
-                .count();
-            assert_eq!(line, columns, "the line at {s}");
+                .count()
+        };
+        for &s in &heights {
+            assert_eq!(at(s), 11, "the points at {s}");
+        }
+        // The preview has the same layers, all of them.
+        let preview = case.preview();
+        assert_eq!(preview.faces.len(), 5 * 10);
+        assert_eq!(preview.sides.len(), 1);
+        assert_eq!((preview.sides[0].least, preview.sides[0].most), (5, 5));
+        for (patch, corners) in &preview.faces {
+            assert_eq!(*patch, 0);
+            assert!(
+                corners
+                    .iter()
+                    .all(|p| heights.iter().any(|s| (p[1] - s).abs() < 1e-12)),
+                "{corners:?}"
+            );
+        }
+    }
+
+    // Layers 6.6 (required): on a curved structured grid, every point of
+    // the layers is s_k from the ridge measured on the surface, all along
+    // the ridge, not only on the ridges beside.
+    #[test]
+    fn layers_of_a_curved_structured_grid_keep_their_heights() {
+        let mut case = Case::new(super::more_tests::quarter_cylinder(12), 0.1);
+        case.grids = vec![0];
+        let edge = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.05, 1.2, 8);
+        case.layer(edge, layers);
+        let (result, check, _) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        assert_eq!(result.mesh.triangles.len(), 2 * result.quads.corners.len());
+        let quads = check.quads.as_ref().unwrap();
+        assert!(quads.min_scaled_jacobian > 0.95, "{quads:?}");
+        // As in thick_layers_follow_a_curved_patch: about s_k round the
+        // cylinder from the edge.
+        let s = layers.distances();
+        assert!(!result.layers.quads.is_empty());
+        for &q in &result.layers.quads {
+            for v in result.quads.corners[q as usize] {
+                let p = result.mesh.points[v as usize];
+                let round = p[1].atan2(p[0]);
+                let off = s
+                    .iter()
+                    .map(|&d| (round - d).abs())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < 0.02, "a point at {round} round, {off} from a height");
+            }
         }
     }
 

@@ -40,21 +40,42 @@ pub(super) enum Vertex {
     New(u32),
 }
 
+/// What an edge of the border of a grid lies on: a ridge, or the outer
+/// edge of the layers along a ridge, when the grid is what is left of a
+/// patch with layers (quad-surface-meshing 6.1; layers 6.6). Both carry the
+/// number of the ridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Along {
+    Ridge(u32),
+    Layers(u32),
+}
+
+impl std::fmt::Display for Along {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Along::Ridge(id) => write!(f, "ridge {id}"),
+            Along::Layers(id) => write!(f, "the outer edge of the layers along ridge {id}"),
+        }
+    }
+}
+
 /// The triangles of a patch that are laid flat on the square: the
 /// background triangles, made as a triangle mesh of the patch
-/// (quad-surface-meshing 6.3, step 1). For asking whether a patch can be a
-/// grid, the original triangles do as well, with the grid points of the
-/// ridges put in: the conditions (6.1) are the same on both.
+/// (quad-surface-meshing 6.3, step 1), or of what is left of it outside
+/// its layers (layers 6.6). For asking whether a patch can be a grid, the
+/// original triangles do as well, with the grid points of the ridges put
+/// in: the conditions (6.1) are the same on both.
 #[derive(Clone)]
 pub(super) struct Input {
     pub points: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
-    /// For every point that is a grid point of a ridge, its number in the
-    /// surface mesh being made.
+    /// For every point on the border that is a grid point of a ridge or a
+    /// point of the outer edge of layers, its number in the surface mesh
+    /// being made.
     pub shared: Vec<Option<u32>>,
-    /// The edges of the triangles that lie on ridges, with the number of
-    /// their ridge; sorted.
-    pub ridge_edges: Vec<(EdgeKey, u32)>,
+    /// The edges of the triangles that lie on ridges or on the outer edge
+    /// of layers, with what they lie on; sorted.
+    pub border_edges: Vec<(EdgeKey, Along)>,
 }
 
 /// The structured grid of a patch.
@@ -142,12 +163,29 @@ struct Border {
 }
 
 /// `ridge 3`, or `ridges 3, 5 and 8`.
-fn ridge_names(ids: &[u32]) -> String {
-    let words: Vec<String> = ids.iter().map(u32::to_string).collect();
-    match words.as_slice() {
-        [] => "no ridge".to_string(),
-        [one] => format!("ridge {one}"),
-        [first @ .., last] => format!("ridges {} and {last}", first.join(", ")),
+fn ridge_names(lines: &[Along]) -> String {
+    let ids: Option<Vec<String>> = lines
+        .iter()
+        .map(|line| match line {
+            Along::Ridge(id) => Some(id.to_string()),
+            Along::Layers(_) => None,
+        })
+        .collect();
+    match ids {
+        Some(words) => match words.as_slice() {
+            [] => "no ridge".to_string(),
+            [one] => format!("ridge {one}"),
+            [first @ .., last] => format!("ridges {} and {last}", first.join(", ")),
+        },
+        None => {
+            let words: Vec<String> = lines.iter().map(Along::to_string).collect();
+            match words.as_slice() {
+                [first @ .., last] if !first.is_empty() => {
+                    format!("{} and {last}", first.join(", "))
+                }
+                _ => words.join(""),
+            }
+        }
     }
 }
 
@@ -178,16 +216,16 @@ fn border_loop(input: &Input) -> Result<Border, String> {
     if outgoing.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err("its border touches itself at a point".into());
     }
-    let ridge_of = |edge: EdgeKey| {
+    let along = |edge: EdgeKey| {
         input
-            .ridge_edges
+            .border_edges
             .binary_search_by_key(&edge, |e| e.0)
             .ok()
-            .map(|i| input.ridge_edges[i].1)
+            .map(|i| input.border_edges[i].1)
     };
-    if let Some(ridge) = inner.iter().find_map(|&edge| ridge_of(edge)) {
+    if let Some(line) = inner.iter().find_map(|&edge| along(edge)) {
         return Err(format!(
-            "ridge {ridge} runs inside the patch, not along its border"
+            "{line} runs inside the patch, not along its border"
         ));
     }
     let mut used: Vec<u32> = input.triangles.iter().flatten().copied().collect();
@@ -227,9 +265,9 @@ fn border_loop(input: &Input) -> Result<Border, String> {
                 v = next(v).ok_or("its border is not closed")?;
             }
         }
-        let mut ridges: Vec<u32> = outgoing
+        let mut ridges: Vec<Along> = outgoing
             .iter()
-            .filter_map(|&(a, b)| ridge_of(key(a, b)))
+            .filter_map(|&(a, b)| along(key(a, b)))
             .collect();
         ridges.sort_unstable();
         ridges.dedup();
@@ -260,11 +298,11 @@ fn count_of(ridges: usize) -> String {
     }
 }
 
-/// A side of the grid: one ridge of the border, from its corner to the
-/// next one, both included (quad-surface-meshing 6.2).
+/// A side of the grid: one ridge of the border, or the outer edge of the
+/// layers along one, from its corner to the next one, both included
+/// (quad-surface-meshing 6.2; layers 6.6).
 struct Side {
-    /// Number of the ridge.
-    ridge: u32,
+    along: Along,
     /// The points of the patch along the side.
     points: Vec<u32>,
     /// The places in `points` of the grid points.
@@ -281,10 +319,10 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
     for i in 0..n {
         let edge = key(border[i], border[(i + 1) % n]);
         let at = input
-            .ridge_edges
+            .border_edges
             .binary_search_by_key(&edge, |e| e.0)
             .map_err(|_| "a part of its border is not a ridge".to_string())?;
-        ridges.push(input.ridge_edges[at].1);
+        ridges.push(input.border_edges[at].1);
     }
     // Where a ridge starts on the border.
     let mut starts: Vec<usize> = (0..n)
@@ -293,7 +331,7 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
     if starts.is_empty() {
         starts.push(0);
     }
-    let ids: Vec<u32> = starts.iter().map(|&i| ridges[i]).collect();
+    let ids: Vec<Along> = starts.iter().map(|&i| ridges[i]).collect();
     if ids.len() != 4 {
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -315,7 +353,7 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
         .find(|&&id| ids.iter().filter(|&&x| x == id).count() > 1)
     {
         return Err(format!(
-            "ridge {twice} is on its border in two places, so the border is not four ridges"
+            "{twice} is on its border in two places, so the border is not four ridges"
         ));
     }
     let mut corners = Vec::with_capacity(4);
@@ -335,7 +373,7 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
             .filter(|&i| input.shared[points[i] as usize].is_some())
             .collect();
         Side {
-            ridge: ridges[from],
+            along: ridges[from],
             points,
             grid,
         }
@@ -351,9 +389,13 @@ fn check_sides(sides: &[Side; 4]) -> Result<(), String> {
         let (m, n) = (segments(a), segments(b));
         if m != n {
             problems.push(format!(
-                "ridge {} has {m} segments and the opposite ridge {} has {n}; \
+                "{} has {m} segments and the opposite {} has {n}; \
                  give both the same number, for example {m} or {n}",
-                sides[a].ridge, sides[b].ridge,
+                sides[a].along,
+                match sides[b].along {
+                    Along::Ridge(id) => format!("ridge {id}"),
+                    layers => layers.to_string(),
+                },
             ));
         }
     }
@@ -444,13 +486,13 @@ fn map_to_square(input: &Input, sides: &[Side; 4]) -> Result<Vec<[f64; 2]>, Stri
             on_border[v as usize] = true;
         }
     }
-    // Step 3: mean value weights. Step 6: equal weights where a mean
-    // value weight cannot be computed (a triangle of no area, an edge
-    // without length), or where the result is not accepted. Step 5: the
-    // result is accepted only if no triangle is turned over or flat.
+    // Step 3: mean value weights; step 6: equal weights at the points
+    // where a mean value weight cannot be computed (a triangle of no area,
+    // an edge without length), and everywhere if the result is not
+    // accepted. Step 5: the result is accepted only if no triangle is
+    // turned over or flat.
     let mut folded = Vec::new();
-    for weights in [mean_value_weights(input), Some(equal_weights(input))] {
-        let Some(weights) = weights else { continue };
+    for weights in [mean_value_weights(input), equal_weights(input)] {
         solve_inside(&weights, &on_border, &mut flat);
         folded = folded_triangles(input, &flat);
         if folded.is_empty() {
@@ -478,9 +520,11 @@ type Weights = Vec<Vec<(u32, f64)>>;
 
 /// Mean value weights (quad-surface-meshing 2.3, 6.3 step 3): the weight of the edge
 /// from `i` to `j` is `(tan(α/2) + tan(β/2)) / |x_j - x_i|`, with `α` and
-/// `β` the angles at `i` of the two triangles of the edge. `None` if a
-/// weight is not a finite positive number, as at a point repeated.
-fn mean_value_weights(input: &Input) -> Option<Weights> {
+/// `β` the angles at `i` of the two triangles of the edge. At a point where
+/// one of them is not a finite positive number, as at a point repeated or
+/// next to a triangle of no area, all its neighbours weigh the same
+/// instead (6.3, step 6).
+fn mean_value_weights(input: &Input) -> Weights {
     let mut weights: Weights = vec![Vec::new(); input.points.len()];
     for tri in &input.triangles {
         for at in 0..3 {
@@ -497,7 +541,6 @@ fn mean_value_weights(input: &Input) -> Option<Weights> {
             weights[i as usize].push((k, half / lv));
         }
     }
-    let mut ok = true;
     for list in &mut weights {
         list.sort_by_key(|&(j, _)| j);
         let mut merged: Vec<(u32, f64)> = Vec::with_capacity(list.len() / 2);
@@ -507,10 +550,14 @@ fn mean_value_weights(input: &Input) -> Option<Weights> {
                 _ => merged.push((j, w)),
             }
         }
-        ok &= merged.iter().all(|&(_, w)| w.is_finite() && w > 0.0);
+        if !merged.iter().all(|&(_, w)| w.is_finite() && w > 0.0) {
+            for neighbour in &mut merged {
+                neighbour.1 = 1.0;
+            }
+        }
         *list = merged;
     }
-    ok.then_some(weights)
+    weights
 }
 
 /// Equal weights: Tutte's barycentric map (quad-surface-meshing 2.3, 6.3 step 6).
@@ -927,18 +974,21 @@ mod tests {
         for &v in border {
             shared[v as usize] = Some(v);
         }
-        let mut ridge_edges: Vec<(EdgeKey, u32)> = (0..border.len())
+        let mut border_edges: Vec<(EdgeKey, Along)> = (0..border.len())
             .map(|k| {
                 let ridge = corners.iter().rposition(|&c| c <= k).unwrap_or(0);
-                (key(border[k], border[(k + 1) % border.len()]), ridge as u32)
+                (
+                    key(border[k], border[(k + 1) % border.len()]),
+                    Along::Ridge(ridge as u32),
+                )
             })
             .collect();
-        ridge_edges.sort_unstable();
+        border_edges.sort_unstable();
         Input {
             points,
             triangles,
             shared,
-            ridge_edges,
+            border_edges,
         }
     }
 
@@ -1050,6 +1100,31 @@ mod tests {
         }
     }
 
+    // quad-surface-meshing 6.3, step 6: where a mean value weight cannot
+    // be had, only that point's neighbours weigh the same; elsewhere the
+    // weights stay, and the map is made.
+    #[test]
+    fn equal_weights_only_where_mean_value_weights_cannot_be_had() {
+        let (mut points, triangles, border) = square(4);
+        // Point (1, 1) on point (2, 1): the edge between them has no
+        // length, and their two triangles no area.
+        points[6] = points[7];
+        let input = square_patch((points, triangles, border));
+        let weights = mean_value_weights(&input);
+        for v in [6, 7] {
+            assert!(
+                weights[v].iter().all(|&(_, w)| w == 1.0),
+                "{v}: {:?}",
+                weights[v]
+            );
+        }
+        let far = &weights[18];
+        assert!(far.iter().any(|&(_, w)| w != far[0].1), "{far:?}");
+        let (_, sides) = conditions(&input).unwrap();
+        let flat = map_to_square(&input, &sides).unwrap();
+        assert!(folded_triangles(&input, &flat).is_empty());
+    }
+
     /// A quarter of a cylinder of radius 1 and height 1, `k` triangles
     /// around and `k` up, with its points of the border in order.
     fn quarter_cylinder(k: u32) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
@@ -1141,7 +1216,7 @@ mod tests {
         );
         // A border that is not a ridge everywhere.
         let mut input = square_patch(square(2));
-        input.ridge_edges.remove(0);
+        input.border_edges.remove(0);
         assert_eq!(
             obstacle(&input).unwrap(),
             "a part of its border is not a ridge"
@@ -1178,8 +1253,8 @@ mod tests {
         );
         // A ridge that ends inside the patch.
         let mut input = square_patch(square(2));
-        input.ridge_edges.push((key(1, 4), 7));
-        input.ridge_edges.sort_unstable();
+        input.border_edges.push((key(1, 4), Along::Ridge(7)));
+        input.border_edges.sort_unstable();
         assert_eq!(
             obstacle(&input).unwrap(),
             "ridge 7 runs inside the patch, not along its border"
