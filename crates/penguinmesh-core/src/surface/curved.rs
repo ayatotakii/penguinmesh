@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::TriMesh;
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::ridge::RidgeGraph;
+use crate::surface::ridge_curve::RidgeCurves;
 use crate::topology::{same_edge, sorted_sides};
 use crate::volume::predicates::orient;
 
@@ -18,17 +19,36 @@ pub struct CurvedSurface {
     /// The normals at the corners of every triangle, each taken in the
     /// patch of the triangle (guide 6.4, "the normals of the points").
     normals: Vec<[Vec3; 3]>,
-    /// Whether edge `k` of a triangle, from corner `k` to corner `k + 1`,
-    /// stays straight: it is on the border of its patch.
-    straight: Vec<[bool; 3]>,
+    /// How edge `k` of a triangle, from corner `k` to corner `k + 1`, is
+    /// curved.
+    edges: Vec<[Edge; 3]>,
     /// Whether the points on a triangle go onto the curved surface.
     curved: Vec<bool>,
 }
 
+/// The curve over an edge of a triangle (guide 6.4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Edge {
+    /// From the positions and normals of its ends, as PN triangles do.
+    Normals,
+    /// The edge itself: on the border of a patch, where no curve is shared
+    /// with the other side.
+    Straight,
+    /// The curve of a ridge, by its two inner control points from the
+    /// first corner of the edge to the second.
+    Ridge([Vec3; 2]),
+}
+
 impl CurvedSurface {
     /// The curved surface over `mesh`, whose patches are those of `graph`.
-    /// Only the triangles of patches for which `wanted` holds are curved.
-    pub fn new(mesh: &TriMesh, graph: &RidgeGraph, wanted: impl Fn(usize) -> bool) -> Self {
+    /// The triangles of patches for which `wanted` holds are curved, and
+    /// those with an edge of a curved ridge, of `curves`.
+    pub fn new(
+        mesh: &TriMesh,
+        graph: &RidgeGraph,
+        curves: &RidgeCurves,
+        wanted: impl Fn(usize) -> bool,
+    ) -> Self {
         let patch_of = |t: usize| graph.triangle_patch[t];
         // Guide 6.4: the normal of a point in a patch is the mean of the
         // normals of the patch's triangles at it, weighted by their angles
@@ -52,6 +72,16 @@ impl CurvedSurface {
         let point: BTreeMap<(u32, u32), (Option<Vec3>, bool)> = around
             .into_iter()
             .map(|(key, (sum, triangles))| {
+                // Guide 6.4, "the normal at the points of a ridge": without
+                // its part along the tangent of a curved ridge, so that the
+                // tangent plane holds the tangent.
+                let sum = match curves.tangent(key.0) {
+                    Some(t) => {
+                        let along = dot(sum, t);
+                        [0, 1, 2].map(|k| sum[k] - along * t[k])
+                    }
+                    None => sum,
+                };
                 let length = norm(sum);
                 let normal = (length > 0.0).then(|| sum.map(|x| x / length));
                 (key, (normal, is_flat(mesh, &triangles)))
@@ -74,7 +104,7 @@ impl CurvedSurface {
 
         let mut surface = CurvedSurface {
             normals: Vec::with_capacity(mesh.triangles.len()),
-            straight: Vec::with_capacity(mesh.triangles.len()),
+            edges: Vec::with_capacity(mesh.triangles.len()),
             curved: Vec::with_capacity(mesh.triangles.len()),
         };
         for (t, corners) in mesh.triangles.iter().enumerate() {
@@ -84,13 +114,33 @@ impl CurvedSurface {
             // Guide 6.4: the points on a triangle whose corners are all flat
             // stay where they are.
             let flat = (0..3).all(|k| at(k).is_some_and(|(_, flat)| flat));
-            let curved = wanted(patch as usize) && !flat && normals.iter().all(Option::is_some);
-            surface.normals.push(normals.map(|n| n.unwrap_or([0.0; 3])));
-            surface.straight.push([0, 1, 2].map(|k| {
+            let smooth = wanted(patch as usize) && !flat && normals.iter().all(Option::is_some);
+            let mut edges = [0, 1, 2].map(|k| {
                 let (a, b) = (corners[k], corners[(k + 1) % 3]);
-                border.contains(&(a.min(b), a.max(b)))
-            }));
-            surface.curved.push(curved);
+                match curves.edge(a, b) {
+                    Some(control) => Edge::Ridge(control),
+                    None if border.contains(&(a.min(b), a.max(b))) => Edge::Straight,
+                    None => Edge::Normals,
+                }
+            });
+            let on_ridge = edges.iter().any(|edge| matches!(edge, Edge::Ridge(_)));
+            // Guide 6.4: a triangle that is not curved itself, with an edge
+            // of a curved ridge, gets its own normal at all corners: only
+            // that edge is curved, and the points move in its plane.
+            let own = (!smooth && on_ridge).then(|| mesh.unit_normal(t)).flatten();
+            if own.is_some() {
+                for edge in &mut edges {
+                    if *edge == Edge::Normals {
+                        *edge = Edge::Straight;
+                    }
+                }
+            }
+            surface.normals.push(match own {
+                Some(n) => [n; 3],
+                None => normals.map(|n| n.unwrap_or([0.0; 3])),
+            });
+            surface.edges.push(edges);
+            surface.curved.push(smooth || own.is_some());
         }
         surface
     }
@@ -109,7 +159,7 @@ impl CurvedSurface {
         }
         let p = mesh.corners(t);
         let weights = barycentric(p, q)?;
-        Some(pn_point(p, self.normals[t], self.straight[t], weights))
+        Some(pn_point(p, self.normals[t], self.edges[t], weights))
     }
 }
 
@@ -152,19 +202,29 @@ fn barycentric(p: [Vec3; 3], q: Vec3) -> Option<[f64; 3]> {
 
 /// The point at the weights `w` of the cubic Bézier triangle over the
 /// corners `p` with the normals `n` (guide 6.4; Vlachos et al. 2001,
-/// section 3.1). An edge `k` that is `straight` has its two control points
-/// at its thirds.
-fn pn_point(p: [Vec3; 3], n: [Vec3; 3], straight: [bool; 3], w: [f64; 3]) -> Vec3 {
+/// section 3.1), whose edges are curved as `edges` say. It is the first
+/// corner plus differences from it, so that a coordinate all control
+/// points share stays exactly as it is.
+fn pn_point(p: [Vec3; 3], n: [Vec3; 3], edges: [Edge; 3], w: [f64; 3]) -> Vec3 {
     // The control point on the edge from corner i to corner j, near i.
     let near = |i: usize, j: usize| -> Vec3 {
-        let edge = if j == (i + 1) % 3 { i } else { j };
-        let lift = if straight[edge] {
-            0.0
-        } else {
-            dot(sub(p[j], p[i]), n[i])
-        };
-        [0, 1, 2].map(|k| (2.0 * p[i][k] + p[j][k] - lift * n[i][k]) / 3.0)
+        let forward = j == (i + 1) % 3;
+        match edges[if forward { i } else { j }] {
+            Edge::Ridge([first, second]) => {
+                if forward {
+                    first
+                } else {
+                    second
+                }
+            }
+            Edge::Straight => [0, 1, 2].map(|k| p[i][k] + (p[j][k] - p[i][k]) / 3.0),
+            Edge::Normals => {
+                let lift = dot(sub(p[j], p[i]), n[i]);
+                [0, 1, 2].map(|k| p[i][k] + ((p[j][k] - p[i][k]) - lift * n[i][k]) / 3.0)
+            }
+        }
     };
+    let from = |q: Vec3| sub(q, p[0]);
     let edges = [
         near(0, 1),
         near(1, 0),
@@ -172,18 +232,20 @@ fn pn_point(p: [Vec3; 3], n: [Vec3; 3], straight: [bool; 3], w: [f64; 3]) -> Vec
         near(2, 1),
         near(2, 0),
         near(0, 2),
-    ];
+    ]
+    .map(from);
+    let (p1, p2) = (from(p[1]), from(p[2]));
     let centre: Vec3 = [0, 1, 2].map(|k| {
         let e = edges.iter().map(|c| c[k]).sum::<f64>() / 6.0;
-        let v = (p[0][k] + p[1][k] + p[2][k]) / 3.0;
+        let v = (p1[k] + p2[k]) / 3.0;
         e + (e - v) / 2.0
     });
     let [a, b, c] = w;
-    // The Bernstein polynomials of degree three, with their control points.
-    let terms: [(f64, Vec3); 10] = [
-        (a * a * a, p[0]),
-        (b * b * b, p[1]),
-        (c * c * c, p[2]),
+    // The Bernstein polynomials of degree three, with their control points
+    // as differences from the first corner.
+    let terms: [(f64, Vec3); 9] = [
+        (b * b * b, p1),
+        (c * c * c, p2),
         (3.0 * a * a * b, edges[0]),
         (3.0 * a * b * b, edges[1]),
         (3.0 * b * b * c, edges[2]),
@@ -192,7 +254,13 @@ fn pn_point(p: [Vec3; 3], n: [Vec3; 3], straight: [bool; 3], w: [f64; 3]) -> Vec
         (3.0 * c * a * a, edges[5]),
         (6.0 * a * b * c, centre),
     ];
-    [0, 1, 2].map(|k| terms.iter().map(|(weight, point)| weight * point[k]).sum())
+    [0, 1, 2].map(|k| {
+        p[0][k]
+            + terms
+                .iter()
+                .map(|(weight, point)| weight * point[k])
+                .sum::<f64>()
+    })
 }
 
 #[cfg(test)]
@@ -202,7 +270,7 @@ mod tests {
 
     fn surface_of(mesh: &TriMesh) -> (RidgeGraph, CurvedSurface) {
         let graph = RidgeSet::detect(mesh, &RidgeOptions::default()).graph(mesh);
-        let curved = CurvedSurface::new(mesh, &graph, |_| true);
+        let curved = CurvedSurface::new(mesh, &graph, &RidgeCurves::default(), |_| true);
         (graph, curved)
     }
 
@@ -351,7 +419,7 @@ mod tests {
         // Without ridges a cube folds inside its patch: it is not flat
         // there, but the edges of its border stay straight.
         let graph = RidgeSet::default().graph(&mesh);
-        let curved = CurvedSurface::new(&mesh, &graph, |_| true);
+        let curved = CurvedSurface::new(&mesh, &graph, &RidgeCurves::default(), |_| true);
         assert!(curved.any());
         let t = 0;
         let p = mesh.corners(t);

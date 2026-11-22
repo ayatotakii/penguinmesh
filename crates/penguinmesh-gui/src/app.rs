@@ -2508,6 +2508,10 @@ impl App {
             }
             let some_locked = locks.iter().any(|&locked| locked) && !all_locked;
             let was_locked = all_locked;
+            let curves = chosen.iter().filter(|&&r| document.ridge_curved(r)).count();
+            let was_curved = !chosen.is_empty() && curves == chosen.len();
+            let some_curved = curves > 0 && !was_curved;
+            let mut curved = was_curved;
             // Whether the selected ridges differ in a setting: its field
             // then shows a dash instead of the value of the first one.
             let differ = |value: &dyn Fn(usize) -> f64| {
@@ -2592,6 +2596,14 @@ impl App {
                         "A locked ridge keeps its segments and growth: changing the size under \
                          Grid points or the settings of several ridges at once leaves it alone."
                     });
+                ui.add(egui::Checkbox::new(&mut curved, "Curved").indeterminate(some_curved))
+                    .on_hover_text(
+                        "The ridge becomes a curve through its points, and its grid points \
+                         are put on the curve: a circle of few edges comes out round. The \
+                         line of the ridge is drawn along its edges, the grid points where \
+                         the mesh will have them. Ridges in a straight line stay as they \
+                         are. Turn it off for a ridge with turns that are to stay sharp.",
+                    );
                 let label = if chosen.len() > 1 {
                     format!("Delete {} ridges", chosen.len())
                 } else {
@@ -2620,6 +2632,9 @@ impl App {
                 }
                 if locked != was_locked {
                     document.set_ridges_locked(&chosen, locked);
+                }
+                if curved != was_curved {
+                    document.set_ridges_curved(&chosen, curved);
                 }
                 // (With only some locked, a click ticks the box: all are locked.)
             }

@@ -111,7 +111,8 @@ pub struct Part {
     pub transform: Transform,
     /// Whether the points of the surface mesh go onto the curved surface
     /// made from the part's triangles, rather than onto its flat triangles
-    /// (guide 6.4). On unless turned off.
+    /// (guide 6.4). A new part starts without; a file that does not say
+    /// is of the time when parts started with it.
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub curved: bool,
     /// Size of the surface when the part was made: ridges refer to its
@@ -499,7 +500,7 @@ impl Project {
             opacity: 1.0,
             mesh_size: None,
             transform: Transform::IDENTITY,
-            curved: true,
+            curved: false,
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),

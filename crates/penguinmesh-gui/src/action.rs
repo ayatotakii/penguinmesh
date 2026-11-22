@@ -64,6 +64,8 @@ pub enum Action {
     RidgeGrowth(Vec<u32>, f64),
     ResetRidges(Vec<u32>),
     LockRidges(Vec<u32>, bool),
+    /// Whether ridges become curves through their points.
+    CurveRidges(Vec<u32>, bool),
     /// Name a ridge; an empty name takes the name away.
     NameRidge(u32, String),
     /// Set the layers on sides of ridges, by the ridge's number and the
@@ -202,6 +204,8 @@ impl fmt::Display for Action {
             ResetRidges(ridges) => write!(f, "reset-ridges {}", list(ridges)),
             LockRidges(ridges, true) => write!(f, "lock-ridges {}", list(ridges)),
             LockRidges(ridges, false) => write!(f, "unlock-ridges {}", list(ridges)),
+            CurveRidges(ridges, true) => write!(f, "curve-ridges {}", list(ridges)),
+            CurveRidges(ridges, false) => write!(f, "straighten-ridges {}", list(ridges)),
             NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
             AlignLayers(ridges) => write!(f, "align-layers {}", list(ridges)),
             RidgeLayers(sides, setting) => {
@@ -429,6 +433,8 @@ impl std::str::FromStr for Action {
             "align-layers" => AlignLayers(a.list()?),
             "lock-ridges" => LockRidges(a.list()?, true),
             "unlock-ridges" => LockRidges(a.list()?, false),
+            "curve-ridges" => CurveRidges(a.list()?, true),
+            "straighten-ridges" => CurveRidges(a.list()?, false),
             "name-ridge" => NameRidge(a.value()?, a.text()?),
             "ridge-layers" => {
                 let word = a.text()?;
@@ -567,6 +573,8 @@ mod tests {
             ResetRidges(vec![1]),
             LockRidges(vec![0, 2], true),
             LockRidges(vec![0], false),
+            CurveRidges(vec![4, 6], false),
+            CurveRidges(vec![4], true),
             NameRidge(5, "inlet rim".into()),
             NameRidge(5, String::new()),
             RidgeLayers(

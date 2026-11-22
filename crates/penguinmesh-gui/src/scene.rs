@@ -9,7 +9,6 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
-use penguinmesh_core::spacing::RidgePoints;
 use penguinmesh_core::surface::{Quads, SurfaceMesh};
 use penguinmesh_core::volume::VolumeMesh;
 use penguinmesh_core::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg};
@@ -502,19 +501,19 @@ impl Scene {
 
     /// Set the grid points on the ridges, one entry per ridge. The end
     /// points of open ridges are corners, which are shown as such.
-    pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[RidgePoints]) {
+    pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[Vec<[f64; 3]>]) {
         self.grid_points.clear();
-        for (ridge, grid) in graph.ridges.iter().zip(ridges) {
+        for (ridge, points) in graph.ridges.iter().zip(ridges) {
             if !self.is_shown(ridge.points[0]) {
                 continue;
             }
-            let n = grid.points.len();
+            let n = points.len();
             let inner = if ridge.is_closed() {
                 0..n - 1
             } else {
                 1..n - 1
             };
-            for &point in &grid.points[inner] {
+            for &point in &points[inner] {
                 self.grid_points.push(PointInstance {
                     position: self.to_local(point).to_array(),
                     kind: PointInstance::GRID_POINT,

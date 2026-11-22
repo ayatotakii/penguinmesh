@@ -601,9 +601,9 @@ enum ProjectAction {
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
         /// Whether the points of the parts' surface mesh go onto the curved
-        /// surface made from their triangles (true, as parts start), or
-        /// stay on the flat triangles (false). Ridges and flat faces stay as
-        /// they are either way.
+        /// surface made from their triangles (true), or stay on the flat
+        /// triangles (false, as parts start). Flat faces stay as they are
+        /// either way; whether ridges are curved is set by --ridge-curved.
         #[arg(long, value_name = "true|false", requires = "part")]
         curved: Option<bool>,
         /// Largest edge length in the patches of parts without a mesh size
@@ -665,6 +665,12 @@ enum ProjectAction {
         /// Unlock the ridges.
         #[arg(long, requires = "ridge")]
         unlock: bool,
+        /// Whether the ridges become curves through their points, on which
+        /// their grid points are put (true, as ridges start), or stay the
+        /// lines of edges they are (false). Ridges in a straight line stay
+        /// as they are either way.
+        #[arg(long, value_name = "true|false", requires = "ridge")]
+        ridge_curved: Option<bool>,
     },
 }
 
@@ -1286,6 +1292,12 @@ fn surface_inputs(
             .lines()
             .iter()
             .map(|line| line.layers)
+            .collect(),
+        ridge_curved: input
+            .ridges
+            .lines()
+            .iter()
+            .map(|line| line.curved)
             .collect(),
         corner_angle_deg: input.corner_angle,
         gradation: settings
@@ -1945,6 +1957,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             growth,
             lock,
             unlock,
+            ridge_curved,
         } => {
             let (mut project, mut assembly) = open_project(&path)?;
             let sized = mesh_size.is_some() || no_mesh_size;
@@ -2035,6 +2048,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     rule.locked = true;
                 }
                 ridges.set_rule(i, rule);
+                if let Some(curved) = ridge_curved {
+                    ridges.set_curved(i, curved);
+                }
             }
             // Report mistakes such as a negative size before writing.
             ridges.check(mesh)?;

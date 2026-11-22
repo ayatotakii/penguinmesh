@@ -184,17 +184,26 @@ pub fn check_surface(
     let oriented = groups.iter().all(|g| g.len() != 2 || g[0].1 != g[1].1);
     let has_edge = |a: u32, b: u32| directed.binary_search_by(|e| e.0.cmp(&key(a, b))).is_ok();
 
+    // Guide 5.2, R1: the grid points are where they were put, those of
+    // curved ridges on their curves (6.4).
+    let ridge_curved = options.curved_ridges(graph);
+    let curves = super::ridge_curve::RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
+    let places = curves.grid_points(mesh, graph, grid);
     let ridge_points_kept = result.ridge_points.len() == grid.len()
-        && result.ridge_points.iter().zip(grid).all(|(points, grid)| {
-            points.len() == grid.points.len()
-                && points
-                    .iter()
-                    .zip(&grid.points)
-                    .all(|(&v, p)| out.points.get(v as usize) == Some(p))
-                && points
-                    .windows(2)
-                    .all(|w| w[0] == w[1] || has_edge(w[0], w[1]))
-        });
+        && result
+            .ridge_points
+            .iter()
+            .zip(&places)
+            .all(|(points, places)| {
+                points.len() == places.len()
+                    && points
+                        .iter()
+                        .zip(places)
+                        .all(|(&v, p)| out.points.get(v as usize) == Some(p))
+                    && points
+                        .windows(2)
+                        .all(|w| w[0] == w[1] || has_edge(w[0], w[1]))
+            });
 
     let boundary = boundary_edges(triangles.iter().copied(), &result.ridge_points);
     // The size field, as the triangles off the layers were made with: the
@@ -246,7 +255,8 @@ pub fn check_surface(
     // input, measured at the point of it over the nearest point of the
     // input; to the input itself where it is not curved.
     let whole = Bvh::new((0..mesh.triangles.len()).map(|t| mesh.corners(t)).collect());
-    let curved = super::curved::CurvedSurface::new(mesh, graph, |patch| options.is_curved(patch));
+    let curved =
+        super::curved::CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
     let away = |p: Vec3| {
         whole
             .nearest_triangle(p)

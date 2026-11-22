@@ -1323,8 +1323,10 @@ fn connected_faces_are_removed_from_a_part() {
 fn a_part_can_stay_on_its_flat_triangles() {
     let dir = workdir("flat_triangles");
     ok(&["project", "import", "p.pmesh.json", "tetra.stl"], &dir);
+    // A part starts on its flat triangles; the file says so, as a file
+    // that does not is of the time when parts started curved.
     let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
-    assert!(!text.contains("\"curved\""), "{text}");
+    assert!(text.contains("\"curved\": false"), "{text}");
     let done = ok(
         &[
             "project",
@@ -1356,5 +1358,85 @@ fn a_part_can_stay_on_its_flat_triangles() {
     assert!(!text.contains("\"curved\""), "{text}");
     let error = fails(&["project", "set", "p.pmesh.json", "--part", "tetra"], &dir);
     assert!(error.contains("--curved"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Guide 6.4: a ridge becomes a curve through its points unless it is set
+// to stay as it is; the grid points of a rim then lie on the polygon.
+#[test]
+fn a_ridge_can_stay_the_line_of_edges_it_is() {
+    let dir = workdir("ridge_curved");
+    let sample = sample();
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "set", "p.pmesh.json", "--size", "0.1"]);
+    let listed: serde_json::Value =
+        serde_json::from_str(&run(&["ridges", "p.pmesh.json", "--json"])).unwrap();
+    let rim = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ridge| ridge["closed"] == true)
+        .unwrap()["id"]
+        .to_string();
+    // How far the points of the surface mesh at the rims are from the
+    // cylinder of radius 0.3 about (1, 0.5).
+    let off = |name: &str| -> f64 {
+        run(&["surface", "p.pmesh.json", "--ascii", "-o", name]);
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        let mut lines = text.lines().skip_while(|line| !line.starts_with("POINTS"));
+        let count: usize = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let values: Vec<f64> = lines
+            .flat_map(|line| line.split_whitespace())
+            .take(3 * count)
+            .map(|word| word.parse().unwrap())
+            .collect();
+        values
+            .chunks(3)
+            .filter(|p| p[2] == 1.0 || p[2] == 1.7)
+            .map(|p| (((p[0] - 1.0).powi(2) + (p[1] - 0.5).powi(2)).sqrt() - 0.3).abs())
+            .filter(|d| *d < 0.01)
+            .fold(0.0, f64::max)
+    };
+    let curved = off("curved.vtk");
+    assert!(curved < 1e-6, "{curved}");
+    let all = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ridge| ridge["closed"] == true)
+        .map(|ridge| ridge["id"].to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--ridge",
+        &all,
+        "--ridge-curved",
+        "false",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(text.contains("\"curved\": false"), "{text}");
+    // The polygon of 32 sides is 0.3 (1 - cos(5.625 deg)) = 1.4e-3 inside.
+    let straight = off("straight.vtk");
+    assert!(straight > 1e-3, "{straight}");
+    run(&[
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--ridge",
+        &rim,
+        "--ridge-curved",
+        "true",
+    ]);
     std::fs::remove_dir_all(dir).unwrap();
 }

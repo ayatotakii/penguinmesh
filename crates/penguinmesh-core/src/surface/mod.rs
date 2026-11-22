@@ -15,6 +15,7 @@ mod dominant;
 mod layer_setting;
 mod layers;
 mod operations;
+mod ridge_curve;
 pub(crate) mod size_field;
 mod structured;
 mod working_mesh;
@@ -34,6 +35,7 @@ use layers::LayerCorner;
 pub use layers::{
     LayerEnd, LayerPreview, SideLayers, layer_grid, layer_preview, meeting_layers, ridge_sides,
 };
+use ridge_curve::RidgeCurves;
 
 use operations::{
     collapse_short_edges, fixed_valence, flip_for_angles, flip_for_valence, smooth,
@@ -155,6 +157,10 @@ pub struct SurfaceOptions {
     /// the mesh go onto the curved surface made from the triangles of the
     /// input (guide 6.4); empty for every patch.
     pub patch_curved: Vec<bool>,
+    /// For every ridge, in the order of the ridges, whether it becomes a
+    /// curve through its points, on which its grid points are put (guide
+    /// 6.4); empty for every ridge.
+    pub ridge_curved: Vec<bool>,
     /// For every ridge, in the order of the ridges, the layers on its two
     /// sides; empty for none (theory: layers 5.1, input 5).
     pub layers: Vec<RidgeLayers>,
@@ -191,6 +197,7 @@ impl SurfaceOptions {
             dominant_smoothing: Self::DEFAULT_DOMINANT_SMOOTHING,
             quads: Quads::default(),
             patch_curved: Vec::new(),
+            ridge_curved: Vec::new(),
             layers: Vec::new(),
             corner_angle_deg: RidgeOptions::default().corner_angle_deg,
             gradation: Self::DEFAULT_GRADATION,
@@ -203,6 +210,17 @@ impl SurfaceOptions {
     /// 6.4). Those of a patch kept as it is do not.
     pub fn is_curved(&self, patch: usize) -> bool {
         !self.is_kept(patch) && self.patch_curved.get(patch).copied().unwrap_or(true)
+    }
+
+    /// For every ridge of `graph`, whether it becomes a curve (guide 6.4):
+    /// as it is set, and not on the border of a patch that is kept as it
+    /// is, whose border is the edges of the input.
+    pub fn curved_ridges(&self, graph: &RidgeGraph) -> Vec<bool> {
+        kept_ridges(graph, &self.patch_method)
+            .iter()
+            .enumerate()
+            .map(|(r, kept)| !kept && self.ridge_curved.get(r).copied().unwrap_or(true))
+            .collect()
     }
 
     /// Whether the faces of a patch are kept as they are.
@@ -831,8 +849,11 @@ pub fn generate_surface_watched(
             *v = new_index[*v as usize];
         }
     }
-    // Step 4: the points go onto the curved surface (guide 6.4).
-    let curved = CurvedSurface::new(mesh, graph, |patch| options.is_curved(patch));
+    // Step 4: the points go onto the curved surface, and the grid points
+    // of the curved ridges onto their curves (guide 6.4).
+    let ridge_curved = options.curved_ridges(graph);
+    let curves = RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
+    let curved = CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
     if curved.any() {
         let place = |patch: u32, p: Vec3| {
             let (q, _, local) = surface[patch as usize].nearest_triangle(p)?;
@@ -841,6 +862,16 @@ pub fn generate_surface_watched(
         };
         lift_points(&mut out, &triangle_patch, &ridge_points, place);
     }
+    if curves.any() {
+        for (points, places) in ridge_points
+            .iter()
+            .zip(curves.grid_points(mesh, graph, grid))
+        {
+            for (&v, place) in points.iter().zip(places) {
+                out.points[v as usize] = place;
+            }
+        }
+    }
     Ok(SurfaceMesh {
         mesh: out,
         triangle_patch,
@@ -848,6 +879,20 @@ pub fn generate_surface_watched(
         quads,
         layers: layer_mesh,
     })
+}
+
+/// Where the grid points of the ridges are in a surface mesh made with
+/// `options`: on the curves of the curved ridges, and where they are in
+/// `grid` on the others (guide 6.4). `grid` has the grid points of every
+/// ridge of `graph`, on its edges.
+pub fn grid_points_on_curves(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    grid: &[RidgePoints],
+    options: &SurfaceOptions,
+) -> Vec<Vec<Vec3>> {
+    let ridge_curved = options.curved_ridges(graph);
+    RidgeCurves::new(mesh, graph, |r| ridge_curved[r]).grid_points(mesh, graph, grid)
 }
 
 /// Move the points of `mesh`, a surface mesh whose triangles are in the
@@ -1819,7 +1864,9 @@ mod tests {
         assert_eq!(quads.regular_points, 1.0);
         for p in &result.mesh.points {
             let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
-            assert!(r > 0.995 && r <= 1.0 + 1e-12, "{p:?}");
+            // The arcs at the ends are curves through their points, which
+            // follow the circle to a part in a thousand million.
+            assert!(r > 0.995 && r <= 1.0 + 1e-9, "{p:?}");
         }
     }
 

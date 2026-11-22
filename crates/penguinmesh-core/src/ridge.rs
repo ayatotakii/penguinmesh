@@ -144,6 +144,19 @@ pub struct RidgeLine {
     /// The layers on its two sides (theory: layers 5.1, input 5).
     #[serde(default, skip_serializing_if = "RidgeLayers::is_empty")]
     pub layers: RidgeLayers,
+    /// Whether the ridge becomes a curve through its points, on which its
+    /// grid points are put (guide 6.4). A ridge with turns that are meant
+    /// to stay sharp is better left as it is.
+    #[serde(default = "curved", skip_serializing_if = "is_curved")]
+    pub curved: bool,
+}
+
+fn curved() -> bool {
+    true
+}
+
+fn is_curved(curved: &bool) -> bool {
+    *curved
 }
 
 impl RidgeLine {
@@ -154,6 +167,7 @@ impl RidgeLine {
             points,
             rule: RidgeRule::default(),
             layers: RidgeLayers::default(),
+            curved: true,
         }
     }
 
@@ -309,6 +323,11 @@ impl RidgeSet {
     /// Set how a ridge is divided into grid segments.
     pub fn set_rule(&mut self, ridge: usize, rule: RidgeRule) {
         self.0[ridge].rule = rule;
+    }
+
+    /// Set whether a ridge becomes a curve through its points.
+    pub fn set_curved(&mut self, ridge: usize, curved: bool) {
+        self.0[ridge].curved = curved;
     }
 
     /// Set the layers on the sides of a ridge.
@@ -499,14 +518,19 @@ impl RidgeSet {
         let mut next_id = self.next_id();
         // The first piece keeps the number and the name of the ridge.
         let mut piece = |line: &RidgeLine, first: bool, points: &[u32]| {
+            // Every piece is curved or not as the ridge was.
             if first {
                 RidgeLine {
                     name: line.name.clone(),
+                    curved: line.curved,
                     ..RidgeLine::new(line.id, points.to_vec())
                 }
             } else {
                 next_id += 1;
-                RidgeLine::new(next_id - 1, points.to_vec())
+                RidgeLine {
+                    curved: line.curved,
+                    ..RidgeLine::new(next_id - 1, points.to_vec())
+                }
             }
         };
         let mut lines = Vec::with_capacity(self.0.len());
@@ -1216,6 +1240,9 @@ pub struct RidgeInfo {
     /// The layers on its sides, where they are known.
     #[serde(skip_serializing_if = "RidgeLayers::is_empty")]
     pub layers: RidgeLayers,
+    /// Whether the ridge becomes a curve, where it is known.
+    #[serde(skip_serializing_if = "is_curved")]
+    pub curved: bool,
     /// Where the ridge is, to tell ridges apart without a picture.
     pub bounds: BoundingBox,
 }
@@ -1252,6 +1279,7 @@ impl RidgeReport {
     pub fn set_layers(&mut self, ridges: &RidgeSet) {
         for (info, line) in self.ridges.iter_mut().zip(ridges.lines()) {
             info.layers = line.layers;
+            info.curved = line.curved;
         }
     }
 
@@ -1300,6 +1328,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
             left,
             right,
             layers: RidgeLayers::default(),
+            curved: true,
             bounds,
         }
     });

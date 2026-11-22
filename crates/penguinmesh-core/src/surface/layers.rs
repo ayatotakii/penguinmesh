@@ -2966,6 +2966,7 @@ mod tests {
             if !self.curved {
                 let patches = self.ridges.graph(&self.mesh).patches.len();
                 options.patch_curved = vec![false; patches];
+                options.ridge_curved = vec![false; self.ridges.len()];
             }
             options
         }

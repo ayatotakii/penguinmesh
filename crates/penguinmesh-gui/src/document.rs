@@ -30,8 +30,8 @@ use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
     LayerPreview, LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck,
-    SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, layer_preview,
-    meeting_layers, ridge_sides, structured_grid_obstacles,
+    SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, grid_points_on_curves,
+    layer_preview, meeting_layers, ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -456,7 +456,15 @@ impl Document {
             patch_opacity[patch as usize] = opacity[mesh.triangles[t][0] as usize];
         }
         self.scene = Scene::with_quads(mesh, &self.assembly.quads, &self.graph, opacity);
-        self.scene.set_grid(&self.graph, &self.layered_grid);
+        // The grid points are drawn where the mesh will have them: those of
+        // curved ridges on their curves, off the lines of the ridges.
+        let places = grid_points_on_curves(
+            &self.assembly.mesh,
+            &self.graph,
+            &self.layered_grid,
+            &self.surface_options(),
+        );
+        self.scene.set_grid(&self.graph, &places);
         self.scene
             .set_layers(&self.layer_preview.faces, &patch_opacity);
         self.patch_opacity = patch_opacity;
@@ -622,6 +630,12 @@ impl Document {
                 .lines()
                 .iter()
                 .map(|line| line.layers)
+                .collect(),
+            ridge_curved: self
+                .ridges()
+                .lines()
+                .iter()
+                .map(|line| line.curved)
                 .collect(),
             corner_angle_deg: self.corner_angle,
             gradation: self.surface_growth,
@@ -1041,6 +1055,7 @@ impl Document {
             RidgeGrowth(ids, ratio) => self.set_ridge_growth(&self.ridges_at(ids)?, *ratio),
             ResetRidges(ids) => self.reset_ridge_rules(&self.ridges_at(ids)?),
             LockRidges(ids, locked) => self.set_ridges_locked(&self.ridges_at(ids)?, *locked),
+            CurveRidges(ids, curved) => self.set_ridges_curved(&self.ridges_at(ids)?, *curved),
             NameRidge(id, name) => self.set_ridge_name(self.ridges_at(&[*id])?[0], name)?,
             AlignLayers(ids) => {
                 self.align_layers(&self.ridges_at(ids)?)?;
@@ -1108,6 +1123,23 @@ impl Document {
     pub fn end_drag(&mut self) {
         self.journal.settle();
         self.dragging = None;
+    }
+
+    /// Whether a ridge becomes a curve through its points (guide 6.4).
+    pub fn ridge_curved(&self, ridge: usize) -> bool {
+        self.ridges().lines()[ridge].curved
+    }
+
+    /// Set whether ridges become curves through their points, on which
+    /// their grid points are put, or stay the lines of edges they are.
+    pub fn set_ridges_curved(&mut self, ridges: &[usize], curved: bool) {
+        self.journal
+            .action(&Action::CurveRidges(self.ridge_ids(ridges), curved));
+        self.change_ridges(None, |all| {
+            for &ridge in ridges {
+                all.set_curved(ridge, curved);
+            }
+        });
     }
 
     /// How a ridge is divided, in the direction of its points.
@@ -2253,15 +2285,43 @@ mod tests {
 
     // A part can leave its surface mesh on its flat triangles, with undo.
     #[test]
-    fn a_part_can_stay_flat_with_undo() {
+    fn a_part_can_be_curved_with_undo() {
+        // A part starts on its flat triangles.
         let mut doc = sample();
-        assert!(doc.project().parts[0].curved);
-        assert!(doc.surface_options().patch_curved.iter().all(|&c| c));
-        doc.set_part_curved(0, false);
         assert!(!doc.project().parts[0].curved);
         assert!(doc.surface_options().patch_curved.iter().all(|&c| !c));
-        doc.undo();
+        doc.set_part_curved(0, true);
         assert!(doc.project().parts[0].curved);
+        assert!(doc.surface_options().patch_curved.iter().all(|&c| c));
+        doc.undo();
+        assert!(!doc.project().parts[0].curved);
+    }
+
+    // Guide 6.4: a ridge is curved unless set otherwise; the grid points
+    // are drawn where the mesh will have them, off the edges of a curved
+    // ridge that is not straight.
+    #[test]
+    fn a_ridge_can_stay_straight_with_undo() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        let rim = (0..doc.graph.ridges.len())
+            .find(|&r| doc.graph.ridges[r].is_closed())
+            .unwrap();
+        assert!(doc.ridge_curved(rim));
+        let curved = doc.scene.grid_points.clone();
+        doc.set_ridges_curved(&[rim], false);
+        assert!(!doc.ridge_curved(rim));
+        assert!(!doc.surface_options().ridge_curved[rim]);
+        let straight = doc.scene.grid_points.clone();
+        assert_eq!(curved.len(), straight.len());
+        let moved = curved
+            .iter()
+            .zip(&straight)
+            .filter(|(a, b)| a.position != b.position)
+            .count();
+        assert!(moved > 0);
+        doc.undo();
+        assert!(doc.ridge_curved(rim));
     }
 
     // A patch hidden in the surface mesh stays hidden while the ridges
