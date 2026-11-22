@@ -567,13 +567,27 @@ pub(super) fn plan_ends(
     if layered.is_empty() {
         return Ok(out);
     }
-    // (ridge, end) -> (the setting whose heights go on it, the ridge it is of)
-    let mut ends: BTreeMap<(usize, usize), (LayerSetting, u32)> = BTreeMap::new();
+    // (ridge, end) -> (the setting whose heights go on it, the ridge it is
+    // of, the sine of the angle of its corner)
+    let mut ends: BTreeMap<(usize, usize), (LayerSetting, u32, f64)> = BTreeMap::new();
     // The ends whose heights are the layers of a structured grid, with the
     // patch: all of them must fit (layers 6.6).
     let mut of_grids: BTreeMap<(usize, usize), (u32, u32)> = BTreeMap::new();
     for meeting in layer_ends(mesh, graph, options, layered.keys().copied())? {
         if let Some(patch) = meeting.grid {
+            // Layers 6.6: at 180 degrees or more there is no place at the
+            // heights of the layers on the ridge beside.
+            if meeting.sine.partial_cmp(&0.0) != Some(Ordering::Greater) {
+                return Err(Error::Patches(vec![(
+                    patch,
+                    format!(
+                        "cannot have its layers as a structured grid: ridges {} and {} meet \
+                         at 180 degrees or more, where the layers of one cannot end on the \
+                         other",
+                        graph.ridges[meeting.ridge].id, graph.ridges[meeting.on].id
+                    ),
+                )]));
+            }
             let most = of_grids
                 .entry((meeting.on, meeting.end))
                 .or_insert((patch, 0));
@@ -583,15 +597,16 @@ pub(super) fn plan_ends(
         let setting = meeting.setting;
         match ends.get_mut(&(meeting.on, meeting.end)) {
             // Layers 6.2: layers from both sides of a ridge that differ in
-            // their number only share the heights of the one with more.
-            Some((old, old_id))
+            // their number only share the places of the one with more, or
+            // of the patch that comes first.
+            Some((old, old_id, old_sine))
                 if old.first_height == setting.first_height && old.growth == setting.growth =>
             {
                 if setting.layers > old.layers {
-                    (*old, *old_id) = (setting, id);
+                    (*old, *old_id, *old_sine) = (setting, id, meeting.sine);
                 }
             }
-            Some((_, old_id)) => {
+            Some((_, old_id, _)) => {
                 return Err(Error::InvalidInput(format!(
                     "the layers of ridges {old_id} and {id} end on the same end of ridge {} \
                      with different first heights or growths; give them the same",
@@ -599,7 +614,7 @@ pub(super) fn plan_ends(
                 )));
             }
             None => {
-                ends.insert((meeting.on, meeting.end), (setting, id));
+                ends.insert((meeting.on, meeting.end), (setting, id, meeting.sine));
             }
         }
     }
@@ -607,9 +622,15 @@ pub(super) fn plan_ends(
     // Layers 6.2: the heights from the two ends must leave the ridge
     // between them; the higher end gives way, one height at a time.
     for r in 0..graph.ridges.len() {
+        // Layers 6.2: at s_k / sin θ along the ridge, a point is s_k
+        // high above the ridge with the layers.
         let heights = |end: usize| {
-            ends.get(&(r, end))
-                .map(|(setting, _)| setting.distances()[1..].to_vec())
+            ends.get(&(r, end)).map(|(setting, _, sine)| {
+                setting.distances()[1..]
+                    .iter()
+                    .map(|s| if *sine > 0.0 { s / sine } else { f64::INFINITY })
+                    .collect::<Vec<f64>>()
+            })
         };
         let (start, end) = (heights(0), heights(1));
         if start.is_none() && end.is_none() {
@@ -685,6 +706,10 @@ pub struct LayerEnd {
     /// The ridge the heights go on, and which end of it: 0 for its start.
     pub on: usize,
     pub end: usize,
+    /// The sine of the angle of the corner, `sin θ`: the points go at the
+    /// distances `s_k / sin θ` along the ridge, where they are `s_k` high
+    /// above the ridge with the layers (layers 6.2).
+    pub sine: f64,
     /// The patch of the layers if it is a structured grid, which cannot
     /// have fewer layers in places (layers 6.6).
     pub grid: Option<u32>,
@@ -723,6 +748,7 @@ fn layer_ends(
                     (la, graph.ridges[a.ridge].id),
                     (lb, graph.ridges[b.ridge].id),
                 );
+                let sine = angle.to_radians().sin();
                 if let Ending::Against { owner_arriving } | Ending::Block { owner_arriving } =
                     ending
                 {
@@ -734,6 +760,7 @@ fn layer_ends(
                             setting: la.expect("layered"),
                             on: b.ridge,
                             end: b.start_end(),
+                            sine,
                             grid,
                         });
                     }
@@ -744,6 +771,7 @@ fn layer_ends(
                             setting: lb.expect("layered"),
                             on: a.ridge,
                             end: a.finish_end(),
+                            sine,
                             grid,
                         });
                     }
@@ -928,6 +956,12 @@ struct LoopData {
     /// At that corner, the heights the other side got (`α_max`) and the
     /// owner got (`β_max`).
     reach: Vec<(usize, usize)>,
+    /// The tilt `c` of the growth curves of each side at its start and at
+    /// its finish (layers 6.3).
+    tilts: Vec<(f64, f64)>,
+    /// For each side, how far along it every grid point is, from 0 at its
+    /// start to 1 at its finish, measured along the grid points.
+    along: Vec<Vec<f64>>,
 }
 
 /// The layers of a patch, as [`build_patch`] makes them.
@@ -1286,14 +1320,27 @@ impl<'a> Builder<'a> {
             points: vec![Self::point_of(g)],
             max: 0,
         };
+        // Layers 6.3: the tilt, between those of the two ends of the side
+        // by how far along it the point is; none on a ridge without ends.
+        let c = if lone {
+            0.0
+        } else {
+            let (at_start, at_finish) = lp.tilts[s];
+            at_start + (at_finish - at_start) * lp.along[s][i]
+        };
         let direction = unit(sub(after.at, before.at))
             .zip(unit(g.normal))
-            .and_then(|(t, n)| unit(cross(n, t)));
+            .and_then(|(t, n)| {
+                let m = unit(cross(n, t))?;
+                unit(add(m, scale(t, c)))
+            });
         let Some(d) = direction else {
             return curve;
         };
+        // Each step goes h_k away from the ridge, whatever the tilt.
+        let stretch = (1.0 + c * c).sqrt();
         let steps: Vec<f64> = (1..=setting.layers as usize)
-            .map(|k| setting.height(k))
+            .map(|k| setting.height(k) * stretch)
             .collect();
         self.grow(&mut curve, key, d, &steps);
         curve
@@ -2795,6 +2842,52 @@ fn prepare<'a>(
             });
             endings.push(ending);
         }
+        // Layers 6.3: where the layers of a side end on the side beside it,
+        // their growth curves go along that side; cot θ along the ridge
+        // for every unit away from it.
+        let cot = |s: usize| {
+            let angle = border.angles[s].map_or(0.0, f64::to_radians);
+            let c = angle.cos() / angle.sin();
+            if c.is_finite() { c } else { 0.0 }
+        };
+        let tilts = (0..n)
+            .map(|s| {
+                let finish = (s + 1) % n;
+                let at_start = match endings[s] {
+                    Some(
+                        Ending::Against {
+                            owner_arriving: false,
+                        }
+                        | Ending::Block { .. },
+                    ) => cot(s),
+                    _ => 0.0,
+                };
+                let at_finish = match endings[finish] {
+                    Some(
+                        Ending::Against {
+                            owner_arriving: true,
+                        }
+                        | Ending::Block { .. },
+                    ) => -cot(finish),
+                    _ => 0.0,
+                };
+                (at_start, at_finish)
+            })
+            .collect();
+        let along = points
+            .iter()
+            .map(|side| {
+                let mut lengths = vec![0.0];
+                for w in side.windows(2) {
+                    lengths.push(lengths[lengths.len() - 1] + norm(sub(w[1].at, w[0].at)));
+                }
+                let total = lengths[lengths.len() - 1];
+                lengths
+                    .iter()
+                    .map(|l| if total > 0.0 { l / total } else { 0.0 })
+                    .collect()
+            })
+            .collect();
         data.push(LoopData {
             walks: border.walks,
             points,
@@ -2802,6 +2895,8 @@ fn prepare<'a>(
             angles: border.angles,
             endings,
             reach,
+            tilts,
+            along,
         });
     }
     let builder = Builder {
@@ -3713,5 +3808,199 @@ mod grid_tests {
             "{error}"
         );
         assert!(error.contains("fewer layers in places"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod tilt_tests {
+    use super::tests::Case;
+    use super::*;
+    use crate::spacing::distribute_points;
+    use crate::surface::generate_surface;
+
+    fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
+        LayerSetting {
+            first_height,
+            growth,
+            layers,
+        }
+    }
+
+    /// A flat quadrilateral of height 1 over the segment from (0, 0) to
+    /// (1, 0), facing +z: its left side leans `left` along x for every unit
+    /// of y and its right side `right`, in `n` by `n` cells of two
+    /// triangles each.
+    fn leaning(n: usize, left: f64, right: f64) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        for j in 0..=n {
+            let y = j as f64 / n as f64;
+            let (from, to) = (left * y, 1.0 + right * y);
+            for i in 0..=n {
+                mesh.points
+                    .push([from + (to - from) * i as f64 / n as f64, y, 0.0]);
+            }
+        }
+        let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+        for j in 0..n {
+            for i in 0..n {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        mesh
+    }
+
+    fn has_point(mesh: &TriMesh, p: Vec3) -> bool {
+        mesh.points.iter().any(|q| norm(sub(*q, p)) < 1e-9)
+    }
+
+    // Layers 6.9 (required): layers on a side of a flat parallelogram,
+    // whose ends are at 60 and 120 degrees. The ridges beside have grid
+    // points s_k high (s_k / sin θ along them), every point of the layers
+    // is s_k high, and the growth curves go along the ridges beside.
+    #[test]
+    fn layers_lean_as_the_ridges_beside_them() {
+        let lean = 60f64.to_radians().cos() / 60f64.to_radians().sin();
+        let mut case = Case::new(leaning(4, lean, lean), 0.1);
+        case.curved = false;
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.01, 1.2, 5);
+        case.layer(bottom, layers);
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        for (x, ridge) in [
+            (0.0, case.ridge(|p| (p[0] - lean * p[1]).abs() < 1e-12)),
+            (
+                1.0,
+                case.ridge(|p| (p[0] - 1.0 - lean * p[1]).abs() < 1e-12),
+            ),
+        ] {
+            for &h in &s[1..] {
+                let want = [x + lean * h, h, 0.0];
+                assert!(
+                    grid[ridge]
+                        .points
+                        .iter()
+                        .any(|p| norm(sub(*p, want)) < 1e-9),
+                    "the ridge from ({x}, 0) has no grid point {h} high"
+                );
+            }
+        }
+        for x in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            for &h in &s[1..] {
+                assert!(
+                    has_point(&result.mesh, [x + lean * h, h, 0.0]),
+                    "no point {h} high on the curve from ({x}, 0)"
+                );
+            }
+        }
+        let layers_check = check.layers.expect("layers");
+        assert_eq!(layers_check.not_convex, 0);
+        assert_eq!(layers_check.quads, 10 * 5, "{layers_check:#?}");
+        // Parallelograms of 60 degrees all along.
+        let sine = 60f64.to_radians().sin();
+        assert!(
+            (layers_check.min_scaled_jacobian - sine).abs() < 1e-9,
+            "{layers_check:#?}"
+        );
+    }
+
+    // Layers 6.9 (required): on a flat trapezium, whose ends are at 60 and
+    // 90 degrees, the tilt of the growth curves goes from one end's to the
+    // other's in proportion to the length along the ridge, and every point
+    // of the layers is s_k high.
+    #[test]
+    fn the_lean_of_layers_goes_from_one_end_to_the_other() {
+        let lean = 60f64.to_radians().cos() / 60f64.to_radians().sin();
+        let mut case = Case::new(leaning(4, lean, 0.0), 0.1);
+        case.curved = false;
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let layers = setting(0.01, 1.2, 5);
+        case.layer(bottom, layers);
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        let right = case.ridge(|p| p[0] == 1.0);
+        for &h in &s[1..] {
+            assert!(
+                grid[right]
+                    .points
+                    .iter()
+                    .any(|p| norm(sub(*p, [1.0, h, 0.0])) < 1e-9),
+                "the upright ridge has no grid point {h} high"
+            );
+        }
+        for x in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            for &h in &s[1..] {
+                assert!(
+                    has_point(&result.mesh, [x + lean * (1.0 - x) * h, h, 0.0]),
+                    "no point {h} high on the curve from ({x}, 0)"
+                );
+            }
+        }
+        assert_eq!(check.layers.expect("layers").quads, 10 * 5);
+    }
+
+    // Layers 6.9 (required): on a parallelogram made as a structured grid,
+    // the lines of the grid do not turn at the outer edge of the layers:
+    // every edge is along the bottom or along the leaning sides.
+    #[test]
+    fn the_lines_of_a_leaning_grid_do_not_turn_at_the_layers() {
+        let angle = 60f64.to_radians();
+        let lean = angle.cos() / angle.sin();
+        let mut case = Case::new(leaning(4, lean, lean), 0.1);
+        case.curved = false;
+        case.grids = vec![0];
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 5));
+        let (result, check, _) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        assert_eq!(result.mesh.triangles.len(), 2 * result.quads.corners.len());
+        assert_eq!(result.layers.quads.len(), 5 * 10);
+        let mut worst = 0f64;
+        for corners in &result.quads.corners {
+            for e in 0..4 {
+                let (a, b) = (corners[e] as usize, corners[(e + 1) % 4] as usize);
+                let d = sub(result.mesh.points[b], result.mesh.points[a]);
+                let length = norm(d);
+                let off_bottom = (d[1] / length).abs();
+                let off_side = ((d[0] * angle.sin() - d[1] * angle.cos()) / length).abs();
+                worst = worst.max(off_bottom.min(off_side));
+            }
+        }
+        assert!(worst < 1e-6, "an edge {worst} (sine) off both directions");
+    }
+
+    // Layers 6.6: in a structured grid, layers cannot end at a corner of
+    // 180 degrees or more.
+    #[test]
+    fn layers_of_a_grid_cannot_end_at_a_corner_turned_outwards() {
+        let mesh = TriMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.8, 1.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 3], [3, 1, 2]],
+        };
+        let mut case = Case::new(mesh, 0.1);
+        case.curved = false;
+        case.grids = vec![0];
+        let side = case.ridge(|p| p[1] <= 1.0 && p[0] <= 0.8);
+        case.layer(side, setting(0.01, 1.2, 3));
+        let graph = case.ridges.graph(&case.mesh);
+        let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+        let error = generate_surface(&case.mesh, &graph, &grid, &case.options())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("patch 0 cannot have its layers as a structured grid"),
+            "{error}"
+        );
+        assert!(error.contains("180 degrees or more"), "{error}");
     }
 }
