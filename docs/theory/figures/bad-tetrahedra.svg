@@ -41,6 +41,6 @@
 <circle cx="723.1" cy="163.4" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
 <circle cx="625.1" cy="160.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
 <text x="630.0" y="30.0" text-anchor="middle" fill="#1f2933" font-weight="bold">スリバー(薄片)</text>
-<text x="630.0" y="225.0" text-anchor="middle" fill="#d6336c" font-weight="normal">辺の長さはそろっているのに</text>
+<text x="630.0" y="225.0" text-anchor="middle" fill="#d6336c" font-weight="normal">短い辺がないのに</text>
 <text x="630.0" y="243.0" text-anchor="middle" fill="#d6336c" font-weight="normal">体積がほぼ 0、二面角が 0° と 180° に近い</text>
 </svg>
