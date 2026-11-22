@@ -902,7 +902,7 @@ mod tests {
         let slab = box_surface([0.0, 0.0, 0.0], [3.0, 1.0, 0.2]).unwrap();
         assert!(recovered(&slab).1.is_empty());
         // The points of a sphere all lie on one sphere.
-        let sphere = sphere_surface([0.0; 3], 1.0).unwrap();
+        let sphere = sphere_surface([0.0; 3], 1.0, crate::primitive::SPHERE_SUBDIVISIONS).unwrap();
         let (_, missing) = recovered(&sphere);
         assert!(
             missing.is_empty(),

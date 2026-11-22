@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::math::Vec3;
-use crate::primitive::{box_surface, sphere_surface};
+use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
 use crate::surface::{PatchMethod, Quads, kept_ridges};
@@ -162,8 +162,25 @@ pub enum Source {
     Imported { id: u32, from: PathBuf },
     /// A box between two opposite corners.
     Box { min: Vec3, max: Vec3 },
-    /// A sphere.
-    Sphere { center: Vec3, radius: f64 },
+    /// A sphere, made of 20 * 4^subdivisions triangles (see
+    /// [`sphere_surface`]).
+    Sphere {
+        center: Vec3,
+        radius: f64,
+        #[serde(
+            default = "sphere_subdivisions",
+            skip_serializing_if = "is_sphere_subdivisions"
+        )]
+        subdivisions: u32,
+    },
+}
+
+fn sphere_subdivisions() -> u32 {
+    SPHERE_SUBDIVISIONS
+}
+
+fn is_sphere_subdivisions(n: &u32) -> bool {
+    *n == SPHERE_SUBDIVISIONS
 }
 
 /// The surface of a part: its triangles, some of which may pair up into
@@ -201,7 +218,11 @@ impl Source {
     pub fn surface(&self) -> Result<PartSurface, Error> {
         match self {
             Source::Box { min, max } => Ok(box_surface(*min, *max)?.into()),
-            Source::Sphere { center, radius } => Ok(sphere_surface(*center, *radius)?.into()),
+            Source::Sphere {
+                center,
+                radius,
+                subdivisions,
+            } => Ok(sphere_surface(*center, *radius, *subdivisions)?.into()),
             Source::Imported { .. } => Err(Error::InvalidInput(
                 "the surface of an imported part is in the geometry file of its project".into(),
             )),

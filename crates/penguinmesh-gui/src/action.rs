@@ -11,6 +11,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::Source;
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
@@ -138,8 +139,12 @@ impl fmt::Display for Action {
             AddShape(Source::Box { min, max }) => {
                 write!(f, "add-box {} {}", list(min), list(max))
             }
-            AddShape(Source::Sphere { center, radius }) => {
-                write!(f, "add-sphere {} {radius}", list(center))
+            AddShape(Source::Sphere {
+                center,
+                radius,
+                subdivisions,
+            }) => {
+                write!(f, "add-sphere {} {radius} {subdivisions}", list(center))
             }
             // Files are added by `import`.
             AddShape(Source::Imported { from: file, .. }) => {
@@ -148,8 +153,19 @@ impl fmt::Display for Action {
             SetShape(part, Source::Box { min, max }) => {
                 write!(f, "set-box {part} {} {}", list(min), list(max))
             }
-            SetShape(part, Source::Sphere { center, radius }) => {
-                write!(f, "set-sphere {part} {} {radius}", list(center))
+            SetShape(
+                part,
+                Source::Sphere {
+                    center,
+                    radius,
+                    subdivisions,
+                },
+            ) => {
+                write!(
+                    f,
+                    "set-sphere {part} {} {radius} {subdivisions}",
+                    list(center)
+                )
             }
             SetShape(part, Source::Imported { from: file, .. }) => {
                 write!(f, "set-file {part} {}", quoted_path(file))
@@ -273,6 +289,16 @@ impl Args<'_> {
             .ok_or_else(|| "something is missing at the end".to_string())
     }
 
+    /// A value at the end that older logs do not have: `default` there.
+    fn or<T: std::str::FromStr>(&mut self, default: T) -> Result<T, String> {
+        match self.words.next() {
+            None => Ok(default),
+            Some(word) => word
+                .parse()
+                .map_err(|_| format!("'{word}' is not understood")),
+        }
+    }
+
     fn value<T: std::str::FromStr>(&mut self) -> Result<T, String> {
         let word = self.text()?;
         word.parse()
@@ -346,6 +372,7 @@ impl std::str::FromStr for Action {
             "add-sphere" => AddShape(Source::Sphere {
                 center: a.triple()?,
                 radius: a.value()?,
+                subdivisions: a.or(SPHERE_SUBDIVISIONS)?,
             }),
             "set-box" => SetShape(
                 a.value()?,
@@ -359,6 +386,7 @@ impl std::str::FromStr for Action {
                 Source::Sphere {
                     center: a.triple()?,
                     radius: a.value()?,
+                    subdivisions: a.or(SPHERE_SUBDIVISIONS)?,
                 },
             ),
             "set-file" => SetShape(
@@ -490,6 +518,7 @@ mod tests {
             Source::Sphere {
                 center: [0.0, -0.0, 3.5],
                 radius: 0.7,
+                subdivisions: 3,
             },
         ];
         let mut actions = vec![

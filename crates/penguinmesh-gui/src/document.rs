@@ -241,6 +241,8 @@ enum Setting {
     Layers,
     /// Where a part is placed.
     Transform(usize),
+    /// The dimensions of a box or sphere.
+    Shape(usize),
 }
 
 impl Document {
@@ -1522,7 +1524,10 @@ impl Document {
     /// Give a box or a sphere other dimensions. Its ridges are detected
     /// again. This can be undone.
     pub fn set_shape(&mut self, part: usize, source: Source) -> Result<(), String> {
-        self.journal.action(&Action::SetShape(part, source.clone()));
+        self.journal.setting(
+            &format!("shape {part}"),
+            &Action::SetShape(part, source.clone()),
+        );
         if matches!(source, Source::Imported { .. }) {
             return Err("only boxes and spheres can be changed".into());
         }
@@ -1540,7 +1545,8 @@ impl Document {
             .set_ridges(part, &mesh, ridges)
             .map_err(|e| e.to_string())?;
         state.surfaces[part] = Arc::new(mesh.into());
-        self.change(None, |current| *current = state);
+        // A value dragged changes the shape many times: one step to undo.
+        self.change(Some(Setting::Shape(part)), |current| *current = state);
         Ok(())
     }
 
@@ -1898,6 +1904,7 @@ impl Document {
         Source::Sphere {
             center,
             radius: round(5.0 * radius.max(1.0e-9)),
+            subdivisions: penguinmesh_core::primitive::SPHERE_SUBDIVISIONS,
         }
     }
 

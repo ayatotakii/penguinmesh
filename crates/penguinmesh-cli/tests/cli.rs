@@ -649,7 +649,18 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
         "0.5,0.5,0.5",
         "--radius",
         "10",
+        "--subdivisions",
+        "2",
     ]);
+    // 20 * 4^2 triangles.
+    let listed = run(&["project", "list", "p.pmesh.json"]);
+    assert!(listed.contains("split 2 times"), "{listed}");
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.contains("sphere") && line.contains(" 320 ")),
+        "{listed}"
+    );
     run(&["project", "rename", "p.pmesh.json", "sphere", "outer"]);
     run(&["project", "hide", "p.pmesh.json", "outer"]);
     run(&[

@@ -12,6 +12,7 @@ use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::{SURFACE_EXTENSIONS, VOLUME_EXTENSIONS};
+use penguinmesh_core::primitive::MAX_SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
@@ -165,8 +166,6 @@ pub struct App {
     /// The name being typed for the selected part, and which part it was
     /// started for.
     part_name: Option<(usize, String)>,
-    /// The dimensions being typed for the selected box or sphere.
-    shape: Option<(usize, Source)>,
     /// One scale factor for x, y and z.
     uniform_scale: bool,
     /// The layers to set when a patch is ticked for ridges that have none
@@ -232,7 +231,6 @@ impl App {
             faces: BTreeSet::new(),
             face_patches: None,
             part_name: None,
-            shape: None,
             uniform_scale: true,
             layer_setting: None,
             show_fewer: false,
@@ -420,7 +418,6 @@ impl App {
     fn clear_interaction(&mut self) {
         self.selected.clear();
         self.part_name = None;
-        self.shape = None;
         if let Some(document) = &self.document {
             self.part = self
                 .part
@@ -476,7 +473,6 @@ impl App {
         // The triangles of the parts after it are numbered again.
         self.clear_patches();
         self.part_name = None;
-        self.shape = None;
         self.message = format!("Removed {name}");
         self.clear_interaction();
     }
@@ -942,7 +938,6 @@ impl App {
                     if row.clicked() {
                         self.part = (self.part != Some(i)).then_some(i);
                         self.part_name = None;
-                        self.shape = None;
                     }
                     row.context_menu(|ui| {
                         if ui
@@ -953,7 +948,6 @@ impl App {
                             ui.close();
                             self.part = Some(i);
                             self.part_name = None;
-                            self.shape = None;
                             go_to = Some(Mode::Geometry);
                         }
                         if ui
@@ -1361,7 +1355,6 @@ impl App {
                         Ok(part) => {
                             self.part = Some(part);
                             self.part_name = None;
-                            self.shape = None;
                             format!("Added {}", document.project().parts[part].name)
                         }
                         Err(e) => self.messages.fail("Could not add the shape", e),
@@ -1536,49 +1529,77 @@ impl App {
                         remove = Some(i);
                     }
                 });
+                // The dimensions of a box or sphere: the part follows a value
+                // while it is dragged, as one step to undo.
                 if matches!(part.source, Source::Box { .. } | Source::Sphere { .. }) {
-                    let (_, shape) = self.shape.get_or_insert_with(|| (i, part.source.clone()));
+                    let mut shape = part.source.clone();
                     let speed = f64::from(document.scene.radius) * 0.005;
-                    let coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+                    let mut settled = false;
+                    let mut coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
                         ui.horizontal(|ui| {
                             ui.label(label);
                             for x in v.iter_mut() {
-                                ui.add(egui::DragValue::new(x).speed(speed).max_decimals(6));
+                                let field =
+                                    ui.add(egui::DragValue::new(x).speed(speed).max_decimals(6));
+                                settled |= field.drag_stopped() || field.lost_focus();
                             }
                         });
                     };
-                    match shape {
+                    match &mut shape {
                         Source::Box { min, max } => {
                             coordinates(ui, "Min", min);
                             coordinates(ui, "Max", max);
                         }
-                        Source::Sphere { center, radius } => {
+                        Source::Sphere {
+                            center,
+                            radius,
+                            subdivisions,
+                        } => {
                             coordinates(ui, "Centre", center);
                             ui.horizontal(|ui| {
                                 ui.label("Radius");
-                                ui.add(
+                                let field = ui.add(
                                     egui::DragValue::new(radius)
                                         .speed(speed)
-                                        .range(0.0..=f64::INFINITY)
+                                        .range(1.0e-9..=f64::INFINITY)
                                         .max_decimals(6),
                                 );
+                                settled |= field.drag_stopped() || field.lost_focus();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Triangles");
+                                let count = |n: u32| 20 * 4usize.pow(n);
+                                egui::ComboBox::from_id_salt(("sphere subdivisions", i))
+                                    .selected_text(count(*subdivisions).to_string())
+                                    .show_ui(ui, |ui| {
+                                        for n in 0..=MAX_SPHERE_SUBDIVISIONS {
+                                            ui.selectable_value(
+                                                subdivisions,
+                                                n,
+                                                format!("{} (split {n} times)", count(n)),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "How many triangles the sphere is made of: the 20 \
+                                         triangles of an icosahedron, each split into four \
+                                         again and again, with the new points pushed out onto \
+                                         the sphere.",
+                                    );
                             });
                         }
                         Source::Imported { .. } => {}
                     }
-                    let edited = *shape != part.source;
-                    if ui
-                        .add_enabled(edited, egui::Button::new("Apply"))
-                        .on_hover_text("Make the shape again with these dimensions.")
-                        .clicked()
-                    {
-                        let shape = shape.clone();
+                    if shape != part.source {
                         self.message = match document.set_shape(i, shape) {
                             Ok(()) => format!("Changed {}", part.name),
                             Err(e) => self.messages.fail("Could not change the shape", e),
                         };
-                        self.shape = None;
                         changed = true;
+                    }
+                    if settled {
+                        document.end_drag();
                     }
                 }
                 // Where the part is placed (ADR 0012). The part follows a
@@ -1619,7 +1640,6 @@ impl App {
                 Ok(copy) => {
                     self.part = Some(copy);
                     self.part_name = None;
-                    self.shape = None;
                     format!("Added {}", document.project().parts[copy].name)
                 }
                 Err(e) => self.messages.fail("Could not duplicate the part", e),
@@ -2775,7 +2795,6 @@ impl App {
                             .and_then(|pointer| pick_triangle(document.mesh(), pointer))
                             .and_then(|t| document.part_of_triangle(t));
                         self.part_name = None;
-                        self.shape = None;
                         self.message = match self.part {
                             Some(part) => {
                                 format!("Selected part {}", document.project().parts[part].name)

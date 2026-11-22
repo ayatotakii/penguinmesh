@@ -812,7 +812,7 @@ mod tests {
     #[test]
     fn the_space_between_a_box_and_a_sphere_is_filled() {
         let outer = box_surface([-3.0, -3.0, -3.0], [3.0, 3.0, 3.0]).unwrap();
-        let inner = sphere_surface([0.0; 3], 1.0).unwrap();
+        let inner = sphere_surface([0.0; 3], 1.0, crate::primitive::SPHERE_SUBDIVISIONS).unwrap();
         let surface = together(&outer, &inner);
         let mesh = fill(&surface, &plain()).unwrap();
         let check = check_volume(&surface, &mesh, &VolumeOptions::default());
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn the_same_surface_gives_the_same_mesh() {
-        let surface = sphere_surface([0.0; 3], 1.0).unwrap();
+        let surface = sphere_surface([0.0; 3], 1.0, crate::primitive::SPHERE_SUBDIVISIONS).unwrap();
         assert_eq!(
             fill(&surface, &plain()).unwrap(),
             fill(&surface, &plain()).unwrap()

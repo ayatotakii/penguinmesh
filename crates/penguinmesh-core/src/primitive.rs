@@ -7,9 +7,12 @@ use crate::math::Vec3;
 use crate::{Error, TriMesh};
 
 /// How often the triangles of the icosahedron are split into four to make
-/// a sphere: 20 * 4^5 = 20480 triangles, which stay within 0.02 % of the
-/// radius from the true sphere.
-const SPHERE_LEVELS: u32 = 5;
+/// a sphere unless told otherwise: 20 * 4^5 = 20480 triangles, which stay
+/// within 0.02 % of the radius from the true sphere.
+pub const SPHERE_SUBDIVISIONS: u32 = 5;
+
+/// The most splits a sphere may have: 20 * 4^7 = 327680 triangles.
+pub const MAX_SPHERE_SUBDIVISIONS: u32 = 7;
 
 /// Box between two opposite corners, two triangles per face, facing out.
 pub fn box_surface(min: Vec3, max: Vec3) -> Result<TriMesh, Error> {
@@ -40,12 +43,20 @@ pub fn box_surface(min: Vec3, max: Vec3) -> Result<TriMesh, Error> {
     Ok(TriMesh { points, triangles })
 }
 
-/// Sphere: an icosahedron whose triangles are split into four several
-/// times, with the new points pushed out onto the sphere. Facing out.
-pub fn sphere_surface(center: Vec3, radius: f64) -> Result<TriMesh, Error> {
+/// Sphere: an icosahedron whose triangles are split into four
+/// `subdivisions` times, with the new points pushed out onto the sphere:
+/// 20 * 4^subdivisions triangles. Facing out.
+pub fn sphere_surface(center: Vec3, radius: f64, subdivisions: u32) -> Result<TriMesh, Error> {
     if !(radius.is_finite() && radius > 0.0 && center.iter().all(|x| x.is_finite())) {
         return Err(Error::InvalidInput(format!(
             "the sphere needs a positive radius, not {radius}"
+        )));
+    }
+    if subdivisions > MAX_SPHERE_SUBDIVISIONS {
+        return Err(Error::InvalidInput(format!(
+            "a sphere is split {subdivisions} times; at most {MAX_SPHERE_SUBDIVISIONS} \
+             ({} triangles)",
+            20 * 4usize.pow(MAX_SPHERE_SUBDIVISIONS)
         )));
     }
     let unit = |p: Vec3| {
@@ -92,7 +103,7 @@ pub fn sphere_surface(center: Vec3, radius: f64) -> Result<TriMesh, Error> {
         [8, 6, 7],
         [9, 8, 1],
     ];
-    for _ in 0..SPHERE_LEVELS {
+    for _ in 0..subdivisions {
         let mut middles: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         let mut middle = |a: u32, b: u32, points: &mut Vec<Vec3>| {
             *middles.entry((a.min(b), a.max(b))).or_insert_with(|| {
@@ -146,8 +157,8 @@ mod tests {
     #[test]
     fn sphere_is_closed_faces_out_and_is_round() {
         let (center, radius) = ([1.0, -2.0, 0.5], 3.0);
-        let mesh = sphere_surface(center, radius).unwrap();
-        assert_eq!(mesh.triangles.len(), 20 * 4usize.pow(SPHERE_LEVELS));
+        let mesh = sphere_surface(center, radius, SPHERE_SUBDIVISIONS).unwrap();
+        assert_eq!(mesh.triangles.len(), 20 * 4usize.pow(SPHERE_SUBDIVISIONS));
         let report = analyze_topology(&mesh, 30.0);
         assert_eq!(report.boundary_edges, 0);
         assert_eq!(report.misoriented_edges, 0);
@@ -160,6 +171,17 @@ mod tests {
     #[test]
     fn shapes_without_size_are_rejected() {
         assert!(box_surface([0.0; 3], [1.0, 0.0, 1.0]).is_err());
-        assert!(sphere_surface([0.0; 3], 0.0).is_err());
+        assert!(sphere_surface([0.0; 3], 0.0, SPHERE_SUBDIVISIONS).is_err());
+    }
+
+    // The number of splits is chosen: each one makes four triangles of one.
+    #[test]
+    fn a_sphere_has_as_many_triangles_as_it_is_split() {
+        for subdivisions in 0..=2 {
+            let mesh = sphere_surface([0.0; 3], 1.0, subdivisions).unwrap();
+            assert_eq!(mesh.triangles.len(), 20 * 4usize.pow(subdivisions));
+            assert_eq!(analyze_topology(&mesh, 30.0).boundary_edges, 0);
+        }
+        assert!(sphere_surface([0.0; 3], 1.0, MAX_SPHERE_SUBDIVISIONS + 1).is_err());
     }
 }

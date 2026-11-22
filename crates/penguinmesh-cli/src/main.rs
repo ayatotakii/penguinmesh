@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
+use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{Assembly, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
@@ -296,6 +297,11 @@ enum ProjectAction {
         center: Vec<f64>,
         #[arg(long, value_name = "LENGTH")]
         radius: f64,
+        /// How often the triangles of the icosahedron it starts from are
+        /// split into four: the sphere has 20 * 4^N triangles (5: 20480,
+        /// 7 at most).
+        #[arg(long, value_name = "N", default_value_t = SPHERE_SUBDIVISIONS)]
+        subdivisions: u32,
         /// Name of the part. Default: sphere.
         #[arg(long)]
         name: Option<String>,
@@ -1492,6 +1498,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project: path,
             center,
             radius,
+            subdivisions,
             name,
             mesh_size,
         } => {
@@ -1499,6 +1506,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let source = Source::Sphere {
                 center: vec3(&center)?,
                 radius,
+                subdivisions,
             };
             let part = add_shape(&mut project, name.as_deref(), source, mesh_size)?;
             let done = format!("added the sphere '{}'", project.parts[part].name);
@@ -2178,7 +2186,11 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
         let source = match part.source {
             Source::Imported { from, .. } => format!("imported from {}", from.display()),
             Source::Box { min, max } => format!("box {min:?} to {max:?}"),
-            Source::Sphere { center, radius } => format!("sphere at {center:?}, radius {radius}"),
+            Source::Sphere {
+                center,
+                radius,
+                subdivisions,
+            } => format!("sphere at {center:?}, radius {radius}, split {subdivisions} times"),
         };
         let size = part
             .mesh_size

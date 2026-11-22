@@ -171,6 +171,7 @@ mod tests {
             Source::Sphere {
                 center: [1.0, 1.0, 0.5],
                 radius: 6.0,
+                subdivisions: 3,
             },
         )
         .unwrap();
