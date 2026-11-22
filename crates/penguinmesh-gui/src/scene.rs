@@ -216,13 +216,14 @@ impl Scene {
                 )
         };
         let Some(first) = points().next() else {
-            return Camera::fit(self.radius);
+            return Camera::fit_to(self.radius, self.origin, self.origin, self.radius);
         };
         let (min, max) = points().fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
         let radius = 0.5 * (max - min).length();
         Camera::fit_to(
             self.radius,
-            0.5 * (min + max),
+            self.origin,
+            self.origin + (0.5 * (min + max)).as_dvec3(),
             radius.max(1e-6 * self.radius),
         )
     }

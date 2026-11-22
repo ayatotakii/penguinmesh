@@ -297,8 +297,7 @@ impl App {
             && view.distance.is_finite()
             && view.distance > 0.0
         {
-            let target = glam::DVec3::from(view.target) - document.scene.origin;
-            self.camera.target = target.as_vec3();
+            self.camera.target = glam::DVec3::from(view.target);
             self.camera.distance = view.distance as f32;
             self.camera.yaw = (view.yaw_deg as f32).to_radians();
             self.camera.pitch = (view.pitch_deg as f32).to_radians().clamp(-1.55, 1.55);
@@ -398,10 +397,8 @@ impl App {
         };
         if let Some(path) = path {
             // The view goes with the project, to go on from where it was.
-            let origin = document.scene.origin;
-            let target = self.camera.target.as_dvec3() + origin;
             document.view = Some(SavedView {
-                target: target.to_array(),
+                target: self.camera.target.to_array(),
                 distance: f64::from(self.camera.distance),
                 yaw_deg: f64::from(self.camera.yaw.to_degrees()),
                 pitch_deg: f64::from(self.camera.pitch.to_degrees()),
@@ -696,10 +693,10 @@ impl App {
         self.camera = match sphere {
             Some((middle, radius)) => {
                 let scene = &document.scene;
-                let middle = (glam::DVec3::from(middle) - scene.origin).as_vec3();
                 Camera::fit_to(
                     scene.radius,
-                    middle,
+                    scene.origin,
+                    glam::DVec3::from(middle),
                     (radius as f32).max(1e-6 * scene.radius),
                 )
             }
@@ -2185,8 +2182,12 @@ impl App {
                                 );
                                 let radius = (0.5 * (high - low).length()).max(0.05 * scene.radius);
                                 let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
-                                self.camera =
-                                    Camera::fit_to(scene.radius, 0.5 * (low + high), radius);
+                                self.camera = Camera::fit_to(
+                                    scene.radius,
+                                    scene.origin,
+                                    scene.origin + (0.5 * (low + high)).as_dvec3(),
+                                    radius,
+                                );
                                 self.camera.yaw = yaw;
                                 self.camera.pitch = pitch;
                             }
@@ -2720,10 +2721,12 @@ impl App {
 
     /// The 3D view: handle the pointer, then draw.
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        // Parts may have been added since the view was fitted: the clip
-        // planes must enclose the whole scene as it is now.
+        // Parts may have changed since the view was fitted: the camera
+        // works in the frame of the scene as it is now, whose clip planes
+        // must enclose the whole of it. Its target stays where it is.
         if let Some(document) = &self.document {
             self.camera.scene_radius = document.scene.radius;
+            self.camera.origin = document.scene.origin;
         }
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
