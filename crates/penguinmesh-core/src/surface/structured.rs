@@ -40,8 +40,12 @@ pub(super) enum Vertex {
     New(u32),
 }
 
-/// What a patch is made from: its original triangles, with the grid
-/// points of its ridges put in as points (quad-surface-meshing 6.3, step 1).
+/// The triangles of a patch that are laid flat on the square: the
+/// background triangles, made as a triangle mesh of the patch
+/// (quad-surface-meshing 6.3, step 1). For asking whether a patch can be a
+/// grid, the original triangles do as well, with the grid points of the
+/// ridges put in: the conditions (6.1) are the same on both.
+#[derive(Clone)]
 pub(super) struct Input {
     pub points: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
@@ -73,9 +77,28 @@ pub(super) fn structured_grid(
     smoothing: u32,
 ) -> Result<Grid, String> {
     let fail = |what: String| format!("cannot be a structured grid: {what}");
-    let sides = conditions(input).map_err(fail)?;
+    let (inner, sides) = conditions(input).map_err(fail)?;
+    // 6.3, step 1: the inner edges that would go into a side of the square
+    // are split first.
+    let dividing = dividing_edges(input, &inner, &sides);
+    let split;
+    let input = if dividing.is_empty() {
+        input
+    } else {
+        split = split_edges(input, &dividing);
+        &split
+    };
     let flat = map_to_square(input, &sides).map_err(fail)?;
     let mut grid = grid_in_square(input, &sides, &flat).map_err(fail)?;
+    // 6.5: the points taken back lie on the background triangles; put them
+    // on the surface.
+    for (point, shared) in grid.points.iter_mut().zip(&grid.shared) {
+        if shared.is_none()
+            && let Some((on_surface, _)) = surface.nearest(*point)
+        {
+            *point = on_surface;
+        }
+    }
     // quad-surface-meshing 6.5: at least `N_r` rounds where a
     // quadrilateral is not convex.
     let rounds = if all_valid(&grid) {
@@ -101,14 +124,13 @@ pub(super) fn obstacle(input: &Input) -> Option<String> {
     conditions(input).err()
 }
 
-/// quad-surface-meshing 6.1: the four conditions, in their order. Gives
-/// the four sides of the grid (6.2).
-fn conditions(input: &Input) -> Result<[Side; 4], String> {
+/// quad-surface-meshing 6.1: the three conditions, in their order. Gives
+/// the edges inside the patch and the four sides of the grid (6.2).
+fn conditions(input: &Input) -> Result<(Vec<EdgeKey>, [Side; 4]), String> {
     let border = border_loop(input)?;
     let sides = sides_of(input, &border.points)?;
     check_sides(&sides)?;
-    check_inner_edges(input, &border.inner, &sides)?;
-    Ok(sides)
+    Ok((border.inner, sides))
 }
 
 /// The border of a patch that is a disc.
@@ -345,13 +367,12 @@ fn check_sides(sides: &[Side; 4]) -> Result<(), String> {
     }
 }
 
-/// quad-surface-meshing 6.1, condition 4 (the assumption of the theorem
-/// of 2.3): no edge inside the patch joins two points of the same ridge.
-/// A corner is a point of both ridges that meet there. Such an edge goes
-/// into a side of the square, and the triangles between it and the ridge
-/// become a segment there; a triangle with all three corners on one ridge
-/// always has one.
-fn check_inner_edges(input: &Input, inner: &[EdgeKey], sides: &[Side; 4]) -> Result<(), String> {
+/// quad-surface-meshing 6.3, step 1: the edges inside the patch that join
+/// two points of the same ridge, against the assumption of the theorem of
+/// 2.3. A corner is a point of both ridges that meet there. Such an edge
+/// goes into a side of the square, and the triangles between it and the
+/// ridge become a segment there.
+fn dividing_edges(input: &Input, inner: &[EdgeKey], sides: &[Side; 4]) -> Vec<EdgeKey> {
     // For every point, the sides it is on, as bits.
     let mut on_side = vec![0u8; input.points.len()];
     for (k, side) in sides.iter().enumerate() {
@@ -359,38 +380,33 @@ fn check_inner_edges(input: &Input, inner: &[EdgeKey], sides: &[Side; 4]) -> Res
             on_side[v as usize] |= 1 << k;
         }
     }
-    let common = |&(a, b): &EdgeKey| on_side[a as usize] & on_side[b as usize];
-    let found: Vec<&EdgeKey> = inner.iter().filter(|edge| common(edge) != 0).collect();
-    let Some(&&(a, b)) = found.first() else {
-        return Ok(());
-    };
-    let ridge = sides[common(&(a, b)).trailing_zeros() as usize].ridge;
-    let (pa, pb) = (input.points[a as usize], input.points[b as usize]);
-    let middle = [0, 1, 2].map(|c| (pa[c] + pb[c]) / 2.0);
-    let all_three = input.triangles.iter().any(|tri| {
-        tri.iter()
-            .fold(u8::MAX, |bits, &v| bits & on_side[v as usize])
-            != 0
-    });
-    Err(format!(
-        "an edge of the original surface inside the patch joins two points of ridge {ridge} \
-         (at {:.6}, {:.6}, {:.6}; {} in all){}: the triangles between such an \
-         edge and the ridge become a segment when the patch is laid flat on the square, and \
-         no grid point can be taken back through them",
-        middle[0],
-        middle[1],
-        middle[2],
-        if found.len() == 1 {
-            "1 such edge".to_string()
-        } else {
-            format!("{} such edges", found.len())
-        },
-        if all_three {
-            ", as where a triangle has all three corners on one ridge"
-        } else {
-            ""
-        },
-    ))
+    inner
+        .iter()
+        .copied()
+        .filter(|&(a, b)| on_side[a as usize] & on_side[b as usize] != 0)
+        .collect()
+}
+
+/// quad-surface-meshing 6.3, step 1: split every one of `edges` at its
+/// middle, and the triangles on both its sides in two. The new points are
+/// inside the patch, and every new edge ends at one of them.
+fn split_edges(input: &Input, edges: &[EdgeKey]) -> Input {
+    let mut out = input.clone();
+    for &(a, b) in edges {
+        let (pa, pb) = (out.points[a as usize], out.points[b as usize]);
+        let middle = out.points.len() as u32;
+        out.points.push([0, 1, 2].map(|k| 0.5 * (pa[k] + pb[k])));
+        out.shared.push(None);
+        for t in 0..out.triangles.len() {
+            let triangle = out.triangles[t];
+            if triangle.contains(&a) && triangle.contains(&b) {
+                out.triangles[t] = triangle.map(|v| if v == b { middle } else { v });
+                out.triangles
+                    .push(triangle.map(|v| if v == a { middle } else { v }));
+            }
+        }
+    }
+    out
 }
 
 /// The point of the square `[0, 1]²` at the fraction `t` of side `k`,
@@ -1026,7 +1042,7 @@ mod tests {
             }
         }
         let input = square_patch((points, triangles, border));
-        let sides = conditions(&input).unwrap();
+        let (_, sides) = conditions(&input).unwrap();
         let flat = map_to_square(&input, &sides).unwrap();
         assert!(folded_triangles(&input, &flat).is_empty());
         for p in &flat {
@@ -1174,9 +1190,9 @@ mod tests {
     // with all three corners on the same ridge becomes a segment in the
     // square, so the patch is refused, and the message names the ridge.
     #[test]
-    fn a_triangle_with_all_corners_on_one_ridge_is_refused() {
+    fn an_edge_between_two_points_of_one_ridge_is_split() {
         // Four sides; the top one is curved, and the triangle 4-5-6 lies
-        // between it and the edge from 4 to 6 (the figure of 6.1).
+        // between it and the edge from 4 to 6 (the figure of 2.3).
         let points = vec![
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -1196,26 +1212,30 @@ mod tests {
             [1, 7, 0],
         ];
         let mut input = patch(points, triangles, &[0, 1, 2, 3, 4, 5, 6, 7], &[0, 2, 3, 7]);
-        // Two segments at the bottom and at the top: 4 and 6 are points of
-        // the input only.
+        // Two segments at the bottom and at the top: 4 and 6 are not grid
+        // points.
         input.shared[4] = None;
         input.shared[6] = None;
-        let reason = obstacle(&input).unwrap();
-        assert!(
-            reason.starts_with(
-                "an edge of the original surface inside the patch joins two points of ridge 2 \
-                 (at 1.000000, 1.200000, 0.000000; 1 such edge in all), as where a triangle has \
-                 all three corners on one ridge"
-            ),
-            "{reason}"
-        );
-        let error = structured_grid(&input, &surface_of(&input), 0).unwrap_err();
-        assert_eq!(error, format!("cannot be a structured grid: {reason}"));
-        // Without the condition, the map would have a flat triangle.
-        let border = border_loop(&input).unwrap();
-        let sides = sides_of(&input, &border.points).unwrap();
+        // It is no reason against a grid (6.1 has three conditions).
+        assert_eq!(obstacle(&input), None);
+        // As it is, the map would have a flat triangle.
+        let (inner, sides) = conditions(&input).unwrap();
         let error = map_to_square(&input, &sides).unwrap_err();
         assert!(error.contains("turning over or becoming flat"), "{error}");
+        // 6.3, step 1: the edge from 4 to 6 is split at its middle, and no
+        // triangle laid flat is folded or flat.
+        let dividing = dividing_edges(&input, &inner, &sides);
+        assert_eq!(dividing, [(4, 6)]);
+        let split = split_edges(&input, &dividing);
+        assert_eq!(split.points.len(), 9);
+        assert_eq!(split.points[8], [1.0, 1.2, 0.0]);
+        assert_eq!(split.triangles.len(), 8);
+        let (inner, sides) = conditions(&split).unwrap();
+        assert!(dividing_edges(&split, &inner, &sides).is_empty());
+        let flat = map_to_square(&split, &sides).unwrap();
+        assert!(folded_triangles(&split, &flat).is_empty());
+        let grid = structured_grid(&input, &surface_of(&input), 0).unwrap();
+        assert_eq!(grid.quads.len(), 2);
         // With the triangle cut off along a straight top side, it is fine.
         input.points[4][1] = 1.0;
         input.points[5][1] = 1.0;
