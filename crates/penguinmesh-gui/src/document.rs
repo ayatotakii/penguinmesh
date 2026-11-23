@@ -41,6 +41,7 @@ use penguinmesh_core::volume::{
 };
 
 use crate::action::Action;
+use crate::clip::{Bounds, Clip, Plane, bounds_of};
 use crate::journal::Journal;
 use crate::scene::Scene;
 
@@ -68,8 +69,8 @@ pub struct GeneratedVolume {
 /// generated surface mesh, before the rest is filled (theory: layers 8.1).
 pub struct GeneratedLayers {
     pub layers: Layers,
-    /// The cells alone, for their picture.
-    cells: VolumeMesh,
+    /// The cells of every part that has some, in the order of the parts.
+    pub parts: Vec<PartLayers>,
     /// The least scaled Jacobian of the cells.
     pub min_scaled_jacobian: Option<f64>,
     /// Where the layers could not be made as they are set, in words.
@@ -94,17 +95,52 @@ impl Drop for LayersJob {
     }
 }
 
-/// Where a volume mesh is cut open for looking inside.
+/// The layers of the volume mesh on the patches of one part.
+pub struct PartLayers {
+    /// The name of the part, which tells how they are shown (see
+    /// [`Document::layer_view`]).
+    pub name: String,
+    pub prisms: usize,
+    pub hexahedra: usize,
+    /// The cells alone, for their picture.
+    cells: VolumeMesh,
+    /// The box around them.
+    bounds: Bounds,
+}
+
+/// How the layers of a part are shown in the Volume step.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Cut {
-    /// The axis the cutting plane is normal to: 0, 1 or 2 for x, y, z.
-    pub axis: usize,
-    /// The place of the plane between the two ends of the mesh, 0 to 1.
-    pub position: f64,
-    /// Keep the side with the larger coordinates instead of the smaller.
-    pub flip: bool,
-    /// How much the mesh hides what lies behind it: 1 hides everything.
-    pub opacity: f64,
+pub struct LayerView {
+    pub shown: bool,
+    /// Whether they are cut open at `clip`, or drawn whole.
+    pub clipped: bool,
+    pub clip: Clip,
+}
+
+/// What a plane cuts open for looking inside.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipTarget {
+    VolumeMesh,
+    /// The layers of the part of this name.
+    Layers(String),
+}
+
+/// The pictures of the Volume step before the rest is filled.
+struct LayerPictures {
+    /// The surface mesh, whole.
+    surface: Scene,
+    /// The faces of the surface mesh that are drawn: the cells on them
+    /// leave them to it.
+    on_surface: std::collections::HashSet<[u32; 4]>,
+    /// For every part with layers, its cells as they are drawn on the
+    /// surface mesh and as they are drawn alone, if they are shown.
+    parts: Vec<Option<[Scene; 2]>>,
+}
+
+/// The plane things are cut open at until it is moved: it faces the view
+/// as it is when a model is opened.
+fn first_clip() -> Clip {
+    Clip::across(1, 0.5).flipped()
 }
 
 /// A volume mesh being generated in the background.
@@ -268,10 +304,12 @@ pub struct Document {
     /// which are cut open as the volume mesh is: what the Volume step
     /// shows before the rest is filled.
     cut_surface: Option<Scene>,
-    /// The surface mesh alone, and the layers of the volume mesh alone,
-    /// cut open.
-    cut_surface_alone: Option<Scene>,
+    /// The layers of the volume mesh alone, cut open.
     layer_cells: Option<Scene>,
+    /// What those two are put together from.
+    layer_pictures: Option<LayerPictures>,
+    /// How the layers of the parts are shown, by the names of the parts.
+    layer_views: BTreeMap<String, LayerView>,
     /// The surface mesh was made from ridges or sizes that have changed
     /// since. It stays to look at, but nothing is made from it.
     surface_stale: bool,
@@ -279,7 +317,10 @@ pub struct Document {
     /// date, or from sizes that have changed since.
     volume_stale: bool,
     /// Where the volume mesh is cut open.
-    cut: Cut,
+    cut: Clip,
+    /// How much the cells of the volume mesh and of the layers hide what
+    /// lies behind them: 1 hides everything.
+    cell_opacity: f64,
     /// The view the project was saved with, and the view to save it with.
     pub view: Option<SavedView>,
     /// Where what is done is written down (ADR 0010).
@@ -405,19 +446,15 @@ impl Document {
             layers_problem: None,
             layers_job: None,
             cut_surface: None,
-            cut_surface_alone: None,
             layer_cells: None,
+            layer_pictures: None,
+            layer_views: BTreeMap::new(),
             surface_stale: false,
             volume_stale: false,
             view,
             journal: Journal::off(),
-            // The cut faces the view as it is when a model is opened.
-            cut: Cut {
-                axis: 1,
-                position: 0.5,
-                flip: true,
-                opacity: 1.0,
-            },
+            cut: first_clip(),
+            cell_opacity: 1.0,
             undo: Vec::new(),
             redo: Vec::new(),
             dragging: None,
@@ -738,7 +775,7 @@ impl Document {
                 ));
                 self.layers_problem = None;
                 self.layers = Some(GeneratedLayers {
-                    cells: layers.cells(),
+                    parts: self.part_layers(&layers),
                     min_scaled_jacobian: layers.min_scaled_jacobian(),
                     defects,
                     defect_lines: lines,
@@ -757,32 +794,98 @@ impl Document {
         true
     }
 
+    /// The cells of the layers, part by part: a cell is of the part of
+    /// the patch it stands over.
+    fn part_layers(&self, layers: &Layers) -> Vec<PartLayers> {
+        let all = layers.cells();
+        let kinds = [
+            all.prisms.len(),
+            all.hexahedra.len(),
+            all.layer_tets.len(),
+            all.layer_pyramids.len(),
+        ];
+        let part_of = |cell: usize| {
+            layers
+                .cell_patches
+                .get(cell)
+                .and_then(|&patch| self.part_of_patch(patch as usize))
+                .unwrap_or(0)
+        };
+        let mut found: BTreeSet<usize> = (0..kinds.iter().sum()).map(part_of).collect();
+        // Parts are told by their names: two of one name are shown as one.
+        let name_of = |part: usize| {
+            let parts = &self.state.project.parts;
+            parts.get(part).map_or(String::new(), |p| p.name.clone())
+        };
+        let mut made: Vec<PartLayers> = Vec::new();
+        while let Some(part) = found.pop_first() {
+            let name = name_of(part);
+            let same: Vec<usize> = found
+                .iter()
+                .copied()
+                .filter(|&other| name_of(other) == name)
+                .collect();
+            found.retain(|other| !same.contains(other));
+            let here = |cell: usize| part_of(cell) == part || same.contains(&part_of(cell));
+            fn of<const N: usize>(
+                cells: &[[u32; N]],
+                first: usize,
+                here: impl Fn(usize) -> bool,
+            ) -> Vec<[u32; N]> {
+                (0..cells.len())
+                    .filter(|&k| here(first + k))
+                    .map(|k| cells[k])
+                    .collect()
+            }
+            let cells = VolumeMesh {
+                points: all.points.clone(),
+                tets: Vec::new(),
+                depth: Vec::new(),
+                pyramids: Vec::new(),
+                prisms: of(&all.prisms, 0, here),
+                hexahedra: of(&all.hexahedra, kinds[0], here),
+                layer_tets: of(&all.layer_tets, kinds[0] + kinds[1], here),
+                layer_pyramids: of(&all.layer_pyramids, kinds[0] + kinds[1] + kinds[2], here),
+            };
+            let corners = (cells.prisms.iter().flatten())
+                .chain(cells.hexahedra.iter().flatten())
+                .chain(cells.layer_tets.iter().flatten())
+                .chain(cells.layer_pyramids.iter().flatten())
+                .map(|&v| cells.points[v as usize]);
+            let Some(bounds) = bounds_of(corners) else {
+                continue;
+            };
+            made.push(PartLayers {
+                name,
+                prisms: cells.prisms.len(),
+                hexahedra: cells.hexahedra.len(),
+                cells,
+                bounds,
+            });
+        }
+        made
+    }
+
     /// Make the picture of the Volume step before the rest is filled
-    /// again: the surface mesh, the layers, where they are cut open or
-    /// which patches are shown has changed.
+    /// again: the surface mesh, the layers, how they are shown or which
+    /// patches are shown has changed.
     fn redraw_layers(&mut self) {
         self.cut_surface = None;
-        self.cut_surface_alone = None;
         self.layer_cells = None;
+        self.layer_pictures = None;
         let Some(generated) = &self.generated else {
             return;
         };
         let surface = &generated.surface;
-        let clip = (
-            self.cut.axis,
-            self.cut_value(&surface.mesh.points),
-            self.cut.flip,
-        );
         let opacity = self.surface_patch_opacity();
         // The surface mesh is drawn whole, so that every patch can be
-        // picked: only the layers are cut open.
+        // picked: only the layers are cut open. The faces of the cells
+        // that lie on faces of the surface mesh that are drawn are left
+        // to the surface mesh.
         let scene = self.scene.of_surface(surface, &opacity);
-        if let Some(layers) = &self.layers {
-            // The faces of the cells that lie on faces of the surface mesh
-            // that are drawn are left to the surface mesh.
+        let mut on_surface: std::collections::HashSet<[u32; 4]> = std::collections::HashSet::new();
+        if self.layers.is_some() {
             let quad_of = surface.triangle_quads();
-            let mut on_surface: std::collections::HashSet<[u32; 4]> =
-                std::collections::HashSet::new();
             for (t, tri) in surface.mesh.triangles.iter().enumerate() {
                 let patch = surface.triangle_patch[t] as usize;
                 if opacity.get(patch).copied().unwrap_or(1.0) <= 0.0 {
@@ -796,56 +899,214 @@ impl Document {
                 key.sort_unstable();
                 on_surface.insert(key);
             }
-            let cells = self.scene.of_volume(
-                &layers.cells,
-                &[],
-                &on_surface,
-                clip.0,
-                clip.1,
-                clip.2,
-                self.cut.opacity as f32,
-            );
-            self.cut_surface = Some(scene.with_faces_of(&cells));
-            self.layer_cells = Some(self.scene.of_volume(
-                &layers.cells,
-                &[],
-                &Default::default(),
-                clip.0,
-                clip.1,
-                clip.2,
-                self.cut.opacity as f32,
-            ));
         }
-        self.cut_surface_alone = Some(scene);
+        let parts = self.layers.as_ref().map_or(0, |layers| layers.parts.len());
+        self.layer_pictures = Some(LayerPictures {
+            surface: scene,
+            on_surface,
+            parts: Vec::new(),
+        });
+        for part in 0..parts {
+            let cells = self.part_cells(part);
+            if let Some(pictures) = &mut self.layer_pictures {
+                pictures.parts.push(cells);
+            }
+        }
+        self.join_layers();
+    }
+
+    /// The pictures of the cells of one part with layers, cut open where
+    /// its plane is: on the surface mesh and alone. None if they are not
+    /// shown.
+    fn part_cells(&self, part: usize) -> Option<[Scene; 2]> {
+        let (layers, pictures) = (self.layers.as_ref()?, self.layer_pictures.as_ref()?);
+        let part = layers.parts.get(part)?;
+        let view = self.layer_view(&part.name);
+        if !view.shown {
+            return None;
+        }
+        let plane = view.clipped.then(|| view.clip.plane(&part.bounds));
+        let opacity = self.cell_opacity as f32;
+        let draw = |left_out| {
+            self.scene
+                .of_volume(&part.cells, &[], left_out, plane.as_ref(), opacity)
+        };
+        Some([draw(&pictures.on_surface), draw(&Default::default())])
+    }
+
+    /// Put the pictures of the surface mesh and of the cells together.
+    fn join_layers(&mut self) {
+        let Some(pictures) = &self.layer_pictures else {
+            return;
+        };
+        let has_layers = self.layers.is_some();
+        let on: Vec<&Scene> = pictures.parts.iter().flatten().map(|p| &p[0]).collect();
+        let alone: Vec<&Scene> = pictures.parts.iter().flatten().map(|p| &p[1]).collect();
+        self.cut_surface = has_layers.then(|| pictures.surface.with_faces_of_all(&on));
+        self.layer_cells =
+            has_layers.then(|| pictures.surface.without_faces().with_faces_of_all(&alone));
     }
 
     /// What the Volume step shows of the surface mesh and of the layers
-    /// of the volume mesh on it, the layers cut open as the volume mesh is
-    /// and the surface mesh whole, so that every patch can be picked:
-    /// either of them, or the two together, as they are asked for and
-    /// there. Faces of the layers that lie on faces of the surface mesh
-    /// are left to the surface mesh where both are drawn.
+    /// of the volume mesh on it, the layers cut open and the surface mesh
+    /// whole, so that every patch can be picked: either of them, or the
+    /// two together, as they are asked for and there. Faces of the layers
+    /// that lie on faces of the surface mesh are left to the surface mesh
+    /// where both are drawn.
     pub fn cut_surface(&self, surface: bool, layers: bool) -> Option<&Scene> {
+        let whole = self.layer_pictures.as_ref().map(|p| &p.surface);
         match (surface, layers) {
-            (true, true) => self
-                .cut_surface
-                .as_ref()
-                .or(self.cut_surface_alone.as_ref()),
-            (true, false) => self.cut_surface_alone.as_ref(),
+            (true, true) => self.cut_surface.as_ref().or(whole),
+            (true, false) => whole,
             (false, true) => self.layer_cells.as_ref(),
             (false, false) => None,
         }
     }
 
-    /// Where that picture is cut open: the axis, the coordinate of the
-    /// plane, and whether the larger coordinates are kept.
-    pub fn surface_clip(&self) -> Option<(usize, f64, bool)> {
-        let generated = self.generated.as_ref()?;
-        Some((
-            self.cut.axis,
-            self.cut_value(&generated.surface.mesh.points),
-            self.cut.flip,
-        ))
+    /// The parts that have layers of the volume mesh, in the order of the
+    /// parts.
+    pub fn layer_parts(&self) -> &[PartLayers] {
+        self.layers.as_ref().map_or(&[], |layers| &layers.parts)
+    }
+
+    /// The part whose layers a ray meets first, as they are drawn, with
+    /// how far along the ray: from `origin` in the direction `direction`
+    /// in the local frame of the scene. With `on_surface` the faces of the
+    /// cells on the surface mesh do not count, as where the surface mesh
+    /// is drawn with them.
+    pub fn pick_layers(
+        &self,
+        origin: glam::Vec3,
+        direction: glam::Vec3,
+        on_surface: bool,
+    ) -> Option<(&str, f32)> {
+        let pictures = self.layer_pictures.as_ref()?;
+        let which = if on_surface { 0 } else { 1 };
+        self.layer_parts()
+            .iter()
+            .zip(&pictures.parts)
+            .filter_map(|(part, cells)| {
+                let along = cells.as_ref()?[which].face_along(origin, direction)?;
+                Some((part.name.as_str(), along))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The box around the layers of the part of this name, if it has
+    /// any.
+    pub fn layers_bounds(&self, part: &str) -> Option<Bounds> {
+        self.clip_bounds(&ClipTarget::Layers(part.to_string()))
+    }
+
+    /// How the layers of the part of this name are shown.
+    pub fn layer_view(&self, part: &str) -> LayerView {
+        self.layer_views.get(part).copied().unwrap_or(LayerView {
+            shown: true,
+            clipped: true,
+            clip: first_clip(),
+        })
+    }
+
+    /// Show the layers of the part of this name another way.
+    pub fn set_layer_view(&mut self, part: &str, view: LayerView) {
+        let view = LayerView {
+            clip: view.clip.valid(),
+            ..view
+        };
+        if view == self.layer_view(part) {
+            return;
+        }
+        self.layer_views.insert(part.to_string(), view);
+        // Only the cells of that part are drawn again.
+        let at = self.layer_parts().iter().position(|p| p.name == part);
+        if let Some(at) = at {
+            let cells = self.part_cells(at);
+            if let Some(slot) = self
+                .layer_pictures
+                .as_mut()
+                .and_then(|pictures| pictures.parts.get_mut(at))
+            {
+                *slot = cells;
+            }
+            self.join_layers();
+            self.scene_version += 1;
+        }
+    }
+
+    /// The box around what a plane cuts open, if that is there.
+    pub fn clip_bounds(&self, target: &ClipTarget) -> Option<Bounds> {
+        match target {
+            ClipTarget::VolumeMesh => bounds_of(self.volume.as_ref()?.mesh.points.iter().copied()),
+            ClipTarget::Layers(part) => self
+                .layer_parts()
+                .iter()
+                .find(|p| p.name == *part)
+                .map(|p| p.bounds),
+        }
+    }
+
+    /// Where the volume mesh, or the layers of a part, are cut open.
+    pub fn clip(&self, target: &ClipTarget) -> Clip {
+        match target {
+            ClipTarget::VolumeMesh => self.cut,
+            ClipTarget::Layers(part) => self.layer_view(part).clip,
+        }
+    }
+
+    /// Cut the volume mesh, or the layers of a part, open somewhere else.
+    pub fn set_clip(&mut self, target: &ClipTarget, clip: Clip) {
+        match target {
+            ClipTarget::VolumeMesh => {
+                let clip = clip.valid();
+                if clip == self.cut {
+                    return;
+                }
+                self.cut = clip;
+                self.redraw_volume();
+            }
+            ClipTarget::Layers(part) => {
+                let view = self.layer_view(part);
+                self.set_layer_view(part, LayerView { clip, ..view });
+            }
+        }
+    }
+
+    /// The plane the volume mesh, or the layers of a part, are cut open
+    /// at, if they are there and cut open.
+    pub fn clip_plane(&self, target: &ClipTarget) -> Option<Plane> {
+        if let ClipTarget::Layers(part) = target {
+            let view = self.layer_view(part);
+            if !view.shown || !view.clipped {
+                return None;
+            }
+        }
+        Some(self.clip(target).plane(&self.clip_bounds(target)?))
+    }
+
+    /// How much the cells of the volume mesh and of the layers hide what
+    /// lies behind them.
+    pub fn cell_opacity(&self) -> f64 {
+        self.cell_opacity
+    }
+
+    pub fn set_cell_opacity(&mut self, opacity: f64) {
+        let opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        if opacity == self.cell_opacity {
+            return;
+        }
+        self.cell_opacity = opacity;
+        self.redraw_volume();
+        self.redraw_layers();
+        self.scene_version += 1;
+    }
+
+    /// Draw the volume mesh again, where it is cut open now.
+    fn redraw_volume(&mut self) {
+        if let Some(volume) = self.volume.take() {
+            let scene = self.volume_scene(&volume.mesh, &volume.neighbors);
+            self.volume = Some(GeneratedVolume { scene, ..volume });
+            self.scene_version += 1;
+        }
     }
 
     /// The layers on the surface that the layers of the volume mesh need
@@ -1309,62 +1570,15 @@ impl Document {
         }))
     }
 
-    pub fn cut(&self) -> Cut {
-        self.cut
-    }
-
-    /// Cut the volume mesh open somewhere else.
-    pub fn set_cut(&mut self, cut: Cut) {
-        let cut = Cut {
-            axis: cut.axis.min(2),
-            position: cut.position.clamp(0.0, 1.0),
-            flip: cut.flip,
-            opacity: cut.opacity.clamp(MIN_OPACITY, 1.0),
-        };
-        if cut == self.cut {
-            return;
-        }
-        self.cut = cut;
-        if let Some(volume) = self.volume.take() {
-            let scene = self.volume_scene(&volume.mesh, &volume.neighbors);
-            self.volume = Some(GeneratedVolume { scene, ..volume });
-        }
-        self.redraw_layers();
-        self.scene_version += 1;
-    }
-
-    /// The coordinate of the cutting plane along its axis.
-    fn cut_value(&self, points: &[[f64; 3]]) -> f64 {
-        let axis = self.cut.axis;
-        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in points {
-            low = low.min(p[axis]);
-            high = high.max(p[axis]);
-        }
-        low + self.cut.position * (high - low)
-    }
-
-    /// The coordinate of the plane the volume mesh is cut open at, along
-    /// the axis of the cut.
-    pub fn cut_coordinate(&self) -> Option<f64> {
-        match &self.volume {
-            Some(volume) => Some(self.cut_value(&volume.mesh.points)),
-            None => self.surface_clip().map(|(_, value, _)| value),
-        }
-    }
-
-    /// The picture of a volume mesh cut open where `cut` says.
+    /// The picture of a volume mesh cut open where it is cut now.
     fn volume_scene(&self, mesh: &VolumeMesh, neighbors: &[[u32; 4]]) -> Scene {
-        let axis = self.cut.axis;
-        let value = self.cut_value(&mesh.points);
+        let plane = bounds_of(mesh.points.iter().copied()).map(|bounds| self.cut.plane(&bounds));
         self.scene.of_volume(
             mesh,
             neighbors,
             &std::collections::HashSet::new(),
-            axis,
-            value,
-            self.cut.flip,
-            self.cut.opacity as f32,
+            plane.as_ref(),
+            self.cell_opacity as f32,
         )
     }
 
@@ -3615,6 +3829,77 @@ mod tests {
         // The layers can be shown on the surface mesh or without it.
         assert!(doc.cut_surface(false, true).is_some());
         assert!(doc.cut_surface(true, false).is_some());
+        // They are those of the one part, which are cut open at a plane
+        // of their own, shown whole, or not shown.
+        let [part] = doc.layer_parts() else {
+            panic!("the layers of one part");
+        };
+        let name = part.name.clone();
+        assert!(part.prisms > 0);
+        let target = ClipTarget::Layers(name.clone());
+        let faces = |doc: &Document| doc.cut_surface(false, true).unwrap().surface.len();
+        let cut = faces(&doc);
+        let view = doc.layer_view(&name);
+        assert!(view.shown && view.clipped);
+        assert!(doc.clip_plane(&target).is_some());
+        doc.set_layer_view(
+            &name,
+            LayerView {
+                clipped: false,
+                ..view
+            },
+        );
+        let whole = faces(&doc);
+        assert!(whole > 0 && whole != cut);
+        assert!(doc.clip_plane(&target).is_none());
+        // With the plane at the end its normal points to, all is kept.
+        let bounds = doc.clip_bounds(&target).unwrap();
+        doc.set_layer_view(&name, view);
+        doc.set_clip(&target, Clip::across(2, 1.0));
+        assert_eq!(doc.clip(&target).axis(), Some((2, true)));
+        assert_eq!(doc.clip_plane(&target).unwrap().offset, bounds.1[2]);
+        assert_eq!(faces(&doc), whole);
+        doc.set_clip(&target, Clip::across(2, 0.0));
+        assert_eq!(faces(&doc), 0);
+        doc.set_layer_view(
+            &name,
+            LayerView {
+                shown: false,
+                ..view
+            },
+        );
+        assert_eq!(faces(&doc), 0);
+        assert!(doc.clip_plane(&target).is_none());
+        doc.set_layer_view(&name, view);
+        assert_eq!(faces(&doc), cut);
+        // A ray into them from outside finds them, and one past them does
+        // not; nor does any once they are not shown.
+        doc.set_layer_view(
+            &name,
+            LayerView {
+                clipped: false,
+                ..view
+            },
+        );
+        let (low, high) = doc.layers_bounds(&name).unwrap();
+        let middle = doc
+            .scene
+            .to_local([0, 1, 2].map(|k| 0.5 * (low[k] + high[k])));
+        let reach = (0..3).map(|k| (high[k] - low[k]) as f32).sum::<f32>();
+        let above = middle + glam::Vec3::Z * reach;
+        let (found, along) = doc.pick_layers(above, -glam::Vec3::Z, false).unwrap();
+        assert_eq!(found, name);
+        assert!(along > 0.0 && along < reach);
+        assert!(doc.pick_layers(above, glam::Vec3::Z, false).is_none());
+        doc.set_layer_view(
+            &name,
+            LayerView {
+                shown: false,
+                ..view
+            },
+        );
+        assert!(doc.pick_layers(above, -glam::Vec3::Z, false).is_none());
+        doc.set_layer_view(&name, view);
         // Nothing bears their side: they are made, with that told.
         let layers = doc.layers.as_ref().unwrap();
         assert!(!layers.layers.prisms.is_empty());

@@ -104,6 +104,12 @@ impl Camera {
         self.target += ((-delta.x * right + delta.y * up) * per_pixel).as_dvec3();
     }
 
+    /// The length in the scene that one pixel covers, this far in front
+    /// of the camera.
+    pub fn length_per_pixel(&self, depth: f32, viewport_height: f32) -> f32 {
+        2.0 * depth * (0.5 * FOV_Y).tan() / viewport_height.max(1.0)
+    }
+
     /// Move towards the target (positive) or away from it (negative).
     pub fn zoom(&mut self, amount: f32) {
         let limits = (1e-3 * self.scene_radius, 1e3 * self.scene_radius);

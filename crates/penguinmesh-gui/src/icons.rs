@@ -85,6 +85,45 @@ pub fn icon(ui: &mut Ui, icon: Icon) -> Response {
     response
 }
 
+/// A box with a cut through it, which switches cutting something open on
+/// and off. Returns the response; `clicked` tells that `on` was changed.
+pub fn clip_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(SIZE, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let color = if response.hovered() {
+        ui.visuals().strong_text_color()
+    } else if *on {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color().gamma_multiply(0.6)
+    };
+    let stroke = Stroke::new(1.2, color);
+    let painter = ui.painter();
+    if *on {
+        // What is kept, and the plane beyond its edge.
+        let kept = vec![at(-6.0, -5.0), at(1.5, -5.0), at(-1.5, 5.0), at(-6.0, 5.0)];
+        painter.add(Shape::convex_polygon(
+            kept,
+            color.gamma_multiply(0.3),
+            Stroke::NONE,
+        ));
+        painter.add(Shape::line(
+            vec![at(1.5, -5.0), at(-6.0, -5.0), at(-6.0, 5.0), at(-1.5, 5.0)],
+            stroke,
+        ));
+        painter.line_segment([at(2.4, -8.0), at(-2.4, 8.0)], stroke);
+    } else {
+        let whole = vec![at(-6.0, -5.0), at(6.0, -5.0), at(6.0, 5.0), at(-6.0, 5.0)];
+        painter.add(Shape::closed_line(whole, stroke));
+    }
+    response
+}
+
 /// An eye that switches something on and off in the 3D view. Returns the
 /// response; `clicked` tells that `on` was changed.
 pub fn eye(ui: &mut Ui, on: &mut bool) -> Response {

@@ -309,6 +309,18 @@ pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
     first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0).map(|(_, t)| t)
 }
 
+/// How far from the eye the surface of a shown part lies under the
+/// pointer, if one does.
+pub fn pick_distance(mesh: &TriMesh, pointer: &Pointer) -> Option<f64> {
+    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
+    let direction = pointer
+        .camera
+        .ray(pointer.position, pointer.view_size)
+        .as_dvec3();
+    first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0)
+        .map(|(distance, _)| distance)
+}
+
 /// The nearest triangle a ray hits (Möller–Trumbore), with the distance
 /// along the ray, among the triangles whose first point `counts`.
 fn first_hit(

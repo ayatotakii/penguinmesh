@@ -279,6 +279,10 @@ pub struct Layers {
     /// The first cells on the faces added where fans meet (layers 8.6).
     pub tets: Vec<[u32; 4]>,
     pub pyramids: Vec<[u32; 5]>,
+    /// For every prism, then every hexahedron, tetrahedron and pyramid,
+    /// the patch it stands over; for a cell of a fan, a patch with layers
+    /// at the point of the ridge it starts from.
+    pub cell_patches: Vec<u32>,
     /// The outer faces of the layers: the upper faces of their cells that
     /// no other cell shares, by their corners.
     pub tops: Vec<Vec<u32>>,
@@ -1416,6 +1420,8 @@ struct Built {
     /// whether the region that is filled lies in front of the face of the
     /// surface it stands over.
     front: Vec<bool>,
+    /// For each of them, the patch it stands over.
+    patches: Vec<u32>,
     /// The upper faces of the cells, by their keys.
     top_faces: std::collections::HashSet<[u32; 4]>,
     missing_bands: Vec<MissingBand>,
@@ -2210,12 +2216,14 @@ fn build(
                 continue;
             }
             let curves: Vec<Curve> = curves.into_iter().flatten().collect();
-            cells.stand_on(&b.points, &curves, front);
+            cells.stand_on(&b.points, &curves, front, patch);
         }
     }
     // On the faces added for the fans, after those of the surface.
     for face in &added {
-        cells.stand_on(&b.points, &face.curves, face.front);
+        let start = face.curves[0][0];
+        let patch = b.faces[b.point_faces[start as usize][0] as usize].patch;
+        cells.stand_on(&b.points, &face.curves, face.front, patch);
     }
     let (prisms, hexahedra) = (cells.prisms.len() as u32, cells.hexahedra.len() as u32);
     let tets = cells.tets.len() as u32;
@@ -2237,6 +2245,13 @@ fn build(
         cells.pyramid_front,
     ]
     .concat();
+    let patches = [
+        cells.prism_patch,
+        cells.hexahedron_patch,
+        cells.tet_patch,
+        cells.pyramid_patch,
+    ]
+    .concat();
     Ok(Built {
         points: b.points,
         prisms: cells.prisms,
@@ -2244,6 +2259,7 @@ fn build(
         tets: cells.tets,
         pyramids: cells.pyramids,
         front,
+        patches,
         top_faces: cells.top_faces,
         missing_bands,
         no_fans,
@@ -2272,6 +2288,11 @@ struct CellsMade {
     hexahedron_front: Vec<bool>,
     tet_front: Vec<bool>,
     pyramid_front: Vec<bool>,
+    /// For every cell, the patch of the face it stands over.
+    prism_patch: Vec<u32>,
+    hexahedron_patch: Vec<u32>,
+    tet_patch: Vec<u32>,
+    pyramid_patch: Vec<u32>,
     top_faces: std::collections::HashSet<[u32; 4]>,
     /// The cells turned inside out, by their kind and place.
     turned: Vec<(CellKind, u32)>,
@@ -2283,8 +2304,9 @@ impl CellsMade {
     /// a cell do. On a face added for a fan the first cell has corners
     /// that are one point: along a ridge it is a prism with its triangles
     /// at the two points of the ridge, round a point a pyramid or a
-    /// tetrahedron with the point as its apex.
-    fn stand_on(&mut self, points: &[Vec3], curves: &[Curve], front: bool) {
+    /// tetrahedron with the point as its apex. `patch` is the patch the
+    /// cells are told to stand over.
+    fn stand_on(&mut self, points: &[Vec3], curves: &[Curve], front: bool, patch: u32) {
         let layers = curves[0].len() - 1;
         for k in 1..=layers {
             let lower: Vec<u32> = curves.iter().map(|c| c[k - 1]).collect();
@@ -2299,6 +2321,7 @@ impl CellsMade {
                     self.top_faces.insert(face_key(&upper));
                     self.tets.push(tet);
                     self.tet_front.push(front);
+                    self.tet_patch.push(patch);
                 }
                 (&[apex, ..], &[u0, u1, u2, u3]) if one_point => {
                     let pyramid = [u0, u3, u2, u1, apex];
@@ -2309,6 +2332,7 @@ impl CellsMade {
                     self.top_faces.insert(face_key(&upper));
                     self.pyramids.push(pyramid);
                     self.pyramid_front.push(front);
+                    self.pyramid_patch.push(patch);
                 }
                 (&[l0, l1, l2, l3], &[u0, u1, u2, u3]) if l0 == l3 && l1 == l2 => {
                     let prism = [l0, u3, u0, l1, u2, u1];
@@ -2319,6 +2343,7 @@ impl CellsMade {
                     self.top_faces.insert(face_key(&upper));
                     self.prisms.push(prism);
                     self.prism_front.push(front);
+                    self.prism_patch.push(patch);
                 }
                 (&[a, b, c], &[d, e, f]) => {
                     let prism = [a, b, c, d, e, f];
@@ -2329,6 +2354,7 @@ impl CellsMade {
                     self.top_faces.insert(face_key(&upper));
                     self.prisms.push(prism);
                     self.prism_front.push(front);
+                    self.prism_patch.push(patch);
                 }
                 (&[a, b, c, d], &[e, f, g, h]) => {
                     let hexahedron = [a, b, c, d, e, f, g, h];
@@ -2339,6 +2365,7 @@ impl CellsMade {
                     self.top_faces.insert(face_key(&upper));
                     self.hexahedra.push(hexahedron);
                     self.hexahedron_front.push(front);
+                    self.hexahedron_patch.push(patch);
                 }
                 _ => unreachable!("a face has three or four corners"),
             }
@@ -2782,6 +2809,7 @@ pub fn make_layers_watched(
         hexahedra: built.hexahedra,
         tets: built.tets,
         pyramids: built.pyramids,
+        cell_patches: built.patches,
         tops: outer.tops.clone(),
         fan_candidates: built.fan_candidates,
         defects: LayerDefects {
@@ -3664,6 +3692,16 @@ mod tests {
         let (case, layers) = cube_with_fans(3);
         let surface = case.surface();
         let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        // Every cell is told the patch it stands over, one with layers.
+        assert_eq!(
+            made.cell_patches.len(),
+            made.prisms.len() + made.hexahedra.len() + made.tets.len() + made.pyramids.len()
+        );
+        assert!(
+            made.cell_patches
+                .iter()
+                .all(|&patch| case.layers[patch as usize].is_some())
+        );
         assert!(
             made.defects.is_empty(),
             "{:?}",

@@ -24,16 +24,17 @@ use crate::action::Action;
 /// The colour that marks layers in the panels.
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
-use crate::document::{Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
+use crate::clip::{Clip, Drag, Grip, Handle, KNOB};
+use crate::document::{ClipTarget, Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
-    Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
+    Icon, MeshState, clip_switch, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
 use crate::messages::Messages;
 use crate::pick::{
-    Pointer, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge, pick_ridges_in_rect,
-    pick_triangle,
+    Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge,
+    pick_ridges_in_rect, pick_triangle,
 };
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
@@ -147,6 +148,21 @@ pub struct App {
     /// Show the layers of the volume mesh in the Volume step, where the
     /// volume mesh is not shown.
     show_layers: bool,
+    /// The part whose layers the plane in the view and the Clip settings
+    /// are of, by its name; the first part with layers if none is chosen.
+    layers_part: Option<String>,
+    /// The patches that were selected when the layers of that part were
+    /// chosen, in the outliner or the view: while they are the ones
+    /// selected, those layers are what is selected, and Fit view turns to
+    /// them. Selecting patches after that makes the patches so again.
+    layers_with: Option<BTreeSet<u32>>,
+    /// Whether the plane something is cut open at is shown in the view,
+    /// where it can be moved and tilted.
+    clip_in_view: bool,
+    /// The plane being moved or tilted in the view, and by what.
+    clip_drag: Option<(ClipTarget, Grip, Drag)>,
+    /// What of the handle of the plane the pointer is on.
+    clip_grip: Option<Grip>,
     /// Generate the volume mesh as soon as the surface mesh is there.
     volume_wanted: bool,
     /// Export .vtk as text instead of binary.
@@ -208,6 +224,10 @@ pub struct App {
     /// Debug: write the window to this file once it has settled, then quit.
     capture: Option<Capture>,
     frames: u32,
+    /// Debug: what the pointer is made to do before the picture of the
+    /// window is taken, one event for every frame, the next one first at
+    /// the end.
+    pointer_script: Vec<egui::Event>,
 }
 
 impl App {
@@ -234,6 +254,11 @@ impl App {
             surface_hidden: false,
             show_volume: false,
             show_layers: true,
+            layers_part: None,
+            layers_with: None,
+            clip_in_view: true,
+            clip_drag: None,
+            clip_grip: None,
             volume_wanted: false,
             ascii_vtk: false,
             selected: BTreeSet::new(),
@@ -263,6 +288,7 @@ impl App {
                 done: Arc::default(),
             }),
             frames: 0,
+            pointer_script: Vec::new(),
         };
         if let Some((file, document)) = opened {
             app.adopt(&file, document);
@@ -712,6 +738,44 @@ impl App {
         }
     }
 
+    /// What the plane in the view and the Clip settings of the Volume
+    /// step cut open: the volume mesh where it is shown, else the layers
+    /// of the part chosen in the outliner, or of the first with layers.
+    fn clip_target(&self) -> Option<ClipTarget> {
+        let document = self.document.as_ref()?;
+        if self.mode != Mode::Volume {
+            return None;
+        }
+        match self.picture() {
+            Picture::VolumeMesh => Some(ClipTarget::VolumeMesh),
+            Picture::SurfaceMesh if self.show_layers => {
+                let parts = document.layer_parts();
+                let chosen = self
+                    .layers_part
+                    .as_ref()
+                    .filter(|name| parts.iter().any(|part| part.name == **name));
+                let name = chosen.or(parts.first().map(|part| &part.name))?;
+                Some(ClipTarget::Layers(name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The part whose layers are what is selected in the Volume step:
+    /// they were chosen in the outliner or the view, and no patches were
+    /// selected since.
+    fn layers_chosen(&self) -> Option<String> {
+        match self.clip_target()? {
+            ClipTarget::Layers(name)
+                if self.layers_part.as_ref() == Some(&name)
+                    && self.layers_with.as_ref() == Some(&self.patch_triangles) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the patches can be picked in the 3D view: where the parts
     /// or the surface mesh are drawn. With the volume mesh they are in the
     /// Volume step, when the surface mesh is drawn with it.
@@ -736,11 +800,20 @@ impl App {
             return;
         };
         let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
-        let sphere = match self.selection_points(document) {
-            Some(points) => {
+        // The layers of a part, if they are what is selected.
+        let layers = self
+            .layers_chosen()
+            .and_then(|name| document.layers_bounds(&name))
+            .map(|(low, high)| {
+                let (low, high) = (glam::DVec3::from(low), glam::DVec3::from(high));
+                ((0.5 * (low + high)).to_array(), 0.5 * (high - low).length())
+            });
+        let sphere = match (layers, self.selection_points(document)) {
+            (Some(layers), _) => Some(layers),
+            (None, Some(points)) => {
                 bounding_sphere(points.iter().map(|&v| document.mesh().points[v as usize]))
             }
-            None => self.part.and_then(|part| document.part_sphere(part)),
+            (None, None) => self.part.and_then(|part| document.part_sphere(part)),
         };
         self.camera = match sphere {
             Some((middle, radius)) => {
@@ -990,9 +1063,12 @@ impl App {
     /// The list of what there is: the parts, and the meshes made from them.
     /// The eye of a row shows it in the 3D view.
     fn outliner(&mut self, ui: &mut egui::Ui) {
+        let layers_chosen = self.layers_chosen();
         let Some(document) = &mut self.document else {
             return;
         };
+        let mut layers_part: Option<String> = None;
+        let mut volume_row = false;
         let mut go_to = None;
         let mut remove = None;
         ui.weak("GEOMETRY");
@@ -1359,6 +1435,48 @@ impl App {
             ui.add_space(50.0);
             ui.weak(egui::RichText::new(note).small());
         });
+        // The layers of every part that has some: whether they are shown,
+        // whether they are cut open, and which of them the plane in the
+        // view and the Clip settings are of.
+        let rows: Vec<(String, usize, usize)> = document
+            .layer_parts()
+            .iter()
+            .map(|part| (part.name.clone(), part.prisms, part.hexahedra))
+            .collect();
+        for (name, prisms, hexahedra) in rows {
+            let before = document.layer_view(&name);
+            let mut view = before;
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.add_enabled_ui(self.show_layers, |ui| {
+                    eye(ui, &mut view.shown)
+                        .on_hover_text("Show the layers of the volume mesh on this part.");
+                    ui.add_enabled_ui(view.shown, |ui| {
+                        clip_switch(ui, &mut view.clipped).on_hover_text(
+                            "Cut these layers open at their plane, or show them whole.",
+                        );
+                    });
+                });
+                let chosen = layers_chosen.as_ref() == Some(&name);
+                if ui
+                    .selectable_label(chosen, &name)
+                    .on_hover_text(format!(
+                        "{prisms} prisms, {hexahedra} hexahedra. Click to select these \
+                         layers, as a click on them in the 3D view does: the plane they are \
+                         cut open at is shown in the view and set under Clip in the Volume \
+                         step, and Fit view turns to them."
+                    ))
+                    .clicked()
+                {
+                    layers_part = Some(name.clone());
+                    go_to = Some(Mode::Volume);
+                }
+            });
+            if view != before {
+                document.set_layer_view(&name, view);
+                layers_part = Some(name);
+            }
+        }
         // The volume mesh.
         let state = match (&document.volume, document.is_filling()) {
             (_, true) => MeshState::Generating,
@@ -1390,12 +1508,20 @@ impl App {
                 );
             });
             icon(ui, Icon::VolumeMesh);
+            // In the Volume step the row is the one worked on, unless
+            // the layers of a part are.
+            let chosen = self.mode == Mode::Volume && layers_chosen.is_none();
             if ui
-                .selectable_label(self.mode == Mode::Volume, "Volume mesh")
-                .on_hover_text("Go to the Volume step.")
+                .selectable_label(chosen, "Volume mesh")
+                .on_hover_text(
+                    "Go to the Volume step, and show the volume mesh if it is there: the \
+                     plane in the view and the Clip settings are then those of the \
+                     volume mesh.",
+                )
                 .clicked()
             {
                 go_to = Some(Mode::Volume);
+                volume_row = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 state_dot(ui, state);
@@ -1425,6 +1551,16 @@ impl App {
         }
         if let Some((patches, shown)) = patches_shown {
             document.show_surface_patches(&patches, shown);
+        }
+        if let Some(part) = layers_part {
+            self.layers_part = Some(part);
+            self.layers_with = Some(self.patch_triangles.clone());
+            // What is being worked on is shown.
+            self.show_layers = true;
+            self.show_volume = false;
+        }
+        if volume_row && document.volume.is_some() {
+            self.show_volume = true;
         }
         if let Some(mode) = go_to {
             self.set_mode(mode);
@@ -1853,6 +1989,7 @@ impl App {
         }
         let mode = self.mode;
         let picture = self.picture();
+        let clip_of = self.clip_target();
         ui.heading(mode.name());
         if mode == Mode::Geometry {
             self.pick_ui(ui);
@@ -2500,45 +2637,11 @@ impl App {
             } else if !document.is_filling() {
                 ui.weak("Not generated yet.");
             }
-            // The volume mesh and the layers before it are cut open at
-            // the same place.
-            if document.volume.is_some() || document.generated.is_some() {
+            // The plane that the volume mesh, or the layers of a part, are
+            // cut open at.
+            if let Some(target) = &clip_of {
                 ui.separator();
-                ui.strong("Clip");
-                let mut cut = document.cut();
-                ui.horizontal(|ui| {
-                    ui.label("Axis");
-                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                        ui.radio_value(&mut cut.axis, axis, name);
-                    }
-                    ui.checkbox(&mut cut.flip, "Invert")
-                        .on_hover_text("Keep the cells on the other side of the plane.");
-                });
-                // The slider takes the whole width: the place is easier to set.
-                ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
-                        .on_hover_text(
-                            "Where the mesh is clipped. Cells are shown whole; the colour \
-                             tells the smallest dihedral angle of a tetrahedron: red near 0°, \
-                             yellow at 30°, green from 70°. For a prism or a hexahedron of the \
-                             layers it tells the angle whose sine is the scaled Jacobian.",
-                        );
-                });
-                if let Some(at) = document.cut_coordinate() {
-                    ui.weak(format!("{} = {at:.4}", ["x", "y", "z"][cut.axis.min(2)]));
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Opacity");
-                    ui.add(
-                        egui::Slider::new(&mut cut.opacity, MIN_OPACITY..=1.0).show_value(false),
-                    )
-                    .on_hover_text(
-                        "How much the cells hide what lies behind them: \
-                         to the right they hide everything.",
-                    );
-                });
-                document.set_cut(cut);
+                clip_ui(ui, document, target, &mut self.clip_in_view);
             }
         }
         if mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches {
@@ -2880,6 +2983,10 @@ impl App {
                     (Mode::Ridges, Tool::Select) => {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
+                    (Mode::Volume, _) if self.clip_in_view && self.clip_target().is_some() => {
+                        "Click / drag: select patches · Drag the plane: move it · \
+                         Drag its knob: tilt it · "
+                    }
                     (Mode::Surface | Mode::Volume, _) => {
                         "Click / drag: select patches · Shift: add · "
                     }
@@ -2953,11 +3060,65 @@ impl App {
         let pickable = self.patches_pickable();
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
+        // The layers of the volume mesh can be picked where they are
+        // drawn: in the Volume step, before the volume mesh is shown.
+        let layers_drawn =
+            self.mode == Mode::Volume && self.show_layers && self.picture() == Picture::SurfaceMesh;
         // In the Surface and Volume steps, and with the Select tool of the
         // Ridges step, a left drag draws a selection rectangle.
         let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
             || (matches!(self.mode, Mode::Surface | Mode::Volume) && pickable);
-        if response.drag_started_by(egui::PointerButton::Primary) && selecting && !ctrl {
+        // The plane something is cut open at is moved and tilted by its
+        // handle; a drag that starts on it is no selection rectangle.
+        let in_view = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+        let clip_of = self.clip_target().filter(|_| self.clip_in_view);
+        let handle = match (&clip_of, &self.document) {
+            (Some(target), Some(document)) => {
+                clip_handle(document, target, &self.camera, view_size, None)
+            }
+            _ => None,
+        };
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !ctrl
+            && let (Some(handle), Some(target)) = (&handle, &clip_of)
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && let Some(grip) = handle.grip_at(in_view(origin))
+        {
+            self.clip_drag = Drag::start(handle, grip, in_view(origin), &self.camera, view_size)
+                .map(|drag| (target.clone(), grip, drag));
+        }
+        if !response.dragged_by(egui::PointerButton::Primary) {
+            self.clip_drag = None;
+        }
+        if let (Some((target, _, drag)), Some(document)) = (&self.clip_drag, &mut self.document)
+            && let Some(now) = response.interact_pointer_pos()
+            && let Some(bounds) = document.clip_bounds(target)
+        {
+            let (normal, point) = drag.plane_at(in_view(now), &self.camera, view_size);
+            document.set_clip(target, Clip::through(normal, point, &bounds));
+        }
+        self.clip_grip = match &self.clip_drag {
+            Some((_, grip, _)) => Some(*grip),
+            None => handle.as_ref().and_then(|handle| {
+                let at = response.hover_pos().filter(|_| !response.dragged())?;
+                handle.grip_at(in_view(at))
+            }),
+        };
+        // The knob and the stem take the clicks on them: a double click
+        // on the knob keeps the other side of the plane.
+        let on_handle = matches!(self.clip_grip, Some(Grip::Knob | Grip::Stem));
+        if response.double_clicked()
+            && self.clip_grip == Some(Grip::Knob)
+            && let (Some(target), Some(document)) = (&clip_of, &mut self.document)
+        {
+            let clip = document.clip(target).flipped();
+            document.set_clip(target, clip);
+        }
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && selecting
+            && !ctrl
+            && self.clip_drag.is_none()
+        {
             self.box_start = response.interact_pointer_pos();
         }
         let left_turns =
@@ -3046,7 +3207,7 @@ impl App {
                         };
                     }
                     if matches!(self.mode, Mode::Surface | Mode::Volume) && pickable {
-                        if response.clicked() {
+                        if response.clicked() && !on_handle {
                             let triangle = pointer
                                 .as_ref()
                                 .and_then(|pointer| pick_triangle(document.mesh(), pointer))
@@ -3089,6 +3250,30 @@ impl App {
                                 self.message =
                                     patch_message(&document.graph, &self.patch_triangles);
                             }
+                        }
+                    }
+                    // A click on the layers of a part selects them, as its
+                    // row in the outliner does: where their cells are the
+                    // first thing under the pointer. The patch under them
+                    // is selected all the same, as it is without them.
+                    if layers_drawn
+                        && response.clicked()
+                        && !on_handle
+                        && let Some(pointer) = &pointer
+                    {
+                        let on_surface = self.show_surface;
+                        let surface = (on_surface && pickable)
+                            .then(|| pick_distance(document.mesh(), pointer))
+                            .flatten();
+                        let ray = pointer.camera.ray(pointer.position, pointer.view_size);
+                        let picked = document
+                            .pick_layers(pointer.camera.eye(), ray, on_surface)
+                            .filter(|&(_, along)| surface.is_none_or(|s| f64::from(along) < s))
+                            .map(|(name, _)| name.to_string());
+                        if let Some(name) = picked {
+                            self.message = format!("Selected the layers on {name}");
+                            self.layers_part = Some(name);
+                            self.layers_with = Some(self.patch_triangles.clone());
                         }
                     }
                 }
@@ -3452,6 +3637,38 @@ impl App {
             }
         }
 
+        // The plane something is cut open at, where it is now, with its
+        // handle. While it is tilted, the stem stays on the point it
+        // turns about.
+        if let (Some(target), Some(document)) = (&clip_of, &self.document) {
+            let foot = match &self.clip_drag {
+                Some((_, _, Drag::Tilt { pivot, .. })) => Some(*pivot),
+                _ => None,
+            };
+            if let Some(handle) = clip_handle(document, target, &self.camera, view_size, foot) {
+                let clip = document.clip(target);
+                let label = self
+                    .clip_drag
+                    .as_ref()
+                    .and_then(|_| document.clip_bounds(target))
+                    .map(|bounds| plane_text(&clip, &bounds));
+                paint_clip_handle(
+                    &ui.painter().with_clip_rect(rect),
+                    rect,
+                    &handle,
+                    self.clip_grip,
+                    self.clip_drag.is_some(),
+                    clip.axis().map(|(axis, _)| axis),
+                    label,
+                );
+                if self.clip_drag.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if self.clip_grip.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+        }
+
         // The selection rectangle being dragged.
         if let (Some(start), Some(now)) = (self.box_start, response.interact_pointer_pos()) {
             let area = egui::Rect::from_two_pos(start, now).intersect(rect);
@@ -3470,12 +3687,48 @@ impl App {
         }
     }
 
+    /// Debug: before the picture of the window is taken, drag with the
+    /// left button from one place of the window to another, each given as
+    /// `[x0, y0, x1, y1]` in points. With a fifth number that is not 0
+    /// the button stays down.
+    pub fn with_drags(mut self, drags: &[Vec<f32>]) -> Self {
+        let mut events = Vec::new();
+        for drag in drags {
+            let &[x0, y0, x1, y1, ..] = &drag[..] else {
+                continue;
+            };
+            let (from, to) = (egui::pos2(x0, y0), egui::pos2(x1, y1));
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events.push(egui::Event::PointerMoved(from));
+            events.push(button(from, true));
+            for step in 1..=8 {
+                events.push(egui::Event::PointerMoved(
+                    from + (to - from) * (step as f32 / 8.0),
+                ));
+            }
+            if drag.get(4).is_none_or(|&hold| hold == 0.0) {
+                events.push(button(to, false));
+            }
+        }
+        events.reverse();
+        self.pointer_script = events;
+        self
+    }
+
     /// Debug: once the window has drawn a few frames, save it and quit.
     fn capture_window(&mut self, ui: &egui::Ui) {
         let Some(capture) = &self.capture else { return };
         // Wait for a surface mesh that is still being generated.
         let busy = |d: &Document| d.is_generating() || d.is_filling() || d.is_layering();
-        if self.volume_wanted || self.document.as_ref().is_some_and(busy) {
+        if self.volume_wanted
+            || self.document.as_ref().is_some_and(busy)
+            || !self.pointer_script.is_empty()
+        {
             ui.ctx().request_repaint();
             return;
         }
@@ -3505,6 +3758,25 @@ struct Capture {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Debug: the pointer does what it was told, once what is being
+        // made is there and the window has drawn a few frames.
+        let busy = |d: &Document| d.is_generating() || d.is_filling() || d.is_layering();
+        if self.pointer_script.is_empty()
+            || self.volume_wanted
+            || self.document.as_ref().is_some_and(busy)
+        {
+            return;
+        }
+        self.frames += 1;
+        if self.frames > 5 {
+            raw_input.events.extend(self.pointer_script.pop());
+            if self.pointer_script.is_empty() {
+                self.frames = 0;
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // A surface mesh generated in the background arrives here.
         if let Some(document) = &mut self.document {
@@ -4566,6 +4838,230 @@ fn patch_layers_ui(
         }
     });
     error
+}
+
+/// The plane that the volume mesh, or the layers of a part, are cut open
+/// at: its direction and place, and whether it is shown in the view.
+fn clip_ui(ui: &mut egui::Ui, document: &mut Document, target: &ClipTarget, in_view: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.strong("Clip");
+        ui.weak(match target {
+            ClipTarget::VolumeMesh => "the volume mesh".to_string(),
+            ClipTarget::Layers(part) => format!("the layers on {part}"),
+        });
+    });
+    let mut cut_open = true;
+    if let ClipTarget::Layers(part) = target {
+        let mut view = document.layer_view(part);
+        if ui
+            .checkbox(&mut view.clipped, "Cut open")
+            .on_hover_text(
+                "Cut the layers on this part open at the plane, or show them whole. The \
+                 layers of every part have a plane of their own: click another part \
+                 under Layers in the outliner to work on its plane.",
+            )
+            .changed()
+        {
+            document.set_layer_view(part, view);
+        }
+        cut_open = view.clipped;
+    }
+    let before = document.clip(target);
+    let bounds = document.clip_bounds(target);
+    let mut clip = before;
+    ui.add_enabled_ui(cut_open, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Across");
+            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                let on = before.axis().is_some_and(|(along, _)| along == axis);
+                if ui
+                    .selectable_label(on, name)
+                    .on_hover_text(
+                        "Set the plane straight across this axis, through its middle where \
+                         it is now.",
+                    )
+                    .clicked()
+                    && !on
+                {
+                    let mut normal = [0.0; 3];
+                    normal[axis] = if before.normal[axis] < 0.0 { -1.0 } else { 1.0 };
+                    clip = match &bounds {
+                        Some(bounds) => {
+                            let middle =
+                                0.5 * (glam::DVec3::from(bounds.0) + glam::DVec3::from(bounds.1));
+                            let through = before.plane(bounds).nearest(middle);
+                            Clip::through(normal.into(), through, bounds)
+                        }
+                        None => Clip { normal, ..before },
+                    };
+                }
+            }
+            if ui
+                .button("Flip")
+                .on_hover_text("Keep the cells on the other side of the plane.")
+                .clicked()
+            {
+                clip = clip.flipped();
+            }
+        });
+        // The slider takes the whole width: the place is easier to set.
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.add(egui::Slider::new(&mut clip.position, 0.0..=1.0).show_value(false))
+                .on_hover_text(
+                    "Where the plane is, along its normal. Cells are shown whole; the colour \
+                     tells the smallest dihedral angle of a tetrahedron: red near 0°, \
+                     yellow at 30°, green from 70°. For a prism or a hexahedron of the \
+                     layers it tells the angle whose sine is the scaled Jacobian.",
+                );
+        });
+        if let Some(bounds) = &bounds {
+            ui.weak(plane_text(&clip, bounds));
+        }
+        ui.checkbox(in_view, "Plane in the view").on_hover_text(
+            "Show the plane in the 3D view, with a stem along its normal. Drag the plane \
+             or the stem to move it along the normal; seen along the normal, up pushes it \
+             away and down pulls it nearer. Drag the knob at the end of the stem to tilt \
+             the plane about the foot of the stem: within a few degrees of an axis it \
+             sets itself straight along it, and the stem takes the colour of the axis. \
+             Double-click the knob to keep the other side. Where the plane lies under \
+             the pointer, a drag moves it instead of drawing a selection rectangle.",
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Opacity");
+        let mut opacity = document.cell_opacity();
+        ui.add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).show_value(false))
+            .on_hover_text(
+                "How much the cells hide what lies behind them: \
+                 to the right they hide everything.",
+            );
+        document.set_cell_opacity(opacity);
+    });
+    if clip != before {
+        document.set_clip(target, clip);
+    }
+}
+
+/// The handle of the plane that `target` is cut open at, as the camera
+/// sees it: the plane where it passes through a box a little larger than
+/// what it cuts, so that its outline stands clear of the cells.
+fn clip_handle(
+    document: &Document,
+    target: &ClipTarget,
+    camera: &Camera,
+    view_size: Vec2,
+    foot: Option<glam::Vec3>,
+) -> Option<Handle> {
+    let plane = document.clip_plane(target)?;
+    let (low, high) = document.clip_bounds(target)?;
+    let (low, high) = (glam::DVec3::from(low), glam::DVec3::from(high));
+    let margin = 0.04 * (high - low).length();
+    let around = (
+        (low - glam::DVec3::splat(margin)).to_array(),
+        (high + glam::DVec3::splat(margin)).to_array(),
+    );
+    let outline: Vec<glam::Vec3> = plane
+        .outline(&around)
+        .iter()
+        .map(|p| document.scene.to_local(p.to_array()))
+        .collect();
+    let normal = glam::DVec3::from(plane.normal).as_vec3();
+    Handle::new(camera, view_size, &outline, normal, foot)
+}
+
+/// Draw the plane something is cut open at over the 3D view: its outline,
+/// filled faintly, more where the pointer is on it; the stem along its
+/// normal, in the colour of the axis it lies along if it lies along one;
+/// and the knob at the end of the stem. `label` is written beside the
+/// knob.
+fn paint_clip_handle(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    handle: &Handle,
+    grip: Option<Grip>,
+    dragging: bool,
+    axis: Option<usize>,
+    label: Option<String>,
+) {
+    let at = |p: Vec2| egui::pos2(rect.min.x + p.x, rect.min.y + p.y);
+    let plain = egui::Color32::from_rgb(38, 190, 208);
+    // The colours of the axes in the corner of the view.
+    let color = match axis {
+        Some(0) => egui::Color32::from_rgb(224, 86, 86),
+        Some(1) => egui::Color32::from_rgb(96, 186, 96),
+        Some(2) => egui::Color32::from_rgb(92, 140, 236),
+        _ => plain,
+    };
+    let shade = egui::Color32::from_black_alpha(110);
+    let moving = matches!(grip, Some(Grip::Sheet | Grip::Stem));
+    let fill = match (moving, dragging) {
+        (true, true) => 30,
+        (true, false) => 40,
+        (false, _) => 12,
+    };
+    let outline: Vec<egui::Pos2> = handle.outline.iter().map(|&p| at(p)).collect();
+    painter.add(egui::Shape::convex_polygon(
+        outline.clone(),
+        egui::Color32::from_rgba_unmultiplied(plain.r(), plain.g(), plain.b(), fill),
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::closed_line(
+        outline.clone(),
+        egui::Stroke::new(3.0, shade),
+    ));
+    painter.add(egui::Shape::closed_line(
+        outline,
+        egui::Stroke::new(if moving { 2.0 } else { 1.3 }, plain),
+    ));
+    let (foot, knob) = (at(handle.anchor_at), at(handle.knob_at));
+    let stem = if grip == Some(Grip::Stem) { 3.5 } else { 2.5 };
+    painter.line_segment([foot, knob], egui::Stroke::new(stem + 2.0, shade));
+    painter.line_segment([foot, knob], egui::Stroke::new(stem, color));
+    painter.circle_filled(foot, 3.0, color);
+    let radius = if grip == Some(Grip::Knob) {
+        KNOB + 1.5
+    } else {
+        KNOB
+    };
+    painter.circle_filled(knob, radius + 1.5, shade);
+    painter.circle(
+        knob,
+        radius,
+        color,
+        egui::Stroke::new(1.5, egui::Color32::WHITE),
+    );
+    if let Some(label) = label {
+        let galley = painter.layout_no_wrap(
+            label,
+            egui::FontId::proportional(12.0),
+            egui::Color32::WHITE,
+        );
+        let corner = knob + egui::vec2(radius + 8.0, -0.5 * galley.size().y);
+        let back = egui::Rect::from_min_size(corner, galley.size()).expand2(egui::vec2(5.0, 2.0));
+        painter.rect_filled(back, 3.0, egui::Color32::from_black_alpha(170));
+        painter.galley(corner, galley, egui::Color32::WHITE);
+    }
+}
+
+/// A plane in words: the coordinate it is at where it lies across an
+/// axis, else its normal and its distance from the origin along it.
+fn plane_text(clip: &Clip, bounds: &crate::clip::Bounds) -> String {
+    let plane = clip.plane(bounds);
+    match clip.axis() {
+        Some((axis, forwards)) => {
+            let at = if forwards {
+                plane.offset
+            } else {
+                -plane.offset
+            };
+            format!("{} = {at:.4}", ["x", "y", "z"][axis])
+        }
+        None => {
+            let [x, y, z] = plane.normal;
+            format!("normal ({x:.3}, {y:.3}, {z:.3}) · at {:.4}", plane.offset)
+        }
+    }
 }
 
 /// The fan along the selected ridges, for the layers of the volume mesh

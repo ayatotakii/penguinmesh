@@ -3,6 +3,7 @@
 mod action;
 mod app;
 mod camera;
+mod clip;
 mod document;
 mod headless;
 mod icons;
@@ -65,6 +66,17 @@ struct Args {
     /// pictures of the panel of selected ridges.
     #[arg(long, value_name = "RIDGES", value_delimiter = ',', hide = true)]
     select: Vec<u32>,
+    /// Before the picture of the window is taken, drag with the left
+    /// button from one place of the window to another, in points:
+    /// X0,Y0,X1,Y1. With a fifth number that is not 0 the button stays
+    /// down.
+    #[arg(
+        long,
+        value_name = "X0,Y0,X1,Y1",
+        hide = true,
+        requires = "capture_window"
+    )]
+    drag: Vec<String>,
 }
 
 fn parse_step(text: &str) -> Result<Mode, String> {
@@ -163,6 +175,17 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // A file given on the command line that cannot be opened is reported
     // here, in the terminal the command was typed in, not in a window.
     let opened = load(&args, &journal)?;
+    let drags = args
+        .drag
+        .iter()
+        .map(|drag| {
+            let numbers: Result<Vec<f32>, _> = drag.split(',').map(str::parse).collect();
+            numbers
+                .ok()
+                .filter(|numbers| numbers.len() >= 4)
+                .ok_or(format!("--drag {drag}: expected X0,Y0,X1,Y1"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
@@ -173,15 +196,18 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "PenguinMesh",
         options,
         Box::new(move |_| {
-            Ok(Box::new(App::new(
-                opened,
-                args.surface,
-                args.volume,
-                args.step,
-                journal,
-                args.capture_window,
-                args.select,
-            )))
+            Ok(Box::new(
+                App::new(
+                    opened,
+                    args.surface,
+                    args.volume,
+                    args.step,
+                    journal,
+                    args.capture_window,
+                    args.select,
+                )
+                .with_drags(&drags),
+            ))
         }),
     )?;
     Ok(())
