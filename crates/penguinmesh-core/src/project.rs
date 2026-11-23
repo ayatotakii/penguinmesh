@@ -912,6 +912,20 @@ impl Project {
         crate::geom::write(&crate::geom::path_of(project), &stored, mesh)
     }
 
+    /// This project without the layers of the volume mesh: those on its
+    /// patches and the fans along its ridges, which the surface mesh does
+    /// not depend on.
+    pub fn without_volume_layers(&self) -> Project {
+        let mut project = self.clone();
+        for part in &mut project.parts {
+            part.patch_layers.clear();
+            for ridge in 0..part.ridges.len() {
+                part.ridges.set_fan(ridge, None);
+            }
+        }
+        project
+    }
+
     /// What the surface mesh of this project is made from, as text: the
     /// project without what the surface mesh does not depend on (the view,
     /// the settings of the volume mesh and of its layers, and how the
@@ -919,14 +933,13 @@ impl Project {
     /// kept in the geometry file is that of the project only while this
     /// is what it was made from (ADR 0016).
     pub fn surface_recipe(&self) -> String {
-        let mut project = self.clone();
+        let mut project = self.without_volume_layers();
         project.view = None;
         project.volume_max_size = None;
         project.volume_growth = None;
         for part in &mut project.parts {
             part.visible = true;
             part.opacity = 1.0;
-            part.patch_layers.clear();
         }
         format!(
             "{} {}",

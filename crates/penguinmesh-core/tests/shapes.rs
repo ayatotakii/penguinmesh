@@ -22,6 +22,12 @@
 //! of every ridge, or of the ridges it lists by number under `"ridges"`,
 //! on the patches it lists under `"patches"` if it does. Its pass line is
 //! under `"layer_limits"` (layers 5.2, L5 and L6).
+//!
+//! A case may set layers of the volume mesh on its patches (layers 7):
+//! `"volume_layers"` gives their setting, for all patches or for those
+//! listed under `"patches"`, the least scaled Jacobian that passes, and,
+//! under `"fans"`, the ridges that have a fan, by their place, and the
+//! parts of the fans (layers 8.5).
 
 use std::path::{Path, PathBuf};
 
@@ -387,7 +393,16 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                     None => patch_layers.fill(Some(setting)),
                 }
             }
-            match fill_with_layers(&result, &patch_layers, &volume_options) {
+            // Fans along ridges (layers 8.5): the ridges by their place,
+            // and the parts of their fans.
+            let mut fans: Vec<Option<u32>> = vec![None; result.ridge_points.len()];
+            if let Some(set) = case.get("volume_layers").and_then(|l| l.get("fans")) {
+                let parts = set["parts"].as_u64().unwrap() as u32;
+                for ridge in set["ridges"].as_array().unwrap() {
+                    fans[ridge.as_u64().unwrap() as usize] = Some(parts);
+                }
+            }
+            match fill_with_layers(&result, &patch_layers, &fans, &volume_options) {
                 Ok(volume) => {
                     let check = check_volume_with_layers(&result, &volume, &volume_options);
                     // The cells of the layers (layers 7.2): V5 for them,
@@ -461,7 +476,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                         ));
                     }
                     // V7 (required): the same result again.
-                    if fill_with_layers(&result, &patch_layers, &volume_options)
+                    if fill_with_layers(&result, &patch_layers, &fans, &volume_options)
                         .ok()
                         .as_ref()
                         != Some(&volume)

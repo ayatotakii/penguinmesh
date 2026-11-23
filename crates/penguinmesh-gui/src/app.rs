@@ -114,8 +114,8 @@ struct View {
     texture: Option<egui::TextureId>,
     /// `Document::scene_version` of the uploaded scene, which of the
     /// pictures it is (the parts, the surface mesh or the volume mesh), and
-    /// whether the surface mesh is drawn with the volume mesh.
-    scene_version: Option<(u64, Picture, bool)>,
+    /// which of the meshes are drawn in it.
+    scene_version: Option<(u64, Picture, u8)>,
     /// `App::marks_version` and the selection of the uploaded marks.
     marks: Option<(u64, BTreeSet<usize>)>,
     /// The selected patches as uploaded, one bit each.
@@ -139,8 +139,14 @@ pub struct App {
     tool: Tool,
     /// Show the generated surface mesh instead of the original surface.
     show_surface: bool,
+    /// The eye of the surface mesh was closed by hand: the steps that
+    /// show the surface mesh leave it closed until it is opened again.
+    surface_hidden: bool,
     /// Show the generated volume mesh, cut open, instead of the surfaces.
     show_volume: bool,
+    /// Show the layers of the volume mesh in the Volume step, where the
+    /// volume mesh is not shown.
+    show_layers: bool,
     /// Generate the volume mesh as soon as the surface mesh is there.
     volume_wanted: bool,
     /// Export .vtk as text instead of binary.
@@ -225,7 +231,9 @@ impl App {
             mode: Mode::Geometry,
             tool: Tool::Select,
             show_surface: false,
+            surface_hidden: false,
             show_volume: false,
+            show_layers: true,
             volume_wanted: false,
             ascii_vtk: false,
             selected: BTreeSet::new(),
@@ -338,7 +346,9 @@ impl App {
         }
         self.problem = None;
         self.show_surface = false;
+        self.surface_hidden = false;
         self.show_volume = false;
+        self.show_layers = true;
         self.path_input = path.display().to_string();
         self.document = Some(document);
         // The work starts from its first step.
@@ -688,7 +698,33 @@ impl App {
             Some(document) if self.show_surface && document.generated.is_some() => {
                 Picture::SurfaceMesh
             }
+            // The layers of the volume mesh can be shown without the
+            // surface mesh they stand on.
+            Some(document)
+                if self.mode == Mode::Volume
+                    && self.show_layers
+                    && document.layers.is_some()
+                    && document.generated.is_some() =>
+            {
+                Picture::SurfaceMesh
+            }
             _ => Picture::Parts,
+        }
+    }
+
+    /// Whether the patches can be picked in the 3D view: where the parts
+    /// or the surface mesh are drawn. With the volume mesh they are in the
+    /// Volume step, when the surface mesh is drawn with it.
+    fn patches_pickable(&self) -> bool {
+        let surface = self.show_surface
+            && self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.generated.is_some());
+        match self.picture() {
+            Picture::Parts => true,
+            Picture::SurfaceMesh => self.mode != Mode::Volume || surface,
+            Picture::VolumeMesh => self.mode == Mode::Volume && surface,
         }
     }
 
@@ -781,15 +817,17 @@ impl App {
             self.tool = Tool::Select;
         }
         // What is shown follows the step; the eyes in the outliner change
-        // it from there. The volume mesh is shown without the surface mesh,
-        // which would hide where it is cut open.
+        // it from there. The surface mesh is shown in the Volume step too,
+        // with the volume mesh: its patches are what is picked there. It
+        // stays hidden only if its eye was closed by hand.
         let (surface, volume) = self.document.as_ref().map_or((false, false), |d| {
             (d.generated.is_some(), d.volume.is_some())
         });
+        let surface = surface && !self.surface_hidden;
         (self.show_surface, self.show_volume) = match mode {
             Mode::Geometry | Mode::Ridges => (false, false),
             Mode::Surface => (surface, false),
-            Mode::Volume => (surface && !volume, volume),
+            Mode::Volume => (surface, volume),
         };
     }
 
@@ -1209,10 +1247,13 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add_enabled_ui(document.generated.is_some(), |ui| {
-                eye(ui, &mut self.show_surface).on_hover_text(
+                let eye = eye(ui, &mut self.show_surface).on_hover_text(
                     "Show the surface mesh instead of the parts, or with the volume mesh \
                      when that is shown.",
                 );
+                if eye.changed() {
+                    self.surface_hidden = !self.show_surface;
+                }
             });
             icon(ui, Icon::SurfaceMesh);
             if ui
@@ -1280,6 +1321,44 @@ impl App {
                 }
             });
         }
+        // The layers of the volume mesh, which are made from the surface
+        // mesh whenever they are set anew.
+        let note = match &document.layers {
+            _ if document.is_layering() => "being made…".to_string(),
+            Some(layers) => {
+                let mut note = format!(
+                    "{} prisms, {} hexahedra",
+                    layers.layers.prisms.len(),
+                    layers.layers.hexahedra.len()
+                );
+                if !layers.defects.is_empty() {
+                    note += ", cannot be made as set";
+                }
+                note
+            }
+            None => "none set".to_string(),
+        };
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(document.layers.is_some(), |ui| {
+                eye(ui, &mut self.show_layers).on_hover_text(
+                    "Show the layers of the volume mesh in the Volume step, on the surface \
+                     mesh or without it. The volume mesh has them in it when it is shown.",
+                );
+            });
+            icon(ui, Icon::VolumeMesh);
+            if ui
+                .selectable_label(false, "Layers")
+                .on_hover_text("Go to the Volume step, where the layers are set.")
+                .clicked()
+            {
+                go_to = Some(Mode::Volume);
+            }
+        });
+        ui.horizontal(|ui| {
+            // Under the name, past the eye and the icon.
+            ui.add_space(50.0);
+            ui.weak(egui::RichText::new(note).small());
+        });
         // The volume mesh.
         let state = match (&document.volume, document.is_filling()) {
             (_, true) => MeshState::Generating,
@@ -2193,6 +2272,7 @@ impl App {
                             self.marks_version += 1;
                             if self.show_fewer {
                                 self.show_surface = true;
+                                self.surface_hidden = false;
                                 let scene = &generated.scene;
                                 let local: Vec<glam::Vec3> =
                                     fewer.iter().map(|&p| scene.to_local(p)).collect();
@@ -2238,7 +2318,8 @@ impl App {
                 // What is being worked on is shown: the layers, on the
                 // surface mesh.
                 self.show_volume = false;
-                self.show_surface = document.generated.is_some();
+                self.show_layers = true;
+                self.show_surface = document.generated.is_some() && !self.surface_hidden;
             }
             match done.message {
                 Some(Ok(message)) => self.message = message,
@@ -2707,6 +2788,10 @@ impl App {
                     Err(e) => self.messages.fail("Could not set the layers", e),
                 };
             }
+            ui.separator();
+            if let Err(e) = fan_ui(ui, document, &chosen, &mut settled) {
+                self.message = self.messages.fail("Could not set the fan", e);
+            }
             if first.is_some() {
                 if reset {
                     document.reset_ridge_rules(&chosen);
@@ -2864,8 +2949,8 @@ impl App {
         // select tool draws a selection rectangle.
         let (shift, ctrl, alt) =
             ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
-        // Patches can be picked where they are drawn: not on the volume mesh.
-        let pickable = self.picture() != Picture::VolumeMesh;
+        // Patches can be picked where they are drawn.
+        let pickable = self.patches_pickable();
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
         // In the Surface and Volume steps, and with the Select tool of the
@@ -2892,11 +2977,7 @@ impl App {
 
         // Tools.
         let mut finish = false;
-        // In the Volume step the surface mesh is cut open: what is cut
-        // away is not picked.
-        let cut_open = self.mode == Mode::Volume && self.picture() == Picture::SurfaceMesh;
         if let Some(document) = &mut self.document {
-            let clip = cut_open.then(|| document.surface_clip()).flatten();
             let pointer = response
                 .hover_pos()
                 .filter(|_| !response.dragged())
@@ -2905,7 +2986,6 @@ impl App {
                     scene: &document.scene,
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
                     view_size,
-                    clip,
                 });
             let tool = (self.mode == Mode::Ridges).then_some(self.tool);
             match tool {
@@ -2992,7 +3072,6 @@ impl App {
                                     scene: &document.scene,
                                     position: local(end),
                                     view_size,
-                                    clip,
                                 };
                                 let seen = pick_patches_in_rect(
                                     document.mesh(),
@@ -3066,7 +3145,6 @@ impl App {
                                 scene: &document.scene,
                                 position: local(end),
                                 view_size,
-                                clip,
                             };
                             if patches {
                                 let seen = if pickable {
@@ -3189,6 +3267,7 @@ impl App {
         // Draw into the off-screen target and show it.
         let picture = self.picture();
         let picks_patches = self.picks_patches();
+        let patches_pickable = self.patches_pickable();
         let view = self.view.get_or_insert_with(|| View {
             renderer: Renderer::new(&render_state.device),
             target: None,
@@ -3217,16 +3296,26 @@ impl App {
                 picture == Picture::VolumeMesh && self.show_surface && document.generated.is_some();
             // In the Volume step, the layers of the volume mesh are drawn
             // on the surface mesh they stand on.
-            let layered = layers_shown(self.mode, picture, document);
+            let layered = layers_shown(self.mode, picture, document).filter(|_| self.show_layers);
             let cut = (self.mode == Mode::Volume && picture == Picture::SurfaceMesh)
-                .then(|| document.cut_surface())
+                .then(|| document.cut_surface(self.show_surface, self.show_layers))
                 .flatten();
-            let scene_key = (document.scene_version, picture, both || cut.is_some());
+            // With the volume mesh in the Volume step, the surface mesh is
+            // drawn whole, as it is without the volume mesh.
+            let beside = (self.mode == Mode::Volume && both)
+                .then(|| document.cut_surface(true, false))
+                .flatten();
+            let drawn = u8::from(both)
+                | u8::from(cut.is_some()) << 1
+                | u8::from(self.show_surface) << 2
+                | u8::from(self.show_layers) << 3
+                | u8::from(beside.is_some()) << 4;
+            let scene_key = (document.scene_version, picture, drawn);
             if view.scene_version != Some(scene_key) {
                 let shown = match (picture, &document.volume, &document.generated) {
-                    (Picture::VolumeMesh, Some(volume), Some(generated)) if both => {
-                        &volume.scene.with_faces_of(&generated.scene)
-                    }
+                    (Picture::VolumeMesh, Some(volume), Some(generated)) if both => &volume
+                        .scene
+                        .with_faces_of(beside.unwrap_or(&generated.scene)),
                     (Picture::VolumeMesh, Some(volume), _) => &volume.scene,
                     (Picture::SurfaceMesh, _, Some(generated)) => cut.unwrap_or(&generated.scene),
                     _ => &document.scene,
@@ -3301,7 +3390,7 @@ impl App {
             hovered: self.hovered,
             patch_selection: (picks_patches
                 && !self.patch_triangles.is_empty()
-                && picture != Picture::VolumeMesh)
+                && patches_pickable)
                 || (self.mode == Mode::Geometry
                     && if self.pick_faces {
                         !self.faces.is_empty()
@@ -3423,6 +3512,7 @@ impl eframe::App for App {
                 match outcome {
                     Ok(()) => {
                         self.show_surface = true;
+                        self.surface_hidden = false;
                         let check = document.generated.as_ref().map(|g| &g.check);
                         let triangles = check.map_or(0, |c| c.triangles);
                         self.message = match check.and_then(|c| c.quads.as_ref()) {
@@ -3446,8 +3536,9 @@ impl eframe::App for App {
             if let Some(outcome) = document.poll_volume() {
                 match outcome {
                     Ok(()) => {
+                        // The surface mesh stays as it is shown: its
+                        // patches are picked with the volume mesh too.
                         self.show_volume = true;
-                        self.show_surface = false;
                         let check = document.volume.as_ref().map(|v| &v.check);
                         let tetrahedra = check.map_or(0, |c| c.tetrahedra);
                         self.message = match check.and_then(|c| c.pyramids.as_ref()) {
@@ -4284,38 +4375,65 @@ fn volume_layers_ui(
             ui.spinner();
         }
     });
-    if layers.defects.is_empty() {
-        return done;
+    let offered = document.fan_candidates().len();
+    if !layers.defects.is_empty() {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            "The layers cannot be made as they are set (marked red in the view):",
+        );
+        let missing = document.missing_bands().len();
+        egui::ScrollArea::vertical()
+            .id_salt("layer defects")
+            .max_height(120.0)
+            .show(ui, |ui| {
+                for line in &layers.defects {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(format!("• {line}")).small()).wrap(),
+                    );
+                }
+            });
+        if missing > 0
+            && ui
+                .button(format!("Set the layers along {missing} sides of ridges"))
+                .on_hover_text(
+                    "Where the layers end at a ridge, the patch across it needs layers of \
+                     the surface mesh along the ridge, with the same first height and growth \
+                     and as many layers: their quadrilaterals are the side of the layers. \
+                     This sets them (as Layers in the Ridges step does) and generates the \
+                     surface mesh again. Undo takes them away.",
+                )
+                .clicked()
+        {
+            done.message = Some(document.set_missing_bands().map(|sides| {
+                document.start_surface();
+                format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
+            }));
+            done.changed = true;
+        }
     }
-    ui.colored_label(
-        ui.visuals().error_fg_color,
-        "The layers cannot be made as they are set (marked red in the view):",
-    );
-    let missing = document.missing_bands().len();
-    egui::ScrollArea::vertical()
-        .id_salt("layer defects")
-        .max_height(120.0)
-        .show(ui, |ui| {
-            for line in &layers.defects {
-                ui.add(egui::Label::new(egui::RichText::new(format!("• {line}")).small()).wrap());
-            }
-        });
-    if missing > 0
+    if offered > 0
         && ui
-            .button(format!("Set the layers along {missing} sides of ridges"))
+            .button(format!(
+                "Set fans along {offered} ridges that fold outwards"
+            ))
             .on_hover_text(
-                "Where the layers end at a ridge, the patch across it needs layers of \
-                 the surface mesh along the ridge, with the same first height and growth \
-                 and as many layers: their quadrilaterals are the side of the layers. \
-                 This sets them (as Layers in the Ridges step does) and generates the \
-                 surface mesh again. Undo takes them away.",
+                "Where the surface folds outwards between two patches with layers, their \
+                 layers share one curve at the points of the ridge, halfway between them, \
+                 and the cells beside the ridge are skewed. With a fan the layers go \
+                 straight out of both patches, and prisms and hexahedra fill the space \
+                 between them round the ridge. This gives every such ridge a fan, of as \
+                 many parts as make its outer faces about as wide as the grid points of \
+                 the ridge are apart (no more than one for every 30 degrees it folds by), \
+                 or of as many as the fans it meets have. Undo takes them away. The fan \
+                 of a single ridge is set in the Ridges step.",
             )
             .clicked()
     {
-        done.message = Some(document.set_missing_bands().map(|sides| {
-            document.start_surface();
-            format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
-        }));
+        done.message = Some(
+            document
+                .set_offered_fans()
+                .map(|ridges| format!("Set fans along {ridges} ridges")),
+        );
         done.changed = true;
     }
     done
@@ -4421,6 +4539,51 @@ fn patch_layers_ui(
         }
     });
     error
+}
+
+/// The fan along the selected ridges, for the layers of the volume mesh
+/// (theory: layers 5.1, input 6).
+fn fan_ui(
+    ui: &mut egui::Ui,
+    document: &mut Document,
+    chosen: &[usize],
+    settled: &mut bool,
+) -> Result<(), String> {
+    ui.horizontal(|ui| {
+        ui.strong("Fan");
+        ui.weak("of the layers of the volume mesh round the ridge");
+    });
+    let fans: Vec<Option<u32>> = chosen.iter().map(|&r| document.ridge_fan(r)).collect();
+    let first = fans.iter().flatten().next().copied();
+    let mut on = first.is_some();
+    let mut parts = first.unwrap_or(3);
+    let mut result = Ok(());
+    ui.horizontal(|ui| {
+        let ticked = ui
+            .checkbox(&mut on, "Fan along the ridge")
+            .on_hover_text(
+                "Where the surface folds outwards along the ridge, between two patches \
+                 with layers of the volume mesh: the layers go straight out of both \
+                 patches, and a fan of so many parts fills the space between them round \
+                 the ridge. Fans that meet at a point must fit: two must have as many \
+                 parts, of three two must, and of four those across from each other. The \
+                 Volume step tells which fans cannot be made.",
+            )
+            .changed();
+        let dragged = ui
+            .add_enabled(
+                on,
+                egui::DragValue::new(&mut parts)
+                    .range(1..=24)
+                    .suffix(" parts"),
+            )
+            .changed();
+        if ticked || (dragged && on) {
+            result = document.set_fans(chosen, on.then_some(parts));
+            *settled = false;
+        }
+    });
+    result
 }
 
 /// The layers along the selected ridges (theory: layers 5.1): a patch

@@ -604,6 +604,28 @@ enum ProjectAction {
         #[arg(long, conflicts_with_all = ["first_height", "layers"])]
         remove: bool,
     },
+    /// Set a fan along ridges that fold outwards between two patches with
+    /// layers of the volume mesh (`pmesh project patch-layers`): the
+    /// layers on the two patches go straight out of them, and the space
+    /// between them round the ridge is filled by a fan of so many parts.
+    /// Without a fan the layers of the two patches share one curve at the
+    /// points of the ridge, halfway between them. Where fans end, two
+    /// that meet must have as many parts; of three, two must; of four,
+    /// those across from each other. `pmesh layers` tells which fans
+    /// cannot be made, and why.
+    Fan {
+        /// Project file to change.
+        project: PathBuf,
+        /// Numbers or names of the ridges.
+        #[arg(value_delimiter = ',', required = true)]
+        ridges: Vec<String>,
+        /// The number of parts of the fan.
+        #[arg(long, value_name = "COUNT", required_unless_present = "remove")]
+        parts: Option<u32>,
+        /// Take the fans of the ridges away.
+        #[arg(long, conflicts_with = "parts")]
+        remove: bool,
+    },
     /// Set the sizes: of the whole project, of parts, and how ridges are
     /// divided into grid segments.
     Set {
@@ -896,7 +918,12 @@ fn run(cli: Cli) -> Result<()> {
             ascii,
             json,
         } => {
-            let (surface, layers, name) = read_surface_mesh(&file)?;
+            let Meshed {
+                surface,
+                layers,
+                fans,
+                name,
+            } = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
                 Some(read_project(&file)?)
@@ -914,7 +941,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             // The layers first; the rest is filled when they are made as
             // they are set.
-            let layers = make_layers(&surface, &layers)
+            let layers = make_layers(&surface, &layers, &fans)
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             let defects = layers.defects.describe(&layers.points, &name);
             if !defects.is_empty() {
@@ -955,8 +982,13 @@ fn run(cli: Cli) -> Result<()> {
                 )
                 .into());
             }
-            let (surface, settings, name) = read_surface_mesh(&file)?;
-            let layers = make_layers(&surface, &settings)
+            let Meshed {
+                surface,
+                layers: settings,
+                fans,
+                name,
+            } = read_surface_mesh(&file)?;
+            let layers = make_layers(&surface, &settings, &fans)
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &layers.cells(), encoding(ascii))
@@ -969,6 +1001,8 @@ fn run(cli: Cli) -> Result<()> {
                     "points": layers.points.len(),
                     "prisms": layers.prisms.len(),
                     "hexahedra": layers.hexahedra.len(),
+                    "tetrahedra": layers.tets.len(),
+                    "pyramids": layers.pyramids.len(),
                     "min_scaled_jacobian": layers.min_scaled_jacobian(),
                     "defects": {
                         "missing_bands": defects.missing_bands.iter().map(|band| serde_json::json!({
@@ -980,12 +1014,21 @@ fn run(cli: Cli) -> Result<()> {
                             "layers": band.setting.layers,
                             "why": band.why,
                         })).collect::<Vec<_>>(),
+                        "no_fans": defects.no_fans.iter().map(|fan| serde_json::json!({
+                            "ridge": fan.ridge_id,
+                            "why": fan.why,
+                        })).collect::<Vec<_>>(),
                         "points_without_curve": defects.no_curve.len(),
                         "turned": defects.turned.len(),
                         "open_sides": defects.open_sides.len(),
                         "cuts": defects.cuts.len(),
                         "not_closed": defects.not_closed,
                     },
+                    "fan_candidates": layers.fan_candidates.iter().map(|offer| serde_json::json!({
+                        "ridge": offer.ridge_id,
+                        "fold_deg": offer.fold_deg,
+                        "parts": offer.parts,
+                    })).collect::<Vec<_>>(),
                     "messages": lines,
                 });
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -994,6 +1037,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("  points       {}", layers.points.len());
                 println!("  prisms       {}", layers.prisms.len());
                 println!("  hexahedra    {}", layers.hexahedra.len());
+                if !layers.tets.is_empty() || !layers.pyramids.is_empty() {
+                    // The first cells round the points where fans meet.
+                    println!("  tetrahedra   {}", layers.tets.len());
+                    println!("  pyramids     {}", layers.pyramids.len());
+                }
                 if let Some(least) = layers.min_scaled_jacobian() {
                     println!("  scaled Jacobian at least {least:.4}");
                 }
@@ -1004,6 +1052,21 @@ fn run(cli: Cli) -> Result<()> {
                     println!("Defects");
                     for line in &lines {
                         println!("  {line}");
+                    }
+                }
+                if !layers.fan_candidates.is_empty() {
+                    // No defect: ridges whose layers could be made with a
+                    // fan (`pmesh project fan`).
+                    println!();
+                    println!("Ridges that could have a fan");
+                    println!("  ridge  folds by  parts");
+                    for offer in &layers.fan_candidates {
+                        println!(
+                            "  {:>5}  {:>7.1}°  {:>5}",
+                            offer.ridge_id.map_or("-".to_string(), |id| id.to_string()),
+                            offer.fold_deg,
+                            offer.parts
+                        );
                     }
                 }
             }
@@ -1041,7 +1104,16 @@ type PatchName = Box<dyn Fn(u32) -> String>;
 /// volume mesh on its patches: a file with the mesh, which has no layers,
 /// or the surface mesh of a project, which is made here from its settings.
 /// With them, how the patches are named.
-fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSetting>>, PatchName)> {
+/// The surface mesh of a file, with the layers of the volume mesh on its
+/// patches and the fans along its ridges, if it is a project.
+struct Meshed {
+    surface: SurfaceMesh,
+    layers: Vec<Option<LayerSetting>>,
+    fans: Vec<Option<u32>>,
+    name: PatchName,
+}
+
+fn read_surface_mesh(file: &Path) -> Result<Meshed> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
         let settings = SurfaceSettings::default();
@@ -1060,11 +1132,17 @@ fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSettin
             .parts
             .as_ref()
             .map_or(Vec::new(), |parts| parts.patch_layers(&graph));
+        let fans = penguinmesh_core::volume::ridge_fans(&surface, &input.ridges);
         let name: PatchName = Box::new(move |patch| match &input.parts {
             Some(parts) => parts.patch_name(&graph, patch as usize),
             None => format!("patch {patch}"),
         });
-        return Ok((surface, layers, name));
+        return Ok(Meshed {
+            surface,
+            layers,
+            fans,
+            name,
+        });
     }
     let (mesh, quads) = penguinmesh_core::io::read_surface_with_quads(file)
         .map_err(|e| format!("{}: {e}", file.display()))?;
@@ -1076,11 +1154,12 @@ fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSettin
         quads,
         layers: Default::default(),
     };
-    Ok((
+    Ok(Meshed {
         surface,
-        Vec::new(),
-        Box::new(|patch| format!("patch {patch}")),
-    ))
+        layers: Vec::new(),
+        fans: Vec::new(),
+        name: Box::new(|patch| format!("patch {patch}")),
+    })
 }
 
 fn print_volume_check(file: &Path, c: &VolumeCheck) {
@@ -2112,6 +2191,31 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     );
                 }
                 ridges.set_layers(r, layers_of);
+            }
+            project.take_ridges(&assembly, &ridges)?;
+            (path, project, done.join("\n"))
+        }
+        ProjectAction::Fan {
+            project: path,
+            ridges: keys,
+            parts,
+            remove,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(&keys, &ridges)?;
+            let fan = if remove { None } else { parts };
+            if fan == Some(0) {
+                return Err("a fan has one part or more".into());
+            }
+            let mut done = Vec::new();
+            for &r in &at {
+                ridges.set_fan(r, fan);
+                let id = ridges.lines()[r].id;
+                done.push(match fan {
+                    Some(parts) => format!("ridge {id}: a fan of {parts} parts"),
+                    None => format!("ridge {id}: no fan"),
+                });
             }
             project.take_ridges(&assembly, &ridges)?;
             (path, project, done.join("\n"))

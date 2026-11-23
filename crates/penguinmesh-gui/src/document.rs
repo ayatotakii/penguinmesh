@@ -164,13 +164,7 @@ impl PartialEq for State {
 /// Whether two states make the same surface mesh: whether they differ in
 /// nothing but the layers of the volume mesh on the patches.
 fn same_for_surface(a: &State, b: &State) -> bool {
-    let without = |state: &State| {
-        let mut project = state.project.clone();
-        for part in &mut project.parts {
-            part.patch_layers.clear();
-        }
-        project
-    };
+    let without = |state: &State| state.project.without_volume_layers();
     same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
 }
 
@@ -270,10 +264,14 @@ pub struct Document {
     /// Why no layers can be made as they are set, if none can.
     pub layers_problem: Option<String>,
     layers_job: Option<LayersJob>,
-    /// The surface mesh cut open as the volume mesh is, with the layers
-    /// of the volume mesh on it: what the Volume step shows before the
-    /// rest is filled.
+    /// The surface mesh, whole, with the layers of the volume mesh on it,
+    /// which are cut open as the volume mesh is: what the Volume step
+    /// shows before the rest is filled.
     cut_surface: Option<Scene>,
+    /// The surface mesh alone, and the layers of the volume mesh alone,
+    /// cut open.
+    cut_surface_alone: Option<Scene>,
+    layer_cells: Option<Scene>,
     /// The surface mesh was made from ridges or sizes that have changed
     /// since. It stays to look at, but nothing is made from it.
     surface_stale: bool,
@@ -301,6 +299,8 @@ enum Setting {
     Layers,
     /// The layers of the volume mesh on patches.
     PatchLayers,
+    /// The fans along ridges.
+    Fans,
     /// Where a part is placed.
     Transform(usize),
     /// The dimensions of a box or sphere.
@@ -405,6 +405,8 @@ impl Document {
             layers_problem: None,
             layers_job: None,
             cut_surface: None,
+            cut_surface_alone: None,
+            layer_cells: None,
             surface_stale: false,
             volume_stale: false,
             view,
@@ -655,13 +657,14 @@ impl Document {
                 return;
             }
         };
+        let fans = penguinmesh_core::volume::ridge_fans(&surface, &self.assembly.ridges);
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::spawn(move || {
             let mut watch = |_: VolumeProgress| !stop.load(Ordering::Relaxed);
             // Nobody listens any more if the settings changed meanwhile.
-            let _ = sender.send(make_layers_watched(&surface, &settings, &mut watch));
+            let _ = sender.send(make_layers_watched(&surface, &settings, &fans, &mut watch));
         });
         self.layers_job = Some(LayersJob {
             result: receiver,
@@ -706,8 +709,14 @@ impl Document {
                     around(&pair[1]);
                 }
                 if let Some(generated) = &self.generated {
-                    for band in &layers.defects.missing_bands {
-                        if let Some(grid) = generated.surface.ridge_points.get(band.ridge) {
+                    let ridges = layers
+                        .defects
+                        .missing_bands
+                        .iter()
+                        .map(|band| band.ridge)
+                        .chain(layers.defects.no_fans.iter().map(|fan| fan.ridge));
+                    for ridge in ridges {
+                        if let Some(grid) = generated.surface.ridge_points.get(ridge) {
                             lines.extend(grid.windows(2).map(|pair| [at(pair[0]), at(pair[1])]));
                         }
                     }
@@ -752,8 +761,10 @@ impl Document {
     /// again: the surface mesh, the layers, where they are cut open or
     /// which patches are shown has changed.
     fn redraw_layers(&mut self) {
+        self.cut_surface = None;
+        self.cut_surface_alone = None;
+        self.layer_cells = None;
         let Some(generated) = &self.generated else {
-            self.cut_surface = None;
             return;
         };
         let surface = &generated.surface;
@@ -763,7 +774,9 @@ impl Document {
             self.cut.flip,
         );
         let opacity = self.surface_patch_opacity();
-        let mut scene = self.scene.of_surface_cut(surface, &opacity, Some(clip));
+        // The surface mesh is drawn whole, so that every patch can be
+        // picked: only the layers are cut open.
+        let scene = self.scene.of_surface(surface, &opacity);
         if let Some(layers) = &self.layers {
             // The faces of the cells that lie on faces of the surface mesh
             // that are drawn are left to the surface mesh.
@@ -780,14 +793,6 @@ impl Document {
                     Some(q) => key = surface.quads.corners[q as usize],
                     None => key[..3].copy_from_slice(tri),
                 }
-                let corners = if quad_of[t].is_some() {
-                    &key[..]
-                } else {
-                    &key[..3]
-                };
-                if !crate::scene::face_is_kept(&surface.mesh.points, corners, clip) {
-                    continue;
-                }
                 key.sort_unstable();
                 on_surface.insert(key);
             }
@@ -800,15 +805,36 @@ impl Document {
                 clip.2,
                 self.cut.opacity as f32,
             );
-            scene = scene.with_faces_of(&cells);
+            self.cut_surface = Some(scene.with_faces_of(&cells));
+            self.layer_cells = Some(self.scene.of_volume(
+                &layers.cells,
+                &[],
+                &Default::default(),
+                clip.0,
+                clip.1,
+                clip.2,
+                self.cut.opacity as f32,
+            ));
         }
-        self.cut_surface = Some(scene);
+        self.cut_surface_alone = Some(scene);
     }
 
-    /// What the Volume step shows before the rest is filled: the surface
-    /// mesh cut open, with the layers of the volume mesh on it.
-    pub fn cut_surface(&self) -> Option<&Scene> {
-        self.cut_surface.as_ref()
+    /// What the Volume step shows of the surface mesh and of the layers
+    /// of the volume mesh on it, the layers cut open as the volume mesh is
+    /// and the surface mesh whole, so that every patch can be picked:
+    /// either of them, or the two together, as they are asked for and
+    /// there. Faces of the layers that lie on faces of the surface mesh
+    /// are left to the surface mesh where both are drawn.
+    pub fn cut_surface(&self, surface: bool, layers: bool) -> Option<&Scene> {
+        match (surface, layers) {
+            (true, true) => self
+                .cut_surface
+                .as_ref()
+                .or(self.cut_surface_alone.as_ref()),
+            (true, false) => self.cut_surface_alone.as_ref(),
+            (false, true) => self.layer_cells.as_ref(),
+            (false, false) => None,
+        }
     }
 
     /// Where that picture is cut open: the axis, the coordinate of the
@@ -881,6 +907,71 @@ impl Document {
             }
         });
         Ok(wanted.len())
+    }
+
+    /// The ridges that could have a fan for the layers of the volume mesh
+    /// and have none, with numbers of parts that fit (theory: layers 8.5).
+    pub fn fan_candidates(&self) -> &[penguinmesh_core::volume::FanCandidate] {
+        self.layers
+            .as_ref()
+            .map_or(&[], |layers| &layers.layers.fan_candidates)
+    }
+
+    /// Give those ridges their fans, as one step that Undo takes back.
+    /// Returns how many ridges were set.
+    pub fn set_offered_fans(&mut self) -> Result<usize, String> {
+        let mut by_parts: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for offer in self.fan_candidates() {
+            if let Some(id) = offer.ridge_id {
+                by_parts.entry(offer.parts).or_default().push(id);
+            }
+        }
+        if by_parts.is_empty() {
+            return Err("no ridge is left that could have a fan".into());
+        }
+        let mut wanted: Vec<(usize, u32)> = Vec::new();
+        for (&parts, ids) in &by_parts {
+            for ridge in self.ridges_at(ids)? {
+                wanted.push((ridge, parts));
+            }
+            self.journal.setting(
+                &format!("fans {ids:?}"),
+                &Action::RidgeFans(ids.clone(), Some(parts)),
+            );
+        }
+        self.dragging = None;
+        self.change_ridges(None, |all| {
+            for &(ridge, parts) in &wanted {
+                all.set_fan(ridge, Some(parts));
+            }
+        });
+        Ok(wanted.len())
+    }
+
+    /// The parts of the fan along a ridge, if it has one.
+    pub fn ridge_fan(&self, ridge: usize) -> Option<u32> {
+        self.ridges().lines()[ridge].fan
+    }
+
+    /// Give ridges (by their place in the list) a fan of so many parts
+    /// for the layers of the volume mesh, or take their fans away.
+    pub fn set_fans(&mut self, ridges: &[usize], parts: Option<u32>) -> Result<(), String> {
+        if parts == Some(0) {
+            return Err("a fan has one part or more".into());
+        }
+        let ids: Vec<u32> = ridges
+            .iter()
+            .map(|&ridge| self.ridges().lines()[ridge].id)
+            .collect();
+        self.journal
+            .setting(&format!("fans {ids:?}"), &Action::RidgeFans(ids, parts));
+        self.change_ridges(Some(Setting::Fans), |all| {
+            for &ridge in ridges {
+                all.set_fan(ridge, parts);
+            }
+        });
+        Ok(())
     }
 
     /// Change the ridges, as ridges of the assembled surface.
@@ -1078,6 +1169,7 @@ impl Document {
         // The layers on the patches, and how the patches are named when
         // some cannot have theirs.
         let layers = self.assembly.patch_layers(&self.graph);
+        let fans = penguinmesh_core::volume::ridge_fans(&surface, &self.assembly.ridges);
         let names: Vec<String> = (0..self.graph.patches.len())
             .map(|patch| self.patch_name(patch))
             .collect();
@@ -1103,7 +1195,7 @@ impl Document {
             };
             // The layers first; the rest is filled when they are made as
             // they are set.
-            let result = make_layers_watched(&surface, &layers, &mut watch)
+            let result = make_layers_watched(&surface, &layers, &fans, &mut watch)
                 .map_err(|e| e.describe(name))
                 .and_then(|layers| {
                     let defects = layers.defects.describe(&layers.points, &name);
@@ -1447,6 +1539,7 @@ impl Document {
             AlignLayers(ids) => {
                 self.align_layers(&self.ridges_at(ids)?)?;
             }
+            RidgeFans(ids, parts) => self.set_fans(&self.ridges_at(ids)?, *parts)?,
             RidgeLayers(sides, setting) => {
                 let ids: Vec<u32> = sides.iter().map(|&(id, _)| id).collect();
                 let at = self.ridges_at(&ids)?;
@@ -2649,6 +2742,31 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    // The fan of a ridge is a setting of the layers of the volume mesh: it
+    // is set and undone as other settings of ridges are, and leaves the
+    // surface mesh what it is.
+    #[test]
+    fn the_fan_of_a_ridge_leaves_the_surface_mesh_as_it_is() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!doc.surface_is_stale());
+        assert_eq!(doc.ridge_fan(0), None);
+        doc.set_fans(&[0, 1], Some(4)).unwrap();
+        doc.end_drag();
+        assert_eq!(doc.ridge_fan(0), Some(4));
+        assert_eq!(doc.ridge_fan(1), Some(4));
+        assert!(doc.generated.is_some() && !doc.surface_is_stale());
+        assert!(doc.set_fans(&[0], Some(0)).is_err());
+        doc.undo();
+        assert_eq!(doc.ridge_fan(0), None);
+        assert!(doc.generated.is_some() && !doc.surface_is_stale());
+    }
+
     // ADR 0016: the surface mesh is saved with the project and is there
     // when the project is opened, with the layers of the volume mesh made
     // on it; a project whose settings changed since has none.
@@ -3488,8 +3606,11 @@ mod tests {
         doc.end_drag();
         assert!(!doc.is_layering() && doc.layers.is_none());
         wait_for_surface(&mut doc);
-        assert!(doc.cut_surface().is_some());
+        assert!(doc.cut_surface(true, true).is_some());
         wait_for_layers(&mut doc);
+        // The layers can be shown on the surface mesh or without it.
+        assert!(doc.cut_surface(false, true).is_some());
+        assert!(doc.cut_surface(true, false).is_some());
         // Nothing bears their side: they are made, with that told.
         let layers = doc.layers.as_ref().unwrap();
         assert!(!layers.layers.prisms.is_empty());

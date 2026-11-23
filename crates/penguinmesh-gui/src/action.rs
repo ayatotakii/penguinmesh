@@ -74,6 +74,9 @@ pub enum Action {
     /// Set the layers on sides of ridges, by the ridge's number and the
     /// side, or take them away.
     RidgeLayers(Vec<(u32, RidgeSide)>, Option<LayerSetting>),
+    /// Give ridges, by their numbers, a fan of so many parts for the
+    /// layers of the volume mesh, or take their fans away.
+    RidgeFans(Vec<u32>, Option<u32>),
     /// Give the layers that end on the same end of a ridge as the layers of
     /// these ridges do the same first height and growth as theirs.
     AlignLayers(Vec<u32>),
@@ -218,6 +221,8 @@ impl fmt::Display for Action {
             CurveRidges(ridges, false) => write!(f, "straighten-ridges {}", list(ridges)),
             NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
             AlignLayers(ridges) => write!(f, "align-layers {}", list(ridges)),
+            RidgeFans(ridges, Some(parts)) => write!(f, "ridge-fans {} {parts}", list(ridges)),
+            RidgeFans(ridges, None) => write!(f, "ridge-fans {} none", list(ridges)),
             RidgeLayers(sides, setting) => {
                 let sides: Vec<String> = sides
                     .iter()
@@ -490,6 +495,21 @@ impl std::str::FromStr for Action {
                 };
                 RidgeLayers(sides, setting)
             }
+            "ridge-fans" => {
+                let ridges = a.list()?;
+                let parts = a.text()?;
+                RidgeFans(
+                    ridges,
+                    match parts.as_str() {
+                        "none" => None,
+                        _ => Some(
+                            parts
+                                .parse()
+                                .map_err(|_| format!("'{parts}' is not understood"))?,
+                        ),
+                    },
+                )
+            }
             "detect" => Detect {
                 feature_angle: a.value()?,
                 corner_angle: a.value()?,
@@ -620,6 +640,8 @@ mod tests {
                 }),
             ),
             RidgeLayers(vec![(3, RidgeSide::Left)], None),
+            RidgeFans(vec![3, 12], Some(6)),
+            RidgeFans(vec![3], None),
             AlignLayers(vec![7, 9]),
             Detect {
                 feature_angle: 30.0,

@@ -253,14 +253,24 @@ pub fn write_volume(
     let smallest = |angles: &[f64]| angles.iter().copied().fold(f64::INFINITY, f64::min);
     let largest = |angles: &[f64]| angles.iter().copied().fold(0.0, f64::max);
     let (mut min_angle, mut max_angle, mut ratio) = (Vec::new(), Vec::new(), Vec::new());
-    for t in 0..mesh.tets.len() {
-        let corners = mesh.corners(t);
+    // The tetrahedra and the pyramids of the layers are written after the
+    // others of their kind, without a depth.
+    let tets: Vec<[u32; 4]> = mesh.tets.iter().chain(&mesh.layer_tets).copied().collect();
+    let pyramids: Vec<[u32; 5]> = mesh
+        .pyramids
+        .iter()
+        .chain(&mesh.layer_pyramids)
+        .copied()
+        .collect();
+    for tet in &tets {
+        let corners = tet.map(|v| mesh.points[v as usize]);
         let angles = tet_dihedral_angles_deg(&corners);
         min_angle.push(smallest(&angles));
         max_angle.push(largest(&angles));
         ratio.push(tet_mean_ratio(&corners));
     }
     let mut depth: Vec<f64> = mesh.depth.iter().map(|&d| f64::from(d)).collect();
+    depth.resize(tets.len(), f64::NAN);
     // A pyramid is in the region of the tetrahedra at its sides.
     let mut faces: Vec<([u32; 3], u32)> = Vec::new();
     if !mesh.pyramids.is_empty() {
@@ -271,7 +281,7 @@ pub fn write_volume(
         }
         faces.sort_unstable();
     }
-    for pyramid in &mesh.pyramids {
+    for pyramid in &pyramids {
         let angles = pyramid_angles_deg(&pyramid.map(|v| mesh.points[v as usize]));
         min_angle.push(smallest(&angles));
         max_angle.push(largest(&angles));
@@ -326,8 +336,8 @@ pub fn write_volume(
     ];
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     let cells = vtk::VolumeCells {
-        tets: &mesh.tets,
-        pyramids: &mesh.pyramids,
+        tets: &tets,
+        pyramids: &pyramids,
         prisms: &mesh.prisms,
         hexahedra: &mesh.hexahedra,
     };

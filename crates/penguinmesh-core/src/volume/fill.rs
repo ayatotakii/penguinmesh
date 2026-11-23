@@ -37,7 +37,7 @@ pub struct VolumeMesh {
     /// no quadrilaterals.
     pub pyramids: Vec<[u32; 5]>,
     /// The prisms of the layers on the triangles of the surface (theory:
-    /// layers 8.5): the three corners of the lower face, going round, and
+    /// layers 8.6): the three corners of the lower face, going round, and
     /// the corners of the upper face above them. A prism is positive when
     /// each corner and the three it shares an edge with are a positive
     /// tetrahedron, as the first is with `[a, b, c, d]` of `[a, b, c, d,
@@ -47,6 +47,14 @@ pub struct VolumeMesh {
     /// the four corners of the lower face, going round, and the corners of
     /// the upper face above them; positive as a prism is.
     pub hexahedra: Vec<[u32; 8]>,
+    /// The tetrahedra of the layers (theory: layers 8.6): the first cells
+    /// on the triangles added at points where fans meet. They are not
+    /// among `tets`, and positive as those are.
+    pub layer_tets: Vec<[u32; 4]>,
+    /// The pyramids of the layers: the first cells on the quadrilaterals
+    /// added at points where fans meet, with the point as their apex.
+    /// They are not among `pyramids`, and positive as those are.
+    pub layer_pyramids: Vec<[u32; 5]>,
 }
 
 impl VolumeMesh {
@@ -269,6 +277,8 @@ pub(super) fn fill_moving(
         pyramids: Vec::new(),
         prisms: Vec::new(),
         hexahedra: Vec::new(),
+        layer_tets: Vec::new(),
+        layer_pyramids: Vec::new(),
     };
     for tet in mesh.live() {
         result

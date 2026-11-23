@@ -149,6 +149,12 @@ pub struct RidgeLine {
     /// to stay sharp is better left as it is.
     #[serde(default = "curved", skip_serializing_if = "is_curved")]
     pub curved: bool,
+    /// The parts of the fan along the ridge, if it has one (theory:
+    /// layers 5.1, input 6): the layers of the volume mesh on the patches
+    /// on its two sides go straight out of them, and a fan of this many
+    /// parts fills the space between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan: Option<u32>,
 }
 
 fn curved() -> bool {
@@ -168,6 +174,7 @@ impl RidgeLine {
             rule: RidgeRule::default(),
             layers: RidgeLayers::default(),
             curved: true,
+            fan: None,
         }
     }
 
@@ -333,6 +340,11 @@ impl RidgeSet {
     /// Set the layers on the sides of a ridge.
     pub fn set_layers(&mut self, ridge: usize, layers: RidgeLayers) {
         self.0[ridge].layers = layers;
+    }
+
+    /// Set the parts of the fan along a ridge, or take the fan away.
+    pub fn set_fan(&mut self, ridge: usize, fan: Option<u32>) {
+        self.0[ridge].fan = fan;
     }
 
     /// Points where ridges end, in ascending order. A closed ridge that
@@ -518,17 +530,20 @@ impl RidgeSet {
         let mut next_id = self.next_id();
         // The first piece keeps the number and the name of the ridge.
         let mut piece = |line: &RidgeLine, first: bool, points: &[u32]| {
-            // Every piece is curved or not as the ridge was.
+            // Every piece is curved or not as the ridge was, and has its
+            // fan.
             if first {
                 RidgeLine {
                     name: line.name.clone(),
                     curved: line.curved,
+                    fan: line.fan,
                     ..RidgeLine::new(line.id, points.to_vec())
                 }
             } else {
                 next_id += 1;
                 RidgeLine {
                     curved: line.curved,
+                    fan: line.fan,
                     ..RidgeLine::new(next_id - 1, points.to_vec())
                 }
             }
@@ -1243,6 +1258,9 @@ pub struct RidgeInfo {
     /// Whether the ridge becomes a curve, where it is known.
     #[serde(skip_serializing_if = "is_curved")]
     pub curved: bool,
+    /// The parts of its fan, where it is known and it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fan: Option<u32>,
     /// Where the ridge is, to tell ridges apart without a picture.
     pub bounds: BoundingBox,
 }
@@ -1283,6 +1301,7 @@ impl RidgeReport {
         for (info, line) in self.ridges.iter_mut().zip(ridges.lines()) {
             info.layers = line.layers;
             info.curved = line.curved;
+            info.fan = line.fan;
         }
     }
 
@@ -1332,6 +1351,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
             right,
             layers: RidgeLayers::default(),
             curved: true,
+            fan: None,
             bounds,
         }
     });

@@ -12,7 +12,8 @@ use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::surface::{Quads, SurfaceMesh};
 use penguinmesh_core::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg};
 use penguinmesh_core::volume::{
-    HEXAHEDRON_FACES, PRISM_FACES, VolumeMesh, hexahedron_scaled_jacobian, prism_scaled_jacobian,
+    HEXAHEDRON_FACES, PRISM_FACES, PYRAMID_FACES, TET_FACES, VolumeMesh,
+    hexahedron_scaled_jacobian, prism_scaled_jacobian,
 };
 
 use crate::camera::Camera;
@@ -247,21 +248,7 @@ impl Scene {
     /// that the view does not jump. `patch_opacity` gives the opacity of
     /// every patch, 0 for one not drawn.
     pub fn of_surface(&self, surface: &SurfaceMesh, patch_opacity: &[f32]) -> Scene {
-        self.of_surface_cut(surface, patch_opacity, None)
-    }
-
-    /// As [`Scene::of_surface`], cut open: with `clip`, an axis, a
-    /// coordinate and whether the larger coordinates are kept, only the
-    /// faces whose middle is on the kept side of that plane are drawn
-    /// ([`face_is_kept`]).
-    pub fn of_surface_cut(
-        &self,
-        surface: &SurfaceMesh,
-        patch_opacity: &[f32],
-        clip: Option<(usize, f64, bool)>,
-    ) -> Scene {
         let mesh = &surface.mesh;
-        let quad_of = surface.triangle_quads();
         let local = |i: u32| self.to_local(mesh.points[i as usize]);
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
@@ -276,15 +263,6 @@ impl Scene {
             let a = patch_opacity.get(patch as usize).copied().unwrap_or(1.0);
             if a <= 0.0 {
                 continue;
-            }
-            if let Some(clip) = clip {
-                let kept = match quad_of[t] {
-                    Some(q) => face_is_kept(&mesh.points, &surface.quads.corners[q as usize], clip),
-                    None => face_is_kept(&mesh.points, tri, clip),
-                };
-                if !kept {
-                    continue;
-                }
             }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
@@ -422,19 +400,22 @@ impl Scene {
                 }
             }
         }
-        // The prisms and hexahedra of the layers, prisms first: whether
-        // each is kept, and the cells at every one of their faces.
+        // The cells of the layers, prisms first: whether each is kept,
+        // and the cells at every one of their faces.
         let layer_cells: Vec<&[u32]> = mesh
             .prisms
             .iter()
             .map(|p| &p[..])
             .chain(mesh.hexahedra.iter().map(|h| &h[..]))
+            .chain(mesh.layer_tets.iter().map(|t| &t[..]))
+            .chain(mesh.layer_pyramids.iter().map(|p| &p[..]))
             .collect();
         let layer_faces = |cell: &[u32]| -> &'static [&'static [usize]] {
-            if cell.len() == 6 {
-                &PRISM_FACES
-            } else {
-                &HEXAHEDRON_FACES
+            match cell.len() {
+                4 => &TET_FACES,
+                5 => &PYRAMID_FACES,
+                6 => &PRISM_FACES,
+                _ => &HEXAHEDRON_FACES,
             }
         };
         let kept_layer: Vec<bool> = layer_cells
@@ -578,14 +559,41 @@ impl Scene {
             if !kept_layer[c] {
                 continue;
             }
-            let jacobian = match <[u32; 6]>::try_from(*cell) {
-                Ok(prism) => prism_scaled_jacobian(&mesh.points, &prism),
-                Err(_) => hexahedron_scaled_jacobian(
+            // Prisms and hexahedra by their scaled Jacobian, as an angle;
+            // tetrahedra and pyramids by their least angle, as those of
+            // the rest are.
+            let at = |v: u32| mesh.points[v as usize];
+            let least = |angles: &[f64]| angles.iter().copied().fold(f64::INFINITY, f64::min);
+            let degrees = match cell.len() {
+                4 => least(&tet_dihedral_angles_deg(&[
+                    at(cell[0]),
+                    at(cell[1]),
+                    at(cell[2]),
+                    at(cell[3]),
+                ])),
+                5 => least(&pyramid_angles_deg(&[
+                    at(cell[0]),
+                    at(cell[1]),
+                    at(cell[2]),
+                    at(cell[3]),
+                    at(cell[4]),
+                ])),
+                6 => prism_scaled_jacobian(
+                    &mesh.points,
+                    &<[u32; 6]>::try_from(*cell).expect("six corners"),
+                )
+                .clamp(0.0, 1.0)
+                .asin()
+                .to_degrees(),
+                _ => hexahedron_scaled_jacobian(
                     &mesh.points,
                     &<[u32; 8]>::try_from(*cell).expect("eight corners"),
-                ),
+                )
+                .clamp(0.0, 1.0)
+                .asin()
+                .to_degrees(),
             };
-            let color = angle_color(jacobian.clamp(0.0, 1.0).asin().to_degrees() as f32);
+            let color = angle_color(degrees as f32);
             let local: Vec<Vec3> = cell
                 .iter()
                 .map(|&v| self.to_local(mesh.points[v as usize]))
@@ -715,15 +723,6 @@ fn diagonal_corners(mesh: &TriMesh, quads: &Quads) -> Vec<Option<usize>> {
     corner
 }
 
-/// Whether a face with these corners is drawn where a picture is cut open
-/// at `clip`: an axis, a coordinate, and whether the larger coordinates
-/// are kept. The middle of the face decides.
-pub fn face_is_kept(points: &[[f64; 3]], corners: &[u32], clip: (usize, f64, bool)) -> bool {
-    let (axis, value, flip) = clip;
-    let sum: f64 = corners.iter().map(|&v| points[v as usize][axis]).sum();
-    (sum / (corners.len() as f64) < value) != flip
-}
-
 /// The colour for a tetrahedron whose smallest dihedral angle is `degrees`:
 /// red at 0, yellow at 30, green from 70 on. Linear RGB.
 pub fn angle_color(degrees: f32) -> [f32; 3] {
@@ -849,6 +848,8 @@ mod tests {
             pyramids: Vec::new(),
             prisms: Vec::new(),
             hexahedra: Vec::new(),
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -899,6 +900,8 @@ mod tests {
             pyramids: vec![[0, 1, 2, 3, 4]],
             prisms: Vec::new(),
             hexahedra: Vec::new(),
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -964,6 +967,8 @@ mod tests {
             pyramids: vec![[9, 10, 4, 3, 11]],
             prisms: vec![[0, 1, 2, 3, 4, 5]],
             hexahedra: vec![[7, 8, 1, 0, 9, 10, 4, 3]],
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());

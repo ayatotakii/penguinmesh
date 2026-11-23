@@ -17,10 +17,14 @@ use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::surface::{Face, LayerSetting, Quads, SurfaceMesh, intersecting_triangles};
 use crate::{Error, TriMesh};
 
-/// `ε_t` (layers 8.8): the tilts are found when no residual of their
+/// `ε_t` (layers 8.9): the tilts are found when no residual of their
 /// equations, divided by its diagonal term, is larger than this. A tilt is
 /// a length as a share of the base direction, which is 1 long.
 const TILT_RESIDUAL: f64 = 1e-10;
+
+/// `λ` (layers 8.9): how far the tilts reach from the points that decide
+/// them, as a share of the thickness of the layers.
+const TILT_REACH: f64 = 2.0;
 
 fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -101,6 +105,17 @@ pub const HEXAHEDRON_FACES: [&[usize]; 6] = [
     &[3, 7, 4, 0],
 ];
 
+/// The faces of a tetrahedron and of a pyramid, as [`PRISM_FACES`]. The
+/// first face of a pyramid is its base.
+pub const TET_FACES: [&[usize]; 4] = [&[0, 1, 2], &[0, 3, 1], &[1, 3, 2], &[2, 3, 0]];
+pub const PYRAMID_FACES: [&[usize]; 5] = [
+    &[0, 1, 2, 3],
+    &[0, 4, 1],
+    &[1, 4, 2],
+    &[2, 4, 3],
+    &[3, 4, 0],
+];
+
 /// For every corner of a prism and of a hexahedron, the three corners it
 /// shares an edge with, in the order that makes a positive tetrahedron
 /// with it in a positive cell (layers 7.2, V5).
@@ -164,6 +179,29 @@ fn hexahedron_positive(points: &[Vec3], hexahedron: &[u32; 8]) -> bool {
     HEXAHEDRON_PRISMS
         .iter()
         .all(|p| prism_positive(points, &p.map(|k| hexahedron[k])))
+}
+
+/// Whether a tetrahedron of the layers is positive (layers 7.2, V2).
+fn tet_positive(points: &[Vec3], tet: &[u32; 4]) -> bool {
+    let [a, b, c, d] = tet.map(|v| points[v as usize]);
+    orient(a, b, c, d) == Ordering::Greater
+}
+
+/// Whether a pyramid of the layers is positive (layers 7.2, V2): each
+/// three corners of its base in a row and its apex are a positive
+/// tetrahedron.
+fn pyramid_positive(points: &[Vec3], pyramid: &[u32; 5]) -> bool {
+    (0..4).all(|k| {
+        tet_positive(
+            points,
+            &[
+                pyramid[k],
+                pyramid[(k + 1) % 4],
+                pyramid[(k + 2) % 4],
+                pyramid[4],
+            ],
+        )
+    })
 }
 
 /// The scaled Jacobian of a cell (layers 7.2): the least, over its corners,
@@ -238,10 +276,16 @@ pub struct Layers {
     pub points: Vec<Vec3>,
     pub prisms: Vec<[u32; 6]>,
     pub hexahedra: Vec<[u32; 8]>,
+    /// The first cells on the faces added where fans meet (layers 8.6).
+    pub tets: Vec<[u32; 4]>,
+    pub pyramids: Vec<[u32; 5]>,
     /// The outer faces of the layers: the upper faces of their cells that
     /// no other cell shares, by their corners.
     pub tops: Vec<Vec<u32>>,
     pub defects: LayerDefects,
+    /// The ridges that could have a fan and have none, with numbers of
+    /// parts that fit: a help to set fans, no defect.
+    pub fan_candidates: Vec<FanCandidate>,
     /// What bounds the rest of the region.
     outer: Outer,
 }
@@ -279,11 +323,14 @@ impl MissingBand {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayerDefects {
     pub missing_bands: Vec<MissingBand>,
+    /// Ridges that are set to have a fan and cannot have it.
+    pub no_fans: Vec<NoFan>,
     /// Points of the surface without a growth curve; the faces around
     /// them have no cells.
     pub no_curve: Vec<u32>,
-    /// Cells turned inside out: prisms by their place, hexahedra by
-    /// theirs after the number of prisms.
+    /// Cells turned inside out: prisms by their place, then hexahedra,
+    /// tetrahedra and pyramids, each by its place after the numbers of
+    /// those before.
     pub turned: Vec<u32>,
     /// Sides of cells that neither another cell shares nor the surface
     /// has, by their corners.
@@ -299,6 +346,7 @@ pub struct LayerDefects {
 impl LayerDefects {
     pub fn is_empty(&self) -> bool {
         self.missing_bands.is_empty()
+            && self.no_fans.is_empty()
             && self.no_curve.is_empty()
             && self.turned.is_empty()
             && self.open_sides.is_empty()
@@ -322,6 +370,13 @@ impl LayerDefects {
                 band.setting.layers,
                 patch(band.for_patch),
                 band.why
+            ));
+        }
+        for fan in &self.no_fans {
+            lines.push(format!(
+                "ridge {} cannot have its fan: {}",
+                fan.ridge_name(),
+                fan.why
             ));
         }
         let at = |v: u32| points[v as usize];
@@ -366,16 +421,902 @@ impl LayerDefects {
     }
 }
 
+/// A ridge that is set to have a fan and cannot have it (layers 8.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoFan {
+    /// The place of the ridge among the ridges of the surface mesh.
+    pub ridge: usize,
+    /// The number of the ridge, if the surface mesh tells it.
+    pub ridge_id: Option<u32>,
+    pub why: String,
+}
+
+impl NoFan {
+    /// The ridge as it is told to the user: by its number if it has one.
+    pub fn ridge_name(&self) -> String {
+        match self.ridge_id {
+            Some(id) => id.to_string(),
+            None => format!("at place {}", self.ridge),
+        }
+    }
+}
+
+/// The vector a share `t` of the way round from `u` to `v` (layers 8.5):
+/// turned from `u` towards `v` in their plane by that share of the angle
+/// between them, as long as the share between their lengths. `None` where
+/// they go opposite ways, or one of them has no length.
+fn rot(u: Vec3, v: Vec3, t: f64) -> Option<Vec3> {
+    let (long_u, long_v) = (norm(u), norm(v));
+    if long_u.partial_cmp(&0.0) != Some(Ordering::Greater)
+        || long_v.partial_cmp(&0.0) != Some(Ordering::Greater)
+    {
+        return None;
+    }
+    let (a, b) = (scale(u, 1.0 / long_u), scale(v, 1.0 / long_v));
+    let (cos, sin) = (dot(a, b), norm(cross(a, b)));
+    if sin == 0.0 {
+        return (cos > 0.0).then(|| add(scale(u, 1.0 - t), scale(v, t)));
+    }
+    let angle = sin.atan2(cos);
+    let way = add(
+        scale(a, ((1.0 - t) * angle).sin() / sin),
+        scale(b, (t * angle).sin() / sin),
+    );
+    Some(scale(way, (1.0 - t) * long_u + t * long_v))
+}
+
+/// The groups of patches round a point where fans end, and the fans
+/// between them (layers 8.5).
+struct Corner {
+    /// The groups, each by the least of its patches, going round
+    /// anticlockwise as seen from the side that is filled.
+    keys: Vec<u32>,
+    /// The parts of the fan between each group and the next.
+    parts: Vec<u32>,
+    /// The ridges of those fans, by their place.
+    ridges: Vec<usize>,
+}
+
+impl Corner {
+    /// Why the fans cannot meet with the parts they have, if they cannot
+    /// (layers 8.5, the ends (1) and (2)).
+    fn misfit(&self) -> Option<String> {
+        let parts = &self.parts;
+        let fits = match parts.len() {
+            2 => parts[0] == parts[1],
+            3 => parts[0] == parts[1] || parts[1] == parts[2] || parts[2] == parts[0],
+            4 => parts[0] == parts[2] && parts[1] == parts[3],
+            _ => return Some("more than four fans meet there".into()),
+        };
+        (!fits).then(|| {
+            format!(
+                "the fans that meet there have {parts:?} parts: two that meet must have as \
+                 many, of three two must, and of four those across from each other"
+            )
+        })
+    }
+}
+
+/// For every point of a ridge, the ridges through it.
+fn ridges_at_points(surface: &SurfaceMesh) -> HashMap<u32, Vec<usize>> {
+    let mut at: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (ridge, points) in surface.ridge_points.iter().enumerate() {
+        for &v in points {
+            let list = at.entry(v).or_default();
+            if list.last() != Some(&ridge) {
+                list.push(ridge);
+            }
+        }
+    }
+    at
+}
+
+/// The groups of patches with layers at the points of the ridges with
+/// fans (layers 8.3): patches across a ridge without a fan are of one
+/// group. Each group is sorted, and so are the groups.
+fn fan_groups(
+    b: &Builder,
+    parts: &[Option<u32>],
+    ridges_at: &HashMap<u32, Vec<usize>>,
+) -> HashMap<u32, Vec<Vec<u32>>> {
+    let mut groups: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+    for (ridge, points) in b.surface.ridge_points.iter().enumerate() {
+        if parts[ridge].is_none() {
+            continue;
+        }
+        for &v in points {
+            if groups.contains_key(&v) {
+                continue;
+            }
+            let mut patches: Vec<u32> = b.point_faces[v as usize]
+                .iter()
+                .map(|&f| b.faces[f as usize].patch)
+                .collect();
+            patches.sort_unstable();
+            patches.dedup();
+            // Which group each patch is of, by the place of its first.
+            let mut group: Vec<usize> = (0..patches.len()).collect();
+            for &other in &ridges_at[&v] {
+                if parts[other].is_some() {
+                    continue;
+                }
+                let Some([p, q]) = b.ridge_patches[other] else {
+                    continue;
+                };
+                let (Ok(i), Ok(j)) = (patches.binary_search(&p), patches.binary_search(&q)) else {
+                    continue;
+                };
+                let (from, to) = (group[i].max(group[j]), group[i].min(group[j]));
+                for g in &mut group {
+                    if *g == from {
+                        *g = to;
+                    }
+                }
+            }
+            let mut at: Vec<Vec<u32>> = Vec::new();
+            for first in 0..patches.len() {
+                let members: Vec<u32> = (0..patches.len())
+                    .filter(|&k| group[k] == first)
+                    .map(|k| patches[k])
+                    .collect();
+                if !members.is_empty() {
+                    at.push(members);
+                }
+            }
+            groups.insert(v, at);
+        }
+    }
+    groups
+}
+
+/// The groups round the end `c` of ridges with fans and the fans between
+/// them, or why fans cannot end there (layers 8.5, the ends (1) and (2)).
+/// With `any_parts` the numbers of parts are not looked at.
+fn fan_corner(
+    b: &Builder,
+    parts: &[Option<u32>],
+    groups: &HashMap<u32, Vec<Vec<u32>>>,
+    ground: &FanGround,
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+    c: u32,
+    any_parts: bool,
+) -> Result<Corner, String> {
+    let (ridges_at, all_layered) = (&ground.ridges_at, &ground.all_layered);
+    if is_fixed(b, c) {
+        return Err("layers on the surface decide the curves there".into());
+    }
+    if !all_layered[c as usize] {
+        return Err("a patch without layers is there".into());
+    }
+    let at = groups.get(&c).ok_or("no fan is there")?;
+    let key_of = |patch: u32| {
+        at.iter()
+            .find(|group| group.contains(&patch))
+            .map(|group| group[0])
+    };
+    // The faces round the point, anticlockwise as seen from the side that
+    // is filled: each from the edge to its first corner after the point
+    // to the edge to its last.
+    let faces = &b.point_faces[c as usize];
+    let spans: Vec<(u32, u32)> = faces
+        .iter()
+        .map(|&f| {
+            let corners = &b.faces[f as usize].corners;
+            let n = corners.len();
+            let i = corners.iter().position(|&v| v == c).expect("a corner");
+            let (next, last) = (corners[(i + 1) % n], corners[(i + n - 1) % n]);
+            match b.normals[f as usize] {
+                Some((_, true)) => (next, last),
+                _ => (last, next),
+            }
+        })
+        .collect();
+    let mut order = vec![0usize];
+    loop {
+        let (_, last) = spans[*order.last().expect("a face")];
+        let Some(next) = spans.iter().position(|&(first, _)| first == last) else {
+            return Err("the faces round it are not closed".into());
+        };
+        if next == 0 {
+            break;
+        }
+        if order.len() > faces.len() {
+            return Err("the faces round it are not closed".into());
+        }
+        order.push(next);
+    }
+    if order.len() != faces.len() {
+        return Err("the faces round it are not closed".into());
+    }
+    let mut keys: Vec<u32> = Vec::new();
+    for &k in &order {
+        let key =
+            key_of(b.faces[faces[k] as usize].patch).ok_or("a patch without layers is there")?;
+        if keys.last() != Some(&key) {
+            keys.push(key);
+        }
+    }
+    if keys.len() > 1 && keys.first() == keys.last() {
+        keys.pop();
+    }
+    if keys.len() != at.len() {
+        return Err("patches that share a curve there are apart".into());
+    }
+    if keys.len() < 2 {
+        return Err(
+            "the patches on its two sides share one curve there: the ridge ends inside a \
+             patch, or at ridges without fans"
+                .into(),
+        );
+    }
+    // The fans between the groups.
+    let mut between: Vec<(u32, u32, u32, usize)> = Vec::new();
+    for &ridge in &ridges_at[&c] {
+        let (Some(m), Some([p, q])) = (parts[ridge], b.ridge_patches[ridge]) else {
+            continue;
+        };
+        let (Some(kp), Some(kq)) = (key_of(p), key_of(q)) else {
+            return Err("a patch without layers is there".into());
+        };
+        between.push((kp.min(kq), kp.max(kq), m, ridge));
+    }
+    let n = keys.len();
+    let mut found = Vec::with_capacity(n);
+    let mut ridges = Vec::with_capacity(n);
+    if n == 2 {
+        if between.len() != 2 {
+            return Err("its fan has no fan to go on into".into());
+        }
+        found.extend(between.iter().map(|f| f.2));
+        ridges.extend(between.iter().map(|f| f.3));
+    } else {
+        if between.len() != n {
+            return Err("a ridge without a fan is between the fans there".into());
+        }
+        for i in 0..n {
+            let (x, y) = (keys[i], keys[(i + 1) % n]);
+            let fans: Vec<(u32, usize)> = between
+                .iter()
+                .filter(|f| (f.0, f.1) == (x.min(y), x.max(y)))
+                .map(|f| (f.2, f.3))
+                .collect();
+            let [(m, ridge)] = fans[..] else {
+                return Err("a ridge without a fan is between the fans there".into());
+            };
+            found.push(m);
+            ridges.push(ridge);
+        }
+    }
+    let corner = Corner {
+        keys,
+        parts: found,
+        ridges,
+    };
+    if !any_parts && let Some(why) = corner.misfit() {
+        return Err(why);
+    }
+    Ok(corner)
+}
+
+/// What the fans need of the surface, found once.
+struct FanGround {
+    ridges_at: HashMap<u32, Vec<usize>>,
+    /// For every edge of the surface, by its ends in order, its triangles.
+    at_edge: HashMap<(u32, u32), Vec<u32>>,
+    /// Whether every triangle at a point is of a patch with layers.
+    all_layered: Vec<bool>,
+}
+
+impl FanGround {
+    fn new(b: &Builder) -> Self {
+        let mesh = &b.surface.mesh;
+        let mut at_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut all_layered = vec![true; mesh.points.len()];
+        for (t, tri) in mesh.triangles.iter().enumerate() {
+            let layered = b.setting(b.surface.triangle_patch[t]).is_some();
+            for k in 0..3 {
+                let (x, y) = (tri[k], tri[(k + 1) % 3]);
+                at_edge
+                    .entry((x.min(y), x.max(y)))
+                    .or_default()
+                    .push(t as u32);
+                if !layered {
+                    all_layered[tri[k] as usize] = false;
+                }
+            }
+        }
+        FanGround {
+            ridges_at: ridges_at_points(b.surface),
+            at_edge,
+            all_layered,
+        }
+    }
+
+    /// The triangle of `patch` at the edge between two points.
+    fn triangle(&self, b: &Builder, g: u32, h: u32, patch: u32) -> Option<u32> {
+        self.at_edge
+            .get(&(g.min(h), g.max(h)))?
+            .iter()
+            .copied()
+            .find(|&t| b.surface.triangle_patch[t as usize] == patch)
+    }
+}
+
+/// Whether a ridge can have a fan as far as the ridge alone tells (layers
+/// 8.5, conditions 1 to 3): it is between two patches with layers, the
+/// surface folds outwards all along it, and no layers on the surface
+/// decide the curves of its points. If so, the largest angle the surface
+/// folds by along it, in radians; else why not.
+fn fan_fold(
+    b: &Builder,
+    ground: &FanGround,
+    sides: &[[bool; 2]],
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+    ridge: usize,
+) -> Result<f64, String> {
+    let mesh = &b.surface.mesh;
+    let between = "it is not between two patches with layers";
+    let Some([p, q]) = b.ridge_patches[ridge] else {
+        return Err(between.into());
+    };
+    if p == q || b.setting(p).is_none() || b.setting(q).is_none() {
+        return Err(between.into());
+    }
+    let points = &b.surface.ridge_points[ridge];
+    let closed = points.first() == points.last();
+    for (k, &g) in points.iter().enumerate() {
+        let end = !closed && (k == 0 || k + 1 == points.len());
+        if !end && is_fixed(b, g) {
+            return Err("layers on the surface along it decide the curves of its points".into());
+        }
+    }
+    let mut largest = 0.0f64;
+    for pair in points.windows(2) {
+        let (g, h) = (pair[0], pair[1]);
+        let (Some(tp), Some(tq)) = (ground.triangle(b, g, h, p), ground.triangle(b, g, h, q))
+        else {
+            return Err(between.into());
+        };
+        let apex = mesh.triangles[tq as usize]
+            .into_iter()
+            .find(|&v| v != g && v != h)
+            .expect("a third corner");
+        let [x, y, z] = mesh.triangles[tp as usize].map(|v| mesh.points[v as usize]);
+        // Behind the triangle where the region in front of it is filled,
+        // in front of it where the one behind is.
+        let outwards = match sides[tp as usize] {
+            [true, false] => Ordering::Greater,
+            _ => Ordering::Less,
+        };
+        if orient(x, y, z, mesh.points[apex as usize]) != outwards {
+            return Err(format!(
+                "the surface does not fold outwards all along it (not at {:?})",
+                b.at(g)
+            ));
+        }
+        // The angle between the two triangles, each seen from the side
+        // that is filled.
+        let towards = |t: u32| {
+            let [x, y, z] = mesh.triangles[t as usize].map(|v| mesh.points[v as usize]);
+            let normal = unit(cross(sub(y, x), sub(z, x)))?;
+            Some(if sides[t as usize][0] {
+                normal
+            } else {
+                scale(normal, -1.0)
+            })
+        };
+        if let (Some(a), Some(c)) = (towards(tp), towards(tq)) {
+            largest = largest.max(norm(cross(a, c)).atan2(dot(a, c)));
+        }
+    }
+    Ok(largest)
+}
+
+/// A ridge that could have a fan and has none (layers 8.5): the surface
+/// folds outwards along it by more than [`FAN_FOLD`], between two patches
+/// with layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanCandidate {
+    /// The place of the ridge among the ridges of the surface mesh.
+    pub ridge: usize,
+    /// The number of the ridge, if the surface mesh tells it.
+    pub ridge_id: Option<u32>,
+    /// The largest angle the surface folds by along it, in degrees.
+    pub fold_deg: f64,
+    /// A number of parts for its fan: as many as make the outer faces of
+    /// the fan as wide as the grid points of the ridge are apart, but no
+    /// more than one for every [`FAN_PART`] of the fold, and no fewer
+    /// than one; then as the fans it meets need it to be.
+    pub parts: u32,
+}
+
+/// The fold of the surface from which a ridge is offered a fan, in
+/// degrees.
+const FAN_FOLD: f64 = 30.0;
+/// The least angle a part of an offered fan takes, in degrees.
+const FAN_PART: f64 = 30.0;
+
+/// The ridges without a fan that could have one, with numbers of parts
+/// that fit each other and the fans that are set (`fans`, whether they
+/// can be made as they are or not): no rule of the layers, but a help to
+/// set them.
+fn offer_fans(
+    b: &Builder,
+    sides: &[[bool; 2]],
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+    fans: &[Option<u32>],
+) -> Vec<FanCandidate> {
+    let surface = b.surface;
+    let ground = FanGround::new(b);
+    // The fans that are set along ridges that can have one.
+    let parts: Vec<Option<u32>> = (0..surface.ridge_points.len())
+        .map(|ridge| {
+            fans.get(ridge)
+                .copied()
+                .flatten()
+                .filter(|&m| m >= 1 && fan_fold(b, &ground, sides, is_fixed, ridge).is_ok())
+        })
+        .collect();
+    let parts = &parts[..];
+    let mut all = parts.to_vec();
+    let mut folds = vec![0.0; all.len()];
+    for ridge in 0..all.len() {
+        if all[ridge].is_some() {
+            continue;
+        }
+        if let Ok(fold) = fan_fold(b, &ground, sides, is_fixed, ridge) {
+            let degrees = fold.to_degrees();
+            if degrees > FAN_FOLD {
+                folds[ridge] = degrees;
+                // The outer faces of a fan are as long as the grid points
+                // of the ridge are apart, and as wide as the arc of the
+                // fold at the thickness of the layers, divided by its
+                // parts. Narrow faces there are stretched faces for the
+                // rest of the region to be filled from.
+                let points = &surface.ridge_points[ridge];
+                let length: f64 = points
+                    .windows(2)
+                    .map(|pair| norm(sub(b.at(pair[1]), b.at(pair[0]))))
+                    .sum();
+                let apart = length / (points.len().max(2) - 1) as f64;
+                let thick = b.ridge_patches[ridge]
+                    .and_then(|[p, _]| b.setting(p))
+                    .map_or(0.0, |setting| setting.total());
+                let by_size = if apart > 0.0 {
+                    (thick * fold / apart).round()
+                } else {
+                    f64::INFINITY
+                };
+                let by_fold = (degrees / FAN_PART).round();
+                all[ridge] = Some((by_fold.min(by_size) as u32).max(1));
+            }
+        }
+    }
+    let offered = |ridge: usize| parts[ridge].is_none() && all[ridge].is_some();
+    if !(0..all.len()).any(offered) {
+        return Vec::new();
+    }
+    // Fans that could not end are not offered; those that meet get
+    // numbers of parts that fit each other and the fans that are there.
+    // A ridge may be asked for other numbers at its two ends, so this is
+    // tried a number of times only.
+    for _ in 0..64 {
+        let groups = fan_groups(b, &all, &ground.ridges_at);
+        let mut changed = false;
+        'ridges: for (ridge, points) in surface.ridge_points.iter().enumerate() {
+            if all[ridge].is_none() || points.first() == points.last() {
+                continue;
+            }
+            for &c in [points.first(), points.last()].into_iter().flatten() {
+                let corner = fan_corner(b, &all, &groups, &ground, is_fixed, c, true);
+                let Ok(corner) = corner else {
+                    if parts[ridge].is_none() {
+                        all[ridge] = None;
+                        changed = true;
+                        break 'ridges;
+                    }
+                    continue;
+                };
+                // The pairs of fans that are to have as many parts: of
+                // three, the two nearest in their numbers of which one
+                // at least is offered.
+                let set = |k: usize| parts[corner.ridges[k]].is_some();
+                let pairs: Vec<(usize, usize)> = match corner.parts.len() {
+                    2 => vec![(0, 1)],
+                    3 if corner.misfit().is_some() => [(0, 1), (1, 2), (2, 0)]
+                        .into_iter()
+                        .filter(|&(i, j)| !set(i) || !set(j))
+                        .min_by_key(|&(i, j)| {
+                            (
+                                corner.parts[i].abs_diff(corner.parts[j]),
+                                corner.ridges[i].min(corner.ridges[j]),
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    4 => vec![(0, 2), (1, 3)],
+                    _ => Vec::new(),
+                };
+                for (i, j) in pairs {
+                    let wanted = match (set(i), set(j)) {
+                        (true, _) => corner.parts[i],
+                        (_, true) => corner.parts[j],
+                        _ => corner.parts[i].max(corner.parts[j]),
+                    };
+                    for k in [i, j] {
+                        if corner.parts[k] != wanted && !set(k) {
+                            all[corner.ridges[k]] = Some(wanted);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    // The groups and the numbers are found again.
+                    break 'ridges;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (0..all.len())
+        .filter(|&ridge| parts[ridge].is_none())
+        .filter_map(|ridge| {
+            Some(FanCandidate {
+                ridge,
+                ridge_id: surface.ridge_ids.get(ridge).copied(),
+                fold_deg: folds[ridge],
+                parts: all[ridge]?,
+            })
+        })
+        .collect()
+}
+
+/// Which ridges have a fan that can be made (layers 8.5): for every ridge
+/// the parts of its fan, the groups of patches at the points of those
+/// ridges, and the ridges that are set to have a fan and cannot.
+#[allow(clippy::type_complexity)]
+fn plan_fans(
+    b: &Builder,
+    fans: &[Option<u32>],
+    sides: &[[bool; 2]],
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+) -> (Vec<Option<u32>>, HashMap<u32, Vec<Vec<u32>>>, Vec<NoFan>) {
+    let surface = b.surface;
+    let mut parts: Vec<Option<u32>> = (0..surface.ridge_points.len())
+        .map(|ridge| fans.get(ridge).copied().flatten().filter(|&m| m >= 1))
+        .collect();
+    let mut failed: Vec<NoFan> = Vec::new();
+    if parts.iter().all(Option::is_none) {
+        return (parts, HashMap::new(), failed);
+    }
+    let no_fan = |ridge: usize, why: String| NoFan {
+        ridge,
+        ridge_id: surface.ridge_ids.get(ridge).copied(),
+        why,
+    };
+    let ground = FanGround::new(b);
+    // Conditions 1 to 3, of the ridge alone.
+    for (ridge, part) in parts.iter_mut().enumerate() {
+        if part.is_none() {
+            continue;
+        }
+        if let Err(why) = fan_fold(b, &ground, sides, is_fixed, ridge) {
+            *part = None;
+            failed.push(no_fan(ridge, why));
+        }
+    }
+    // Condition 3, the ends. A fan that cannot be made changes the groups
+    // at its ends, so the others are looked at again.
+    loop {
+        let groups = fan_groups(b, &parts, &ground.ridges_at);
+        let mut bad: BTreeMap<usize, String> = BTreeMap::new();
+        for (ridge, points) in surface.ridge_points.iter().enumerate() {
+            if parts[ridge].is_none() || points.first() == points.last() {
+                continue;
+            }
+            for &c in [points.first(), points.last()].into_iter().flatten() {
+                if let Err(why) = fan_corner(b, &parts, &groups, &ground, is_fixed, c, false) {
+                    bad.entry(ridge)
+                        .or_insert(format!("its fan cannot end at {:?}: {why}", b.at(c)));
+                }
+            }
+        }
+        if bad.is_empty() {
+            failed.sort_by_key(|fan| fan.ridge);
+            return (parts, groups, failed);
+        }
+        for (ridge, why) in bad {
+            parts[ridge] = None;
+            failed.push(no_fan(ridge, why));
+        }
+    }
+}
+
+/// A face of no area added for a fan (layers 8.5), by the curves of its
+/// corners: going round as the corners of the lower face of a cell do.
+/// The curves of a face along a ridge start at its two points, the first
+/// and the last at one and the two between at the other; those of a face
+/// at a point where fans meet all start there.
+struct AddedFace {
+    curves: Vec<Curve>,
+    /// As of the cells on the faces beside it.
+    front: bool,
+}
+
+/// The curves between those of two groups at a point of a ridge with a
+/// fan of `m` parts, from the group `from` to the group `to`, both ends
+/// with them (layers 8.5). They are made once for a point and two groups.
+#[allow(clippy::too_many_arguments)]
+fn fan_curves(
+    b: &mut Builder,
+    made: &mut HashMap<(u32, u32, u32), Option<Vec<Curve>>>,
+    own: &HashMap<(u32, u32), Curve>,
+    no_curve: &mut std::collections::BTreeSet<u32>,
+    v: u32,
+    from: u32,
+    to: u32,
+    m: u32,
+) -> Option<Vec<Curve>> {
+    let (low, high) = (from.min(to), from.max(to));
+    if let std::collections::hash_map::Entry::Vacant(entry) = made.entry((v, low, high)) {
+        let curves = (|| {
+            let (first, last) = (own.get(&(v, low))?.clone(), own.get(&(v, high))?.clone());
+            let at = b.at(v);
+            let mut curves = vec![first.clone()];
+            for j in 1..m {
+                let mut curve = vec![v];
+                let mut points = Vec::new();
+                for k in 1..first.len() {
+                    let Some(way) = rot(
+                        sub(b.at(first[k]), at),
+                        sub(b.at(last[k]), at),
+                        f64::from(j) / f64::from(m),
+                    ) else {
+                        no_curve.insert(v);
+                        return None;
+                    };
+                    points.push(add(at, way));
+                }
+                for point in points {
+                    curve.push(b.points.len() as u32);
+                    b.points.push(point);
+                }
+                curves.push(Rc::new(curve));
+            }
+            curves.push(last);
+            Some(curves)
+        })();
+        entry.insert(curves);
+    }
+    let mut curves = made[&(v, low, high)].clone()?;
+    if curves.len() != m as usize + 1 {
+        return None;
+    }
+    if from > to {
+        curves.reverse();
+    }
+    Some(curves)
+}
+
+/// Add the faces of the fans (layers 8.5): along the ridges that have
+/// one, and round the points where three or four of them meet. The
+/// curves between those of the patches are made on the way.
+fn add_fans(
+    b: &mut Builder,
+    parts: &[Option<u32>],
+    groups: &HashMap<u32, Vec<Vec<u32>>>,
+    own: &HashMap<(u32, u32), Curve>,
+    sides: &[[bool; 2]],
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+    no_curve: &mut std::collections::BTreeSet<u32>,
+) -> Vec<AddedFace> {
+    let mut added = Vec::new();
+    if parts.iter().all(Option::is_none) {
+        return added;
+    }
+    let surface = b.surface;
+    let ground = FanGround::new(b);
+    let key_of = |patch: u32, v: u32| -> Option<u32> {
+        groups
+            .get(&v)?
+            .iter()
+            .find(|group| group.contains(&patch))
+            .map(|group| group[0])
+    };
+    let mut made: HashMap<(u32, u32, u32), Option<Vec<Curve>>> = HashMap::new();
+    // Along the ridges.
+    for (ridge, points) in surface.ridge_points.iter().enumerate() {
+        let (Some(m), Some([p, q])) = (parts[ridge], b.ridge_patches[ridge]) else {
+            continue;
+        };
+        // The curves of every grid point, from the side of `p` to that
+        // of `q`.
+        let along: Vec<Option<Vec<Curve>>> = points
+            .iter()
+            .map(|&g| {
+                let (from, to) = (key_of(p, g)?, key_of(q, g)?);
+                fan_curves(b, &mut made, own, no_curve, g, from, to, m)
+            })
+            .collect();
+        for (k, pair) in points.windows(2).enumerate() {
+            let (g, h) = (pair[0], pair[1]);
+            let (Some(at_g), Some(at_h)) = (&along[k], &along[k + 1]) else {
+                continue;
+            };
+            let Some(tp) = ground.triangle(b, g, h, p) else {
+                continue;
+            };
+            // The way the edge goes in the face of `p`, seen from the
+            // side that is filled.
+            let tri = surface.mesh.triangles[tp as usize];
+            let i = tri.iter().position(|&v| v == g).expect("a corner");
+            let forward = tri[(i + 1) % 3] == h;
+            let front = sides[tp as usize][0];
+            let (first, second) = if forward == front {
+                (at_g, at_h)
+            } else {
+                (at_h, at_g)
+            };
+            for j in 0..m as usize {
+                added.push(AddedFace {
+                    curves: vec![
+                        second[j + 1].clone(),
+                        first[j + 1].clone(),
+                        first[j].clone(),
+                        second[j].clone(),
+                    ],
+                    front,
+                });
+            }
+        }
+    }
+    // Round the points where three or four fans meet.
+    let mut corners: Vec<u32> = surface
+        .ridge_points
+        .iter()
+        .enumerate()
+        .filter(|(ridge, points)| parts[*ridge].is_some() && points.first() != points.last())
+        .flat_map(|(_, points)| [points.first(), points.last()])
+        .flatten()
+        .copied()
+        .filter(|c| groups.get(c).is_some_and(|at| at.len() >= 3))
+        .collect();
+    corners.sort_unstable();
+    corners.dedup();
+    for c in corners {
+        let Ok(corner) = fan_corner(b, parts, groups, &ground, is_fixed, c, false) else {
+            continue;
+        };
+        let n = corner.keys.len();
+        // Turn the groups so that the fans between the first two and
+        // between the last two (of four: and those across) are those
+        // that may differ from the rest.
+        let turn = if n == 3 {
+            let fits: Vec<usize> = (0..3)
+                .filter(|&t| corner.parts[(t + 1) % 3] == corner.parts[(t + 2) % 3])
+                .collect();
+            // With three alike, the pole is the group of the patch with
+            // the least number.
+            match fits.iter().min_by_key(|&&t| corner.keys[(t + 2) % 3]) {
+                Some(&t) => t,
+                None => continue,
+            }
+        } else {
+            0
+        };
+        let key = |k: usize| corner.keys[(turn + k) % n];
+        let part = |k: usize| corner.parts[(turn + k) % n];
+        let (q, r) = (part(0), part(1));
+        let front = b.point_faces[c as usize]
+            .first()
+            .and_then(|&f| b.normals[f as usize])
+            .is_none_or(|(_, front)| front);
+        // The curves on the sides of the patch of curves.
+        let low = fan_curves(b, &mut made, own, no_curve, c, key(0), key(1), q);
+        let (left, right, high) = if n == 3 {
+            (
+                fan_curves(b, &mut made, own, no_curve, c, key(0), key(2), r),
+                fan_curves(b, &mut made, own, no_curve, c, key(1), key(2), r),
+                None,
+            )
+        } else {
+            (
+                fan_curves(b, &mut made, own, no_curve, c, key(0), key(3), r),
+                fan_curves(b, &mut made, own, no_curve, c, key(1), key(2), r),
+                fan_curves(b, &mut made, own, no_curve, c, key(3), key(2), q),
+            )
+        };
+        let (Some(low), Some(left), Some(right)) = (low, left, right) else {
+            continue;
+        };
+        if n == 4 && high.is_none() {
+            continue;
+        }
+        let at = b.at(c);
+        let (q, r) = (q as usize, r as usize);
+        // Row `i` of the curves, from the fan between the first two
+        // groups (`i = 0`) to the group or the fan across from it.
+        let mut rows: Vec<Vec<Curve>> = vec![low.clone()];
+        let mut whole = true;
+        for i in 1..=r {
+            if i == r {
+                rows.push(match &high {
+                    Some(high) => high.clone(),
+                    None => vec![left[r].clone(); q + 1],
+                });
+                break;
+            }
+            let mut row = vec![left[i].clone()];
+            for j in 1..q {
+                let mut points = Vec::new();
+                for k in 1..low[0].len() {
+                    let way = |curve: &Curve| sub(b.at(curve[k]), at);
+                    let across = match &high {
+                        Some(high) => Some(way(&high[j])),
+                        None => Some(way(&left[r])),
+                    };
+                    let found =
+                        across.and_then(|across| rot(way(&low[j]), across, i as f64 / r as f64));
+                    match found {
+                        Some(way) => points.push(add(at, way)),
+                        None => whole = false,
+                    }
+                }
+                let mut curve = vec![c];
+                for point in points {
+                    curve.push(b.points.len() as u32);
+                    b.points.push(point);
+                }
+                row.push(Rc::new(curve));
+            }
+            row.push(right[i].clone());
+            rows.push(row);
+        }
+        if !whole {
+            no_curve.insert(c);
+            continue;
+        }
+        for i in 0..r {
+            for j in 0..q {
+                let curves = if n == 3 && i + 1 == r {
+                    vec![
+                        rows[r][0].clone(),
+                        rows[i][j + 1].clone(),
+                        rows[i][j].clone(),
+                    ]
+                } else {
+                    vec![
+                        rows[i + 1][j].clone(),
+                        rows[i + 1][j + 1].clone(),
+                        rows[i][j + 1].clone(),
+                        rows[i][j].clone(),
+                    ]
+                };
+                added.push(AddedFace { curves, front });
+            }
+        }
+    }
+    added
+}
+
 /// What [`build`] makes: the cells before their outer faces are found.
 struct Built {
     points: Vec<Vec3>,
     prisms: Vec<[u32; 6]>,
     hexahedra: Vec<[u32; 8]>,
-    /// For every prism and then every hexahedron, whether the region
-    /// that is filled lies in front of the face of the surface it stands
-    /// over.
+    tets: Vec<[u32; 4]>,
+    pyramids: Vec<[u32; 5]>,
+    /// For every prism, then every hexahedron, tetrahedron and pyramid,
+    /// whether the region that is filled lies in front of the face of the
+    /// surface it stands over.
     front: Vec<bool>,
+    /// The upper faces of the cells, by their keys.
+    top_faces: std::collections::HashSet<[u32; 4]>,
     missing_bands: Vec<MissingBand>,
+    no_fans: Vec<NoFan>,
+    fan_candidates: Vec<FanCandidate>,
     no_curve: Vec<u32>,
     turned: Vec<u32>,
 }
@@ -584,6 +1525,32 @@ impl<'a> Builder<'a> {
             .collect();
         most_normal(&normals)
     }
+
+    /// The base direction of a point from the faces of one patch alone
+    /// (layers 8.3, `d_0^P`), if the patch has faces with layers there.
+    fn base_in(&self, patch: u32, point: u32) -> Option<(Vec3, f64)> {
+        self.base_of(&[patch], point)
+    }
+
+    /// The base direction of a point from the faces of some patches alone
+    /// (layers 8.3), if they have faces with layers there.
+    fn base_of(&self, patches: &[u32], point: u32) -> Option<(Vec3, f64)> {
+        let normals: Vec<Vec3> = self.point_faces[point as usize]
+            .iter()
+            .filter(|&&f| patches.contains(&self.faces[f as usize].patch))
+            .map(|&f| self.normals[f as usize].expect("a face with layers").0)
+            .collect();
+        (!normals.is_empty()).then(|| most_normal(&normals))
+    }
+
+    /// Whether the faces with layers at a point are of more than one
+    /// patch.
+    fn between_patches(&self, point: u32) -> bool {
+        let faces = &self.point_faces[point as usize];
+        faces
+            .iter()
+            .any(|&f| self.faces[f as usize].patch != self.faces[faces[0] as usize].patch)
+    }
 }
 
 /// Make the layers on the patches of `surface` that have a setting in
@@ -593,6 +1560,7 @@ impl<'a> Builder<'a> {
 fn build(
     surface: &SurfaceMesh,
     settings: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
     sides: &[[bool; 2]],
 ) -> Result<Built, Error> {
     let mesh = &surface.mesh;
@@ -891,44 +1859,182 @@ fn build(
             }
         }
     }
-    // The base directions, and the tilts (8.3).
-    let mut bases: Vec<Option<(Vec3, f64)>> = vec![None; mesh.points.len()];
-    for &v in &with_layers {
-        bases[v as usize] = Some(b.base(v));
-    }
+    // The fans (8.5): which ridges have one that can be made, and the
+    // groups of patches at their points.
     let is_fixed = |b: &Builder, v: u32| {
         b.point_faces[v as usize]
             .iter()
             .any(|&f| matches!(b.fixed.get(&(b.faces[f as usize].patch, v)), Some(Some(_))))
     };
-    let fixed_tilt = |b: &Builder, patch: u32, v: u32| -> Vec3 {
-        let Some(Some(curve)) = b.fixed.get(&(patch, v)) else {
-            return [0.0; 3];
-        };
-        let (d0, _) = bases[v as usize].expect("a point with layers");
-        let chord = sub(b.at(*curve.last().expect("a curve")), b.at(v));
-        let along = dot(chord, d0);
-        if along > 0.0 {
-            sub(scale(chord, 1.0 / along), d0)
-        } else {
-            [0.0; 3]
-        }
+    let (fan_parts, groups, no_fans) = plan_fans(&b, fans, sides, &is_fixed);
+    // The ridges that could have a fan and are not set to have one.
+    let fan_candidates: Vec<FanCandidate> = offer_fans(&b, sides, &is_fixed, fans)
+        .into_iter()
+        .filter(|offer| fans.get(offer.ridge).copied().flatten().is_none())
+        .collect();
+    // The group of a patch at a point is told by the least of its
+    // patches; a point without fans has one group.
+    let key_of = |patch: u32, v: u32| -> u32 {
+        groups
+            .get(&v)
+            .and_then(|at| at.iter().find(|group| group.contains(&patch)))
+            .map_or(u32::MAX, |group| group[0])
     };
-    let free: Vec<u32> = with_layers
+    // The base directions (8.3), by point and group.
+    let mut bases: BTreeMap<(u32, u32), (Vec3, f64)> = BTreeMap::new();
+    for &v in &with_layers {
+        match groups.get(&v) {
+            Some(at) => {
+                for group in at {
+                    if let Some(base) = b.base_of(group, v) {
+                        bases.insert((v, group[0]), base);
+                    }
+                }
+            }
+            None => {
+                bases.insert((v, u32::MAX), b.base(v));
+            }
+        }
+    }
+    // The tilts are decided where ridges end first, then along the
+    // ridges, then inside the patches (8.3).
+    let free: Vec<(u32, u32)> = bases
+        .keys()
+        .copied()
+        .filter(|&(v, _)| !is_fixed(&b, v))
+        .collect();
+    let mut ends = vec![false; mesh.points.len()];
+    for points in &surface.ridge_points {
+        if let (Some(&first), Some(&last)) = (points.first(), points.last())
+            && first != last
+        {
+            ends[first as usize] = true;
+            ends[last as usize] = true;
+        }
+    }
+    // Whether the group of a point is of one patch alone.
+    let alone = |b: &Builder, (v, key): (u32, u32)| match groups.get(&v) {
+        Some(at) => at
+            .iter()
+            .find(|group| group[0] == key)
+            .is_some_and(|group| group.len() == 1),
+        None => !b.between_patches(v),
+    };
+    // The tilts found so far, of points whose curves are not decided by
+    // 8.2 and 8.4.
+    let mut tilt_of: HashMap<(u32, u32), Vec3> = HashMap::new();
+    // The way the curve of a point goes for the faces of a patch, as far
+    // as it is decided.
+    let going =
+        |b: &Builder, tilt_of: &HashMap<(u32, u32), Vec3>, patch: u32, v: u32| -> Option<Vec3> {
+            match b.fixed.get(&(patch, v)) {
+                Some(Some(curve)) => Some(sub(b.at(*curve.last().expect("a curve")), b.at(v))),
+                _ if is_fixed(b, v) => None,
+                _ => {
+                    let slot = (v, key_of(patch, v));
+                    match bases.get(&slot) {
+                        Some(&(d0, mu)) if mu > 0.0 => {
+                            Some(add(d0, tilt_of.get(&slot).copied().unwrap_or([0.0; 3])))
+                        }
+                        _ => None,
+                    }
+                }
+            }
+        };
+    // Along the ridges whose two patches share one curve: between the
+    // tilts at their ends.
+    for (ridge, points) in surface.ridge_points.iter().enumerate() {
+        let Some([p, q]) = b.ridge_patches[ridge] else {
+            continue;
+        };
+        let (Some(setting), Some(_)) = (b.setting(p), b.setting(q)) else {
+            continue;
+        };
+        if fan_parts[ridge].is_some() {
+            continue;
+        }
+        let reach = TILT_REACH * setting.total();
+        let mut inner: Vec<u32> = points
+            .iter()
+            .copied()
+            .filter(|&v| {
+                !is_fixed(&b, v)
+                    && !ends[v as usize]
+                    && !groups.contains_key(&v)
+                    && b.between_patches(v)
+            })
+            .collect();
+        inner.sort_unstable();
+        inner.dedup();
+        if inner.is_empty() || reach.partial_cmp(&0.0) != Some(Ordering::Greater) {
+            continue;
+        }
+        let unknown: HashMap<u32, usize> = inner.iter().enumerate().map(|(k, &v)| (v, k)).collect();
+        let mut system = TiltSystem::new(inner.len());
+        for pair in points.windows(2) {
+            let length = norm(sub(b.at(pair[1]), b.at(pair[0])));
+            if length.partial_cmp(&0.0) != Some(Ordering::Greater) {
+                continue;
+            }
+            for (x, y) in [(pair[0], pair[1]), (pair[1], pair[0])] {
+                let Some(&row) = unknown.get(&x) else {
+                    continue;
+                };
+                system.diagonal[row] += 0.5 * length / (reach * reach);
+                let value = match unknown.get(&y) {
+                    Some(&column) => Err(column),
+                    // As the two patches of the ridge see the curve of
+                    // its end.
+                    None => Ok(tilt_towards(
+                        b.base_of(&[p, q], y).map(|base| base.0),
+                        going(&b, &tilt_of, p, y).or_else(|| going(&b, &tilt_of, q, y)),
+                    )),
+                };
+                system.join(row, 1.0 / length, value);
+            }
+        }
+        for (&v, tilt) in inner.iter().zip(system.solve()) {
+            let (d0, _) = bases[&(v, u32::MAX)];
+            tilt_of.insert((v, u32::MAX), sub(tilt, scale(d0, dot(tilt, d0))));
+        }
+    }
+    // Inside the patches: between the tilts on their ridges.
+    let inside: Vec<(u32, u32)> = free
         .iter()
         .copied()
-        .filter(|&v| !is_fixed(&b, v))
+        .filter(|&slot| alone(&b, slot))
         .collect();
-    let tilts = tilts(&b, &free, &fixed_tilt);
-    // The curves of the other points, straight (8.3).
-    let mut own: HashMap<u32, Curve> = HashMap::new();
-    for (&v, &tilt) in free.iter().zip(&tilts) {
-        let (d0, mu) = bases[v as usize].expect("a point with layers");
+    let place: HashMap<(u32, u32), usize> = inside
+        .iter()
+        .enumerate()
+        .map(|(k, &slot)| (slot, k))
+        .collect();
+    let on_faces = face_tilts(
+        &b,
+        inside.len(),
+        &|patch, v| place.get(&(v, key_of(patch, v))).copied(),
+        &|b, patch, y| {
+            tilt_towards(
+                b.base_in(patch, y).map(|base| base.0),
+                going(b, &tilt_of, patch, y),
+            )
+        },
+    );
+    for (&slot, tilt) in inside.iter().zip(on_faces) {
+        tilt_of.insert(slot, tilt);
+    }
+    // The curves of the other points, straight (8.3): one for every
+    // group of patches at a point.
+    let mut own: HashMap<(u32, u32), Curve> = HashMap::new();
+    for &slot in &free {
+        let (v, _) = slot;
+        let (d0, mu) = bases[&slot];
         if mu.partial_cmp(&0.0) != Some(Ordering::Greater) {
             // No direction is seen from all the faces around the point.
             no_curve.insert(v);
             continue;
         }
+        let tilt = tilt_of.get(&slot).copied().unwrap_or([0.0; 3]);
         let tilt = sub(tilt, scale(d0, dot(tilt, d0)));
         let step = scale(add(d0, tilt), 1.0 / mu);
         let from = b.at(v);
@@ -937,8 +2043,19 @@ fn build(
             curve.push(b.points.len() as u32);
             b.points.push(add(from, scale(step, *s)));
         }
-        own.insert(v, Rc::new(curve));
+        own.insert(slot, Rc::new(curve));
     }
+    // The faces added along the ridges with fans and round the points
+    // where they meet, with the curves of their corners (8.5).
+    let added = add_fans(
+        &mut b,
+        &fan_parts,
+        &groups,
+        &own,
+        sides,
+        &is_fixed,
+        &mut no_curve,
+    );
     // Step 4: the cells (8.5). A block of hexahedra along a ridge stands
     // on the bands of both patches; the one with the smaller number makes
     // it.
@@ -957,12 +2074,7 @@ fn build(
             }
         }
     }
-    let mut prisms: Vec<[u32; 6]> = Vec::new();
-    let mut hexahedra: Vec<[u32; 8]> = Vec::new();
-    let mut prism_front = Vec::new();
-    let mut hexahedron_front = Vec::new();
-    // The cells turned inside out: whether a hexahedron, and its place.
-    let mut turned: Vec<(bool, u32)> = Vec::new();
+    let mut cells = CellsMade::default();
     for &patch in &layered {
         for f in 0..b.faces.len() {
             if b.faces[f].patch != patch || skipped[f] {
@@ -980,11 +2092,11 @@ fn build(
                 }
                 match b.fixed.get(&(patch, v)) {
                     Some(Some(curve)) => Some(curve.clone()),
-                    _ => own.get(&v).cloned(),
+                    _ => own.get(&(v, key_of(patch, v))).cloned(),
                 }
             };
             let curves: Vec<Option<Curve>> = corners.iter().map(|&v| curve_at(v)).collect();
-            // A face with a corner that has no curve gets no cells (8.5).
+            // A face with a corner that has no curve gets no cells (8.6).
             if curves.iter().any(Option::is_none) {
                 for (&v, curve) in corners.iter().zip(&curves) {
                     if curve.is_none() {
@@ -994,172 +2106,302 @@ fn build(
                 continue;
             }
             let curves: Vec<Curve> = curves.into_iter().flatten().collect();
-            let n = b.setting(patch).expect("a patch with layers").layers as usize;
-            for k in 1..=n {
-                let cell: Vec<u32> = curves
-                    .iter()
-                    .map(|c| c[k - 1])
-                    .chain(curves.iter().map(|c| c[k]))
-                    .collect();
-                if let Ok(prism) = <[u32; 6]>::try_from(&cell[..]) {
-                    if !prism_positive(&b.points, &prism) {
-                        turned.push((false, prisms.len() as u32));
-                    }
-                    prisms.push(prism);
-                    prism_front.push(front);
-                } else {
-                    let hexahedron = <[u32; 8]>::try_from(&cell[..]).expect("eight corners");
-                    if !hexahedron_positive(&b.points, &hexahedron) {
-                        turned.push((true, hexahedra.len() as u32));
-                    }
-                    hexahedra.push(hexahedron);
-                    hexahedron_front.push(front);
-                }
-            }
+            cells.stand_on(&b.points, &curves, front);
         }
     }
-    let mut turned: Vec<u32> = turned
-        .into_iter()
-        .map(|(hexahedron, k)| {
-            if hexahedron {
-                prisms.len() as u32 + k
-            } else {
-                k
-            }
+    // On the faces added for the fans, after those of the surface.
+    for face in &added {
+        cells.stand_on(&b.points, &face.curves, face.front);
+    }
+    let (prisms, hexahedra) = (cells.prisms.len() as u32, cells.hexahedra.len() as u32);
+    let tets = cells.tets.len() as u32;
+    let mut turned: Vec<u32> = cells
+        .turned
+        .iter()
+        .map(|&(kind, k)| match kind {
+            CellKind::Prism => k,
+            CellKind::Hexahedron => prisms + k,
+            CellKind::Tet => prisms + hexahedra + k,
+            CellKind::Pyramid => prisms + hexahedra + tets + k,
         })
         .collect();
     turned.sort_unstable();
-    prism_front.extend(hexahedron_front);
+    let front = [
+        cells.prism_front,
+        cells.hexahedron_front,
+        cells.tet_front,
+        cells.pyramid_front,
+    ]
+    .concat();
     Ok(Built {
         points: b.points,
-        prisms,
-        hexahedra,
-        front: prism_front,
+        prisms: cells.prisms,
+        hexahedra: cells.hexahedra,
+        tets: cells.tets,
+        pyramids: cells.pyramids,
+        front,
+        top_faces: cells.top_faces,
         missing_bands,
+        no_fans,
+        fan_candidates,
         no_curve: no_curve.into_iter().collect(),
         turned,
     })
 }
 
-/// The tilts of the points `free`, in their order (layers 8.3): harmonic
-/// between the tilts of the points whose curves are decided, which
-/// `fixed_tilt` gives by patch and point. The equations are those of
-/// linear finite elements on the triangles of the patches with layers,
-/// solved by conjugate gradients.
-fn tilts(b: &Builder, free: &[u32], fixed_tilt: &dyn Fn(&Builder, u32, u32) -> Vec3) -> Vec<Vec3> {
-    let mesh = &b.surface.mesh;
-    let mut unknown = vec![usize::MAX; mesh.points.len()];
-    for (k, &v) in free.iter().enumerate() {
-        unknown[v as usize] = k;
+#[derive(Clone, Copy)]
+enum CellKind {
+    Prism,
+    Hexahedron,
+    Tet,
+    Pyramid,
+}
+
+/// The cells of the layers as they are made (layers 8.6).
+#[derive(Default)]
+struct CellsMade {
+    prisms: Vec<[u32; 6]>,
+    hexahedra: Vec<[u32; 8]>,
+    tets: Vec<[u32; 4]>,
+    pyramids: Vec<[u32; 5]>,
+    prism_front: Vec<bool>,
+    hexahedron_front: Vec<bool>,
+    tet_front: Vec<bool>,
+    pyramid_front: Vec<bool>,
+    top_faces: std::collections::HashSet<[u32; 4]>,
+    /// The cells turned inside out, by their kind and place.
+    turned: Vec<(CellKind, u32)>,
+}
+
+impl CellsMade {
+    /// Make the cells over a face, one for every layer, from the curves
+    /// of its corners, which go round as the corners of the lower face of
+    /// a cell do. On a face added for a fan the first cell has corners
+    /// that are one point: along a ridge it is a prism with its triangles
+    /// at the two points of the ridge, round a point a pyramid or a
+    /// tetrahedron with the point as its apex.
+    fn stand_on(&mut self, points: &[Vec3], curves: &[Curve], front: bool) {
+        let layers = curves[0].len() - 1;
+        for k in 1..=layers {
+            let lower: Vec<u32> = curves.iter().map(|c| c[k - 1]).collect();
+            let upper: Vec<u32> = curves.iter().map(|c| c[k]).collect();
+            let one_point = lower.iter().all(|&v| v == lower[0]);
+            match (&lower[..], &upper[..]) {
+                (&[apex, ..], &[u0, u1, u2]) if one_point => {
+                    let tet = [u0, u2, u1, apex];
+                    if !tet_positive(points, &tet) {
+                        self.turned.push((CellKind::Tet, self.tets.len() as u32));
+                    }
+                    self.top_faces.insert(face_key(&upper));
+                    self.tets.push(tet);
+                    self.tet_front.push(front);
+                }
+                (&[apex, ..], &[u0, u1, u2, u3]) if one_point => {
+                    let pyramid = [u0, u3, u2, u1, apex];
+                    if !pyramid_positive(points, &pyramid) {
+                        self.turned
+                            .push((CellKind::Pyramid, self.pyramids.len() as u32));
+                    }
+                    self.top_faces.insert(face_key(&upper));
+                    self.pyramids.push(pyramid);
+                    self.pyramid_front.push(front);
+                }
+                (&[l0, l1, l2, l3], &[u0, u1, u2, u3]) if l0 == l3 && l1 == l2 => {
+                    let prism = [l0, u3, u0, l1, u2, u1];
+                    if !prism_positive(points, &prism) {
+                        self.turned
+                            .push((CellKind::Prism, self.prisms.len() as u32));
+                    }
+                    self.top_faces.insert(face_key(&upper));
+                    self.prisms.push(prism);
+                    self.prism_front.push(front);
+                }
+                (&[a, b, c], &[d, e, f]) => {
+                    let prism = [a, b, c, d, e, f];
+                    if !prism_positive(points, &prism) {
+                        self.turned
+                            .push((CellKind::Prism, self.prisms.len() as u32));
+                    }
+                    self.top_faces.insert(face_key(&upper));
+                    self.prisms.push(prism);
+                    self.prism_front.push(front);
+                }
+                (&[a, b, c, d], &[e, f, g, h]) => {
+                    let hexahedron = [a, b, c, d, e, f, g, h];
+                    if !hexahedron_positive(points, &hexahedron) {
+                        self.turned
+                            .push((CellKind::Hexahedron, self.hexahedra.len() as u32));
+                    }
+                    self.top_faces.insert(face_key(&upper));
+                    self.hexahedra.push(hexahedron);
+                    self.hexahedron_front.push(front);
+                }
+                _ => unreachable!("a face has three or four corners"),
+            }
+        }
     }
-    let n = free.len();
-    let mut diagonal = vec![0.0; n];
-    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    let mut right = vec![[0.0; 3]; n];
-    // Which unknowns are joined, through triangles, to a point with a
-    // decided curve: the others have nothing to follow and stay upright.
-    let mut joined = vec![false; n];
-    let mut links: Vec<Vec<usize>> = vec![Vec::new(); n];
+}
+
+/// The tilt that leans the base direction `d0` the way `chord` goes
+/// (layers 8.3): none where either is missing or they do not go the same
+/// way.
+fn tilt_towards(d0: Option<Vec3>, chord: Option<Vec3>) -> Vec3 {
+    let (Some(d0), Some(chord)) = (d0, chord) else {
+        return [0.0; 3];
+    };
+    let along = dot(chord, d0);
+    if along > 0.0 {
+        sub(scale(chord, 1.0 / along), d0)
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// The equations of the tilts of some points (layers 8.3): those of
+/// `t - l² Δt = 0` in linear finite elements, with the term of `t` lumped
+/// at the points.
+struct TiltSystem {
+    diagonal: Vec<f64>,
+    rows: Vec<Vec<(usize, f64)>>,
+    right: Vec<Vec3>,
+}
+
+impl TiltSystem {
+    fn new(unknowns: usize) -> Self {
+        Self {
+            diagonal: vec![0.0; unknowns],
+            rows: vec![Vec::new(); unknowns],
+            right: vec![[0.0; 3]; unknowns],
+        }
+    }
+
+    /// Join the unknown `row` with the weight of an edge to another
+    /// unknown (`Err`) or to a point whose tilt is known (`Ok`).
+    fn join(&mut self, row: usize, weight: f64, other: Result<Vec3, usize>) {
+        self.diagonal[row] += weight;
+        match other {
+            Ok(value) => {
+                for c in 0..3 {
+                    self.right[row][c] += weight * value[c];
+                }
+            }
+            Err(column) => self.rows[row].push((column, -weight)),
+        }
+    }
+
+    /// Solve by conjugate gradients, the unknowns in their order.
+    fn solve(&self) -> Vec<Vec3> {
+        let n = self.diagonal.len();
+        let (diagonal, rows) = (&self.diagonal, &self.rows);
+        // A point whose equation has no positive diagonal term has
+        // nothing to follow, and stays upright.
+        let live: Vec<bool> = diagonal.iter().map(|&d| d > 0.0).collect();
+        let apply = |x: &[f64], out: &mut [f64]| {
+            for k in 0..n {
+                out[k] = if live[k] {
+                    diagonal[k] * x[k]
+                        + rows[k]
+                            .iter()
+                            .filter(|&&(c, _)| live[c])
+                            .map(|&(c, w)| w * x[c])
+                            .sum::<f64>()
+                } else {
+                    x[k]
+                };
+            }
+        };
+        let scale_of = |k: usize| if live[k] { 1.0 / diagonal[k] } else { 1.0 };
+        let mut result = vec![[0.0; 3]; n];
+        for c in 0..3 {
+            let rhs: Vec<f64> = (0..n)
+                .map(|k| if live[k] { self.right[k][c] } else { 0.0 })
+                .collect();
+            let mut x = vec![0.0; n];
+            let mut r = rhs;
+            let mut z: Vec<f64> = (0..n).map(|k| r[k] * scale_of(k)).collect();
+            let mut p = z.clone();
+            let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+            let mut ap = vec![0.0; n];
+            for _ in 0..4 * n + 100 {
+                if z.iter().all(|v| v.abs() <= TILT_RESIDUAL) {
+                    break;
+                }
+                apply(&p, &mut ap);
+                let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+                if pap.partial_cmp(&0.0) != Some(Ordering::Greater) {
+                    break;
+                }
+                let alpha = rz / pap;
+                for k in 0..n {
+                    x[k] += alpha * p[k];
+                    r[k] -= alpha * ap[k];
+                    z[k] = r[k] * scale_of(k);
+                }
+                let next: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+                let beta = next / rz;
+                rz = next;
+                for k in 0..n {
+                    p[k] = z[k] + beta * p[k];
+                }
+            }
+            for k in 0..n {
+                result[k][c] = x[k];
+            }
+        }
+        result
+    }
+}
+
+/// The tilts of the `unknowns` points inside the patches, each found by
+/// its patch and point with `unknown`, in their order (layers 8.3): the
+/// solution of `t - l² Δt = 0` on the triangles of the
+/// patches with layers, with the tilts of the other points, which
+/// `fixed_tilt` gives by patch and point, as its values on the boundary.
+/// `l` is `TILT_REACH` times the thickness of the layers.
+fn face_tilts(
+    b: &Builder,
+    unknowns: usize,
+    unknown: &dyn Fn(u32, u32) -> Option<usize>,
+    fixed_tilt: &dyn Fn(&Builder, u32, u32) -> Vec3,
+) -> Vec<Vec3> {
+    let mesh = &b.surface.mesh;
+    let mut system = TiltSystem::new(unknowns);
     for (t, tri) in mesh.triangles.iter().enumerate() {
         let patch = b.surface.triangle_patch[t];
-        if b.setting(patch).is_none() {
+        let Some(setting) = b.setting(patch) else {
+            continue;
+        };
+        let reach = TILT_REACH * setting.total();
+        let p = tri.map(|v| mesh.points[v as usize]);
+        let twice_area = norm(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+        if twice_area.partial_cmp(&0.0) != Some(Ordering::Greater) {
             continue;
         }
-        let p = tri.map(|v| mesh.points[v as usize]);
         for k in 0..3 {
             let (i, j, o) = (tri[k], tri[(k + 1) % 3], (k + 2) % 3);
+            // The term of the tilt itself: a third of the area of the
+            // triangle at each of its points.
+            if let Some(row) = unknown(patch, i)
+                && reach > 0.0
+            {
+                system.diagonal[row] += twice_area / 6.0 / (reach * reach);
+            }
             // Half the cotangent of the angle across the edge.
             let (u, v) = (sub(p[k], p[o]), sub(p[(k + 1) % 3], p[o]));
-            let area = norm(cross(u, v));
-            if area.partial_cmp(&0.0) != Some(Ordering::Greater) {
-                continue;
-            }
-            let weight = 0.5 * dot(u, v) / area;
+            let weight = 0.5 * dot(u, v) / twice_area;
             for (x, y) in [(i, j), (j, i)] {
-                let row = unknown[x as usize];
-                if row == usize::MAX {
+                let Some(row) = unknown(patch, x) else {
                     continue;
-                }
-                diagonal[row] += weight;
-                match unknown[y as usize] {
-                    usize::MAX => {
-                        let value = fixed_tilt(b, patch, y);
-                        for c in 0..3 {
-                            right[row][c] += weight * value[c];
-                        }
-                        joined[row] = true;
-                    }
-                    column => {
-                        rows[row].push((column, -weight));
-                        links[row].push(column);
-                    }
-                }
+                };
+                let other = match unknown(patch, y) {
+                    None => Ok(fixed_tilt(b, patch, y)),
+                    Some(column) => Err(column),
+                };
+                system.join(row, weight, other);
             }
         }
     }
-    let mut reached: Vec<usize> = (0..n).filter(|&k| joined[k]).collect();
-    while let Some(k) = reached.pop() {
-        for &other in &links[k] {
-            if !joined[other] {
-                joined[other] = true;
-                reached.push(other);
-            }
-        }
-    }
-    let apply = |x: &[f64], out: &mut [f64]| {
-        for k in 0..n {
-            out[k] = if joined[k] {
-                diagonal[k] * x[k] + rows[k].iter().map(|&(c, w)| w * x[c]).sum::<f64>()
-            } else {
-                x[k]
-            };
-        }
-    };
-    let scale_of = |k: usize| {
-        if joined[k] && diagonal[k] > 0.0 {
-            1.0 / diagonal[k]
-        } else {
-            1.0
-        }
-    };
-    let mut result = vec![[0.0; 3]; n];
-    for c in 0..3 {
-        let rhs: Vec<f64> = (0..n)
-            .map(|k| if joined[k] { right[k][c] } else { 0.0 })
-            .collect();
-        let mut x = vec![0.0; n];
-        let mut r = rhs;
-        let mut z: Vec<f64> = (0..n).map(|k| r[k] * scale_of(k)).collect();
-        let mut p = z.clone();
-        let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-        let mut ap = vec![0.0; n];
-        for _ in 0..4 * n + 100 {
-            if z.iter().all(|v| v.abs() <= TILT_RESIDUAL) {
-                break;
-            }
-            apply(&p, &mut ap);
-            let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-            if pap.partial_cmp(&0.0) != Some(Ordering::Greater) {
-                break;
-            }
-            let alpha = rz / pap;
-            for k in 0..n {
-                x[k] += alpha * p[k];
-                r[k] -= alpha * ap[k];
-                z[k] = r[k] * scale_of(k);
-            }
-            let next: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-            let beta = next / rz;
-            rz = next;
-            for k in 0..n {
-                p[k] = z[k] + beta * p[k];
-            }
-        }
-        for k in 0..n {
-            result[k][c] = x[k];
-        }
-    }
-    result
+    system.solve()
 }
 
 /// What bounds the rest of the region once the layers are made (layers
@@ -1182,26 +2424,56 @@ struct Outer {
     tops: Vec<Vec<u32>>,
 }
 
+/// The cells of layers, by their kinds. They are counted in this order.
+#[derive(Clone, Copy)]
+struct Cells<'a> {
+    prisms: &'a [[u32; 6]],
+    hexahedra: &'a [[u32; 8]],
+    tets: &'a [[u32; 4]],
+    pyramids: &'a [[u32; 5]],
+}
+
+impl<'a> Cells<'a> {
+    fn of(mesh: &'a VolumeMesh) -> Self {
+        Cells {
+            prisms: &mesh.prisms,
+            hexahedra: &mesh.hexahedra,
+            tets: &mesh.layer_tets,
+            pyramids: &mesh.layer_pyramids,
+        }
+    }
+
+    /// Every cell: its corners, and its faces by the places of their
+    /// corners.
+    fn all(self) -> impl Iterator<Item = (&'a [u32], &'static [&'static [usize]])> {
+        let prisms = self.prisms.iter().map(|c| (&c[..], &PRISM_FACES[..]));
+        let hexahedra = self
+            .hexahedra
+            .iter()
+            .map(|c| (&c[..], &HEXAHEDRON_FACES[..]));
+        let tets = self.tets.iter().map(|c| (&c[..], &TET_FACES[..]));
+        let pyramids = self.pyramids.iter().map(|c| (&c[..], &PYRAMID_FACES[..]));
+        prisms.chain(hexahedra).chain(tets).chain(pyramids)
+    }
+}
+
+/// `tops` tells the upper faces of the cells by their keys: the other
+/// faces of cells that are left open are sides. Without it they are all
+/// taken as upper faces.
 fn outer_surface(
     surface: &SurfaceMesh,
     points: &[Vec3],
-    prisms: &[[u32; 6]],
-    hexahedra: &[[u32; 8]],
+    cells: Cells,
     front: &[bool],
+    tops: Option<&std::collections::HashSet<[u32; 4]>>,
 ) -> Outer {
     // Every face of every cell: its key, the cell, which face of it, and
     // its corners going round so that it faces out of the cell.
     let mut cell_faces: Vec<([u32; 4], usize, usize, Vec<u32>)> = Vec::new();
-    for (cell, prism) in prisms.iter().enumerate() {
-        for (slot, face) in PRISM_FACES.iter().enumerate() {
-            let corners: Vec<u32> = face.iter().map(|&k| prism[k]).collect();
+    for (cell, (corners_of, faces)) in cells.all().enumerate() {
+        for (slot, face) in faces.iter().enumerate() {
+            let corners: Vec<u32> = face.iter().map(|&k| corners_of[k]).collect();
             cell_faces.push((face_key(&corners), cell, slot, corners));
-        }
-    }
-    for (h, hexahedron) in hexahedra.iter().enumerate() {
-        for (slot, face) in HEXAHEDRON_FACES.iter().enumerate() {
-            let corners: Vec<u32> = face.iter().map(|&k| hexahedron[k]).collect();
-            cell_faces.push((face_key(&corners), prisms.len() + h, slot, corners));
         }
     }
     cell_faces.sort_unstable();
@@ -1255,9 +2527,10 @@ fn outer_surface(
         }
     }
     let mut sides = Vec::new();
+    let upper = tops;
     let mut tops = Vec::new();
-    for (cell, slot, mut corners) in open {
-        if slot != 1 {
+    for (cell, _, mut corners) in open {
+        if upper.is_some_and(|upper| !upper.contains(&face_key(&corners))) {
             sides.push(corners.clone());
         } else {
             tops.push(corners.clone());
@@ -1317,17 +2590,38 @@ fn outer_surface(
     }
 }
 
+/// The parts of the fans of the ridges of `surface`, in their order, as
+/// [`make_layers`] takes them: from the ridges the surface mesh was made
+/// of, each found by its number.
+pub fn ridge_fans(surface: &SurfaceMesh, ridges: &crate::ridge::RidgeSet) -> Vec<Option<u32>> {
+    surface
+        .ridge_ids
+        .iter()
+        .map(|id| {
+            ridges
+                .lines()
+                .iter()
+                .find(|line| line.id == *id)
+                .and_then(|line| line.fan)
+        })
+        .collect()
+}
+
 /// As [`make_layers_watched`], without anyone watching.
 pub fn make_layers(
     surface: &SurfaceMesh,
     patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
 ) -> Result<Layers, Error> {
-    make_layers_watched(surface, patch_layers, &mut |_| true)
+    make_layers_watched(surface, patch_layers, fans, &mut |_| true)
 }
 
 /// Make the layers of prisms and hexahedra on the patches of `surface`
 /// that have a setting in `patch_layers`, one entry for every patch
-/// (theory: layers 8.1, the step that makes the layers).
+/// (theory: layers 8.1, the step that makes the layers). `fans` gives the
+/// ridges that have a fan the number of its parts (layers 8.5), one entry
+/// for every ridge of the surface mesh in their order, or fewer: a ridge
+/// without an entry has no fan.
 ///
 /// Where the layers cannot be made as they are set, the cells that can be
 /// made are made all the same, and [`Layers::defects`] tells where: the
@@ -1337,6 +2631,7 @@ pub fn make_layers(
 pub fn make_layers_watched(
     surface: &SurfaceMesh,
     patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<Layers, Error> {
     for setting in patch_layers.iter().flatten() {
@@ -1349,14 +2644,19 @@ pub fn make_layers_watched(
     } else {
         triangle_sides(&surface.mesh, watch)?
     };
-    let built = build(surface, patch_layers, &sides)?;
+    let built = build(surface, patch_layers, fans, &sides)?;
     // Step 5: what bounds the rest.
     let outer = outer_surface(
         surface,
         &built.points,
-        &built.prisms,
-        &built.hexahedra,
+        Cells {
+            prisms: &built.prisms,
+            hexahedra: &built.hexahedra,
+            tets: &built.tets,
+            pyramids: &built.pyramids,
+        },
         &built.front,
+        Some(&built.top_faces),
     );
     let not_closed = if outer.wrong > 0 {
         Some(format!(
@@ -1376,9 +2676,13 @@ pub fn make_layers_watched(
         points: built.points,
         prisms: built.prisms,
         hexahedra: built.hexahedra,
+        tets: built.tets,
+        pyramids: built.pyramids,
         tops: outer.tops.clone(),
+        fan_candidates: built.fan_candidates,
         defects: LayerDefects {
             missing_bands: built.missing_bands,
+            no_fans: built.no_fans,
             no_curve: built.no_curve,
             turned: built.turned,
             open_sides: outer.sides.clone(),
@@ -1414,6 +2718,8 @@ impl Layers {
             pyramids: Vec::new(),
             prisms: self.prisms.clone(),
             hexahedra: self.hexahedra.clone(),
+            layer_tets: self.tets.clone(),
+            layer_pyramids: self.pyramids.clone(),
         }
     }
 }
@@ -1463,6 +2769,8 @@ pub fn fill_layers_watched(
         pyramids: inner.pyramids.iter().map(|p| p.map(global)).collect(),
         prisms: layers.prisms.clone(),
         hexahedra: layers.hexahedra.clone(),
+        layer_tets: layers.tets.clone(),
+        layer_pyramids: layers.pyramids.clone(),
     })
 }
 
@@ -1470,9 +2778,10 @@ pub fn fill_layers_watched(
 pub fn fill_with_layers(
     surface: &SurfaceMesh,
     patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
     options: &VolumeOptions,
 ) -> Result<VolumeMesh, Error> {
-    fill_with_layers_watched(surface, patch_layers, options, &mut |_| true)
+    fill_with_layers_watched(surface, patch_layers, fans, options, &mut |_| true)
 }
 
 /// Fill the region enclosed by `surface` with layers of prisms and
@@ -1484,6 +2793,7 @@ pub fn fill_with_layers(
 pub fn fill_with_layers_watched(
     surface: &SurfaceMesh,
     patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
     options: &VolumeOptions,
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
@@ -1491,7 +2801,7 @@ pub fn fill_with_layers_watched(
         return fill_with_quads_watched(&surface.mesh, &surface.quads, options, watch);
     }
     check_options(options)?;
-    let layers = make_layers_watched(surface, patch_layers, watch)?;
+    let layers = make_layers_watched(surface, patch_layers, fans, watch)?;
     fill_layers_watched(&layers, options, watch)
 }
 
@@ -1508,15 +2818,12 @@ pub fn check_volume_with_layers(
     }
     // The rest of the region is measured as a mesh of its own, bounded by
     // the outer faces of the layers.
-    let outer = outer_surface(surface, &mesh.points, &mesh.prisms, &mesh.hexahedra, &[]);
+    let outer = outer_surface(surface, &mesh.points, Cells::of(mesh), &[], None);
     let mut of_layers = vec![false; mesh.points.len()];
-    for &v in mesh
-        .prisms
-        .iter()
-        .flatten()
-        .chain(mesh.hexahedra.iter().flatten())
-    {
-        of_layers[v as usize] = true;
+    for (cell, _) in Cells::of(mesh).all() {
+        for &v in cell {
+            of_layers[v as usize] = true;
+        }
     }
     let mut local = vec![u32::MAX; mesh.points.len()];
     let mut points = outer.mesh.points.clone();
@@ -1549,6 +2856,8 @@ pub fn check_volume_with_layers(
         pyramids: mesh.pyramids.iter().map(|p| p.map(place)).collect(),
         prisms: Vec::new(),
         hexahedra: Vec::new(),
+        layer_tets: Vec::new(),
+        layer_pyramids: Vec::new(),
     };
     let mut check = check_volume_with_quads(&outer.mesh, &outer.quads, &rest, options);
     // The cells of the layers.
@@ -1561,6 +2870,16 @@ pub fn check_volume_with_layers(
             .hexahedra
             .iter()
             .filter(|h| !hexahedron_positive(&mesh.points, h))
+            .count()
+        + mesh
+            .layer_tets
+            .iter()
+            .filter(|t| !tet_positive(&mesh.points, t))
+            .count()
+        + mesh
+            .layer_pyramids
+            .iter()
+            .filter(|p| !pyramid_positive(&mesh.points, p))
             .count();
     let min_scaled_jacobian = mesh
         .prisms
@@ -1582,6 +2901,12 @@ pub fn check_volume_with_layers(
         .chain(mesh.hexahedra.iter().map(|&[a, b, c, d, e, f, g, h]| {
             tet(a, b, d, e) + tet(b, c, d, g) + tet(b, d, e, g) + tet(e, g, f, b) + tet(e, h, g, d)
         }))
+        .chain(mesh.layer_tets.iter().map(|&[a, b, c, d]| tet(a, b, c, d)))
+        .chain(
+            mesh.layer_pyramids
+                .iter()
+                .map(|&[a, b, c, d, e]| tet(a, b, c, e) + tet(a, c, d, e)),
+        )
         .map(f64::abs)
         .sum();
     check.points = mesh.points.len();
@@ -1591,7 +2916,7 @@ pub fn check_volume_with_layers(
         prisms: mesh.prisms.len(),
         hexahedra: mesh.hexahedra.len(),
         inverted,
-        faces_wrong: outer.wrong + outer.sides.len() + stray,
+        faces_wrong: outer.wrong + stray,
         min_scaled_jacobian,
     });
     check
@@ -1621,6 +2946,8 @@ mod tests {
         size: f64,
         grids: bool,
         layers: Vec<Option<LayerSetting>>,
+        /// The parts of the fans of the ridges, by their place.
+        fans: Vec<Option<u32>>,
     }
 
     impl Case {
@@ -1633,6 +2960,7 @@ mod tests {
                 size,
                 grids: false,
                 layers: vec![None; patches],
+                fans: Vec::new(),
             }
         }
 
@@ -1689,7 +3017,7 @@ mod tests {
         fn fill(&self) -> Result<(SurfaceMesh, VolumeMesh, VolumeCheck), Error> {
             let surface = self.surface();
             let options = VolumeOptions::default();
-            let mesh = fill_with_layers(&surface, &self.layers, &options)?;
+            let mesh = fill_with_layers(&surface, &self.layers, &self.fans, &options)?;
             let check = check_volume_with_layers(&surface, &mesh, &options);
             Ok((surface, mesh, check))
         }
@@ -1741,7 +3069,7 @@ mod tests {
         let plain = fill_with_quads_watched(&surface.mesh, &surface.quads, &options, &mut |_| true)
             .unwrap();
         assert_eq!(
-            fill_with_layers(&surface, &case.layers, &options).unwrap(),
+            fill_with_layers(&surface, &case.layers, &case.fans, &options).unwrap(),
             plain
         );
     }
@@ -1817,7 +3145,28 @@ mod tests {
                     p[k]
                 }
             });
-            assert!(has_point(&mesh, top), "{p:?} -> {top:?}");
+            let on = (0..3).filter(|&k| p[k] == 1.0 || p[k] == 2.0).count();
+            if on >= 2 {
+                // A point of a ridge or a corner: at this height from
+                // every face it is on.
+                assert!(has_point(&mesh, top), "{p:?} -> {top:?}");
+                continue;
+            }
+            // A point inside a face is as high above it, and leans away
+            // from the middle of the face, less than the points of the
+            // ridges do.
+            let leans = mesh.points.iter().any(|q| {
+                let k = (0..3)
+                    .find(|&k| p[k] == 1.0 || p[k] == 2.0)
+                    .expect("a face");
+                let aside = sub(*q, top);
+                let outwards: f64 = (0..3)
+                    .filter(|&o| o != k)
+                    .map(|o| aside[o] * (p[o] - 1.5))
+                    .sum();
+                aside[k].abs() < 1e-12 && norm(aside) < total && outwards >= -1e-9
+            });
+            assert!(leans, "{p:?} -> {top:?}");
         }
     }
 
@@ -1950,7 +3299,7 @@ mod tests {
         let layers = setting(0.02, 1.5, 3);
         case.layers[bottom as usize] = Some(layers);
         let surface = case.surface();
-        let made = make_layers(&surface, &case.layers).unwrap();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
         // The cells are made all the same: three on every triangle.
         let triangles = surface
             .triangle_patch
@@ -1993,7 +3342,7 @@ mod tests {
                 case.layers[patch] = Some(layers);
             }
         }
-        let made = make_layers(&case.surface(), &case.layers).unwrap();
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
         assert!(!made.prisms.is_empty());
         assert!(!made.defects.cuts.is_empty());
         assert!(made.defects.turned.is_empty() && made.defects.open_sides.is_empty());
@@ -2067,16 +3416,376 @@ mod tests {
         let (surface, mesh, check) = case.fill().unwrap();
         assert_sound(&check);
         // Inside the face the layers are as high as they are set, and
-        // every curve leans by half its height, as the faces do.
+        // every curve is straight and leans the way the faces do, by no
+        // more than they do: half its height.
         let s = layers.distances();
         for p in &surface.mesh.points {
             let inside = p[2] == 0.0 && (0..2).all(|k| p[k] > 1e-9 && p[k] < 1.0 - 1e-9);
             if inside {
+                let lean = mesh
+                    .points
+                    .iter()
+                    .find(|q| {
+                        (q[2] - s[1]).abs() < 1e-12 && (q[1] - p[1]).abs() < 1e-9 && {
+                            let dx = q[0] - p[0];
+                            dx > 0.0 && dx <= 0.5 * s[1] + 1e-12
+                        }
+                    })
+                    .map(|q| (q[0] - p[0]) / s[1])
+                    .unwrap_or_else(|| panic!("{p:?}"));
                 for &h in &s[1..] {
-                    assert!(has_point(&mesh, [p[0] + 0.5 * h, p[1], h]), "{p:?} {h}");
+                    let at = [p[0] + lean * h, p[1], h];
+                    assert!(
+                        mesh.points
+                            .iter()
+                            .any(|q| (0..3).all(|k| (q[k] - at[k]).abs() < 1e-9)),
+                        "{p:?} {h}"
+                    );
                 }
             }
         }
+    }
+
+    // Layers 8.10 (required): layers on walls that meet at ridges folded
+    // inwards, without layers on the surface along them, where the edges
+    // of the surface are shorter than the layers are thick. The curves
+    // beside the ridges lean with those of the ridges, less the farther
+    // from them.
+    #[test]
+    fn layers_lean_away_from_ridges_folded_inwards() {
+        let mut case = Case::new(cube(), 0.25);
+        let layers = setting(0.1, 1.0, 3);
+        for patch in 0..case.layers.len() {
+            case.layers[patch] = Some(layers);
+        }
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert!(made.defects.is_empty());
+        let (_, _, check) = case.fill().unwrap();
+        assert_sound(&check);
+        let total = layers.total();
+        // The last point of the curve of every point of the surface.
+        let mut above: HashMap<u32, u32> = HashMap::new();
+        for prism in &made.prisms {
+            for k in 0..3 {
+                above.insert(prism[k], prism[k + 3]);
+            }
+        }
+        for hexahedron in &made.hexahedra {
+            for k in 0..4 {
+                above.insert(hexahedron[k], hexahedron[k + 4]);
+            }
+        }
+        let top = |v: usize| {
+            let mut v = v as u32;
+            for _ in 0..3 {
+                v = above[&v];
+            }
+            made.points[v as usize]
+        };
+        let (mut near, mut far) = (0.0f64, 0.0f64);
+        for (v, p) in surface.mesh.points.iter().enumerate() {
+            let q = top(v);
+            let walls = (0..3).filter(|&k| p[k] == 0.0 || p[k] == 1.0).count();
+            if walls == 2 {
+                // A point of a ridge: as high above both of its walls,
+                // leaning along the ridge towards its middle.
+                for k in 0..3 {
+                    if p[k] == 0.0 {
+                        assert!((q[k] - total).abs() < 1e-12, "{p:?} -> {q:?}");
+                    } else if p[k] == 1.0 {
+                        assert!((q[k] - (1.0 - total)).abs() < 1e-12, "{p:?} -> {q:?}");
+                    } else {
+                        assert!((q[k] - p[k]) * (0.5 - p[k]) >= -1e-9, "{p:?} -> {q:?}");
+                    }
+                }
+            }
+            if walls == 1 && p[2] == 0.0 {
+                // A point inside the bottom: as high above it, leaning
+                // towards its middle.
+                assert!((q[2] - total).abs() < 1e-12, "{p:?} -> {q:?}");
+                let lean = [q[0] - p[0], q[1] - p[1]];
+                assert!(lean[0] * (0.5 - p[0]) + lean[1] * (0.5 - p[1]) >= -1e-9);
+                let size = lean[0].hypot(lean[1]);
+                let from_walls = p[0].min(1.0 - p[0]).min(p[1]).min(1.0 - p[1]);
+                if from_walls <= 0.26 {
+                    near = near.max(size);
+                } else if from_walls >= 0.4 {
+                    far = far.max(size);
+                }
+            }
+        }
+        assert!(near > 0.0 && near < total, "{near}");
+        assert!(far < near, "{far} {near}");
+    }
+
+    /// The inner of two boxes, with layers on its faces, which grow
+    /// outwards, and fans of `parts` along its ridges.
+    fn cube_with_fans(parts: u32) -> (Case, LayerSetting) {
+        let inner = moved(block([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
+        let mut case = Case::new(both(block([3.0, 3.0, 3.0]), inner), 0.5);
+        let layers = setting(0.05, 1.2, 3);
+        let graph = case.graph();
+        let within = |v: u32| {
+            case.mesh.points[v as usize]
+                .iter()
+                .all(|x| (1.0..=2.0).contains(x))
+        };
+        let on: Vec<bool> = graph
+            .patches
+            .iter()
+            .map(|entry| within(case.mesh.triangles[entry.triangles[0] as usize][0]))
+            .collect();
+        let fans: Vec<Option<u32>> = graph
+            .ridges
+            .iter()
+            .map(|ridge| ridge.points.iter().all(|&v| within(v)).then_some(parts))
+            .collect();
+        for (patch, on) in on.into_iter().enumerate() {
+            if on {
+                case.layers[patch] = Some(layers);
+            }
+        }
+        case.fans = fans;
+        (case, layers)
+    }
+
+    // Layers 8.10 (required): fans along the twelve ridges of a cube with
+    // layers on all its faces. The curves of the faces go straight out,
+    // those added along the ridges and round the corners keep the
+    // distance of their layer from the cube, and the first cells are
+    // prisms along the ridges, pyramids and tetrahedra round the corners.
+    #[test]
+    fn fans_round_a_cube() {
+        let (case, layers) = cube_with_fans(3);
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert!(
+            made.defects.is_empty(),
+            "{:?}",
+            made.defects.describe(&made.points, &|p| p.to_string())
+        );
+        // Round each corner, three rings of three: two of quadrilaterals
+        // and one of triangles.
+        assert_eq!(made.pyramids.len(), 8 * 6);
+        assert_eq!(made.tets.len(), 8 * 3);
+        let s = layers.distances();
+        let from_cube = |p: Vec3| {
+            let out = [0, 1, 2].map(|k| (1.0 - p[k]).max(p[k] - 2.0).max(0.0));
+            norm(out)
+        };
+        for p in &made.points[surface.mesh.points.len()..] {
+            let d = from_cube(*p);
+            assert!(s[1..].iter().any(|h| (d - h).abs() < 1e-12), "{p:?} {d}");
+        }
+        // Every point of a face has a curve straight out of it.
+        let total = layers.total();
+        for p in &surface.mesh.points {
+            if !p.iter().all(|x| (1.0..=2.0).contains(x)) {
+                continue;
+            }
+            for k in 0..3 {
+                let mut top = *p;
+                if p[k] == 1.0 {
+                    top[k] = 1.0 - total;
+                } else if p[k] == 2.0 {
+                    top[k] = 2.0 + total;
+                } else {
+                    continue;
+                }
+                assert!(
+                    made.points.iter().any(|q| norm(sub(*q, top)) < 1e-12),
+                    "{p:?} -> {top:?}"
+                );
+            }
+        }
+        let (_, mesh, check) = case.fill().unwrap();
+        assert_sound(&check);
+        assert_eq!(mesh.layer_tets.len(), 24);
+        assert_eq!(mesh.layer_pyramids.len(), 48);
+    }
+
+    /// The way a ridge of the inner cube of [`cube_with_fans`] goes: the
+    /// axis along which its points differ.
+    fn ridge_axis(case: &Case, ridge: usize) -> usize {
+        let graph = case.graph();
+        let points = &graph.ridges[ridge].points;
+        let (a, b) = (
+            case.mesh.points[points[0] as usize],
+            case.mesh.points[*points.last().unwrap() as usize],
+        );
+        (0..3).find(|&k| a[k] != b[k]).unwrap()
+    }
+
+    fn assert_no_defects(made: &Layers) {
+        assert!(
+            made.defects.is_empty(),
+            "{:?}",
+            made.defects.describe(&made.points, &|p| p.to_string())
+        );
+    }
+
+    // Layers 8.10 (required): fans of other numbers of parts meet at the
+    // corners of a cube, two of each three with as many. The faces added
+    // round the corners share their edges with those along the ridges.
+    #[test]
+    fn fans_of_other_numbers_of_parts_meet() {
+        let (mut case, layers) = cube_with_fans(2);
+        for ridge in 0..case.fans.len() {
+            if case.fans[ridge].is_some() && ridge_axis(&case, ridge) == 2 {
+                case.fans[ridge] = Some(4);
+            }
+        }
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        // Round each corner, two rings of four: one of quadrilaterals and
+        // one of triangles.
+        assert_eq!(made.pyramids.len(), 8 * 4);
+        assert_eq!(made.tets.len(), 8 * 4);
+        let s = layers.distances();
+        for p in &made.points[surface.mesh.points.len()..] {
+            let out = [0, 1, 2].map(|k| (1.0 - p[k]).max(p[k] - 2.0).max(0.0));
+            let d = norm(out);
+            assert!(s[1..].iter().any(|h| (d - h).abs() < 1e-12), "{p:?} {d}");
+        }
+        let (_, _, check) = case.fill().unwrap();
+        assert_sound(&check);
+    }
+
+    // Layers 8.10 (required): fans along the four ridges round one face of
+    // a cube alone. At each of its corners the two fans are between the
+    // same two groups of patches, the face and the two sides that share a
+    // curve there, and go on into each other.
+    #[test]
+    fn a_fan_goes_on_round_a_corner() {
+        let (mut case, _) = cube_with_fans(3);
+        let graph = case.graph();
+        for ridge in 0..case.fans.len() {
+            let on_top = graph.ridges[ridge]
+                .points
+                .iter()
+                .all(|&v| case.mesh.points[v as usize][2] == 2.0);
+            if !on_top {
+                case.fans[ridge] = None;
+            }
+        }
+        assert_eq!(case.fans.iter().flatten().count(), 4);
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        // No faces are added round the corners.
+        assert!(made.tets.is_empty() && made.pyramids.is_empty());
+        let (_, mesh, check) = case.fill().unwrap();
+        assert_sound(&check);
+        assert!(mesh.layer_tets.is_empty());
+    }
+
+    // Layers 8.10 (required): ridges that are set to have a fan and cannot
+    // have it are told, and the rest is not filled.
+    #[test]
+    fn fans_that_cannot_be_made_are_defects() {
+        // The ridges of a hollow fold inwards.
+        let mut case = Case::new(cube(), 0.25);
+        let layers = setting(0.01, 1.2, 3);
+        for patch in 0..case.layers.len() {
+            case.layers[patch] = Some(layers);
+        }
+        case.fans = vec![Some(3); case.graph().ridges.len()];
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_eq!(made.defects.no_fans.len(), 12);
+        assert!(made.defects.no_fans[0].why.contains("fold outwards"));
+        // The layers are made as without the fans.
+        assert!(made.tets.is_empty() && !made.prisms.is_empty());
+        let error = case.fill().map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("cannot have its fan"), "{error}");
+
+        // Three fans of three numbers of parts meet at every corner.
+        let (mut case, _) = cube_with_fans(2);
+        for ridge in 0..case.fans.len() {
+            if case.fans[ridge].is_some() {
+                case.fans[ridge] = Some(2 + ridge_axis(&case, ridge) as u32);
+            }
+        }
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_eq!(made.defects.no_fans.len(), 12);
+        assert!(made.defects.no_fans[0].why.contains("parts"));
+
+        // A ridge between a patch with layers and one without.
+        let (mut case, _) = cube_with_fans(3);
+        let top = case.patch(|p| p[2] == 2.0 && p.iter().all(|x| (1.0..=2.0).contains(x)));
+        for patch in 0..case.layers.len() {
+            if patch as u32 != top {
+                case.layers[patch] = None;
+            }
+        }
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_eq!(made.defects.no_fans.len(), 12);
+    }
+
+    // Fans are offered along the ridges that fold outwards between
+    // patches with layers, with numbers of parts that fit each other and
+    // the fans that are there.
+    #[test]
+    fn fans_are_offered_with_parts_that_fit() {
+        let (mut case, _) = cube_with_fans(3);
+        let all = case.fans.clone();
+        // None is set: all twelve are offered. Their grid points are
+        // further apart than the layers are thick, so one part is
+        // enough.
+        case.fans = Vec::new();
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_eq!(made.fan_candidates.len(), 12);
+        for offer in &made.fan_candidates {
+            assert!(all[offer.ridge].is_some());
+            assert!((offer.fold_deg - 90.0).abs() < 1e-9);
+            assert_eq!(offer.parts, 1);
+        }
+        // Set as they are offered, they are made, and none is left to
+        // offer.
+        case.fans = vec![None; all.len()];
+        for offer in &made.fan_candidates {
+            case.fans[offer.ridge] = Some(offer.parts);
+        }
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        assert!(made.fan_candidates.is_empty());
+        // With fans of two and of four parts there, the others are
+        // offered one of these numbers at every corner, and can be made.
+        case.fans = vec![None; all.len()];
+        for ridge in 0..all.len() {
+            if all[ridge].is_some() {
+                case.fans[ridge] = match ridge_axis(&case, ridge) {
+                    0 => Some(2),
+                    2 => Some(4),
+                    _ => None,
+                };
+            }
+        }
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_eq!(made.fan_candidates.len(), 4);
+        for offer in &made.fan_candidates {
+            assert!(offer.parts == 2 || offer.parts == 4);
+            case.fans[offer.ridge] = Some(offer.parts);
+        }
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+    }
+
+    // Fans of many parts on thin layers have outer faces much narrower
+    // than they are long. The rest is filled from them all the same.
+    #[test]
+    fn the_rest_is_filled_beside_fans_with_narrow_outer_faces() {
+        let (mut case, _) = cube_with_fans(3);
+        let thin = setting(0.01, 1.2, 3);
+        for layers in case.layers.iter_mut().flatten() {
+            *layers = thin;
+        }
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        let (_, _, check) = case.fill().unwrap();
+        assert_sound(&check);
     }
 
     // Layers 8.9 (required): layers thicker than a hollow is wide have
@@ -2086,7 +3795,7 @@ mod tests {
         use crate::primitive::sphere_surface;
         let mut case = Case::new(sphere_surface([0.0; 3], 0.5, 3).unwrap(), 0.2);
         case.layers[0] = Some(setting(0.2, 1.0, 3));
-        let made = make_layers(&case.surface(), &case.layers).unwrap();
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
         // Every cell is made, and those turned inside out are told.
         assert!(!made.defects.turned.is_empty());
         assert!(
@@ -2110,7 +3819,7 @@ mod tests {
         case.bands_around(bottom, layers);
         let surface = case.surface();
         let options = VolumeOptions::default();
-        let made = make_layers(&surface, &case.layers).unwrap();
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
         assert!(made.defects.is_empty());
         assert!(made.min_scaled_jacobian().unwrap() > 0.5);
         // The outer faces are as many as the faces the layers stand on.
@@ -2127,7 +3836,7 @@ mod tests {
             .count();
         assert_eq!(made.tops.len(), below);
         let filled = fill_layers(&made, &options).unwrap();
-        let at_once = fill_with_layers(&surface, &case.layers, &options).unwrap();
+        let at_once = fill_with_layers(&surface, &case.layers, &case.fans, &options).unwrap();
         assert_eq!(filled.points, at_once.points);
         assert_eq!(filled.tets, at_once.tets);
         assert_eq!(filled.prisms, at_once.prisms);

@@ -20,8 +20,9 @@ pub use fill::{
     check_volume, check_volume_with_quads, fill, fill_watched,
 };
 pub use layers::{
-    HEXAHEDRON_FACES, LayerDefects, Layers, MissingBand, PRISM_FACES, check_volume_with_layers,
-    fill_layers, fill_layers_watched, fill_with_layers, fill_with_layers_watched,
-    hexahedron_scaled_jacobian, make_layers, make_layers_watched, prism_scaled_jacobian,
+    FanCandidate, HEXAHEDRON_FACES, LayerDefects, Layers, MissingBand, NoFan, PRISM_FACES,
+    PYRAMID_FACES, TET_FACES, check_volume_with_layers, fill_layers, fill_layers_watched,
+    fill_with_layers, fill_with_layers_watched, hexahedron_scaled_jacobian, make_layers,
+    make_layers_watched, prism_scaled_jacobian, ridge_fans,
 };
 pub use pyramids::{fill_with_quads, fill_with_quads_watched};

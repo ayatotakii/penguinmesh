@@ -1549,3 +1549,106 @@ fn patches_of_a_project_can_have_layers_of_the_volume_mesh() {
     assert!(!saved.contains("patch_layers"), "{saved}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// A fan along ridges that fold outwards between patches with layers of
+// the volume mesh: set with `pmesh project fan`, made by `pmesh layers`
+// and `pmesh volume`, and told where it cannot be made.
+#[test]
+fn ridges_of_a_project_can_have_fans() {
+    let dir = workdir("fans");
+    let run = |args: &[&str]| ok(args, &dir);
+    // A box in a box: the region between them is filled.
+    for (name, low, high) in [("outer", "0,0,0", "3,3,3"), ("inner", "1,1,1", "2,2,2")] {
+        run(&[
+            "project",
+            "add-box",
+            "p.pmesh.json",
+            "--min",
+            low,
+            "--max",
+            high,
+            "--name",
+            name,
+        ]);
+    }
+    run(&["project", "set", "p.pmesh.json", "--size", "0.5"]);
+    let listed = run(&["ridges", "p.pmesh.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    // The patches and the ridges of the inner box, by where they are.
+    let within = |entry: &serde_json::Value| {
+        let bounds = &entry["bounds"];
+        (0..3).all(|k| {
+            bounds["min"][k].as_f64().unwrap() >= 1.0 && bounds["max"][k].as_f64().unwrap() <= 2.0
+        })
+    };
+    let ridges: Vec<String> = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ridge| within(ridge))
+        .map(|ridge| ridge["id"].to_string())
+        .collect();
+    assert_eq!(ridges.len(), 12);
+    let patches: Vec<String> = (0..12)
+        .step_by(2)
+        .map(|triangle| format!("inner:{triangle}"))
+        .collect();
+    run(&[
+        "project",
+        "patch-layers",
+        "p.pmesh.json",
+        &patches.join(","),
+        "--first-height",
+        "0.05",
+        "--growth",
+        "1.2",
+        "--layers",
+        "3",
+    ]);
+    let text = run(&[
+        "project",
+        "fan",
+        "p.pmesh.json",
+        &ridges.join(","),
+        "--parts",
+        "3",
+    ]);
+    assert!(text.contains("a fan of 3 parts"), "{text}");
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(saved.contains("\"fan\": 3"), "{saved}");
+    let made = run(&["layers", "p.pmesh.json", "--json"]);
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    assert!(made["defects"]["no_fans"].as_array().unwrap().is_empty());
+    assert_eq!(made["tetrahedra"], 24);
+    assert_eq!(made["pyramids"], 48);
+    let report = run(&["volume", "p.pmesh.json", "-o", "v.vtk", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["layers"]["inverted"], 0);
+    assert_eq!(report["layers"]["faces_wrong"], 0);
+    // A fan along a ridge of the outer box, which has no layers, cannot
+    // be made, and the rest is not filled.
+    let other = listed["ridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ridge| !within(ridge))
+        .unwrap()["id"]
+        .to_string();
+    run(&["project", "fan", "p.pmesh.json", &other, "--parts", "2"]);
+    let error = fails(&["volume", "p.pmesh.json"], &dir);
+    assert!(
+        error.contains(&format!("ridge {other} cannot have its fan")),
+        "{error}"
+    );
+    // Taken away again, nothing is left of the fans in the file.
+    run(&[
+        "project",
+        "fan",
+        "p.pmesh.json",
+        &format!("{},{other}", ridges.join(",")),
+        "--remove",
+    ]);
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!saved.contains("\"fan\""), "{saved}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
