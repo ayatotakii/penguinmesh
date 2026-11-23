@@ -996,8 +996,16 @@ pub(super) enum LayerCorner {
 pub struct SideLayers {
     /// The number of the ridge.
     pub ridge: u32,
+    /// The place of the ridge among the ridges of the surface, as in the
+    /// grid points of the ridges of a surface mesh.
+    #[serde(skip)]
+    pub place: usize,
     pub side: RidgeSide,
     pub patch: u32,
+    /// The height of the first layer and the growth that were set, `h_1`
+    /// and `r`.
+    pub first_height: f64,
+    pub growth: f64,
     /// The most layers set, `n`.
     pub wanted: u32,
     /// The fewest and the most layers on a growth curve inside the side.
@@ -2969,8 +2977,11 @@ impl<'a> Builder<'a> {
                 let (least, most, fewer) = report.remove(&(l, s)).unwrap_or((0, 0, Vec::new()));
                 sides.push(SideLayers {
                     ridge: graph.ridges[walk.ridge].id,
+                    place: walk.ridge,
                     side: walk.side(),
                     patch,
+                    first_height: setting.first_height,
+                    growth: setting.growth,
                     wanted: setting.layers,
                     least: if least == u32::MAX { 0 } else { least },
                     most,

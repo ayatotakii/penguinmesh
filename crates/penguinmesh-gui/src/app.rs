@@ -171,6 +171,9 @@ pub struct App {
     /// The layers to set when a patch is ticked for ridges that have none
     /// yet, as last edited.
     layer_setting: Option<LayerSetting>,
+    /// The layers of the volume mesh that the next patch gets, once they
+    /// were edited with no patch having any.
+    patch_layer_setting: Option<LayerSetting>,
     /// Whether the places where fewer layers were made than set are marked
     /// on the surface mesh.
     show_fewer: bool,
@@ -233,6 +236,7 @@ impl App {
             part_name: None,
             uniform_scale: true,
             layer_setting: None,
+            patch_layer_setting: None,
             show_fewer: false,
             name_input: None,
             box_start: None,
@@ -1274,13 +1278,17 @@ impl App {
         let note = match (&document.volume, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(volume), _) => match &volume.check.pyramids {
-                Some(p) => format!(
-                    "{} tetrahedra, {} pyramids",
-                    volume.check.tetrahedra, p.pyramids
-                ),
-                None => format!("{} tetrahedra", volume.check.tetrahedra),
-            },
+            (Some(volume), _) => {
+                let c = &volume.check;
+                let mut note = format!("{} tetrahedra", c.tetrahedra);
+                if let Some(p) = &c.pyramids {
+                    note += &format!(", {} pyramids", p.pyramids);
+                }
+                if let Some(l) = &c.layers {
+                    note += &format!(", {} prisms, {} hexahedra", l.prisms, l.hexahedra);
+                }
+                note
+            }
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -2021,6 +2029,16 @@ impl App {
                 self.patch_anchor = None;
             }
             ui.separator();
+            if let Some(e) = patch_layers_ui(
+                ui,
+                document,
+                &patches,
+                &mut self.patch_layer_setting,
+                &mut settled,
+            ) {
+                self.message = self.messages.fail("Could not set the layers", e);
+            }
+            ui.separator();
             ui.horizontal(|ui| {
                 let generating = document.is_generating();
                 if primary_button(ui, "Generate", !generating)
@@ -2317,6 +2335,19 @@ impl App {
                         format!("{:.2} - {:.2} deg", p.min_angle_deg, p.max_angle_deg),
                     ));
                 }
+                let mut layers = Vec::new();
+                if let Some(l) = &c.layers {
+                    counts.push(("prisms", l.prisms.to_string()));
+                    counts.push(("hexahedra", l.hexahedra.to_string()));
+                    required.extend([
+                        ("layers inverted", l.inverted.to_string()),
+                        ("layer faces wrong", l.faces_wrong.to_string()),
+                    ]);
+                    layers.push((
+                        "scaled Jacobian",
+                        format!("at least {:.3}", l.min_scaled_jacobian),
+                    ));
+                }
                 let size = vec![(
                     "edge/size",
                     format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
@@ -2326,6 +2357,7 @@ impl App {
                     ("Required", required),
                     ("Tetrahedra", tetrahedra),
                     ("Pyramids", pyramids),
+                    ("Layers", layers),
                     ("Size", size),
                 ];
                 let problem = (!c.required_hold())
@@ -4031,6 +4063,114 @@ fn method_label(method: PatchMethod) -> &'static str {
         PatchMethod::QuadDominant => "Quad dominant",
         PatchMethod::Keep => "Keep",
     }
+}
+
+/// The layers of the volume mesh on the selected patches (theory: layers
+/// 7.1): ticked to have them, with values that apply to all the selected
+/// patches that do. Returns what went wrong, if anything did.
+fn patch_layers_ui(
+    ui: &mut egui::Ui,
+    document: &mut Document,
+    patches: &[usize],
+    fresh: &mut Option<LayerSetting>,
+    settled: &mut bool,
+) -> Option<String> {
+    let mut error = None;
+    ui.horizontal(|ui| {
+        ui.strong("Volume layers");
+        ui.weak("prisms and hexahedra on the patch");
+    });
+    let layered: Vec<usize> = patches
+        .iter()
+        .copied()
+        .filter(|&p| document.patch_layers(p).is_some())
+        .collect();
+    // The values shown: those of the first patch with layers, or those
+    // that a new one gets.
+    let start = fresh.unwrap_or(LayerSetting {
+        first_height: two_digits(document.segment_size() / 20.0),
+        growth: 1.2,
+        layers: 5,
+    });
+    let before = layered
+        .first()
+        .and_then(|&p| document.patch_layers(p))
+        .unwrap_or(start);
+    ui.add_enabled_ui(!patches.is_empty(), |ui| {
+        let mut on = !patches.is_empty() && layered.len() == patches.len();
+        let mixed = !layered.is_empty() && layered.len() < patches.len();
+        let response = ui
+            .add(
+                egui::Checkbox::new(&mut on, "Layers on the selected patches").indeterminate(mixed),
+            )
+            .on_hover_text(
+                "Layers of the volume mesh that grow from the faces of the patch into \
+                 the region: prisms on triangles, hexahedra on quadrilaterals. Where \
+                 they end at a ridge, the patch across it needs layers of its own along \
+                 the ridge, with the same first height and growth and as many layers \
+                 (Ridges, Layers): their quadrilaterals are the side of these. Patches \
+                 with layers that meet at a ridge have the same layers; with layers \
+                 along the ridge on both of them, a block of hexahedra is made there.",
+            );
+        if response.changed() {
+            if let Err(e) = document.set_patch_layers(patches, on.then_some(before)) {
+                error = Some(e);
+            }
+            *settled = true;
+        }
+        let mut setting = before;
+        egui::Grid::new("patch layer values")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("First height");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.first_height)
+                            .speed(before.first_height * 0.01)
+                            .range(1e-12..=f64::MAX)
+                            .max_decimals(6),
+                    )
+                    .on_hover_text("The height of the first layer, next to the patch.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Growth");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.growth)
+                            .speed(0.005)
+                            .range(0.5..=3.0)
+                            .max_decimals(3),
+                    )
+                    .on_hover_text("The height of a layer divided by that of the one below it.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Layers");
+                let field = ui
+                    .add(
+                        egui::DragValue::new(&mut setting.layers)
+                            .speed(0.1)
+                            .range(1..=200),
+                    )
+                    .on_hover_text(
+                        "The number of layers. All of them are made everywhere on the \
+                         patch; where they do not fit, the volume mesh is not made and \
+                         tells where.",
+                    );
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Thickness");
+                ui.label(format!("{:.5}", setting.total()));
+                ui.end_row();
+            });
+        if setting != before {
+            if layered.is_empty() {
+                *fresh = Some(setting);
+            } else if let Err(e) = document.set_patch_layers(&layered, Some(setting)) {
+                error = Some(e);
+            }
+        }
+    });
+    error
 }
 
 /// The layers along the selected ridges (theory: layers 5.1): a patch

@@ -36,6 +36,17 @@ pub struct VolumeMesh {
     /// positive tetrahedron (see [`orient`]). Empty when the surface has
     /// no quadrilaterals.
     pub pyramids: Vec<[u32; 5]>,
+    /// The prisms of the layers on the triangles of the surface (theory:
+    /// layers 8.5): the three corners of the lower face, going round, and
+    /// the corners of the upper face above them. A prism is positive when
+    /// each corner and the three it shares an edge with are a positive
+    /// tetrahedron, as the first is with `[a, b, c, d]` of `[a, b, c, d,
+    /// e, f]`. Empty without layers.
+    pub prisms: Vec<[u32; 6]>,
+    /// The hexahedra of the layers on the quadrilaterals of the surface:
+    /// the four corners of the lower face, going round, and the corners of
+    /// the upper face above them; positive as a prism is.
+    pub hexahedra: Vec<[u32; 8]>,
 }
 
 impl VolumeMesh {
@@ -256,6 +267,8 @@ pub(super) fn fill_moving(
         tets: Vec::new(),
         depth: Vec::new(),
         pyramids: Vec::new(),
+        prisms: Vec::new(),
+        hexahedra: Vec::new(),
     };
     for tet in mesh.live() {
         result
@@ -456,6 +469,27 @@ pub struct VolumeCheck {
     pub min_mean_ratio: f64,
     /// The pyramids, when the surface has quadrilaterals (section 7.2).
     pub pyramids: Option<PyramidCheck>,
+    /// The layers, when the mesh has them (theory: layers 7.2).
+    pub layers: Option<LayerCheck>,
+}
+
+/// What was measured on the layers of a volume mesh (theory: layers 7.2).
+/// With layers, the other numbers of a [`VolumeCheck`] are those of the
+/// rest of the mesh against the outer faces of the layers, but for the
+/// points and the volumes, which are of all of it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayerCheck {
+    pub prisms: usize,
+    pub hexahedra: usize,
+    /// V2: cells of the layers with a corner at which they are not
+    /// positive.
+    pub inverted: usize,
+    /// V1 and V3: faces of the cells of the layers that are neither shared
+    /// by two cells, nor a face of the surface, nor an outer face of the
+    /// layers that the rest of the mesh meets.
+    pub faces_wrong: usize,
+    /// V5: the least scaled Jacobian of a cell of the layers.
+    pub min_scaled_jacobian: f64,
 }
 
 /// What was measured on the pyramids of a volume mesh (section 7.2).
@@ -488,6 +522,10 @@ impl VolumeCheck {
                 .pyramids
                 .as_ref()
                 .is_none_or(|p| p.quads_without == 0 && p.sides_missing == 0 && p.inverted == 0)
+            && self
+                .layers
+                .as_ref()
+                .is_none_or(|l| l.inverted == 0 && l.faces_wrong == 0)
     }
 }
 
@@ -719,6 +757,7 @@ pub fn check_volume_with_quads(
         max_dihedral_deg: max_angle,
         min_mean_ratio: min_ratio,
         pyramids,
+        layers: None,
     }
 }
 

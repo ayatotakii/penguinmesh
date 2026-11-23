@@ -1440,3 +1440,98 @@ fn a_ridge_can_stay_the_line_of_edges_it_is() {
     ]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn patches_of_a_project_can_have_layers_of_the_volume_mesh() {
+    let dir = workdir("patch-layers");
+    let run = |args: &[&str]| ok(args, &dir);
+    run(&[
+        "project",
+        "add-box",
+        "p.pmesh.json",
+        "--min",
+        "0,0,0",
+        "--max",
+        "1,1,1",
+    ]);
+    run(&["project", "set", "p.pmesh.json", "--size", "0.25"]);
+    // The patch of the box that holds its first triangle: its bottom.
+    let layers = ["--first-height", "0.02", "--growth", "1.5", "--layers", "3"];
+    let text = run(&[
+        &["project", "patch-layers", "p.pmesh.json", "box:0"],
+        &layers[..],
+    ]
+    .concat());
+    assert!(
+        text.contains("3 layers from 0.02, growing by 1.5"),
+        "{text}"
+    );
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(saved.contains("\"patch_layers\""), "{saved}");
+    let listed = run(&["ridges", "p.pmesh.json", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let patch = listed["patches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["part_triangle"] == 0)
+        .unwrap();
+    assert_eq!(patch["layers"]["layers"], 3);
+    let patch_id = patch["id"].as_u64().unwrap();
+    // Without layers on the surface for their side, the layers are
+    // refused, and the patch is named with its part.
+    let error = fails(&["volume", "p.pmesh.json"], &dir);
+    assert!(
+        error.contains(&format!(
+            "patch {patch_id} of part 'box' cannot have its layers in the volume mesh"
+        )) && error.contains("must have layers on the surface"),
+        "{error}"
+    );
+    // With them along the four ridges of the patch, on the patches across.
+    for id in patch["ridges"].as_array().unwrap() {
+        let ridge = &id.to_string();
+        let info = listed["ridges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == *id)
+            .unwrap();
+        let side = if info["left"] == patch_id {
+            "right"
+        } else {
+            "left"
+        };
+        run(&[
+            &[
+                "project",
+                "layers",
+                "p.pmesh.json",
+                ridge.as_str(),
+                "--side",
+                side,
+            ],
+            &layers[..],
+        ]
+        .concat());
+    }
+    let report = run(&["volume", "p.pmesh.json", "-o", "v.vtk", "--ascii", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert!(report["layers"]["prisms"].as_u64().unwrap() > 0);
+    assert_eq!(report["layers"]["inverted"], 0);
+    assert_eq!(report["layers"]["faces_wrong"], 0);
+    // The file has the prisms as cells of their own kind.
+    let written = std::fs::read_to_string(dir.join("v.vtk")).unwrap();
+    assert!(written.lines().any(|line| line == "13"), "no prism cells");
+    assert!(written.contains("SCALARS scaled_jacobian"));
+    // Taken away again, nothing is left of them in the file.
+    run(&[
+        "project",
+        "patch-layers",
+        "p.pmesh.json",
+        "box:0",
+        "--remove",
+    ]);
+    let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!saved.contains("patch_layers"), "{saved}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

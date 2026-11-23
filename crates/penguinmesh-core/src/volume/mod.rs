@@ -4,6 +4,7 @@
 pub mod delaunay;
 pub mod fill;
 mod improve;
+mod layers;
 mod near;
 mod parallel;
 pub mod predicates;
@@ -15,7 +16,11 @@ pub mod work;
 
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
-    PyramidCheck, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage,
+    LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage,
     check_volume, check_volume_with_quads, fill, fill_watched,
+};
+pub use layers::{
+    HEXAHEDRON_FACES, PRISM_FACES, check_volume_with_layers, fill_with_layers,
+    fill_with_layers_watched, hexahedron_scaled_jacobian, prism_scaled_jacobian,
 };
 pub use pyramids::{fill_with_quads, fill_with_quads_watched};

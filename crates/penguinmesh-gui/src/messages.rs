@@ -195,6 +195,14 @@ fn volume_failures(check: &VolumeCheck) -> Vec<&'static str> {
             out.push("pyramids inverted");
         }
     }
+    if let Some(layers) = &check.layers {
+        if layers.inverted > 0 {
+            out.push("layers inverted");
+        }
+        if layers.faces_wrong > 0 {
+            out.push("layer faces wrong");
+        }
+    }
     if out.is_empty() {
         // What is left are the volume and the regions filled, which the
         // check decides; they are not decided again here.

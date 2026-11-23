@@ -232,7 +232,8 @@ pub fn read_surface_with_quads(path: impl AsRef<Path>) -> Result<(TriMesh, Quads
 
 /// Write a volume mesh to a `.vtk` file, with the quality of every cell
 /// and the depth of its region as cell data. For a pyramid the angles are
-/// those between its faces, and there is no mean ratio.
+/// those between its faces, and there is no mean ratio. A prism or a
+/// hexahedron of the layers has its scaled Jacobian alone.
 pub fn write_volume(
     path: impl AsRef<Path>,
     mesh: &crate::volume::VolumeMesh,
@@ -287,7 +288,25 @@ pub fn write_volume(
         });
         depth.push(found.unwrap_or(f64::NAN));
     }
+    // The cells of the layers come last.
+    let mut jacobian = vec![f64::NAN; depth.len()];
+    for prism in &mesh.prisms {
+        jacobian.push(crate::volume::prism_scaled_jacobian(&mesh.points, prism));
+    }
+    for hexahedron in &mesh.hexahedra {
+        jacobian.push(crate::volume::hexahedron_scaled_jacobian(
+            &mesh.points,
+            hexahedron,
+        ));
+    }
+    for values in [&mut min_angle, &mut max_angle, &mut ratio, &mut depth] {
+        values.resize(jacobian.len(), f64::NAN);
+    }
     let cell_data = [
+        vtk::CellData {
+            name: "scaled_jacobian",
+            values: &jacobian,
+        },
         vtk::CellData {
             name: "min_dihedral_deg",
             values: &min_angle,
@@ -306,14 +325,13 @@ pub fn write_volume(
         },
     ];
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-    vtk::write_vtk_cells(
-        &mut w,
-        &mesh.points,
-        &mesh.tets,
-        &mesh.pyramids,
-        &cell_data,
-        encoding,
-    )?;
+    let cells = vtk::VolumeCells {
+        tets: &mesh.tets,
+        pyramids: &mesh.pyramids,
+        prisms: &mesh.prisms,
+        hexahedra: &mesh.hexahedra,
+    };
+    vtk::write_vtk_cells(&mut w, &mesh.points, cells, &cell_data, encoding)?;
     std::io::Write::flush(&mut w)?;
     Ok(())
 }

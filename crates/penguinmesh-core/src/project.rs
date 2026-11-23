@@ -22,7 +22,7 @@ use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
-use crate::surface::{PatchMethod, Quads, kept_ridges};
+use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
 use crate::transform::Transform;
 use crate::{Error, TriMesh};
 
@@ -125,6 +125,21 @@ pub struct Part {
     /// (ADR 0011). Sorted by triangle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch_methods: Vec<PatchSetting>,
+    /// The layers of the volume mesh on patches (theory: layers 7.1),
+    /// kept as the ways of meshing are. Sorted by triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_layers: Vec<PatchLayers>,
+}
+
+/// The layers of the volume mesh on a patch: prisms and hexahedra that
+/// grow from its faces into the region (theory: layers 7.1). Kept by a
+/// triangle of the part's own surface, as [`PatchSetting`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PatchLayers {
+    /// A triangle of the part's surface, numbered as in its file.
+    pub triangle: u32,
+    #[serde(flatten)]
+    pub layers: LayerSetting,
 }
 
 /// How the faces of a patch are made. Patches are found anew from the
@@ -273,6 +288,8 @@ pub struct Assembly {
     pub curved: Vec<bool>,
     /// For every part, how the faces of its patches are made.
     pub patch_settings: Vec<Vec<PatchSetting>>,
+    /// For every part, the layers of the volume mesh on its patches.
+    pub patch_layer_settings: Vec<Vec<PatchLayers>>,
     /// The quadrilaterals of the parts' files, as pairs of triangles of
     /// `mesh`.
     pub quads: Quads,
@@ -351,6 +368,25 @@ impl Assembly {
         methods.into_iter().map(Option::unwrap_or_default).collect()
     }
 
+    /// The layers of the volume mesh on every patch of `graph`, a ridge
+    /// graph of the assembled surface (theory: layers 7.1). When the
+    /// triangles of several settings fall in one patch, the setting of the
+    /// first triangle counts.
+    pub fn patch_layers(&self, graph: &RidgeGraph) -> Vec<Option<LayerSetting>> {
+        let mut layers: Vec<Option<LayerSetting>> = vec![None; graph.patches.len()];
+        for (part, settings) in self.patch_layer_settings.iter().enumerate() {
+            for setting in settings {
+                let t = self.triangles[part].start + setting.triangle as usize;
+                if let Some(&patch) = graph.triangle_patch.get(t)
+                    && self.triangles[part].contains(&t)
+                {
+                    layers[patch as usize].get_or_insert(setting.layers);
+                }
+            }
+        }
+        layers
+    }
+
     /// The part of a patch of `graph`, and the patch's first triangle as a
     /// triangle of the part's own surface: the key of its setting.
     pub fn patch_key(&self, graph: &RidgeGraph, patch: usize) -> Option<(usize, u32)> {
@@ -385,8 +421,10 @@ impl Assembly {
     /// meshing of every patch.
     pub fn describe_patches(&self, graph: &RidgeGraph, report: &mut RidgeReport) {
         let methods = self.patch_methods(graph);
+        let layers = self.patch_layers(graph);
         for info in &mut report.patches {
             info.method = methods[info.id];
+            info.layers = layers[info.id];
             if let Some((part, triangle)) = self.patch_key(graph, info.id) {
                 info.part = Some(part);
                 info.part_triangle = Some(triangle);
@@ -504,6 +542,7 @@ impl Project {
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),
+            patch_layers: Vec::new(),
         });
         let part = self.parts.len() - 1;
         self.set_ridges(part, mesh, ridges)?;
@@ -572,6 +611,35 @@ impl Project {
         if method != PatchMethod::default() {
             let at = settings.partition_point(|s| s.triangle < triangle);
             settings.insert(at, PatchSetting { triangle, method });
+        }
+        Ok(())
+    }
+
+    /// Set the layers of the volume mesh on a patch, or take them away
+    /// (theory: layers 7.1). `assembly` and `graph` are the assembled
+    /// surface of this project and its ridge graph. The settings of the
+    /// triangles in the patch are replaced by one of its first triangle.
+    pub fn set_patch_layers(
+        &mut self,
+        assembly: &Assembly,
+        graph: &RidgeGraph,
+        patch: usize,
+        layers: Option<LayerSetting>,
+    ) -> Result<(), Error> {
+        if let Some(layers) = &layers {
+            layers.check()?;
+        }
+        let (part, triangle) = assembly
+            .patch_key(graph, patch)
+            .ok_or_else(|| Error::InvalidInput(format!("there is no patch {patch}")))?;
+        let start = assembly.triangles[part].start;
+        let settings = &mut self.parts[part].patch_layers;
+        settings.retain(|s| {
+            graph.triangle_patch.get(start + s.triangle as usize) != Some(&(patch as u32))
+        });
+        if let Some(layers) = layers {
+            let at = settings.partition_point(|s| s.triangle < triangle);
+            settings.insert(at, PatchLayers { triangle, layers });
         }
         Ok(())
     }
@@ -755,6 +823,15 @@ impl Project {
                 None => false,
             }
         });
+        entry.patch_layers.retain_mut(|setting| {
+            match triangle.get(setting.triangle as usize).copied().flatten() {
+                Some(t) => {
+                    setting.triangle = t;
+                    true
+                }
+                None => false,
+            }
+        });
         Ok(left)
     }
 
@@ -906,6 +983,11 @@ impl Project {
                 .parts
                 .iter()
                 .map(|part| part.patch_methods.clone())
+                .collect(),
+            patch_layer_settings: self
+                .parts
+                .iter()
+                .map(|part| part.patch_layers.clone())
                 .collect(),
             quads,
         }

@@ -253,6 +253,8 @@ pub struct SurfaceMesh {
     pub triangle_patch: Vec<u32>,
     /// For every ridge, the mesh points that are its grid points, in order.
     pub ridge_points: Vec<Vec<u32>>,
+    /// For every ridge, in the same order, its number.
+    pub ridge_ids: Vec<u32>,
     /// The quadrilaterals, each made of two triangles of `mesh`.
     pub quads: Quads,
     /// The layers along ridges (theory: layers 6.6).
@@ -885,6 +887,7 @@ pub fn generate_surface_watched(
         mesh: out,
         triangle_patch,
         ridge_points,
+        ridge_ids: graph.ridges.iter().map(|ridge| ridge.id).collect(),
         quads,
         layers: layer_mesh,
     })

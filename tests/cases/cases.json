@@ -463,5 +463,82 @@
       "min_scaled_jacobian": 0.9,
       "max_fewer": 0
     }
+  },
+  {
+    "name": "volume_layers_cube",
+    "file": "cube.stl",
+    "size": 0.1,
+    "layers": { "first_height": 0.005, "growth": 1.3, "layers": 6 },
+    "volume_layers": { "first_height": 0.005, "growth": 1.3, "layers": 6, "min_scaled_jacobian": 0.3 },
+    "checks": "layers of the volume mesh on every face inside a cube, with layers on the surface along every edge on both sides: prisms on the faces, a block of hexahedra along every edge and at every corner, each made once (layers 8.4)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.9,
+      "max_fewer": 0
+    },
+    "volume": {
+      "dihedral_deg": [15.0, 160.0],
+      "size_ratio": [0.3, 3.0],
+      "pyramid_deg": [15.0, 160.0]
+    }
+  },
+  {
+    "name": "volume_layers_grid_cube",
+    "file": "cube.stl",
+    "size": 0.1,
+    "quads": [0, 1, 2, 3, 4, 5],
+    "layers": { "first_height": 0.005, "growth": 1.3, "layers": 6 },
+    "volume_layers": { "first_height": 0.005, "growth": 1.3, "layers": 6, "min_scaled_jacobian": 0.99 },
+    "checks": "layers of the volume mesh inside a cube whose faces are structured grids: hexahedra only, with a pyramid on the outer face of every stack (layers 8.6)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "quad_limits": {
+      "min_scaled_jacobian": 0.99,
+      "max_warp_deg": 1.0
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.99,
+      "max_fewer": 0
+    },
+    "volume": {
+      "dihedral_deg": [15.0, 160.0],
+      "size_ratio": [0.3, 3.0],
+      "pyramid_deg": [15.0, 160.0]
+    }
+  },
+  {
+    "name": "volume_layers_sphere",
+    "file": "sphere.stl",
+    "size": 0.1,
+    "volume_layers": { "first_height": 0.005, "growth": 1.3, "layers": 6, "min_scaled_jacobian": 0.3 },
+    "checks": "layers of the volume mesh on a closed surface without ridges, growing into the hollow: growth curves from the faces around every point alone (layers 8.3)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [15.0, 160.0],
+      "size_ratio": [0.3, 3.0]
+    }
+  },
+  {
+    "name": "volume_layers_box_cylinder",
+    "file": "../../samples/box_cylinder.stl",
+    "size": 0.05,
+    "volume_layers": { "first_height": 0.002, "growth": 1.3, "layers": 5, "min_scaled_jacobian": 0.15 },
+    "checks": "layers of the volume mesh on every face of a shape with edges folded both ways, without layers along them on the surface: one growth curve at the points of an edge, as far from both faces (layers 8.2 (b), 8.3)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [15.0, 160.0],
+      "size_ratio": [0.2, 3.0]
+    }
   }
 ]

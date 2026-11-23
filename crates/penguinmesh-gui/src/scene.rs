@@ -3,15 +3,17 @@
 //! Positions are stored relative to the centre of the model, in `f32`. This
 //! keeps precision for models that sit far from the origin of their file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::ridge::RidgeGraph;
 use penguinmesh_core::surface::{Quads, SurfaceMesh};
-use penguinmesh_core::volume::VolumeMesh;
 use penguinmesh_core::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg};
+use penguinmesh_core::volume::{
+    HEXAHEDRON_FACES, PRISM_FACES, VolumeMesh, hexahedron_scaled_jacobian, prism_scaled_jacobian,
+};
 
 use crate::camera::Camera;
 
@@ -322,8 +324,9 @@ impl Scene {
     /// `axis = value` are drawn whole: their faces on the boundary, and the
     /// faces they show where their neighbours were taken away. With `flip`
     /// the other side is kept. The colour of a face tells the smallest
-    /// dihedral angle of its tetrahedron. With `opacity` below 1 the faces
-    /// let what lies behind them show through.
+    /// dihedral angle of its tetrahedron, and for a prism or a hexahedron
+    /// of the layers the angle whose sine is its scaled Jacobian. With
+    /// `opacity` below 1 the faces let what lies behind them show through.
     pub fn of_volume(
         &self,
         mesh: &VolumeMesh,
@@ -389,6 +392,63 @@ impl Scene {
                 }
             }
         }
+        // The prisms and hexahedra of the layers, prisms first: whether
+        // each is kept, and the cells at every one of their faces.
+        let layer_cells: Vec<&[u32]> = mesh
+            .prisms
+            .iter()
+            .map(|p| &p[..])
+            .chain(mesh.hexahedra.iter().map(|h| &h[..]))
+            .collect();
+        let layer_faces = |cell: &[u32]| -> &'static [&'static [usize]] {
+            if cell.len() == 6 {
+                &PRISM_FACES
+            } else {
+                &HEXAHEDRON_FACES
+            }
+        };
+        let kept_layer: Vec<bool> = layer_cells
+            .iter()
+            .map(|cell| {
+                let sum: f64 = cell.iter().map(|&v| mesh.points[v as usize][axis]).sum();
+                on_kept_side(sum / cell.len() as f64)
+            })
+            .collect();
+        let padded = |corners: &[u32]| {
+            let mut key = [u32::MAX; 4];
+            key[..corners.len()].copy_from_slice(corners);
+            key.sort_unstable();
+            key
+        };
+        let mut at_face: HashMap<[u32; 4], Vec<usize>> = HashMap::new();
+        for (c, cell) in layer_cells.iter().enumerate() {
+            for face in layer_faces(cell) {
+                let corners: Vec<u32> = face.iter().map(|&k| cell[k]).collect();
+                at_face.entry(padded(&corners)).or_default().push(c);
+            }
+        }
+        // Whether a cell of the layers that is kept has this face.
+        let layer_kept_at = |corners: &[u32]| {
+            at_face
+                .get(&padded(corners))
+                .is_some_and(|cells| cells.iter().any(|&c| kept_layer[c]))
+        };
+        // The tetrahedra and the pyramids at the outer faces of the
+        // layers.
+        let mut tet_at: HashMap<[u32; 4], usize> = HashMap::new();
+        let mut pyramid_at: HashMap<[u32; 4], usize> = HashMap::new();
+        if !layer_cells.is_empty() {
+            for (t, tet) in mesh.tets.iter().enumerate() {
+                for (slot, &neighbor) in neighbors[t].iter().enumerate() {
+                    if neighbor == u32::MAX {
+                        tet_at.insert(padded(&face_of(tet, slot)), t);
+                    }
+                }
+            }
+            for (k, pyramid) in mesh.pyramids.iter().enumerate() {
+                pyramid_at.insert(padded(&pyramid[..4]), k);
+            }
+        }
         let mut surface = Vec::new();
         // A face of a cell, seen from outside the cell: its corners go
         // round anticlockwise, as those of a surface seen from its front.
@@ -431,8 +491,10 @@ impl Scene {
                     if n != u32::MAX {
                         return !kept[n as usize];
                     }
-                    // On the boundary, or at a pyramid that was taken away.
+                    // On the boundary, or at a pyramid or a cell of the
+                    // layers that was taken away.
                     side_at(&sides, face_of(tet, slot)).is_none_or(|at| !kept_pyramid[sides[at].1])
+                        && !layer_kept_at(&face_of(tet, slot))
                 })
                 .collect();
             if shown.is_empty() {
@@ -457,10 +519,12 @@ impl Scene {
             let color = angle_color(smallest as f32);
             let local = corners.map(|p| self.to_local(p));
             let middle = local.iter().copied().sum::<Vec3>() / 5.0;
-            // The base is on the boundary: two triangles, without the edge
-            // between them.
-            draw([local[0], local[1], local[2]], middle, color, Some(1));
-            draw([local[0], local[2], local[3]], middle, color, Some(2));
+            // The base is on the boundary, or on a cell of the layers: two
+            // triangles, without the edge between them.
+            if !layer_kept_at(&pyramid[..4]) {
+                draw([local[0], local[1], local[2]], middle, color, Some(1));
+                draw([local[0], local[2], local[3]], middle, color, Some(2));
+            }
             for i in 0..4 {
                 let key = side_key(pyramid, i);
                 // A side another kept pyramid shares is inside.
@@ -477,6 +541,45 @@ impl Scene {
                         color,
                         None,
                     );
+                }
+            }
+        }
+        for (c, cell) in layer_cells.iter().enumerate() {
+            if !kept_layer[c] {
+                continue;
+            }
+            let jacobian = match <[u32; 6]>::try_from(*cell) {
+                Ok(prism) => prism_scaled_jacobian(&mesh.points, &prism),
+                Err(_) => hexahedron_scaled_jacobian(
+                    &mesh.points,
+                    &<[u32; 8]>::try_from(*cell).expect("eight corners"),
+                ),
+            };
+            let color = angle_color(jacobian.clamp(0.0, 1.0).asin().to_degrees() as f32);
+            let local: Vec<Vec3> = cell
+                .iter()
+                .map(|&v| self.to_local(mesh.points[v as usize]))
+                .collect();
+            let middle = local.iter().copied().sum::<Vec3>() / local.len() as f32;
+            for face in layer_faces(cell) {
+                let corners: Vec<u32> = face.iter().map(|&k| cell[k]).collect();
+                let key = padded(&corners);
+                // A face another kept cell has is inside: a cell of the
+                // layers, a tetrahedron or a pyramid.
+                let shared = at_face[&key]
+                    .iter()
+                    .any(|&other| other != c && kept_layer[other])
+                    || tet_at.get(&key).is_some_and(|&t| kept[t])
+                    || pyramid_at.get(&key).is_some_and(|&k| kept_pyramid[k]);
+                if shared {
+                    continue;
+                }
+                let p: Vec<Vec3> = face.iter().map(|&k| local[k]).collect();
+                if p.len() == 3 {
+                    draw([p[0], p[1], p[2]], middle, color, None);
+                } else {
+                    draw([p[0], p[1], p[2]], middle, color, Some(1));
+                    draw([p[0], p[2], p[3]], middle, color, Some(2));
                 }
             }
         }
@@ -705,6 +808,8 @@ mod tests {
             tets: vec![[0, 1, 2, 3], [0, 2, 1, 4]],
             depth: vec![1, 1],
             pyramids: Vec::new(),
+            prisms: Vec::new(),
+            hexahedra: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -753,6 +858,8 @@ mod tests {
             tets: vec![[0, 1, 4, 5]],
             depth: vec![1],
             pyramids: vec![[0, 1, 2, 3, 4]],
+            prisms: Vec::new(),
+            hexahedra: Vec::new(),
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -790,6 +897,51 @@ mod tests {
         assert_eq!(pyramid.surface.len(), (2 + 4) * 3);
         let tetrahedron = frame.of_volume(&mesh, &neighbors, 1, 0.0, false, 1.0);
         assert_eq!(tetrahedron.surface.len(), 4 * 3);
+    }
+
+    #[test]
+    fn the_cells_of_layers_are_drawn_with_the_cells_on_them() {
+        use penguinmesh_core::volume::delaunay::neighbors_of;
+        // A prism under a triangle with a tetrahedron below it, and
+        // beside the prism a hexahedron with a pyramid below it.
+        let mesh = VolumeMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, -1.0],
+                [0.0, 1.0, -1.0],
+                [0.3, 0.3, -2.0],
+                [0.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [0.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [0.5, -0.5, -2.0],
+            ],
+            tets: vec![[3, 4, 5, 6]],
+            depth: vec![1],
+            pyramids: vec![[9, 10, 4, 3, 11]],
+            prisms: vec![[0, 1, 2, 3, 4, 5]],
+            hexahedra: vec![[7, 8, 1, 0, 9, 10, 4, 3]],
+        };
+        let surface = tetrahedron();
+        let graph = extract_ridges(&surface, &RidgeOptions::default());
+        let frame = Scene::new(&surface, &graph, Vec::new());
+        let neighbors = neighbors_of(&mesh.tets);
+        // Whole: of the prism its upper triangle and two sides (two
+        // triangles each), the third being shared with the hexahedron;
+        // of the hexahedron its upper face and three sides; three faces
+        // of the tetrahedron and four sides of the pyramid.
+        let whole = frame.of_volume(&mesh, &neighbors, 2, 5.0, false, 1.0);
+        assert_eq!(whole.surface.len(), (1 + 2 * 2 + 2 * 4 + 3 + 4) * 3);
+        // Cut below the layers, the tetrahedron and the pyramid are taken
+        // away, and the lower faces of the layers show.
+        let layers = frame.of_volume(&mesh, &neighbors, 2, -1.1, true, 1.0);
+        assert_eq!(layers.surface.len(), (2 + 2 * 2 + 2 * 5) * 3);
+        // And the other way round the faces they stood on.
+        let rest = frame.of_volume(&mesh, &neighbors, 2, -1.1, false, 1.0);
+        assert_eq!(rest.surface.len(), (4 + 2 + 4) * 3);
     }
 
     #[test]

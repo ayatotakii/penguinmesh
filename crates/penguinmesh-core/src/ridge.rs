@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::spacing::RidgeRule;
-use crate::surface::{PatchMethod, RidgeLayers};
+use crate::surface::{LayerSetting, PatchMethod, RidgeLayers};
 use crate::topology::{Side, fold_angle, is_sharp, same_edge, sorted_sides, unit_normals};
 use crate::{BoundingBox, Error, TriMesh};
 
@@ -1257,6 +1257,9 @@ pub struct PatchInfo {
     pub first_triangle: u32,
     /// How the faces of the patch are made.
     pub method: PatchMethod,
+    /// The layers of the volume mesh on the patch (theory: layers 7.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayerSetting>,
     /// Whether the patch can be a structured grid of quadrilaterals with
     /// the ridges and their division as they are (quad-surface-meshing
     /// 6.1), where the division is known, and why not.
@@ -1339,6 +1342,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         ridges: ids(&p.ridges),
         first_triangle: p.triangles.first().copied().unwrap_or(0),
         method: PatchMethod::default(),
+        layers: None,
         can_be_grid: None,
         grid_obstacle: None,
         part: None,

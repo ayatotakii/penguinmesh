@@ -36,8 +36,8 @@ use penguinmesh_core::surface::{
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume_with_quads,
-    fill_with_quads_watched,
+    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume_with_layers,
+    fill_with_layers_watched,
 };
 
 use crate::action::Action;
@@ -123,6 +123,19 @@ impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
         self.project == other.project && same_surfaces(&self.surfaces, &other.surfaces)
     }
+}
+
+/// Whether two states make the same surface mesh: whether they differ in
+/// nothing but the layers of the volume mesh on the patches.
+fn same_for_surface(a: &State, b: &State) -> bool {
+    let without = |state: &State| {
+        let mut project = state.project.clone();
+        for part in &mut project.parts {
+            part.patch_layers.clear();
+        }
+        project
+    };
+    same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
 }
 
 fn same_surfaces(a: &[Arc<PartSurface>], b: &[Arc<PartSurface>]) -> bool {
@@ -239,6 +252,8 @@ enum Setting {
     Rule,
     /// The layers along ridges.
     Layers,
+    /// The layers of the volume mesh on patches.
+    PatchLayers,
     /// Where a part is placed.
     Transform(usize),
     /// The dimensions of a box or sphere.
@@ -535,13 +550,26 @@ impl Document {
         if self.state == before {
             return false;
         }
+        let same_surface = same_for_surface(&before, &self.state);
         if setting.is_none() || setting != self.dragging {
             self.undo.push(before);
         }
         self.dragging = setting;
         self.redo.clear();
-        self.rebuild();
+        self.rebuild_after(same_surface);
         true
+    }
+
+    /// As [`Document::rebuild`]; a change that leaves the surface mesh
+    /// what it would be (`same_surface`) neither makes it out of date nor
+    /// stops it being generated.
+    fn rebuild_after(&mut self, same_surface: bool) {
+        let (stale, job) = (self.surface_stale, self.job.take());
+        self.rebuild();
+        if same_surface {
+            self.surface_stale = stale;
+            self.job = job;
+        }
     }
 
     /// Change the ridges, as ridges of the assembled surface.
@@ -726,8 +754,13 @@ impl Document {
         if self.surface_stale {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
-        let surface = generated.surface.mesh.clone();
-        let quads = generated.surface.quads.clone();
+        let surface = generated.surface.clone();
+        // The layers on the patches, and how the patches are named when
+        // some cannot have theirs.
+        let layers = self.assembly.patch_layers(&self.graph);
+        let names: Vec<String> = (0..self.graph.patches.len())
+            .map(|patch| self.patch_name(patch))
+            .collect();
         let options = VolumeOptions {
             max_size: self.volume_max_size,
             gradation: self.volume_growth,
@@ -744,12 +777,17 @@ impl Document {
                 }
                 !stop.load(Ordering::Relaxed)
             };
-            let result = fill_with_quads_watched(&surface, &quads, &options, &mut watch)
+            let result = fill_with_layers_watched(&surface, &layers, &options, &mut watch)
                 .map(|mesh| {
-                    let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
+                    let check = check_volume_with_layers(&surface, &mesh, &options);
                     (mesh, check)
                 })
-                .map_err(|e| e.to_string());
+                .map_err(|e| {
+                    e.describe(|patch| match names.get(patch as usize) {
+                        Some(name) => name.clone(),
+                        None => format!("patch {patch}"),
+                    })
+                });
             // Nobody listens any more if the surface mesh changed meanwhile.
             let _ = sender.send(result);
         });
@@ -802,12 +840,16 @@ impl Document {
         self.volume_job = None;
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
-                "volume mesh: {} tetrahedra, {}{} points ({} added), dihedral angles {:.2} to {:.2} deg, \
+                "volume mesh: {} tetrahedra, {}{}{} points ({} added), dihedral angles {:.2} to {:.2} deg, \
                  edge/size {:.3} to {:.3}, surface triangles lost {}, inverted {}, open faces {}{}",
                 c.tetrahedra,
                 c.pyramids.as_ref().map_or(String::new(), |p| format!(
                     "{} pyramids (angles {:.2} to {:.2} deg, quadrilaterals without {}, sides lost {}, inverted {}), ",
                     p.pyramids, p.min_angle_deg, p.max_angle_deg, p.quads_without, p.sides_missing, p.inverted
+                )),
+                c.layers.as_ref().map_or(String::new(), |l| format!(
+                    "{} prisms and {} hexahedra in layers (scaled Jacobian at least {:.3}, inverted {}, faces wrong {}), ",
+                    l.prisms, l.hexahedra, l.min_scaled_jacobian, l.inverted, l.faces_wrong
                 )),
                 c.points,
                 c.added_points,
@@ -1045,6 +1087,17 @@ impl Document {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 self.set_patch_methods(&patches, *method)?;
+            }
+            PatchLayers(patches, layers) => {
+                let patches = patches
+                    .iter()
+                    .map(|&(part, triangle)| {
+                        self.assembly
+                            .patch_of_key(&self.graph, self.has_part(part)?, triangle)
+                            .ok_or_else(|| format!("part {part} has no triangle {triangle}"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.set_patch_layers(&patches, *layers)?;
             }
             RemoveConnectedFaces(triangles) => {
                 self.remove_connected_faces(triangles)?;
@@ -1440,18 +1493,20 @@ impl Document {
     pub fn undo(&mut self) {
         self.journal.action(&Action::Undo);
         if let Some(previous) = self.undo.pop() {
+            let same_surface = same_for_surface(&previous, &self.state);
             self.redo.push(std::mem::replace(&mut self.state, previous));
             self.dragging = None;
-            self.rebuild();
+            self.rebuild_after(same_surface);
         }
     }
 
     pub fn redo(&mut self) {
         self.journal.action(&Action::Redo);
         if let Some(next) = self.redo.pop() {
+            let same_surface = same_for_surface(&next, &self.state);
             self.undo.push(std::mem::replace(&mut self.state, next));
             self.dragging = None;
-            self.rebuild();
+            self.rebuild_after(same_surface);
         }
     }
 
@@ -1711,6 +1766,44 @@ impl Document {
     /// under its part, with the name of the part.
     pub fn patch_name(&self, patch: usize) -> String {
         self.assembly.patch_name(&self.graph, patch)
+    }
+
+    /// The layers of the volume mesh on a patch (theory: layers 7.1).
+    pub fn patch_layers(&self, patch: usize) -> Option<LayerSetting> {
+        self.info.patches.get(patch).and_then(|info| info.layers)
+    }
+
+    /// Set the layers of the volume mesh on patches, or take them away.
+    /// The surface mesh does not depend on them and stays as it is. This
+    /// can be undone; dragging a value is one undo step.
+    pub fn set_patch_layers(
+        &mut self,
+        patches: &[usize],
+        layers: Option<LayerSetting>,
+    ) -> Result<(), String> {
+        if let Some(layers) = layers {
+            layers.check().map_err(|e| e.to_string())?;
+        }
+        let keys = patches
+            .iter()
+            .map(|&patch| {
+                self.assembly
+                    .patch_key(&self.graph, patch)
+                    .ok_or_else(|| format!("there is no patch {patch}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.journal.setting(
+            &format!("patch layers {keys:?}"),
+            &Action::PatchLayers(keys, layers),
+        );
+        let mut project = self.state.project.clone();
+        for &patch in patches {
+            project
+                .set_patch_layers(&self.assembly, &self.graph, patch, layers)
+                .map_err(|e| e.to_string())?;
+        }
+        self.change(Some(Setting::PatchLayers), |state| state.project = project);
+        Ok(())
     }
 
     /// How the faces of a patch are made.
@@ -2854,6 +2947,46 @@ mod tests {
         doc.apply(&line.parse().unwrap()).unwrap();
         assert_eq!(doc.patch_method(2), PatchMethod::QuadDominant);
         assert_eq!(doc.patch_method(3), PatchMethod::QuadDominant);
+    }
+
+    #[test]
+    fn layers_of_the_volume_mesh_leave_the_surface_mesh_as_it_is() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!doc.surface_is_stale());
+        let layers = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 4,
+        };
+        doc.set_patch_layers(&[2, 3], Some(layers)).unwrap();
+        doc.end_drag();
+        assert_eq!(doc.patch_layers(2), Some(layers));
+        assert_eq!(doc.patch_layers(4), None);
+        // The surface mesh does not depend on them, nor does taking the
+        // change back and making it again.
+        assert!(!doc.surface_is_stale());
+        doc.undo();
+        assert_eq!(doc.patch_layers(2), None);
+        assert!(!doc.surface_is_stale());
+        doc.redo();
+        assert_eq!(doc.patch_layers(3), Some(layers));
+        assert!(!doc.surface_is_stale());
+        // As written to the log and read back.
+        let action = Action::PatchLayers(vec![(0, 4)], None);
+        let line = action.to_string();
+        assert_eq!(line, "patch-layers 0:4 none");
+        doc.apply(&line.parse().unwrap()).unwrap();
+        assert_eq!(doc.patch_layers(2), None);
+        assert_eq!(doc.patch_layers(3), Some(layers));
+        // A change of the ridges does make it out of date.
+        doc.set_segment_size(0.25);
+        assert!(doc.surface_is_stale());
     }
 
     #[test]

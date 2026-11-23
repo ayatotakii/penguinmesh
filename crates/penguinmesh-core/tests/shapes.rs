@@ -32,7 +32,7 @@ use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, RidgeLayers, RidgeSide, SurfaceOptions, check_surface,
     generate_surface, kept_ridges, ridge_sides, structured_grid_obstacles,
 };
-use penguinmesh_core::volume::{VolumeOptions, check_volume_with_quads, fill_with_quads};
+use penguinmesh_core::volume::{VolumeOptions, check_volume_with_layers, fill_with_layers};
 use serde_json::Value;
 
 fn cases_dir() -> PathBuf {
@@ -47,6 +47,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut volumes = Vec::new();
     let mut quads = Vec::new();
     let mut pyramids = Vec::new();
+    let mut volume_layers = Vec::new();
     let mut dominant = Vec::new();
     let mut layers = Vec::new();
     let mut exact = Vec::new();
@@ -367,12 +368,49 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         // (volume meshing 5.2).
         let volume_limits = &case["volume"];
         if !volume_limits.is_null() {
-            let surface = &result.mesh;
             let volume_options = VolumeOptions::default();
-            match fill_with_quads(surface, &result.quads, &volume_options) {
+            // Layers of the volume mesh on patches (layers 7.1): on all of
+            // them, or on those listed.
+            let mut patch_layers = vec![None; graph.patches.len()];
+            if let Some(layers) = case.get("volume_layers") {
+                let setting = LayerSetting {
+                    first_height: layers["first_height"].as_f64().unwrap(),
+                    growth: layers["growth"].as_f64().unwrap(),
+                    layers: layers["layers"].as_u64().unwrap() as u32,
+                };
+                match layers["patches"].as_array() {
+                    Some(list) => {
+                        for patch in list {
+                            patch_layers[patch.as_u64().unwrap() as usize] = Some(setting);
+                        }
+                    }
+                    None => patch_layers.fill(Some(setting)),
+                }
+            }
+            match fill_with_layers(&result, &patch_layers, &volume_options) {
                 Ok(volume) => {
-                    let check =
-                        check_volume_with_quads(surface, &result.quads, &volume, &volume_options);
+                    let check = check_volume_with_layers(&result, &volume, &volume_options);
+                    // The cells of the layers (layers 7.2): V5 for them,
+                    // measured against the pass line.
+                    match (&check.layers, case.get("volume_layers")) {
+                        (Some(l), Some(limits)) => {
+                            volume_layers.push(format!(
+                                "{name:<14} {:>7} {:>9} {:>9.4}",
+                                l.prisms, l.hexahedra, l.min_scaled_jacobian
+                            ));
+                            let least = limits["min_scaled_jacobian"].as_f64().unwrap();
+                            if l.min_scaled_jacobian < least {
+                                failures.push(format!(
+                                    "{name}: smallest scaled Jacobian of the layers {:.4} is below {least}",
+                                    l.min_scaled_jacobian
+                                ));
+                            }
+                        }
+                        (None, Some(_)) => {
+                            failures.push(format!("{name}: no layers in the volume mesh"))
+                        }
+                        _ => {}
+                    }
                     // The pyramids on the quadrilaterals (volume meshing
                     // 7.2): V5 for them, measured against the pass line.
                     if let Some(p) = &check.pyramids {
@@ -423,7 +461,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                         ));
                     }
                     // V7 (required): the same result again.
-                    if fill_with_quads(surface, &result.quads, &volume_options)
+                    if fill_with_layers(&result, &patch_layers, &volume_options)
                         .ok()
                         .as_ref()
                         != Some(&volume)
@@ -481,6 +519,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "pyramids", "number", "min ang", "max ang"
     );
     for line in &pyramids {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<14} {:>7} {:>9} {:>9}",
+        "vol. layers", "prisms", "hexahedra", "min q_J"
+    );
+    for line in &volume_layers {
         println!("{line}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

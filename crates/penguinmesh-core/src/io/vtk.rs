@@ -121,24 +121,44 @@ pub fn write_vtk_faces(
     Ok(())
 }
 
-/// Cell types of a tetrahedron and of a pyramid in VTK.
+/// Cell types of a tetrahedron, a pyramid, a prism and a hexahedron in VTK.
 const VTK_TETRA: i32 = 10;
 const VTK_PYRAMID: i32 = 14;
+const VTK_WEDGE: i32 = 13;
+const VTK_HEXAHEDRON: i32 = 12;
 
-/// Write tetrahedra and, after them, pyramids as a legacy VTK unstructured
-/// grid. The cell data has a value for every tetrahedron and then for
-/// every pyramid. Both kinds of cells are positive as the volume mesh has
-/// them (see `VolumeMesh`).
+/// The cells of a volume mesh, each kind positive as the volume mesh has
+/// it (see `VolumeMesh`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VolumeCells<'a> {
+    pub tets: &'a [[u32; 4]],
+    pub pyramids: &'a [[u32; 5]],
+    pub prisms: &'a [[u32; 6]],
+    pub hexahedra: &'a [[u32; 8]],
+}
+
+impl VolumeCells<'_> {
+    pub fn len(&self) -> usize {
+        self.tets.len() + self.pyramids.len() + self.prisms.len() + self.hexahedra.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Write tetrahedra and, after them, pyramids, prisms and hexahedra as a
+/// legacy VTK unstructured grid. The cell data has a value for every cell,
+/// in this order of the kinds.
 pub fn write_vtk_cells(
     mut w: impl Write,
     points: &[Vec3],
-    tets: &[[u32; 4]],
-    pyramids: &[[u32; 5]],
+    cells: VolumeCells,
     cell_data: &[CellData],
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
-    let cells = tets.len() + pyramids.len();
-    check_cell_data(cell_data, cells)?;
+    let count = cells.len();
+    check_cell_data(cell_data, count)?;
     let binary = encoding == VtkEncoding::Binary;
     writeln!(w, "# vtk DataFile Version 3.0")?;
     writeln!(w, "PenguinMesh volume")?;
@@ -153,35 +173,48 @@ pub fn write_vtk_cells(
             writeln!(w, "{x} {y} {z}")?;
         }
     }
-    // VTK counts the corners of a tetrahedron, and those of the base of a
-    // pyramid, the other way round.
-    let size = tets.len() * 5 + pyramids.len() * 6;
-    writeln!(w, "CELLS {cells} {size}")?;
+    // VTK counts the corners of a tetrahedron, those of the base of a
+    // pyramid, and those of the two faces of a hexahedron the other way
+    // round. A prism it counts as the volume mesh does.
+    let mut rows: Vec<Vec<u32>> = Vec::with_capacity(count);
+    rows.extend(cells.tets.iter().map(|&[a, b, c, d]| vec![b, a, c, d]));
+    rows.extend(
+        cells
+            .pyramids
+            .iter()
+            .map(|&[a, b, c, d, apex]| vec![a, d, c, b, apex]),
+    );
+    rows.extend(cells.prisms.iter().map(|p| p.to_vec()));
+    rows.extend(
+        cells
+            .hexahedra
+            .iter()
+            .map(|&[a, b, c, d, e, f, g, h]| vec![a, d, c, b, e, h, g, f]),
+    );
+    let size: usize = rows.iter().map(|row| row.len() + 1).sum();
+    writeln!(w, "CELLS {count} {size}")?;
     if binary {
         let mut values = Vec::with_capacity(size);
-        for [a, b, c, d] in tets {
-            values.extend([4, *b as i32, *a as i32, *c as i32, *d as i32]);
-        }
-        for [a, b, c, d, apex] in pyramids {
-            values.extend([5, *a, *d, *c, *b, *apex].map(|v| v as i32));
+        for row in &rows {
+            values.push(row.len() as i32);
+            values.extend(row.iter().map(|&v| v as i32));
         }
         write_i32(&mut w, &values)?;
     } else {
-        for [a, b, c, d] in tets {
-            writeln!(w, "4 {b} {a} {c} {d}")?;
-        }
-        for [a, b, c, d, apex] in pyramids {
-            writeln!(w, "5 {a} {d} {c} {b} {apex}")?;
+        for row in &rows {
+            let corners: Vec<String> = row.iter().map(u32::to_string).collect();
+            writeln!(w, "{} {}", row.len(), corners.join(" "))?;
         }
     }
-    writeln!(w, "CELL_TYPES {cells}")?;
-    let types = (0..cells).map(|cell| {
-        if cell < tets.len() {
-            VTK_TETRA
-        } else {
-            VTK_PYRAMID
-        }
-    });
+    writeln!(w, "CELL_TYPES {count}")?;
+    let types = [
+        (VTK_TETRA, cells.tets.len()),
+        (VTK_PYRAMID, cells.pyramids.len()),
+        (VTK_WEDGE, cells.prisms.len()),
+        (VTK_HEXAHEDRON, cells.hexahedra.len()),
+    ]
+    .into_iter()
+    .flat_map(|(kind, n)| std::iter::repeat_n(kind, n));
     if binary {
         write_i32(&mut w, &types.collect::<Vec<_>>())?;
     } else {
@@ -192,7 +225,7 @@ pub fn write_vtk_cells(
     if cell_data.is_empty() {
         return Ok(());
     }
-    writeln!(w, "CELL_DATA {cells}")?;
+    writeln!(w, "CELL_DATA {count}")?;
     for data in cell_data {
         writeln!(w, "SCALARS {} double 1", data.name)?;
         writeln!(w, "LOOKUP_TABLE default")?;
@@ -689,15 +722,12 @@ mod tests {
             values: &values,
         }];
         let mut out = Vec::new();
-        write_vtk_cells(
-            &mut out,
-            &points,
-            &tets,
-            &pyramids,
-            &data,
-            VtkEncoding::Ascii,
-        )
-        .unwrap();
+        let cells = VolumeCells {
+            tets: &tets,
+            pyramids: &pyramids,
+            ..Default::default()
+        };
+        write_vtk_cells(&mut out, &points, cells, &data, VtkEncoding::Ascii).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("CELLS 2 11\n4 1 0 4 5\n5 0 3 2 1 4\n"),
@@ -721,16 +751,50 @@ mod tests {
             values: &values[..1],
         }];
         assert!(
-            write_vtk_cells(
-                &mut Vec::new(),
-                &points,
-                &tets,
-                &pyramids,
-                &short,
-                VtkEncoding::Ascii
-            )
-            .is_err()
+            write_vtk_cells(&mut Vec::new(), &points, cells, &short, VtkEncoding::Ascii).is_err()
         );
+    }
+
+    #[test]
+    fn prisms_and_hexahedra_are_written_the_way_round_vtk_counts_them() {
+        // A cube whose upper face lies below the lower one, as a positive
+        // cell has it, and the prism that is half of it.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [0.0, 1.0, -1.0],
+        ];
+        let (prisms, hexahedra) = ([[0, 1, 2, 4, 5, 6]], [[0, 1, 2, 3, 4, 5, 6, 7]]);
+        let cells = VolumeCells {
+            prisms: &prisms,
+            hexahedra: &hexahedra,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        write_vtk_cells(&mut out, &points, cells, &[], VtkEncoding::Ascii).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("CELLS 2 16\n6 0 1 2 4 5 6\n8 0 3 2 1 4 7 6 5\n"),
+            "{text}"
+        );
+        assert!(text.contains("CELL_TYPES 2\n13\n12\n"), "{text}");
+        // In VTK the first face of a prism faces away from its other
+        // face, and the first face of a hexahedron towards it.
+        let front = |a: usize, b: usize, c: usize, d: usize| {
+            let [a, b, c, d] = [a, b, c, d].map(|v| points[v]);
+            let n = crate::math::cross(sub(b, a), sub(c, a));
+            crate::math::dot(n, sub(d, a)) > 0.0
+        };
+        assert!(!front(0, 1, 2, 4));
+        assert!(front(0, 3, 2, 4));
+        // What is written is read back as the same surface.
+        let read = read_vtk(text.as_bytes()).unwrap();
+        assert_eq!(read.mesh.points.len(), 8);
     }
 
     #[test]

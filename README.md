@@ -165,7 +165,22 @@ The triangles of the surface are brought into the tetrahedra by swaps and, where
 
 Where the surface mesh has quadrilaterals (a `.vtk` file with quadrilateral cells, or a project with patches set to a grid), the volume mesh has a pyramid on each of them, the quadrilateral its base, and tetrahedra from the sides of the pyramids on: the quadrilaterals stay faces of the mesh. The apex of a pyramid lies over the middle of its quadrilateral, at the height at which the sides of a pyramid on a square are regular triangles. Where the region turns at an edge between two quadrilaterals, as at the edges and corners of a box, their pyramids share one apex and the side through the edge if that gives them a better shape. Otherwise a pyramid is lower where the region turns at an edge of its quadrilateral, so that it shares the angle there with the pyramid or the tetrahedra on the other side, and where another face is so close that the pyramids would cut it; faces too close even for low pyramids are reported, and no mesh is made. When the tetrahedra are improved, a bad tetrahedron that nothing else mends may have the apex of a pyramid moved, as long as the pyramids and tetrahedra at it stay valid and get better. The report lists the pyramids, whether every quadrilateral has one, and the angles between their faces; the `.vtk` file has them as pyramid cells after the tetrahedra.
 
-In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown clipped along whole tetrahedra: *Clip* chooses the axis and the side, the slider the place (the coordinate is shown below it), and *Opacity* lets what lies behind show through. With the eye of the surface mesh open in the outliner, the faces of the surface mesh are drawn with it, where their faces lie on each other too; it is closed when the volume mesh is made. The axes of the model are drawn in a corner of the 3D view. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°); pyramids are drawn with the tetrahedra, their bases as quadrilaterals, in the colour of the smallest angle between their faces. **Export…** saves it as `.vtk`.
+A patch of a project can have *layers of the volume mesh*: prisms on its triangles and hexahedra on its quadrilaterals, stacked from the patch into the region that is filled, the first of a given height and each higher than the one below by a constant factor.
+
+```
+pmesh project patch-layers case.pmesh.json 14,15 --first-height 0.002 --growth 1.2 --layers 8
+pmesh project patch-layers case.pmesh.json 14 --remove
+pmesh volume case.pmesh.json -o volume.vtk
+```
+
+The layers are made first, and the rest of the region is filled from their outer faces, with pyramids on the outer faces that are quadrilaterals. Every patch gets all its layers everywhere; where they do not fit (elements that would be turned inside out, layers that would cut each other or another face), no mesh is made and the place is reported. At a ridge, what is done depends on the layers on the surface along it (`pmesh project layers`, above):
+
+- Where the layers end at a ridge, the patch across it needs layers on the surface along the ridge, with the same first height and growth and at least as many layers. Their quadrilaterals are the side of the layers of the volume mesh.
+- Where two patches with layers meet at a ridge, they have the same layers. With layers on the surface along the ridge on both of them, a block of hexahedra is made along the ridge, as it is right for a ridge folded into the region. Without, the points of the ridge get one growth curve, as far from both patches, as it is right for a ridge that is flat or folded away from the region.
+
+The report lists the prisms and hexahedra, whether they fit together and with the surface, whether none is turned inside out, and their least scaled Jacobian; the `.vtk` file has them after the tetrahedra and pyramids, with their scaled Jacobian as cell data. A surface mesh read from a file has no patches and so no layers. In the window, *Volume layers* under *Selected* in the Surface step sets the layers of the selected patches; changing them leaves the surface mesh as it is. The method is in the theory manual `docs/theory/layers.md`, chapters 7 and 8.
+
+In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown clipped along whole tetrahedra: *Clip* chooses the axis and the side, the slider the place (the coordinate is shown below it), and *Opacity* lets what lies behind show through. With the eye of the surface mesh open in the outliner, the faces of the surface mesh are drawn with it, where their faces lie on each other too; it is closed when the volume mesh is made. The axes of the model are drawn in a corner of the 3D view. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°); pyramids are drawn with the tetrahedra, their bases as quadrilaterals, in the colour of the smallest angle between their faces. Prisms and hexahedra of layers are drawn with them, in the colour of the angle whose sine is their scaled Jacobian. **Export…** saves it as `.vtk`.
 
 ## Documentation
 
@@ -174,7 +189,7 @@ The design documents are in Japanese for now.
 - [VISION](docs/VISION.md): goals and principles
 - [Theory guide: surface meshing](docs/theory/surface-meshing.md): the theory and algorithms the meshing code follows
 - [Theory guide: surface meshing with quadrilaterals](docs/theory/quad-surface-meshing.md): structured grids of quadrilaterals on patches
-- [Theory guide: layers](docs/theory/layers.md): layers along ridges on the surface
+- [Theory guide: layers](docs/theory/layers.md): layers along ridges on the surface, and layers of prisms and hexahedra in the volume mesh
 - [ARCHITECTURE](docs/ARCHITECTURE.md): design
 - [ROADMAP](docs/ROADMAP.md): milestones
 - [CONTRIBUTING](CONTRIBUTING.md): commit, versioning and branch rules

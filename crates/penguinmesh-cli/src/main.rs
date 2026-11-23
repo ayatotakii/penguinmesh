@@ -23,13 +23,13 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 use penguinmesh_core::surface::{
-    LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceOptions, check_surface,
-    generate_surface, layer_grid, ridge_sides, structured_grid_obstacles,
+    LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceMesh, SurfaceOptions,
+    check_surface, generate_surface, layer_grid, ridge_sides, structured_grid_obstacles,
 };
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeOptions, check_volume_with_quads, fill_with_quads,
+    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_with_layers,
 };
 
 #[derive(Parser)]
@@ -162,7 +162,9 @@ enum Command {
     /// Generate a volume mesh: tetrahedra that fill the region enclosed by
     /// a surface mesh, with a pyramid on every quadrilateral of it, and a
     /// report of its properties. The faces of the surface mesh stay as
-    /// they are.
+    /// they are. On the patches of a project that have layers (`pmesh
+    /// project patch-layers`), layers of prisms and hexahedra are made
+    /// first, and the rest is filled from their outer faces.
     Volume {
         /// Closed surface mesh (such as a .vtk written by `pmesh surface`),
         /// or project file (.pmesh.json), whose surface mesh is made first,
@@ -552,6 +554,36 @@ enum ProjectAction {
         #[arg(long, conflicts_with_all = ["first_height", "layers"])]
         remove: bool,
     },
+    /// Set layers of the volume mesh on patches: prisms on the triangles
+    /// and hexahedra on the quadrilaterals of a patch, which grow in
+    /// height away from it into the region that is filled. Every patch
+    /// gets all its layers, or `pmesh volume` tells why it cannot. Where
+    /// the layers end at a ridge, the patch across it must have layers of
+    /// its own along the ridge, with the same first height and growth and
+    /// as many layers (`pmesh project layers`): their quadrilaterals are
+    /// the side of these layers. Patches with layers that meet at a ridge
+    /// have the same layers; with layers along the ridge on both of them,
+    /// a block of hexahedra is made there.
+    PatchLayers {
+        /// Project file to change.
+        project: PathBuf,
+        /// The patches: their numbers as `pmesh ridges` lists them, or
+        /// PART:TRIANGLE for the patch that holds a triangle of a part.
+        #[arg(value_delimiter = ',', required = true)]
+        patches: Vec<String>,
+        /// Height of the first layer, next to the patch.
+        #[arg(long, value_name = "HEIGHT", required_unless_present = "remove")]
+        first_height: Option<f64>,
+        /// Height of a layer divided by the height of the one below it.
+        #[arg(long, value_name = "RATIO", default_value_t = 1.2)]
+        growth: f64,
+        /// The number of layers.
+        #[arg(long, value_name = "COUNT", required_unless_present = "remove")]
+        layers: Option<u32>,
+        /// Take the layers of the patches away.
+        #[arg(long, conflicts_with_all = ["first_height", "layers"])]
+        remove: bool,
+    },
     /// Set the sizes: of the whole project, of parts, and how ridges are
     /// divided into grid segments.
     Set {
@@ -844,7 +876,7 @@ fn run(cli: Cli) -> Result<()> {
             ascii,
             json,
         } => {
-            let (surface, quads) = read_surface_mesh(&file)?;
+            let (surface, layers, describe) = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
                 Some(read_project(&file)?)
@@ -860,9 +892,9 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
                 threads,
             };
-            let mesh = fill_with_quads(&surface, &quads, &options)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-            let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
+            let mesh = fill_with_layers(&surface, &layers, &options)
+                .map_err(|e| format!("{}: {}", file.display(), describe(&e)))?;
+            let check = check_volume_with_layers(&surface, &mesh, &options);
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -899,10 +931,14 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
     penguinmesh_core::io::read_surface(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// The surface mesh a volume mesh is made from, with its quadrilaterals: a
-/// file with the mesh, or the surface mesh of a project, which is made
-/// here from its settings.
-fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
+/// How an error of the core reads, with the patches it is about named.
+type Describe = Box<dyn Fn(&penguinmesh_core::Error) -> String>;
+
+/// The surface mesh a volume mesh is made from, and the layers of the
+/// volume mesh on its patches: a file with the mesh, which has no layers,
+/// or the surface mesh of a project, which is made here from its settings.
+/// With them, how an error of the volume mesh reads.
+fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSetting>>, Describe)> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
         let settings = SurfaceSettings::default();
@@ -917,10 +953,24 @@ fn read_surface_mesh(file: &Path) -> Result<(TriMesh, Quads)> {
             )
             .into());
         }
-        return Ok((surface.mesh, surface.quads));
+        let layers = input
+            .parts
+            .as_ref()
+            .map_or(Vec::new(), |parts| parts.patch_layers(&graph));
+        let describe: Describe = Box::new(move |e| input.describe(&graph, e));
+        return Ok((surface, layers, describe));
     }
-    penguinmesh_core::io::read_surface_with_quads(file)
-        .map_err(|e| format!("{}: {e}", file.display()).into())
+    let (mesh, quads) = penguinmesh_core::io::read_surface_with_quads(file)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let surface = SurfaceMesh {
+        triangle_patch: vec![0; mesh.triangles.len()],
+        mesh,
+        ridge_points: Vec::new(),
+        ridge_ids: Vec::new(),
+        quads,
+        layers: Default::default(),
+    };
+    Ok((surface, Vec::new(), Box::new(|e| e.to_string())))
 }
 
 fn print_volume_check(file: &Path, c: &VolumeCheck) {
@@ -930,6 +980,10 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     println!("  tetrahedra   {}", c.tetrahedra);
     if let Some(p) = &c.pyramids {
         println!("  pyramids     {}", p.pyramids);
+    }
+    if let Some(l) = &c.layers {
+        println!("  prisms       {}", l.prisms);
+        println!("  hexahedra    {}", l.hexahedra);
     }
     println!();
     println!("Required");
@@ -947,7 +1001,15 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
             p.sides_missing
         );
     }
-    let turned = c.pyramids.as_ref().map_or(0, |p| p.inverted);
+    if let Some(l) = &c.layers {
+        println!(
+            "     layers fit            {} ({} faces of their elements neither shared nor kept)",
+            mark(l.faces_wrong == 0),
+            l.faces_wrong
+        );
+    }
+    let turned =
+        c.pyramids.as_ref().map_or(0, |p| p.inverted) + c.layers.as_ref().map_or(0, |l| l.inverted);
     println!(
         "  V2 none inverted         {} ({})",
         mark(c.inverted + turned == 0),
@@ -978,6 +1040,12 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         println!(
             "  pyramid angles    {:.2} to {:.2} degrees",
             p.min_angle_deg, p.max_angle_deg
+        );
+    }
+    if let Some(l) = &c.layers {
+        println!(
+            "  layers            scaled Jacobian at least {:.4}",
+            l.min_scaled_jacobian
         );
     }
     println!(
@@ -1938,6 +2006,41 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project.take_ridges(&assembly, &ridges)?;
             (path, project, done.join("\n"))
         }
+        ProjectAction::PatchLayers {
+            project: path,
+            patches: keys,
+            first_height,
+            growth,
+            layers,
+            remove,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let graph = assembly.ridges.graph(&assembly.mesh);
+            let setting = match (first_height, layers) {
+                (Some(first_height), Some(layers)) if !remove => Some(LayerSetting {
+                    first_height,
+                    growth,
+                    layers,
+                }),
+                _ => None,
+            };
+            let mut done = Vec::new();
+            for at in find_patches(&keys, &project, &assembly, &graph)? {
+                project.set_patch_layers(&assembly, &graph, at, setting)?;
+                let (part, triangle) = assembly
+                    .patch_key(&graph, at)
+                    .expect("a patch found has a key");
+                let name = &project.parts[part].name;
+                done.push(match setting {
+                    Some(s) => format!(
+                        "patch {at} ({name}:{triangle}): {} layers from {}, growing by {}",
+                        s.layers, s.first_height, s.growth
+                    ),
+                    None => format!("patch {at} ({name}:{triangle}): no layers"),
+                });
+            }
+            (path, project, done.join("\n"))
+        }
         ProjectAction::Set {
             project: path,
             size,
@@ -2425,6 +2528,15 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
                 patch.area,
                 method,
                 join(&patch.ridges)
+            );
+        }
+    }
+    // The layers of the volume mesh.
+    for patch in &r.patches {
+        if let Some(l) = &patch.layers {
+            println!(
+                "patch {} has {} layers of the volume mesh, from {}, growing by {}",
+                patch.id, l.layers, l.first_height, l.growth
             );
         }
     }

@@ -188,14 +188,13 @@ fn check_quads(surface: &TriMesh, quads: &Quads) -> Result<(), Error> {
     Ok(())
 }
 
-/// Step P1: steps 1 to 4 on the surface with its quadrilaterals as two
-/// triangles each tell on which side of every quadrilateral tetrahedra
-/// were left. `None` for a quadrilateral with no filled region at it.
-fn filled_sides(
+/// Steps 1 to 4 on a surface tell on which side of every one of its
+/// triangles tetrahedra were left: in front, where its corners go round
+/// counterclockwise, and behind.
+pub(super) fn triangle_sides(
     surface: &TriMesh,
-    quads: &Quads,
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
-) -> Result<Vec<Option<Side>>, Error> {
+) -> Result<Vec<[bool; 2]>, Error> {
     // This pass is a small part of the whole: it tells nothing of how far
     // the generation is, but it can be stopped.
     let mesh = regions(surface, &mut |progress| {
@@ -205,20 +204,19 @@ fn filled_sides(
             ..progress
         })
     })?;
-    // The first triangle of every quadrilateral, by its sorted points.
-    let mut wanted: Vec<([u32; 3], usize)> = quads
+    // Every triangle by its sorted points.
+    let mut wanted: Vec<([u32; 3], usize)> = surface
         .triangles
         .iter()
         .enumerate()
-        .map(|(q, halves)| {
-            let mut key = surface.triangles[halves[0] as usize];
+        .map(|(t, tri)| {
+            let mut key = *tri;
             key.sort_unstable();
-            (key, q)
+            (key, t)
         })
         .collect();
     wanted.sort_unstable();
-    let mut front = vec![false; quads.corners.len()];
-    let mut back = vec![false; quads.corners.len()];
+    let mut sides = vec![[false; 2]; surface.triangles.len()];
     for tet in mesh.live() {
         let corners = mesh.tets[tet as usize];
         for slot in 0..4 {
@@ -226,31 +224,42 @@ fn filled_sides(
             let Ok(at) = wanted.binary_search_by(|w| w.0.cmp(&key)) else {
                 continue;
             };
-            let q = wanted[at].1;
-            let [a, b, c] = surface.triangles[quads.triangles[q][0] as usize]
-                .map(|v| surface.points[v as usize]);
+            let t = wanted[at].1;
+            let [a, b, c] = surface.triangles[t].map(|v| surface.points[v as usize]);
             // The fourth point lies in front of a triangle, where its
             // corners go round counterclockwise, when the four are a
             // negative tetrahedron.
             match orient(a, b, c, mesh.points[corners[slot] as usize]) {
-                Ordering::Less => front[q] = true,
-                Ordering::Greater => back[q] = true,
+                Ordering::Less => sides[t][0] = true,
+                Ordering::Greater => sides[t][1] = true,
                 Ordering::Equal => {}
             }
         }
     }
-    front
+    Ok(sides)
+}
+
+/// Step P1: steps 1 to 4 on the surface with its quadrilaterals as two
+/// triangles each tell on which side of every quadrilateral tetrahedra
+/// were left. `None` for a quadrilateral with no filled region at it.
+fn filled_sides(
+    surface: &TriMesh,
+    quads: &Quads,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<Vec<Option<Side>>, Error> {
+    let sides = triangle_sides(surface, watch)?;
+    quads
+        .triangles
         .iter()
-        .zip(&back)
         .enumerate()
-        .map(|(q, sides)| match sides {
-            (true, true) => Err(Error::Failed(format!(
+        .map(|(q, halves)| match sides[halves[0] as usize] {
+            [true, true] => Err(Error::Failed(format!(
                 "quadrilateral {q} has regions to fill on both sides: pyramids on both sides of \
                  a face are not made yet"
             ))),
-            (true, false) => Ok(Some(Side::Front)),
-            (false, true) => Ok(Some(Side::Back)),
-            (false, false) => Ok(None),
+            [true, false] => Ok(Some(Side::Front)),
+            [false, true] => Ok(Some(Side::Back)),
+            [false, false] => Ok(None),
         })
         .collect()
 }

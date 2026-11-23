@@ -55,6 +55,9 @@ pub enum Action {
         patches: Vec<(usize, u32)>,
         method: PatchMethod,
     },
+    /// The layers of the volume mesh on patches, each by a part and a
+    /// triangle of it, or none.
+    PatchLayers(Vec<(usize, u32)>, Option<LayerSetting>),
     /// Remove from parts the connected faces that hold these triangles,
     /// each a part and a triangle of its own surface.
     RemoveConnectedFaces(Vec<(usize, u32)>),
@@ -193,6 +196,13 @@ impl fmt::Display for Action {
             } => write!(f, "patch-method {part} {triangle} {method}"),
             SetPatchMethods { patches, method } => {
                 write!(f, "patch-methods {method} {}", part_triangles(patches))
+            }
+            PatchLayers(patches, setting) => {
+                write!(f, "patch-layers {}", part_triangles(patches))?;
+                match setting {
+                    Some(x) => write!(f, " {} {} {}", x.first_height, x.growth, x.layers),
+                    None => write!(f, " none"),
+                }
             }
             RemoveConnectedFaces(triangles) => {
                 write!(f, "remove-connected-faces {}", part_triangles(triangles))
@@ -424,6 +434,21 @@ impl std::str::FromStr for Action {
                 method: a.value()?,
                 patches: a.part_triangles()?,
             },
+            "patch-layers" => {
+                let patches = a.part_triangles()?;
+                let first = a.text()?;
+                let setting = match first.as_str() {
+                    "none" => None,
+                    _ => Some(LayerSetting {
+                        first_height: first
+                            .parse()
+                            .map_err(|_| format!("'{first}' is not understood"))?,
+                        growth: a.value()?,
+                        layers: a.value()?,
+                    }),
+                };
+                PatchLayers(patches, setting)
+            }
             "remove-connected-faces" => RemoveConnectedFaces(a.part_triangles()?),
             "segment-size" => SegmentSize(a.value()?),
             "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
@@ -565,6 +590,15 @@ mod tests {
                 patches: vec![(0, 4), (1, 74), (1, 110)],
                 method: penguinmesh_core::surface::PatchMethod::QuadDominant,
             },
+            PatchLayers(
+                vec![(0, 4), (1, 74)],
+                Some(LayerSetting {
+                    first_height: 0.002,
+                    growth: 1.2,
+                    layers: 8,
+                }),
+            ),
+            PatchLayers(vec![(2, 0)], None),
             RemoveConnectedFaces(vec![(0, 12), (2, 400)]),
             SegmentSize(0.09),
             RidgeSegments(vec![3, 14], 12),
