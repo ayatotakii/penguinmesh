@@ -1028,6 +1028,7 @@ fn run(cli: Cli) -> Result<()> {
                         "ridge": offer.ridge_id,
                         "fold_deg": offer.fold_deg,
                         "parts": offer.parts,
+                        "needed": offer.needed,
                     })).collect::<Vec<_>>(),
                     "messages": lines,
                 });
@@ -1062,11 +1063,15 @@ fn run(cli: Cli) -> Result<()> {
                     println!("  ridge  folds by  parts");
                     for offer in &layers.fan_candidates {
                         println!(
-                            "  {:>5}  {:>7.1}°  {:>5}",
+                            "  {:>5}  {:>7.1}°  {:>5}{}",
                             offer.ridge_id.map_or("-".to_string(), |id| id.to_string()),
                             offer.fold_deg,
-                            offer.parts
+                            offer.parts,
+                            if offer.needed { "  needed" } else { "" }
                         );
+                    }
+                    if layers.fan_candidates.iter().any(|offer| offer.needed) {
+                        println!("  needed: the fans that are set cannot end without it");
                     }
                 }
             }

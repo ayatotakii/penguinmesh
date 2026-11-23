@@ -3,7 +3,7 @@
 //! which their outer faces bound, is filled as volume meshing 6 and 7 say.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::fill::{
@@ -828,6 +828,9 @@ pub struct FanCandidate {
     /// more than one for every [`FAN_PART`] of the fold, and no fewer
     /// than one; then as the fans it meets need it to be.
     pub parts: u32,
+    /// The fans that are set cannot end without a fan along it: a fan
+    /// ends only where it meets other fans, and so do those in turn.
+    pub needed: bool,
 }
 
 /// The fold of the surface from which a ridge is offered a fan, in
@@ -896,19 +899,51 @@ fn offer_fans(
     if !(0..all.len()).any(offered) {
         return Vec::new();
     }
+    fit_fans(b, parts, &mut all, &ground, is_fixed);
+    // The needed ones get numbers that fit with them alone set.
+    let needed = fans_needed(b, parts, &all, &ground, is_fixed);
+    let mut few: Vec<Option<u32>> = (0..all.len())
+        .map(|ridge| all[ridge].filter(|_| parts[ridge].is_some() || needed[ridge]))
+        .collect();
+    fit_fans(b, parts, &mut few, &ground, is_fixed);
+    (0..all.len())
+        .filter(|&ridge| parts[ridge].is_none())
+        .filter_map(|ridge| {
+            Some(FanCandidate {
+                ridge,
+                ridge_id: surface.ridge_ids.get(ridge).copied(),
+                fold_deg: folds[ridge],
+                parts: few[ridge].or(all[ridge])?,
+                needed: needed[ridge],
+            })
+        })
+        .collect()
+}
+
+/// Give the offered fans in `all` numbers of parts that fit each other
+/// and the fans that are set (`parts`, which are in `all` too), and take
+/// away those that cannot end.
+fn fit_fans(
+    b: &Builder,
+    parts: &[Option<u32>],
+    all: &mut [Option<u32>],
+    ground: &FanGround,
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+) {
+    let surface = b.surface;
     // Fans that could not end are not offered; those that meet get
     // numbers of parts that fit each other and the fans that are there.
     // A ridge may be asked for other numbers at its two ends, so this is
     // tried a number of times only.
     for _ in 0..64 {
-        let groups = fan_groups(b, &all, &ground.ridges_at);
+        let groups = fan_groups(b, all, &ground.ridges_at);
         let mut changed = false;
         'ridges: for (ridge, points) in surface.ridge_points.iter().enumerate() {
             if all[ridge].is_none() || points.first() == points.last() {
                 continue;
             }
             for &c in [points.first(), points.last()].into_iter().flatten() {
-                let corner = fan_corner(b, &all, &groups, &ground, is_fixed, c, true);
+                let corner = fan_corner(b, all, &groups, ground, is_fixed, c, true);
                 let Ok(corner) = corner else {
                     if parts[ridge].is_none() {
                         all[ridge] = None;
@@ -960,17 +995,86 @@ fn offer_fans(
             break;
         }
     }
-    (0..all.len())
-        .filter(|&ridge| parts[ridge].is_none())
-        .filter_map(|ridge| {
-            Some(FanCandidate {
-                ridge,
-                ridge_id: surface.ridge_ids.get(ridge).copied(),
-                fold_deg: folds[ridge],
-                parts: all[ridge]?,
-            })
-        })
-        .collect()
+}
+
+/// The offered fans that the fans that are set need (`set`, and `all`
+/// with those offered): a fan ends only where it meets other fans (layers
+/// 8.5, the ends), so where one of them cannot end, the fewest offered
+/// ridges through that point with which it can are given fans, and where
+/// those cannot end in turn. A help to set fans, as [`offer_fans`] is.
+fn fans_needed(
+    b: &Builder,
+    set: &[Option<u32>],
+    all: &[Option<u32>],
+    ground: &FanGround,
+    is_fixed: &dyn Fn(&Builder, u32) -> bool,
+) -> Vec<bool> {
+    let surface = b.surface;
+    let mut needed = vec![false; all.len()];
+    if set.iter().all(Option::is_none) {
+        return needed;
+    }
+    let mut now = set.to_vec();
+    // The ends where no offered fans help.
+    let mut hopeless: BTreeSet<u32> = BTreeSet::new();
+    loop {
+        let groups = fan_groups(b, &now, &ground.ridges_at);
+        let ends = |ridge: usize| {
+            let points = &surface.ridge_points[ridge];
+            let open = now[ridge].is_some() && points.first() != points.last();
+            [points.first(), points.last()]
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(move |_| open)
+        };
+        let stuck = (0..now.len()).flat_map(ends).find(|&c| {
+            !hopeless.contains(&c)
+                && fan_corner(b, &now, &groups, ground, is_fixed, c, true).is_err()
+        });
+        let Some(c) = stuck else {
+            return needed;
+        };
+        let offered: Vec<usize> = ground.ridges_at[&c]
+            .iter()
+            .copied()
+            .filter(|&ridge| now[ridge].is_none() && all[ridge].is_some())
+            .collect();
+        // The fewest of them with which the fans can end there; of as
+        // many, those that come first.
+        let mut best: Option<Vec<usize>> = None;
+        for subset in 1u32..1 << offered.len().min(16) {
+            if best
+                .as_ref()
+                .is_some_and(|best| best.len() <= subset.count_ones() as usize)
+            {
+                continue;
+            }
+            let chosen: Vec<usize> = (0..offered.len())
+                .filter(|&k| subset >> k & 1 == 1)
+                .map(|k| offered[k])
+                .collect();
+            let mut trial = now.clone();
+            for &ridge in &chosen {
+                trial[ridge] = all[ridge];
+            }
+            let groups = fan_groups(b, &trial, &ground.ridges_at);
+            if fan_corner(b, &trial, &groups, ground, is_fixed, c, true).is_ok() {
+                best = Some(chosen);
+            }
+        }
+        match best {
+            Some(chosen) => {
+                for ridge in chosen {
+                    now[ridge] = all[ridge];
+                    needed[ridge] = true;
+                }
+            }
+            None => {
+                hopeless.insert(c);
+            }
+        }
+    }
 }
 
 /// Which ridges have a fan that can be made (layers 8.5): for every ridge
@@ -3771,6 +3875,61 @@ mod tests {
         }
         let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
         assert_no_defects(&made);
+    }
+
+    // Of the offered fans, those that the fans that are set need to end
+    // are told apart: here those of the cube with the one fan, and none
+    // of the other cube.
+    #[test]
+    fn the_fans_that_set_fans_need_are_told_apart() {
+        let cube_at = |x: f64| moved(block([1.0, 1.0, 1.0]), [x, 1.0, 1.0]);
+        let inner = both(cube_at(1.0), cube_at(4.0));
+        let mut case = Case::new(both(block([6.0, 3.0, 3.0]), inner), 0.5);
+        let graph = case.graph();
+        let inside = |v: u32| {
+            let p = case.mesh.points[v as usize];
+            (1.0..=2.0).contains(&p[1]) && (1.0..=2.0).contains(&p[2])
+        };
+        let first = |v: u32| inside(v) && case.mesh.points[v as usize][0] <= 2.0;
+        let layers = setting(0.05, 1.2, 3);
+        for (patch, entry) in graph.patches.iter().enumerate() {
+            if inside(case.mesh.triangles[entry.triangles[0] as usize][0]) {
+                case.layers[patch] = Some(layers);
+            }
+        }
+        let surface = case.surface();
+        // No fan is set: 24 are offered, and none is needed.
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_eq!(made.fan_candidates.len(), 24);
+        assert!(made.fan_candidates.iter().all(|offer| !offer.needed));
+        // One fan along a ridge of the first cube cannot end. It can go
+        // on into one fan at each end, and those into one more: three
+        // ridges of that cube are needed, which make a ring with it.
+        let one = graph
+            .ridges
+            .iter()
+            .position(|ridge| ridge.points.iter().all(|&v| first(v)))
+            .unwrap();
+        case.fans = vec![None; graph.ridges.len()];
+        case.fans[one] = Some(1);
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_eq!(made.defects.no_fans.len(), 1);
+        assert_eq!(made.fan_candidates.len(), 23);
+        let needed: Vec<&FanCandidate> = made
+            .fan_candidates
+            .iter()
+            .filter(|offer| offer.needed)
+            .collect();
+        assert_eq!(needed.len(), 3);
+        for offer in &needed {
+            assert!(graph.ridges[offer.ridge].points.iter().all(|&v| first(v)));
+            case.fans[offer.ridge] = Some(offer.parts);
+        }
+        // With them it is made, and nothing more is needed.
+        let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        assert_eq!(made.fan_candidates.len(), 20);
+        assert!(made.fan_candidates.iter().all(|offer| !offer.needed));
     }
 
     // Fans of many parts on thin layers have outer faces much narrower

@@ -4411,10 +4411,37 @@ fn volume_layers_ui(
             done.changed = true;
         }
     }
-    if offered > 0
+    // Where a fan that is set cannot end, the ridges it needs fans along
+    // are offered alone: the others are no part of putting that right.
+    let needed = document
+        .fan_candidates()
+        .iter()
+        .filter(|offer| offer.needed)
+        .count();
+    if needed > 0 {
+        if ui
+            .button(format!(
+                "Set fans along the {needed} ridges that the fans need to end"
+            ))
+            .on_hover_text(
+                "A fan ends only where it goes on into other fans. This gives a fan to \
+                 the fewest ridges with which the fans that are set can end, of as many \
+                 parts as fit them. Undo takes them away. Other ridges that fold \
+                 outwards are offered fans once these are made.",
+            )
+            .clicked()
+        {
+            done.message = Some(
+                document
+                    .set_offered_fans(true)
+                    .map(|ridges| format!("Set fans along {ridges} ridges")),
+            );
+            done.changed = true;
+        }
+    } else if offered > 0
         && ui
             .button(format!(
-                "Set fans along {offered} ridges that fold outwards"
+                "Set fans along all {offered} ridges that fold outwards"
             ))
             .on_hover_text(
                 "Where the surface folds outwards between two patches with layers, their \
@@ -4431,7 +4458,7 @@ fn volume_layers_ui(
     {
         done.message = Some(
             document
-                .set_offered_fans()
+                .set_offered_fans(false)
                 .map(|ridges| format!("Set fans along {ridges} ridges")),
         );
         done.changed = true;

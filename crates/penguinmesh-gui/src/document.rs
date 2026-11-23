@@ -917,12 +917,16 @@ impl Document {
             .map_or(&[], |layers| &layers.layers.fan_candidates)
     }
 
-    /// Give those ridges their fans, as one step that Undo takes back.
-    /// Returns how many ridges were set.
-    pub fn set_offered_fans(&mut self) -> Result<usize, String> {
+    /// Give those ridges their fans, as one step that Undo takes back:
+    /// all of them, or with `needed` only those that the fans that are
+    /// set need to end. Returns how many ridges were set.
+    pub fn set_offered_fans(&mut self, needed: bool) -> Result<usize, String> {
         let mut by_parts: std::collections::BTreeMap<u32, Vec<u32>> =
             std::collections::BTreeMap::new();
         for offer in self.fan_candidates() {
+            if needed && !offer.needed {
+                continue;
+            }
             if let Some(id) = offer.ridge_id {
                 by_parts.entry(offer.parts).or_default().push(id);
             }
