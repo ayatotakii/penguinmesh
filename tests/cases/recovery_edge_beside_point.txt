@@ -1,0 +1,247 @@
+# A part of a mesh in which an edge of the surface cannot be brought in by
+# removing the edge that crosses it at once (volume meshing 6.2 step 3): the
+# tetrahedra at six points of a surface with layers along a ridge, where a
+# row of points on one face and a row on the other lie in one plane, on
+# straight lines but for rounding, with tetrahedra without thickness between.
+# edge: the edge of the surface to bring in. p: a point, its coordinates as
+# the bits of three 64-bit numbers. t: a tetrahedron. e, f: the edges and the
+# triangles of the surface among these points. The points of the surface
+# come first.
+edge 7 27
+surface 32
+p 3fe93636e171273d 3fe6c9c91e8ed8c3 3ff0126e978d4fdf
+p 3fe93636e171273d 3fe6c9c91e8ed8c3 3ff0288ce703afb8
+p 3fe93636e171273d 3fe6c9c91e8ed8c3 3ff04317acc4ef89
+p 3fe93636e171273d 3fe6c9c91e8ed8c3 3ff062f166e008ea
+p 3fe93636e171273d 3fe6c9c91e8ed8c3 3ff08929dfcd5a91
+p 3fe90e01a28e4110 3fe6d87a05f36603 3ff0000000000000
+p 3fe8ddc1bd7df9a6 3fe6ea1b1b9f42b6 3ff0000000000000
+p 3fe8a3db776a70c1 3fe6ff42cf3a4b8c 3ff0000000000000
+p 3fe85e60bcec9948 3fe718a5a6c122f5 3ff0000000000000
+p 3fe80b00a9ef3050 3fe7371c42fc8bd8 3ff0000000000000
+p 3fea530715a04b1c 3fe7bdc9b966ff33 3ff08929dfcd5a92
+p 3fe828f9245e2803 3fe58a0a5405b96f 3ff08929dfcd5a92
+p 3fe95c23c3a64935 3fe8568af5fa804e 3ff0000000000000
+p 3fe8881f60e34a74 3ff0000000000000 3fe84000e0f68541
+p 3fe68084de4c1474 3ff0000000000000 3fe5304d782cd1e2
+p 3fe9d8526c21f40c 3ff0000000000000 3fe49b4c04b6d37e
+p 3fea52ccc412565b 3fe7bde2cd3e777e 3ff0126e978d4fdf
+p 3fea52d6ff637cee 3fe7bddf2f3075f0 3ff0288ce703afb8
+p 3fea52e3a86b29b8 3fe7bdda34cd58e4 3ff04317acc4ef89
+p 3fea52f3668ed830 3fe7bdd350a47f8b 3ff062f166e008ea
+p 3fe828dd86ab3193 3fe58a219924aba3 3ff0126e978d4fdf
+p 3fe828e2d9b42148 3fe58a1d27c9711a 3ff0288ce703afb8
+p 3fe828e92186ee72 3fe58a17e3a57675 3ff04317acc4ef89
+p 3fe828f082db4d17 3fe58a11a9e83791 3ff062f166e008ea
+p 3fea31876696d58a 3fe7d28ab1f40dc1 3ff0000000000000
+p 3fea09aec2ae9410 3fe7eb431d445dd4 3ff0000000000000
+p 3fe9d9eca53ec1d5 3fe808d92acda3ee 3ff0000000000000
+p 3fe9a0b245042687 3fe82c3d0b6aa194 3ff0000000000000
+p 3fe804f97579b3f4 3fe59696e2832704 3ff0000000000000
+p 3fe7d9ed666d5f7c 3fe5a5856900f8bb 3ff0000000000000
+p 3fe7a645a63f580b 3fe5b77040bd3131 3ff0000000000000
+p 3fe768499c023898 3fe5ccf031b6151a 3ff0000000000000
+p 3fe91b4a169d14a3 3fe79c49f6edd9b6 3fefbe9448fd723e
+p 3fe9395205332437 3fe78f52bfce6ec1 3fefdf4a247eb91f
+p 3fe9665deb143b96 3fe77bdfed1f4e51 3ff0082d76e051b8
+t 3 2 7 22
+t 30 8 20 21
+t 22 31 8 9
+t 27 26 1 2
+t 1 6 2 21
+t 1 17 16 0
+t 23 3 7 22
+t 31 22 8 30
+t 7 30 14 8
+t 8 23 7 22
+t 27 18 3 19
+t 6 13 7 15
+t 26 6 34 25
+t 6 34 27 26
+t 26 18 2 3
+t 34 6 27 8
+t 1 26 0 25
+t 26 6 25 33
+t 19 10 23 3
+t 2 6 22 21
+t 30 20 7 29
+t 1 34 8 6
+t 3 23 2 22
+t 8 21 30 22
+t 18 25 2 17
+t 9 11 8 23
+t 18 19 2 3
+t 9 4 8 11
+t 27 0 34 1
+t 18 26 2 25
+t 1 5 6 21
+t 22 6 7 21
+t 20 30 7 8
+t 18 1 21 17
+t 18 2 1 17
+t 14 31 8 30
+t 2 8 1 12
+t 3 19 2 23
+t 31 14 8 9
+t 6 29 15 7
+t 25 1 16 24
+t 5 20 6 21
+t 13 8 6 7
+t 4 3 11 10
+t 34 5 6 1
+t 2 26 1 25
+t 2 25 1 17
+t 1 24 25 0
+t 13 6 5 15
+t 25 6 5 33
+t 8 3 7 23
+t 6 8 3 7
+t 8 2 1 6
+t 27 26 0 1
+t 12 27 1 2
+t 6 20 7 21
+t 0 1 24 16
+t 21 0 1 5
+t 27 26 2 3
+t 2 6 7 22
+t 12 27 2 3
+t 29 20 6 28
+t 23 19 2 22
+t 7 20 8 21
+t 21 17 1 0
+t 9 23 8 22
+t 18 27 3 26
+t 2 6 3 7
+t 4 3 8 23
+t 20 6 28 5
+t 9 12 8 4
+t 4 12 8 3
+t 12 27 3 4
+t 19 4 3 27
+t 19 10 3 4
+t 8 22 7 21
+t 4 3 23 11
+t 18 19 22 2
+t 1 22 21 2
+t 1 18 22 2
+t 1 18 21 22
+t 11 3 23 10
+t 11 4 8 23
+t 30 7 14 29
+t 15 13 7 14
+t 2 3 8 12
+t 20 29 6 7
+t 3 2 8 6
+t 33 6 27 26
+t 9 8 12 13
+t 1 25 16 17
+t 34 0 5 1
+t 9 8 13 14
+t 8 7 13 14
+t 6 15 28 5
+t 29 14 15 7
+t 29 6 15 28
+t 8 13 27 12
+t 6 33 27 8
+t 8 27 1 12
+t 25 6 34 5
+t 34 1 8 27
+t 32 6 5 13
+t 5 33 6 32
+t 13 8 32 6
+t 8 13 32 27
+t 32 8 33 6
+t 8 32 33 27
+e 0 1
+e 0 16
+e 0 20
+e 0 21
+e 1 2
+e 1 16
+e 1 17
+e 1 21
+e 1 22
+e 2 3
+e 2 17
+e 2 18
+e 2 22
+e 2 23
+e 3 4
+e 3 18
+e 3 19
+e 3 23
+e 4 10
+e 4 11
+e 4 19
+e 4 23
+e 5 6
+e 5 24
+e 5 25
+e 5 28
+e 6 7
+e 6 25
+e 6 26
+e 6 28
+e 6 29
+e 7 8
+e 7 26
+e 7 27
+e 7 29
+e 7 30
+e 8 9
+e 8 12
+e 8 27
+e 8 30
+e 8 31
+e 9 12
+e 9 31
+e 10 19
+e 11 23
+e 12 27
+e 13 14
+e 13 15
+e 14 15
+e 16 17
+e 17 18
+e 18 19
+e 20 21
+e 21 22
+e 22 23
+e 24 25
+e 25 26
+e 26 27
+e 28 29
+e 29 30
+e 30 31
+f 0 1 16
+f 0 1 21
+f 0 20 21
+f 1 2 17
+f 1 2 22
+f 1 16 17
+f 1 21 22
+f 2 3 18
+f 2 3 23
+f 2 17 18
+f 2 22 23
+f 3 4 19
+f 3 4 23
+f 3 18 19
+f 4 10 19
+f 4 11 23
+f 5 6 25
+f 5 6 28
+f 5 24 25
+f 6 7 26
+f 6 7 29
+f 6 25 26
+f 6 28 29
+f 7 8 27
+f 7 8 30
+f 7 26 27
+f 7 29 30
+f 8 9 12
+f 8 9 31
+f 8 12 27
+f 8 30 31
+f 13 14 15

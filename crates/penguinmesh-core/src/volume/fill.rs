@@ -326,17 +326,21 @@ pub(super) fn regions(
         })
     })?;
     if !missing.is_empty() {
-        return Err(Error::Failed(format!(
-            "{} edges and {} triangles of the surface could not be recovered without points on the \
-             surface (first: {}); recovery with points on the surface is not implemented yet",
-            missing.edges.len(),
-            missing.triangles.len(),
-            match (missing.edges.first(), missing.triangles.first()) {
-                (Some([a, b]), _) => format!("the edge between the points {a} and {b}"),
-                (None, Some([a, b, c])) => format!("the triangle of the points {a}, {b} and {c}"),
-                (None, None) => unreachable!("something is missing"),
-            }
-        )));
+        // What swaps and points inside do not recover is recovered with
+        // points on the surface, which are moved inside again.
+        super::recover::recover_through_surface(
+            &mut mesh,
+            &surface.triangles,
+            missing,
+            &mut || {
+                watch(VolumeProgress {
+                    stage: VolumeStage::Recovering,
+                    fraction: VolumeStage::Recovering.fraction(1.0),
+                    points: surface.points.len(),
+                    tetrahedra: start.tets.len(),
+                })
+            },
+        )?;
     }
     // Step 4: the regions. Only the ones to fill stay.
     let depth = depths(&mesh, surface);

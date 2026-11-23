@@ -126,7 +126,8 @@
     },
     "volume": {
       "dihedral_deg": [20.0, 155.0],
-      "size_ratio": [0.3, 3.0]
+      "size_ratio": [0.2, 3.0],
+      "why": "the plate is 0.02 thick, 0.4 times the target length: where an edge across it is divided to mend a thin tetrahedron between its two faces, edges half as long are left"
     }
   },
   {

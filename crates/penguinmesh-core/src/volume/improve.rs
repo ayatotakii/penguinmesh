@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use super::fill::VolumeStage;
 use super::predicates::orient;
 use super::recover::removal_options;
-use super::refine::{Criterion, Refiner, distance, ordered, quality};
+use super::refine::{Criterion, Refiner, ordered, quality};
 use super::work::WorkMesh;
 use crate::Error;
 use crate::math::{Vec3, cross, dot, norm, sub};
@@ -386,10 +386,6 @@ impl Refiner<'_> {
         let before = self.worst(&ring);
         let (pu, pv) = (self.mesh.point(u), self.mesh.point(v));
         let middle: Vec3 = std::array::from_fn(|k| 0.5 * (pu[k] + pv[k]));
-        // A point too close to others would only make short edges.
-        if distance(pu, pv) < self.field.at(middle) {
-            return Ok(false);
-        }
         let before_tets: Vec<[u32; 4]> = ring.iter().map(|&t| self.mesh.tets[t as usize]).collect();
         let number = self.mesh.add_point(middle);
         self.size.push(self.field.at(middle));
