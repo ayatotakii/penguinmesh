@@ -1478,15 +1478,19 @@ fn patches_of_a_project_can_have_layers_of_the_volume_mesh() {
         .unwrap();
     assert_eq!(patch["layers"]["layers"], 3);
     let patch_id = patch["id"].as_u64().unwrap();
-    // Without layers on the surface for their side, the layers are
-    // refused, and the patch is named with its part.
+    // Without layers on the surface for their side, the rest is not
+    // filled, and the patch is named with its part.
     let error = fails(&["volume", "p.pmesh.json"], &dir);
     assert!(
-        error.contains(&format!(
-            "patch {patch_id} of part 'box' cannot have its layers in the volume mesh"
-        )) && error.contains("must have layers on the surface"),
+        error.contains(&format!("for the layers of patch {patch_id} of part 'box'"))
+            && error.contains("must have layers on the surface"),
         "{error}"
     );
+    // The layers alone are made all the same, and their defects told.
+    let error = fails(&["layers", "p.pmesh.json", "-o", "l.vtk", "--ascii"], &dir);
+    assert!(error.contains("cannot be made as they are set"), "{error}");
+    let cells = std::fs::read_to_string(dir.join("l.vtk")).unwrap();
+    assert!(cells.contains("CELL_TYPES"), "{cells}");
     // With them along the four ridges of the patch, on the patches across.
     for id in patch["ridges"].as_array().unwrap() {
         let ridge = &id.to_string();
@@ -1514,9 +1518,19 @@ fn patches_of_a_project_can_have_layers_of_the_volume_mesh() {
         ]
         .concat());
     }
+    let made = run(&["layers", "p.pmesh.json", "--json"]);
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    assert!(made["prisms"].as_u64().unwrap() > 0);
+    assert!(
+        made["defects"]["missing_bands"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(made["defects"]["turned"], 0);
     let report = run(&["volume", "p.pmesh.json", "-o", "v.vtk", "--ascii", "--json"]);
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
-    assert!(report["layers"]["prisms"].as_u64().unwrap() > 0);
+    assert_eq!(report["layers"]["prisms"], made["prisms"]);
     assert_eq!(report["layers"]["inverted"], 0);
     assert_eq!(report["layers"]["faces_wrong"], 0);
     // The file has the prisms as cells of their own kind.

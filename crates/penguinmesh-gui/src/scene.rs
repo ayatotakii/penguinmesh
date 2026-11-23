@@ -68,6 +68,8 @@ impl LineInstance {
     /// `ridge` value of an edge of the layers that only one of their faces
     /// has: where they end.
     pub const LAYER_EDGE: f32 = -5.0;
+    /// `ridge` value of an edge that marks where something is wrong.
+    pub const DEFECT: f32 = -6.0;
 }
 
 pub struct Scene {
@@ -245,7 +247,21 @@ impl Scene {
     /// that the view does not jump. `patch_opacity` gives the opacity of
     /// every patch, 0 for one not drawn.
     pub fn of_surface(&self, surface: &SurfaceMesh, patch_opacity: &[f32]) -> Scene {
+        self.of_surface_cut(surface, patch_opacity, None)
+    }
+
+    /// As [`Scene::of_surface`], cut open: with `clip`, an axis, a
+    /// coordinate and whether the larger coordinates are kept, only the
+    /// faces whose middle is on the kept side of that plane are drawn
+    /// ([`face_is_kept`]).
+    pub fn of_surface_cut(
+        &self,
+        surface: &SurfaceMesh,
+        patch_opacity: &[f32],
+        clip: Option<(usize, f64, bool)>,
+    ) -> Scene {
         let mesh = &surface.mesh;
+        let quad_of = surface.triangle_quads();
         let local = |i: u32| self.to_local(mesh.points[i as usize]);
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
@@ -260,6 +276,15 @@ impl Scene {
             let a = patch_opacity.get(patch as usize).copied().unwrap_or(1.0);
             if a <= 0.0 {
                 continue;
+            }
+            if let Some(clip) = clip {
+                let kept = match quad_of[t] {
+                    Some(q) => face_is_kept(&mesh.points, &surface.quads.corners[q as usize], clip),
+                    None => face_is_kept(&mesh.points, tri, clip),
+                };
+                if !kept {
+                    continue;
+                }
             }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
@@ -327,10 +352,15 @@ impl Scene {
     /// dihedral angle of its tetrahedron, and for a prism or a hexahedron
     /// of the layers the angle whose sine is its scaled Jacobian. With
     /// `opacity` below 1 the faces let what lies behind them show through.
+    /// The faces of the cells of the layers whose corners, in increasing
+    /// order and filled up with `u32::MAX`, are in `left_out` are not
+    /// drawn: something else draws them.
+    #[allow(clippy::too_many_arguments)]
     pub fn of_volume(
         &self,
         mesh: &VolumeMesh,
         neighbors: &[[u32; 4]],
+        left_out: &std::collections::HashSet<[u32; 4]>,
         axis: usize,
         value: f64,
         flip: bool,
@@ -571,7 +601,7 @@ impl Scene {
                     .any(|&other| other != c && kept_layer[other])
                     || tet_at.get(&key).is_some_and(|&t| kept[t])
                     || pyramid_at.get(&key).is_some_and(|&k| kept_pyramid[k]);
-                if shared {
+                if shared || left_out.contains(&key) {
                     continue;
                 }
                 let p: Vec<Vec3> = face.iter().map(|&k| local[k]).collect();
@@ -683,6 +713,15 @@ fn diagonal_corners(mesh: &TriMesh, quads: &Quads) -> Vec<Option<usize>> {
         }
     }
     corner
+}
+
+/// Whether a face with these corners is drawn where a picture is cut open
+/// at `clip`: an axis, a coordinate, and whether the larger coordinates
+/// are kept. The middle of the face decides.
+pub fn face_is_kept(points: &[[f64; 3]], corners: &[u32], clip: (usize, f64, bool)) -> bool {
+    let (axis, value, flip) = clip;
+    let sum: f64 = corners.iter().map(|&v| points[v as usize][axis]).sum();
+    (sum / (corners.len() as f64) < value) != flip
 }
 
 /// The colour for a tetrahedron whose smallest dihedral angle is `degrees`:
@@ -816,16 +855,16 @@ mod tests {
         let frame = Scene::new(&surface, &graph, Vec::new());
         let neighbors = neighbors_of(&mesh.tets);
         // With the cut beyond the mesh, the boundary is drawn: 6 faces.
-        let whole = frame.of_volume(&mesh, &neighbors, 0, 2.0, false, 1.0);
+        let whole = frame.of_volume(&mesh, &neighbors, &Default::default(), 0, 2.0, false, 1.0);
         assert_eq!(whole.surface.len(), 6 * 3);
         // Cut between the two, the one on the lower side is drawn whole:
         // its 4 faces, one of them where the other was taken away.
-        let half = frame.of_volume(&mesh, &neighbors, 0, 0.0, false, 1.0);
+        let half = frame.of_volume(&mesh, &neighbors, &Default::default(), 0, 0.0, false, 1.0);
         assert_eq!(half.surface.len(), 4 * 3);
-        let other = frame.of_volume(&mesh, &neighbors, 0, 0.0, true, 1.0);
+        let other = frame.of_volume(&mesh, &neighbors, &Default::default(), 0, 0.0, true, 1.0);
         assert_eq!(other.surface.len(), 4 * 3);
         // See-through, the same faces are drawn after everything else.
-        let glass = frame.of_volume(&mesh, &neighbors, 0, 0.0, false, 0.4);
+        let glass = frame.of_volume(&mesh, &neighbors, &Default::default(), 0, 0.0, false, 0.4);
         assert!(glass.surface.is_empty());
         assert_eq!(glass.transparent.len(), 4 * 3);
         assert_eq!(glass.transparent[0].color[3], 0.4);
@@ -868,7 +907,7 @@ mod tests {
         // Whole: the base as two triangles and three sides of the pyramid,
         // and three faces of the tetrahedron. The side they share is
         // inside.
-        let whole = frame.of_volume(&mesh, &neighbors, 1, 5.0, false, 1.0);
+        let whole = frame.of_volume(&mesh, &neighbors, &Default::default(), 1, 5.0, false, 1.0);
         assert_eq!(whole.surface.len(), (2 + 3 + 3) * 3);
         // The two triangles of the base have no line between them: one
         // barycentric coordinate is one at all their corners.
@@ -893,9 +932,10 @@ mod tests {
         }
         // Cut between the two (the middle of the tetrahedron is at
         // y = -0.25, that of the pyramid at 0.5): each is drawn whole.
-        let pyramid = frame.of_volume(&mesh, &neighbors, 1, 0.0, true, 1.0);
+        let pyramid = frame.of_volume(&mesh, &neighbors, &Default::default(), 1, 0.0, true, 1.0);
         assert_eq!(pyramid.surface.len(), (2 + 4) * 3);
-        let tetrahedron = frame.of_volume(&mesh, &neighbors, 1, 0.0, false, 1.0);
+        let tetrahedron =
+            frame.of_volume(&mesh, &neighbors, &Default::default(), 1, 0.0, false, 1.0);
         assert_eq!(tetrahedron.surface.len(), 4 * 3);
     }
 
@@ -933,14 +973,14 @@ mod tests {
         // triangles each), the third being shared with the hexahedron;
         // of the hexahedron its upper face and three sides; three faces
         // of the tetrahedron and four sides of the pyramid.
-        let whole = frame.of_volume(&mesh, &neighbors, 2, 5.0, false, 1.0);
+        let whole = frame.of_volume(&mesh, &neighbors, &Default::default(), 2, 5.0, false, 1.0);
         assert_eq!(whole.surface.len(), (1 + 2 * 2 + 2 * 4 + 3 + 4) * 3);
         // Cut below the layers, the tetrahedron and the pyramid are taken
         // away, and the lower faces of the layers show.
-        let layers = frame.of_volume(&mesh, &neighbors, 2, -1.1, true, 1.0);
+        let layers = frame.of_volume(&mesh, &neighbors, &Default::default(), 2, -1.1, true, 1.0);
         assert_eq!(layers.surface.len(), (2 + 2 * 2 + 2 * 5) * 3);
         // And the other way round the faces they stood on.
-        let rest = frame.of_volume(&mesh, &neighbors, 2, -1.1, false, 1.0);
+        let rest = frame.of_volume(&mesh, &neighbors, &Default::default(), 2, -1.1, false, 1.0);
         assert_eq!(rest.surface.len(), (4 + 2 + 4) * 3);
     }
 

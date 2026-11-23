@@ -230,9 +230,144 @@ fn most_normal(normals: &[Vec3]) -> (Vec3, f64) {
     best
 }
 
-/// The layers of a surface: every point, those of the surface first, and
-/// the cells.
-struct Layers {
+/// The layers of a surface before the rest of the region is filled
+/// (layers 8.1, steps 1 to 5): the cells, and where they could not be made
+/// as they are set.
+pub struct Layers {
+    /// The points of the surface, then those of the layers.
+    pub points: Vec<Vec3>,
+    pub prisms: Vec<[u32; 6]>,
+    pub hexahedra: Vec<[u32; 8]>,
+    /// The outer faces of the layers: the upper faces of their cells that
+    /// no other cell shares, by their corners.
+    pub tops: Vec<Vec<u32>>,
+    pub defects: LayerDefects,
+    /// What bounds the rest of the region.
+    outer: Outer,
+}
+
+/// A ridge and a patch beside it that must have a band from the ridge
+/// (layers 8.2) and has none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MissingBand {
+    /// The place of the ridge among the ridges of the surface mesh.
+    pub ridge: usize,
+    /// The number of the ridge, if the surface mesh tells it.
+    pub ridge_id: Option<u32>,
+    /// The patch that must have the layers on the surface.
+    pub patch: u32,
+    /// The patch whose layers of the volume mesh need them.
+    pub for_patch: u32,
+    /// What the layers on the surface must be: the first height and the
+    /// growth, and at least as many layers.
+    pub setting: LayerSetting,
+    /// What the patch has instead.
+    pub why: String,
+}
+
+impl MissingBand {
+    pub fn ridge_name(&self) -> String {
+        match self.ridge_id {
+            Some(id) => format!("ridge {id}"),
+            None => "a ridge".to_string(),
+        }
+    }
+}
+
+/// Where the layers could not be made as they are set (layers 8.1). The
+/// rest of the region is filled only when there is none.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayerDefects {
+    pub missing_bands: Vec<MissingBand>,
+    /// Points of the surface without a growth curve; the faces around
+    /// them have no cells.
+    pub no_curve: Vec<u32>,
+    /// Cells turned inside out: prisms by their place, hexahedra by
+    /// theirs after the number of prisms.
+    pub turned: Vec<u32>,
+    /// Sides of cells that neither another cell shares nor the surface
+    /// has, by their corners.
+    pub open_sides: Vec<Vec<u32>>,
+    /// Pairs of triangles of the outer faces and the surface that pass
+    /// through each other, by their corners.
+    pub cuts: Vec<[[u32; 3]; 2]>,
+    /// Why the outer faces and the rest of the surface do not close the
+    /// rest of the region, if they do not.
+    pub not_closed: Option<String>,
+}
+
+impl LayerDefects {
+    pub fn is_empty(&self) -> bool {
+        self.missing_bands.is_empty()
+            && self.no_curve.is_empty()
+            && self.turned.is_empty()
+            && self.open_sides.is_empty()
+            && self.cuts.is_empty()
+            && self.not_closed.is_none()
+    }
+
+    /// The defects in words: a line for every band that is missing, and
+    /// one for each other kind. `patch` names a patch, and `points` are
+    /// the points of the layers.
+    pub fn describe(&self, points: &[Vec3], patch: &dyn Fn(u32) -> String) -> Vec<String> {
+        let mut lines = Vec::new();
+        for band in &self.missing_bands {
+            lines.push(format!(
+                "{} must have layers on the surface along {} (first height {}, growth {}, \
+                 {} layers or more) for the layers of {}: {}",
+                patch(band.patch),
+                band.ridge_name(),
+                band.setting.first_height,
+                band.setting.growth,
+                band.setting.layers,
+                patch(band.for_patch),
+                band.why
+            ));
+        }
+        let at = |v: u32| points[v as usize];
+        if let Some(&v) = self.no_curve.first() {
+            lines.push(format!(
+                "{} points have no growth curve: no direction is seen from all the faces \
+                 around them, or the patches around them decide theirs differently (first: \
+                 at {:?})",
+                self.no_curve.len(),
+                at(v)
+            ));
+        }
+        if !self.turned.is_empty() {
+            lines.push(format!(
+                "{} elements are turned inside out: the layers are too thick for the shape \
+                 there, or for the edges of the surface",
+                self.turned.len()
+            ));
+        }
+        if let Some(side) = self.open_sides.first() {
+            lines.push(format!(
+                "{} sides of the layers are open: neither shared nor on the surface (first: \
+                 at {:?})",
+                self.open_sides.len(),
+                at(side[0])
+            ));
+        }
+        if let Some(pair) = self.cuts.first() {
+            lines.push(format!(
+                "the layers cut each other or the surface: {} pairs of faces pass through \
+                 each other (first: at {:?}); there is no room for layers this thick there",
+                self.cuts.len(),
+                at(pair[0][0])
+            ));
+        }
+        if let Some(why) = &self.not_closed {
+            lines.push(format!(
+                "the outer faces of the layers do not close the rest of the region: {why}"
+            ));
+        }
+        lines
+    }
+}
+
+/// What [`build`] makes: the cells before their outer faces are found.
+struct Built {
     points: Vec<Vec3>,
     prisms: Vec<[u32; 6]>,
     hexahedra: Vec<[u32; 8]>,
@@ -240,6 +375,9 @@ struct Layers {
     /// that is filled lies in front of the face of the surface it stands
     /// over.
     front: Vec<bool>,
+    missing_bands: Vec<MissingBand>,
+    no_curve: Vec<u32>,
+    turned: Vec<u32>,
 }
 
 /// A band (layers 8.2): the first `n` layers along a ridge on the patch
@@ -273,6 +411,9 @@ struct Builder<'a> {
     ridge_patches: Vec<Option<[u32; 2]>>,
     /// The curves that 8.2 and 8.4 decide, by patch and point.
     fixed: HashMap<(u32, u32), Option<Curve>>,
+    /// Points where the bands along two ridges give the faces of a patch
+    /// two curves: they have none (8.5).
+    broken: std::collections::BTreeSet<(u32, u32)>,
 }
 
 impl<'a> Builder<'a> {
@@ -453,7 +594,7 @@ fn build(
     surface: &SurfaceMesh,
     settings: &[Option<LayerSetting>],
     sides: &[[bool; 2]],
-) -> Result<Layers, Error> {
+) -> Result<Built, Error> {
     let mesh = &surface.mesh;
     let faces = surface_faces(surface);
     let mut b = Builder {
@@ -468,6 +609,7 @@ fn build(
         in_band: HashMap::new(),
         ridge_patches: Vec::new(),
         fixed: HashMap::new(),
+        broken: std::collections::BTreeSet::new(),
     };
     // Step 1: the side of every face with layers that is filled.
     for f in 0..b.faces.len() {
@@ -598,6 +740,16 @@ fn build(
         .filter(|&p| b.setting(p).is_some())
         .collect();
     layered.sort_unstable();
+    let mut missing_bands: Vec<MissingBand> = Vec::new();
+    let missing =
+        |b: &Builder, ridge: usize, patch: u32, for_patch: u32, why: Option<&String>| MissingBand {
+            ridge,
+            ridge_id: b.surface.ridge_ids.get(ridge).copied(),
+            patch,
+            for_patch,
+            setting: b.setting(for_patch).expect("a patch with layers"),
+            why: why.map_or_else(|| "it has none".to_string(), String::clone),
+        };
     // The ridges beside patches with layers: which of (a) and (b) of 8.2.
     let mut shared: Vec<usize> = Vec::new();
     for ridge in 0..surface.ridge_points.len() {
@@ -615,29 +767,29 @@ fn build(
             let mine = b.bands.contains_key(&(ridge, patch));
             if !theirs {
                 if b.setting(across).is_none() {
-                    return Err(Builder::refuse(
+                    // Nothing bears the side of the layers here: the grid
+                    // points of the ridge get curves as other points do.
+                    missing_bands.push(missing(
+                        &b,
+                        ridge,
+                        across,
                         patch,
-                        format!(
-                            "they end at {}, where patch {across} must have layers on the \
-                             surface, along the ridge, with the same first height and growth \
-                             and as many layers, to bear their side; {}",
-                            b.ridge_name(ridge),
-                            no_band[&(ridge, across)]
-                        ),
+                        no_band.get(&(ridge, across)),
                     ));
+                    continue;
                 }
                 if mine {
-                    return Err(Builder::refuse(
+                    // A band on one side alone makes no block: the ridge
+                    // is as one without bands.
+                    missing_bands.push(missing(
+                        &b,
+                        ridge,
                         across,
-                        format!(
-                            "at {} patch {patch} has layers on the surface for a block of \
-                             hexahedra, and this patch must have the same; {}",
-                            b.ridge_name(ridge),
-                            no_band[&(ridge, across)]
-                        ),
+                        patch,
+                        no_band.get(&(ridge, across)),
                     ));
-                }
-                if patch < across {
+                    shared.push(ridge);
+                } else if patch < across {
                     shared.push(ridge);
                 }
                 continue;
@@ -651,14 +803,9 @@ fn build(
                 if let Some(old) = b.on_ridge.insert((patch, g), curve.clone())
                     && old != *curve
                 {
-                    return Err(Builder::refuse(
-                        patch,
-                        format!(
-                            "at {:?} the layers on the surface along two ridges give the \
-                             point two growth curves",
-                            b.at(g)
-                        ),
-                    ));
+                    // The layers on the surface along two ridges give the
+                    // point two curves.
+                    b.broken.insert((patch, g));
                 }
             }
             if mine {
@@ -691,22 +838,35 @@ fn build(
     // points have one curve for both patches (8.2 (b)).
     for &ridge in &shared {
         let [p, q] = b.ridge_patches[ridge].expect("two patches");
+        let mut differ = false;
         for &g in &surface.ridge_points[ridge] {
-            if b.fixed_curve(p, g) != b.fixed_curve(q, g) {
-                return Err(Builder::refuse(
-                    p.min(q),
-                    format!(
-                        "{} between it and patch {} has no layers on the surface along it, \
-                         but at {:?} it ends in layers that do; set the same layers along \
-                         this ridge on both of its sides",
-                        b.ridge_name(ridge),
-                        p.max(q),
-                        b.at(g)
-                    ),
-                ));
+            let (mine, theirs) = (b.fixed_curve(p, g), b.fixed_curve(q, g));
+            if mine == theirs {
+                continue;
+            }
+            differ = true;
+            // Each patch keeps its own; one without takes the other's.
+            match (mine, theirs) {
+                (Some(curve), None) => b.fixed.insert((q, g), Some(curve)),
+                (None, Some(curve)) => b.fixed.insert((p, g), Some(curve)),
+                _ => None,
+            };
+        }
+        // The ridge ends in layers on the surface, and needs them along
+        // it on both of its sides.
+        if differ {
+            for (on, other) in [(p, q), (q, p)] {
+                if !missing_bands
+                    .iter()
+                    .any(|band| band.ridge == ridge && band.patch == on)
+                {
+                    missing_bands.push(missing(&b, ridge, on, other, no_band.get(&(ridge, on))));
+                }
             }
         }
     }
+    missing_bands.sort_by_key(|band| (band.ridge, band.patch));
+    let mut no_curve: std::collections::BTreeSet<u32> = b.broken.iter().map(|&(_, v)| v).collect();
     // The points with layers, and the setting at each.
     let with_layers: Vec<u32> = (0..mesh.points.len() as u32)
         .filter(|&v| !b.point_faces[v as usize].is_empty())
@@ -765,14 +925,9 @@ fn build(
     for (&v, &tilt) in free.iter().zip(&tilts) {
         let (d0, mu) = bases[v as usize].expect("a point with layers");
         if mu.partial_cmp(&0.0) != Some(Ordering::Greater) {
-            let patch = b.faces[b.point_faces[v as usize][0] as usize].patch;
-            return Err(Builder::refuse(
-                patch,
-                format!(
-                    "no direction at {:?} is seen from all the faces around the point",
-                    b.at(v)
-                ),
-            ));
+            // No direction is seen from all the faces around the point.
+            no_curve.insert(v);
+            continue;
         }
         let tilt = sub(tilt, scale(d0, dot(tilt, d0)));
         let step = scale(add(d0, tilt), 1.0 / mu);
@@ -802,14 +957,12 @@ fn build(
             }
         }
     }
-    let mut layers = Layers {
-        points: Vec::new(),
-        prisms: Vec::new(),
-        hexahedra: Vec::new(),
-        front: Vec::new(),
-    };
+    let mut prisms: Vec<[u32; 6]> = Vec::new();
+    let mut hexahedra: Vec<[u32; 8]> = Vec::new();
+    let mut prism_front = Vec::new();
     let mut hexahedron_front = Vec::new();
-    let mut turned: Vec<(u32, usize, Vec3)> = Vec::new();
+    // The cells turned inside out: whether a hexahedron, and its place.
+    let mut turned: Vec<(bool, u32)> = Vec::new();
     for &patch in &layered {
         for f in 0..b.faces.len() {
             if b.faces[f].patch != patch || skipped[f] {
@@ -821,22 +974,26 @@ fn build(
             if front {
                 corners.reverse();
             }
-            let curves: Option<Vec<Curve>> = corners
-                .iter()
-                .map(|&v| match b.fixed.get(&(patch, v)) {
+            let curve_at = |v: u32| {
+                if b.broken.contains(&(patch, v)) {
+                    return None;
+                }
+                match b.fixed.get(&(patch, v)) {
                     Some(Some(curve)) => Some(curve.clone()),
                     _ => own.get(&v).cloned(),
-                })
-                .collect();
-            let Some(curves) = curves else {
-                return Err(Builder::refuse(
-                    patch,
-                    format!(
-                        "at {:?} the layers of the patches around a point do not fit together",
-                        b.at(corners[0])
-                    ),
-                ));
+                }
             };
+            let curves: Vec<Option<Curve>> = corners.iter().map(|&v| curve_at(v)).collect();
+            // A face with a corner that has no curve gets no cells (8.5).
+            if curves.iter().any(Option::is_none) {
+                for (&v, curve) in corners.iter().zip(&curves) {
+                    if curve.is_none() {
+                        no_curve.insert(v);
+                    }
+                }
+                continue;
+            }
+            let curves: Vec<Curve> = curves.into_iter().flatten().collect();
             let n = b.setting(patch).expect("a patch with layers").layers as usize;
             for k in 1..=n {
                 let cell: Vec<u32> = curves
@@ -844,36 +1001,44 @@ fn build(
                     .map(|c| c[k - 1])
                     .chain(curves.iter().map(|c| c[k]))
                     .collect();
-                let fine = if let Ok(prism) = <[u32; 6]>::try_from(&cell[..]) {
-                    layers.prisms.push(prism);
-                    layers.front.push(front);
-                    prism_positive(&b.points, &prism)
+                if let Ok(prism) = <[u32; 6]>::try_from(&cell[..]) {
+                    if !prism_positive(&b.points, &prism) {
+                        turned.push((false, prisms.len() as u32));
+                    }
+                    prisms.push(prism);
+                    prism_front.push(front);
                 } else {
                     let hexahedron = <[u32; 8]>::try_from(&cell[..]).expect("eight corners");
-                    layers.hexahedra.push(hexahedron);
+                    if !hexahedron_positive(&b.points, &hexahedron) {
+                        turned.push((true, hexahedra.len() as u32));
+                    }
+                    hexahedra.push(hexahedron);
                     hexahedron_front.push(front);
-                    hexahedron_positive(&b.points, &hexahedron)
-                };
-                if !fine {
-                    turned.push((patch, k, b.at(cell[0])));
                 }
             }
         }
     }
-    if let Some(&(patch, k, at)) = turned.first() {
-        return Err(Builder::refuse(
-            patch,
-            format!(
-                "{} of their elements would be turned inside out (first: in layer {k}, at \
-                 {at:?}); the layers are too thick for the shape there, or for the edges of \
-                 the surface",
-                turned.len()
-            ),
-        ));
-    }
-    layers.front.extend(hexahedron_front);
-    layers.points = b.points;
-    Ok(layers)
+    let mut turned: Vec<u32> = turned
+        .into_iter()
+        .map(|(hexahedron, k)| {
+            if hexahedron {
+                prisms.len() as u32 + k
+            } else {
+                k
+            }
+        })
+        .collect();
+    turned.sort_unstable();
+    prism_front.extend(hexahedron_front);
+    Ok(Built {
+        points: b.points,
+        prisms,
+        hexahedra,
+        front: prism_front,
+        missing_bands,
+        no_curve: no_curve.into_iter().collect(),
+        turned,
+    })
 }
 
 /// The tilts of the points `free`, in their order (layers 8.3): harmonic
@@ -1011,8 +1176,10 @@ struct Outer {
     /// two at a face of the surface.
     wrong: usize,
     /// The faces of cells in it that are not the upper face of their
-    /// cell: a corner of each.
-    sides: Vec<u32>,
+    /// cell, by their corners.
+    sides: Vec<Vec<u32>>,
+    /// The faces of cells in it that are the upper face of their cell.
+    tops: Vec<Vec<u32>>,
 }
 
 fn outer_surface(
@@ -1088,9 +1255,12 @@ fn outer_surface(
         }
     }
     let mut sides = Vec::new();
+    let mut tops = Vec::new();
     for (cell, slot, mut corners) in open {
         if slot != 1 {
-            sides.push(corners[0]);
+            sides.push(corners.clone());
+        } else {
+            tops.push(corners.clone());
         }
         // As the faces of the surface go round: with the filled region in
         // front of them where it is in front of the face the cell stands
@@ -1143,7 +1313,157 @@ fn outer_surface(
         number,
         wrong,
         sides,
+        tops,
     }
+}
+
+/// As [`make_layers_watched`], without anyone watching.
+pub fn make_layers(
+    surface: &SurfaceMesh,
+    patch_layers: &[Option<LayerSetting>],
+) -> Result<Layers, Error> {
+    make_layers_watched(surface, patch_layers, &mut |_| true)
+}
+
+/// Make the layers of prisms and hexahedra on the patches of `surface`
+/// that have a setting in `patch_layers`, one entry for every patch
+/// (theory: layers 8.1, the step that makes the layers).
+///
+/// Where the layers cannot be made as they are set, the cells that can be
+/// made are made all the same, and [`Layers::defects`] tells where: the
+/// rest is filled only when there are none ([`fill_layers_watched`]). A
+/// patch that cannot have layers at all, or whose layers differ from
+/// those of a patch beside it, is refused with [`Error::Patches`].
+pub fn make_layers_watched(
+    surface: &SurfaceMesh,
+    patch_layers: &[Option<LayerSetting>],
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<Layers, Error> {
+    for setting in patch_layers.iter().flatten() {
+        setting.check()?;
+    }
+    check_input(&surface.mesh)?;
+    // Step 1: the side of every face that is filled.
+    let sides = if patch_layers.iter().all(Option::is_none) {
+        Vec::new()
+    } else {
+        triangle_sides(&surface.mesh, watch)?
+    };
+    let built = build(surface, patch_layers, &sides)?;
+    // Step 5: what bounds the rest.
+    let outer = outer_surface(
+        surface,
+        &built.points,
+        &built.prisms,
+        &built.hexahedra,
+        &built.front,
+    );
+    let not_closed = if outer.wrong > 0 {
+        Some(format!(
+            "{} faces belong to more elements than they can",
+            outer.wrong
+        ))
+    } else {
+        check_input(&outer.mesh).err().map(|e| e.to_string())
+    };
+    let cuts = intersecting_triangles(&outer.mesh)
+        .into_iter()
+        .map(|pair| {
+            pair.map(|t| outer.mesh.triangles[t as usize].map(|v| outer.number[v as usize]))
+        })
+        .collect();
+    Ok(Layers {
+        points: built.points,
+        prisms: built.prisms,
+        hexahedra: built.hexahedra,
+        tops: outer.tops.clone(),
+        defects: LayerDefects {
+            missing_bands: built.missing_bands,
+            no_curve: built.no_curve,
+            turned: built.turned,
+            open_sides: outer.sides.clone(),
+            cuts,
+            not_closed,
+        },
+        outer,
+    })
+}
+
+impl Layers {
+    /// The least scaled Jacobian of the cells (layers 7.2), if there are
+    /// any.
+    pub fn min_scaled_jacobian(&self) -> Option<f64> {
+        self.prisms
+            .iter()
+            .map(|p| prism_scaled_jacobian(&self.points, p))
+            .chain(
+                self.hexahedra
+                    .iter()
+                    .map(|h| hexahedron_scaled_jacobian(&self.points, h)),
+            )
+            .min_by(f64::total_cmp)
+    }
+
+    /// The cells alone as a volume mesh, for writing them out and looking
+    /// at them: the rest of the region is not filled.
+    pub fn cells(&self) -> VolumeMesh {
+        VolumeMesh {
+            points: self.points.clone(),
+            tets: Vec::new(),
+            depth: Vec::new(),
+            pyramids: Vec::new(),
+            prisms: self.prisms.clone(),
+            hexahedra: self.hexahedra.clone(),
+        }
+    }
+}
+
+/// As [`fill_layers_watched`], without anyone watching.
+pub fn fill_layers(layers: &Layers, options: &VolumeOptions) -> Result<VolumeMesh, Error> {
+    fill_layers_watched(layers, options, &mut |_| true)
+}
+
+/// Fill the rest of the region that `layers` leave, with pyramids and
+/// tetrahedra (theory: layers 8.1, the step that fills; 8.6). Layers with
+/// defects are refused.
+///
+/// The points of the result are those of the surface, then the points of
+/// the layers, then the apexes of the pyramids and the points added
+/// inside.
+pub fn fill_layers_watched(
+    layers: &Layers,
+    options: &VolumeOptions,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<VolumeMesh, Error> {
+    check_options(options)?;
+    if !layers.defects.is_empty() {
+        let lines = layers
+            .defects
+            .describe(&layers.points, &|patch| format!("patch {patch}"));
+        return Err(Error::Failed(format!(
+            "the layers cannot be made as they are set, and the rest is not filled: {}",
+            lines.join("; ")
+        )));
+    }
+    let outer = &layers.outer;
+    let inner = fill_with_quads_watched(&outer.mesh, &outer.quads, options, watch)?;
+    // All the points: those of the surface and of the layers, then what
+    // the rest added.
+    let first_new = layers.points.len() as u32;
+    let global = |v: u32| match outer.number.get(v as usize) {
+        Some(&number) => number,
+        None => first_new + (v - outer.number.len() as u32),
+    };
+    let mut points = layers.points.clone();
+    points.extend_from_slice(&inner.points[outer.number.len()..]);
+    Ok(VolumeMesh {
+        points,
+        tets: inner.tets.iter().map(|t| t.map(global)).collect(),
+        depth: inner.depth,
+        pyramids: inner.pyramids.iter().map(|p| p.map(global)).collect(),
+        prisms: layers.prisms.clone(),
+        hexahedra: layers.hexahedra.clone(),
+    })
 }
 
 /// As [`fill_with_layers_watched`], without anyone watching.
@@ -1158,13 +1478,9 @@ pub fn fill_with_layers(
 /// Fill the region enclosed by `surface` with layers of prisms and
 /// hexahedra on the patches that have a setting in `patch_layers`, one
 /// entry for every patch, and with pyramids and tetrahedra in the rest
-/// (theory: layers 8). Without a setting this is
+/// (theory: layers 8): [`make_layers_watched`] and then
+/// [`fill_layers_watched`]. Without a setting this is
 /// [`fill_with_quads_watched`].
-///
-/// The points of the result are those of the surface, then the points of
-/// the layers, then the apexes of the pyramids and the points added
-/// inside. A patch whose layers cannot be made as they are set is refused
-/// with [`Error::Patches`].
 pub fn fill_with_layers_watched(
     surface: &SurfaceMesh,
     patch_layers: &[Option<LayerSetting>],
@@ -1174,68 +1490,9 @@ pub fn fill_with_layers_watched(
     if patch_layers.iter().all(Option::is_none) {
         return fill_with_quads_watched(&surface.mesh, &surface.quads, options, watch);
     }
-    for setting in patch_layers.iter().flatten() {
-        setting.check()?;
-    }
-    check_input(&surface.mesh)?;
     check_options(options)?;
-    // Step 1: the side of every face that is filled.
-    let sides = triangle_sides(&surface.mesh, watch)?;
-    let layers = build(surface, patch_layers, &sides)?;
-    // Step 5: what bounds the rest.
-    let outer = outer_surface(
-        surface,
-        &layers.points,
-        &layers.prisms,
-        &layers.hexahedra,
-        &layers.front,
-    );
-    if outer.wrong > 0 {
-        return Err(Error::Failed(format!(
-            "the layers do not fit together: {} faces belong to more elements than they can",
-            outer.wrong
-        )));
-    }
-    if let Some(&v) = outer.sides.first() {
-        return Err(Error::Failed(format!(
-            "the layers are open at their side: {} faces of their sides are neither shared \
-             nor on the surface (first: at {:?})",
-            outer.sides.len(),
-            layers.points[v as usize]
-        )));
-    }
-    check_input(&outer.mesh).map_err(|e| {
-        Error::Failed(format!(
-            "the outer faces of the layers do not close the rest of the region: {e}"
-        ))
-    })?;
-    let cuts = intersecting_triangles(&outer.mesh);
-    if let Some(pair) = cuts.first() {
-        let at = outer.mesh.points[outer.mesh.triangles[pair[0] as usize][0] as usize];
-        return Err(Error::Failed(format!(
-            "the layers cut each other or the surface: {} pairs of faces pass through each \
-             other (first: at {at:?}); there is no room for layers this thick there",
-            cuts.len()
-        )));
-    }
-    let inner = fill_with_quads_watched(&outer.mesh, &outer.quads, options, watch)?;
-    // All the points: those of the surface and of the layers, then what
-    // the rest added.
-    let first_new = layers.points.len() as u32;
-    let global = |v: u32| match outer.number.get(v as usize) {
-        Some(&number) => number,
-        None => first_new + (v - outer.number.len() as u32),
-    };
-    let mut points = layers.points;
-    points.extend_from_slice(&inner.points[outer.number.len()..]);
-    Ok(VolumeMesh {
-        points,
-        tets: inner.tets.iter().map(|t| t.map(global)).collect(),
-        depth: inner.depth,
-        pyramids: inner.pyramids.iter().map(|p| p.map(global)).collect(),
-        prisms: layers.prisms,
-        hexahedra: layers.hexahedra,
-    })
+    let layers = make_layers_watched(surface, patch_layers, watch)?;
+    fill_layers_watched(&layers, options, watch)
 }
 
 /// Measure a volume mesh with layers against the surface and the options
@@ -1683,25 +1940,48 @@ mod tests {
         );
     }
 
-    // Layers 8.9 (required): layers that end where nothing bears their
-    // side are refused.
+    // Layers 8.9 (required): where nothing bears the side of layers, the
+    // layers are made with the bands that are missing and their open
+    // sides told, and the rest is not filled.
     #[test]
-    fn layers_without_a_side_to_end_on_are_refused() {
+    fn layers_without_a_side_to_end_on_are_defects() {
         let mut case = Case::new(cube(), 0.25);
         let bottom = case.patch(|p| p[2] == 0.0);
-        case.layers[bottom as usize] = Some(setting(0.02, 1.5, 3));
-        let Err(Error::Patches(patches)) = case.fill().map(|_| ()) else {
-            panic!("refused");
-        };
-        assert_eq!(patches[0].0, bottom);
-        assert!(patches[0].1.contains("must have layers on the surface"));
+        let layers = setting(0.02, 1.5, 3);
+        case.layers[bottom as usize] = Some(layers);
+        let surface = case.surface();
+        let made = make_layers(&surface, &case.layers).unwrap();
+        // The cells are made all the same: three on every triangle.
+        let triangles = surface
+            .triangle_patch
+            .iter()
+            .filter(|&&patch| patch == bottom)
+            .count();
+        assert_eq!(made.prisms.len(), 3 * triangles);
+        // A band is missing on each of the four patches around, and the
+        // sides of the layers are open there.
+        let bands = &made.defects.missing_bands;
+        assert_eq!(bands.len(), 4);
+        assert!(bands.iter().all(|band| band.for_patch == bottom
+            && band.patch != bottom
+            && band.setting == layers
+            && band.why == "it has none"));
+        assert!(!made.defects.open_sides.is_empty());
+        assert!(made.defects.turned.is_empty());
+        // The rest is not filled.
+        let error = fill_layers(&made, &VolumeOptions::default())
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must have layers on the surface"), "{error}");
+        assert!(case.fill().is_err());
     }
 
     // Layers 8.9 (required): layers from two faces that meet in the
-    // middle are refused. Here they are those around two cubes that
-    // stand closer than the layers are thick.
+    // middle are a defect, and the rest is not filled. Here they are
+    // those around two cubes that stand closer than the layers are thick.
     #[test]
-    fn layers_that_run_into_each_other_are_refused() {
+    fn layers_that_run_into_each_other_are_defects() {
         let first = moved(block([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
         let second = moved(block([1.0, 1.0, 1.0]), [2.2, 1.0, 1.0]);
         let mut case = Case::new(both(both(block([4.2, 3.0, 3.0]), first), second), 0.5);
@@ -1713,6 +1993,10 @@ mod tests {
                 case.layers[patch] = Some(layers);
             }
         }
+        let made = make_layers(&case.surface(), &case.layers).unwrap();
+        assert!(!made.prisms.is_empty());
+        assert!(!made.defects.cuts.is_empty());
+        assert!(made.defects.turned.is_empty() && made.defects.open_sides.is_empty());
         let error = case.fill().map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("cut each other"), "{error}");
     }
@@ -1795,22 +2079,58 @@ mod tests {
         }
     }
 
-    // Layers 8.9 (required): layers thicker than a hollow is wide are
-    // refused, with the place.
+    // Layers 8.9 (required): layers thicker than a hollow is wide have
+    // cells turned inside out, which are told, and the rest is not filled.
     #[test]
-    fn layers_too_thick_for_a_hollow_are_refused() {
+    fn layers_too_thick_for_a_hollow_are_defects() {
         use crate::primitive::sphere_surface;
         let mut case = Case::new(sphere_surface([0.0; 3], 0.5, 3).unwrap(), 0.2);
         case.layers[0] = Some(setting(0.2, 1.0, 3));
-        let patches = match case.fill().map(|r| r.2) {
-            Err(Error::Patches(patches)) => patches,
-            other => panic!("not refused: {other:?}"),
-        };
+        let made = make_layers(&case.surface(), &case.layers).unwrap();
+        // Every cell is made, and those turned inside out are told.
+        assert!(!made.defects.turned.is_empty());
         assert!(
-            patches[0].1.contains("turned inside out"),
-            "{}",
-            patches[0].1
+            made.defects
+                .turned
+                .iter()
+                .all(|&cell| (cell as usize) < made.prisms.len())
         );
+        let error = case.fill().map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains("turned inside out"), "{error}");
+    }
+
+    // Layers 8.1: layers without defects are filled in two steps as in
+    // one.
+    #[test]
+    fn the_two_steps_make_what_one_makes() {
+        let mut case = Case::new(cube(), 0.25);
+        let bottom = case.patch(|p| p[2] == 0.0);
+        let layers = setting(0.02, 1.5, 3);
+        case.layers[bottom as usize] = Some(layers);
+        case.bands_around(bottom, layers);
+        let surface = case.surface();
+        let options = VolumeOptions::default();
+        let made = make_layers(&surface, &case.layers).unwrap();
+        assert!(made.defects.is_empty());
+        assert!(made.min_scaled_jacobian().unwrap() > 0.5);
+        // The outer faces are as many as the faces the layers stand on.
+        let below = surface
+            .faces()
+            .iter()
+            .filter(|face| {
+                let t = match face {
+                    Face::Triangle(t) => *t,
+                    Face::Quad(q) => surface.quads.triangles[*q as usize][0],
+                };
+                surface.triangle_patch[t as usize] == bottom
+            })
+            .count();
+        assert_eq!(made.tops.len(), below);
+        let filled = fill_layers(&made, &options).unwrap();
+        let at_once = fill_with_layers(&surface, &case.layers, &options).unwrap();
+        assert_eq!(filled.points, at_once.points);
+        assert_eq!(filled.tets, at_once.tets);
+        assert_eq!(filled.prisms, at_once.prisms);
     }
 
     // Layers 8.9 (required): the same twice.

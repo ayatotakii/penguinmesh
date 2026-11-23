@@ -992,7 +992,7 @@ pub(super) enum LayerCorner {
 }
 
 /// The layers made on one side of a ridge (theory: layers 5.2, L5).
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SideLayers {
     /// The number of the ridge.
     pub ridge: u32,

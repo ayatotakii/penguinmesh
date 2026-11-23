@@ -24,7 +24,7 @@ use crate::action::Action;
 /// The colour that marks layers in the panels.
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
-use crate::document::{Document, Generated, MIN_OPACITY, RATIO_RANGE};
+use crate::document::{Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
     Icon, MeshState, eye, icon, padlock, primary_button, state_dot, step, turn_button,
@@ -87,7 +87,10 @@ impl Mode {
                 "The ridges: detect, draw and delete them, and divide them into grid segments."
             }
             Mode::Surface => "The surface mesh: triangles on the patches between the ridges.",
-            Mode::Volume => "The volume mesh: tetrahedra in the region the surfaces enclose.",
+            Mode::Volume => {
+                "The volume mesh: layers of prisms and hexahedra on patches, and tetrahedra \
+                 in the rest of the region the surfaces enclose."
+            }
         }
     }
 }
@@ -312,6 +315,14 @@ impl App {
             document.project().parts.len(),
             document.graph.ridges.len()
         );
+        // The surface mesh that was saved with the project (ADR 0016).
+        if let Some(generated) = &document.generated {
+            self.journal.note(&format!(
+                "surface mesh: {} triangles, {} points, as saved with the project",
+                generated.check.triangles, generated.check.points
+            ));
+            self.message += ", with its surface mesh as it was saved";
+        }
         if let Some(problem) = &document.ridge_problem {
             self.journal
                 .note(&format!("the ridges break the rules: {problem}"));
@@ -479,9 +490,10 @@ impl App {
     }
 
     /// Whether clicks in the view and Ctrl+A pick patches: in the Surface
-    /// step, and with the Select tool of the Ridges step set to them.
+    /// and Volume steps, and with the Select tool of the Ridges step set
+    /// to them.
     fn picks_patches(&self) -> bool {
-        self.mode == Mode::Surface
+        matches!(self.mode, Mode::Surface | Mode::Volume)
             || (self.mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches)
     }
 
@@ -747,7 +759,7 @@ impl App {
             Mode::Ridges if self.select_patches => vec![&patches, &ridges],
             Mode::Ridges => vec![&ridges, &patches],
             Mode::Surface => vec![&patches, &ridges],
-            Mode::Volume => vec![],
+            Mode::Volume => vec![&patches],
         };
         kinds
             .into_iter()
@@ -2029,16 +2041,6 @@ impl App {
                 self.patch_anchor = None;
             }
             ui.separator();
-            if let Some(e) = patch_layers_ui(
-                ui,
-                document,
-                &patches,
-                &mut self.patch_layer_setting,
-                &mut settled,
-            ) {
-                self.message = self.messages.fail("Could not set the layers", e);
-            }
-            ui.separator();
             ui.horizontal(|ui| {
                 let generating = document.is_generating();
                 if primary_button(ui, "Generate", !generating)
@@ -2217,6 +2219,37 @@ impl App {
             }
         }
         if mode == Mode::Volume {
+            // The layers first, as they are made first.
+            let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
+                .into_iter()
+                .collect();
+            let done = volume_layers_ui(
+                ui,
+                document,
+                &patches,
+                &mut self.patch_layer_setting,
+                &mut settled,
+            );
+            if done.clear {
+                self.patch_triangles.clear();
+                self.patch_anchor = None;
+            }
+            if done.changed {
+                // What is being worked on is shown: the layers, on the
+                // surface mesh.
+                self.show_volume = false;
+                self.show_surface = document.generated.is_some();
+            }
+            match done.message {
+                Some(Ok(message)) => self.message = message,
+                Some(Err(e)) => self.message = self.messages.fail("Could not set the layers", e),
+                None => {}
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Fill");
+                ui.weak("the rest of the region");
+            });
             ui.horizontal(|ui| {
             let mut limited = document.volume_max_size.is_some();
             ui.checkbox(&mut limited, "Largest edge").on_hover_text(
@@ -2252,10 +2285,27 @@ impl App {
             });
             ui.horizontal(|ui| {
                 let filling = document.is_filling();
-                let ready = document.generated.is_some() && !document.is_generating();
-                if primary_button(ui, "Generate", ready && !filling)
-                    .on_hover_text("Fill the region enclosed by the surface mesh with tetrahedra.")
-                    .on_disabled_hover_text("Generate the surface mesh first.")
+                let ready = document.generated.is_some()
+                    && !document.is_generating()
+                    && !document.surface_is_stale();
+                // Layers that cannot be made as they are set are put right
+                // first.
+                let layers_fit = document.layers_problem.is_none()
+                    && document
+                        .layers
+                        .as_ref()
+                        .is_none_or(|layers| layers.defects.is_empty());
+                let why_not = if !ready {
+                    "Generate the surface mesh first."
+                } else {
+                    "The layers cannot be made as they are set: see Layers above."
+                };
+                if primary_button(ui, "Generate", ready && layers_fit && !filling)
+                    .on_hover_text(
+                        "Fill the region enclosed by the surface mesh, outside the layers, \
+                         with tetrahedra, and with a pyramid on every quadrilateral.",
+                    )
+                    .on_disabled_hover_text(why_not)
                     .clicked()
                 {
                     self.message = match document.start_volume() {
@@ -2366,6 +2416,12 @@ impl App {
                     .volume_is_stale()
                     .then_some("Out of date: the surface mesh has changed since.");
                 result_box(ui, "volume result", &rows, problem.or(stale));
+            } else if !document.is_filling() {
+                ui.weak("Not generated yet.");
+            }
+            // The volume mesh and the layers before it are cut open at
+            // the same place.
+            if document.volume.is_some() || document.generated.is_some() {
                 ui.separator();
                 ui.strong("Clip");
                 let mut cut = document.cut();
@@ -2375,16 +2431,17 @@ impl App {
                         ui.radio_value(&mut cut.axis, axis, name);
                     }
                     ui.checkbox(&mut cut.flip, "Invert")
-                        .on_hover_text("Keep the tetrahedra on the other side of the plane.");
+                        .on_hover_text("Keep the cells on the other side of the plane.");
                 });
                 // The slider takes the whole width: the place is easier to set.
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = ui.available_width();
                     ui.add(egui::Slider::new(&mut cut.position, 0.0..=1.0).show_value(false))
                         .on_hover_text(
-                            "Where the mesh is clipped. Tetrahedra are shown whole; the colour \
-                             tells their smallest dihedral angle: red near 0°, yellow at 30°, \
-                             green from 70°.",
+                            "Where the mesh is clipped. Cells are shown whole; the colour \
+                             tells the smallest dihedral angle of a tetrahedron: red near 0°, \
+                             yellow at 30°, green from 70°. For a prism or a hexahedron of the \
+                             layers it tells the angle whose sine is the scaled Jacobian.",
                         );
                 });
                 if let Some(at) = document.cut_coordinate() {
@@ -2396,13 +2453,11 @@ impl App {
                         egui::Slider::new(&mut cut.opacity, MIN_OPACITY..=1.0).show_value(false),
                     )
                     .on_hover_text(
-                        "How much the volume mesh hides what lies behind it: \
-                         to the right it hides everything.",
+                        "How much the cells hide what lies behind them: \
+                         to the right they hide everything.",
                     );
                 });
                 document.set_cut(cut);
-            } else if !document.is_filling() {
-                ui.weak("Not generated yet.");
             }
         }
         if mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches {
@@ -2740,7 +2795,9 @@ impl App {
                     (Mode::Ridges, Tool::Select) => {
                         "Click / drag: select · Shift: add · Delete: remove · "
                     }
-                    (Mode::Surface, _) => "Click / drag: select patches · Shift: add · ",
+                    (Mode::Surface | Mode::Volume, _) => {
+                        "Click / drag: select patches · Shift: add · "
+                    }
                     (Mode::Geometry, _) if self.pick_faces => {
                         "Click: select connected faces · Shift: add · Delete: remove them · "
                     }
@@ -2753,7 +2810,6 @@ impl App {
                         "Point at an edge: line run on from it · Click: add ridge · \
                          Alt: straight, whatever the creases · "
                     }
-                    _ => "",
                 };
                 ui.weak(format!(
                     "{hint}Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
@@ -2812,10 +2868,10 @@ impl App {
         let pickable = self.picture() != Picture::VolumeMesh;
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
-        // In the Surface step, and with the Select tool of the Ridges step,
-        // a left drag draws a selection rectangle.
+        // In the Surface and Volume steps, and with the Select tool of the
+        // Ridges step, a left drag draws a selection rectangle.
         let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
-            || (self.mode == Mode::Surface && pickable);
+            || (matches!(self.mode, Mode::Surface | Mode::Volume) && pickable);
         if response.drag_started_by(egui::PointerButton::Primary) && selecting && !ctrl {
             self.box_start = response.interact_pointer_pos();
         }
@@ -2836,7 +2892,11 @@ impl App {
 
         // Tools.
         let mut finish = false;
+        // In the Volume step the surface mesh is cut open: what is cut
+        // away is not picked.
+        let cut_open = self.mode == Mode::Volume && self.picture() == Picture::SurfaceMesh;
         if let Some(document) = &mut self.document {
+            let clip = cut_open.then(|| document.surface_clip()).flatten();
             let pointer = response
                 .hover_pos()
                 .filter(|_| !response.dragged())
@@ -2845,6 +2905,7 @@ impl App {
                     scene: &document.scene,
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
                     view_size,
+                    clip,
                 });
             let tool = (self.mode == Mode::Ridges).then_some(self.tool);
             match tool {
@@ -2904,7 +2965,7 @@ impl App {
                             None => "No part selected".into(),
                         };
                     }
-                    if self.mode == Mode::Surface && pickable {
+                    if matches!(self.mode, Mode::Surface | Mode::Volume) && pickable {
                         if response.clicked() {
                             let triangle = pointer
                                 .as_ref()
@@ -2931,6 +2992,7 @@ impl App {
                                     scene: &document.scene,
                                     position: local(end),
                                     view_size,
+                                    clip,
                                 };
                                 let seen = pick_patches_in_rect(
                                     document.mesh(),
@@ -3004,6 +3066,7 @@ impl App {
                                 scene: &document.scene,
                                 position: local(end),
                                 view_size,
+                                clip,
                             };
                             if patches {
                                 let seen = if pickable {
@@ -3152,14 +3215,20 @@ impl App {
             // their faces lie on each other too.
             let both =
                 picture == Picture::VolumeMesh && self.show_surface && document.generated.is_some();
-            let scene_key = (document.scene_version, picture, both);
+            // In the Volume step, the layers of the volume mesh are drawn
+            // on the surface mesh they stand on.
+            let layered = layers_shown(self.mode, picture, document);
+            let cut = (self.mode == Mode::Volume && picture == Picture::SurfaceMesh)
+                .then(|| document.cut_surface())
+                .flatten();
+            let scene_key = (document.scene_version, picture, both || cut.is_some());
             if view.scene_version != Some(scene_key) {
                 let shown = match (picture, &document.volume, &document.generated) {
                     (Picture::VolumeMesh, Some(volume), Some(generated)) if both => {
                         &volume.scene.with_faces_of(&generated.scene)
                     }
                     (Picture::VolumeMesh, Some(volume), _) => &volume.scene,
-                    (Picture::SurfaceMesh, _, Some(generated)) => &generated.scene,
+                    (Picture::SurfaceMesh, _, Some(generated)) => cut.unwrap_or(&generated.scene),
                     _ => &document.scene,
                 };
                 view.renderer.set_scene(&render_state.device, shown);
@@ -3191,6 +3260,7 @@ impl App {
                     &self.preview,
                     self.hovered_target.map(|(target, _)| target),
                     &fewer,
+                    layered,
                 );
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
@@ -3315,7 +3385,7 @@ impl App {
     fn capture_window(&mut self, ui: &egui::Ui) {
         let Some(capture) = &self.capture else { return };
         // Wait for a surface mesh that is still being generated.
-        let busy = |d: &Document| d.is_generating() || d.is_filling();
+        let busy = |d: &Document| d.is_generating() || d.is_filling() || d.is_layering();
         if self.volume_wanted || self.document.as_ref().is_some_and(busy) {
             ui.ctx().request_repaint();
             return;
@@ -3391,6 +3461,11 @@ impl eframe::App for App {
                     }
                     Err(e) => self.message = self.messages.fail("Volume mesh failed", e),
                 }
+            }
+            document.poll_layers();
+            if document.is_layering() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(30));
             }
             if document.is_generating() || document.is_filling() {
                 ui.ctx()
@@ -3667,6 +3742,7 @@ fn draw_marks(
     preview: &[u32],
     hovered: Option<PointOrEdge>,
     fewer: &[[f64; 3]],
+    layers: Option<&GeneratedLayers>,
 ) -> (Vec<LineInstance>, Vec<PointInstance>) {
     let local = |point: u32| {
         document
@@ -3681,10 +3757,15 @@ fn draw_marks(
             position: local(point),
             kind: PointInstance::MARKER,
         })
-        .chain(fewer.iter().map(|&p| PointInstance {
-            position: document.scene.to_local(p).to_array(),
-            kind: PointInstance::MARKER,
-        }))
+        .chain(
+            fewer
+                .iter()
+                .chain(layers.iter().flat_map(|layers| &layers.defect_points))
+                .map(|&p| PointInstance {
+                    position: document.scene.to_local(p).to_array(),
+                    kind: PointInstance::MARKER,
+                }),
+        )
         .collect();
     let line = |segment: &[u32], ridge: f32| LineInstance {
         a: local(segment[0]),
@@ -3710,8 +3791,27 @@ fn draw_marks(
                 .chain(edge.as_ref().map(|edge| edge.as_slice()))
                 .map(|segment| line(segment, LineInstance::PREVIEW)),
         )
+        // Where the layers of the volume mesh cannot be made as set.
+        .chain(
+            layers
+                .iter()
+                .flat_map(|layers| &layers.defect_lines)
+                .map(|&[a, b]| LineInstance {
+                    a: document.scene.to_local(a).to_array(),
+                    b: document.scene.to_local(b).to_array(),
+                    ridge: LineInstance::DEFECT,
+                }),
+        )
         .collect();
     (lines, points)
+}
+
+/// The layers of the volume mesh, if the 3D view shows them: in the
+/// Volume step, on the surface mesh.
+fn layers_shown(mode: Mode, picture: Picture, document: &Document) -> Option<&GeneratedLayers> {
+    (mode == Mode::Volume && picture == Picture::SurfaceMesh)
+        .then_some(document.layers.as_ref())
+        .flatten()
 }
 
 /// The grid points where fewer layers were made than set (theory: layers
@@ -4068,6 +4168,160 @@ fn method_label(method: PatchMethod) -> &'static str {
 /// The layers of the volume mesh on the selected patches (theory: layers
 /// 7.1): ticked to have them, with values that apply to all the selected
 /// patches that do. Returns what went wrong, if anything did.
+/// What the panel of the layers of the volume mesh did.
+#[derive(Default)]
+struct LayersDone {
+    /// The selection of patches is to be taken away.
+    clear: bool,
+    /// The layers were set, or what they stand on was.
+    changed: bool,
+    /// What to tell in the status bar: what was done, or why it was not.
+    message: Option<Result<String, String>>,
+}
+
+/// The layers of the volume mesh in the Volume step (theory: layers 8.1):
+/// the selected patches and their settings, the layers as they are made
+/// from them, and where they cannot be made as they are set.
+fn volume_layers_ui(
+    ui: &mut egui::Ui,
+    document: &mut Document,
+    patches: &[usize],
+    fresh: &mut Option<LayerSetting>,
+    settled: &mut bool,
+) -> LayersDone {
+    let mut done = LayersDone::default();
+    ui.horizontal(|ui| {
+        ui.strong("Layers");
+        ui.weak("prisms and hexahedra on patches");
+    });
+    // What is selected, in one line whatever it is.
+    ui.horizontal(|ui| {
+        let what = match patches {
+            [] => "No patch selected: click one in the 3D view.".to_string(),
+            [one] => document.patch_name(*one),
+            many => format!(
+                "{} patches: {}",
+                many.len(),
+                many.iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        ui.add(egui::Label::new(what).truncate());
+        if !patches.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Clear")
+                    .on_hover_text("Take the selection away (Esc).")
+                    .clicked()
+                {
+                    done.clear = true;
+                }
+            });
+        }
+    });
+    let before: Vec<Option<LayerSetting>> =
+        patches.iter().map(|&p| document.patch_layers(p)).collect();
+    if let Some(e) = patch_layers_ui(ui, document, patches, fresh, settled) {
+        done.message = Some(Err(e));
+    }
+    let after: Vec<Option<LayerSetting>> =
+        patches.iter().map(|&p| document.patch_layers(p)).collect();
+    done.changed = before != after;
+    // The layers as they are made now.
+    let any = (0..document.graph.patches.len()).any(|p| document.patch_layers(p).is_some());
+    if !any {
+        ui.weak("No patch has layers.");
+        return done;
+    }
+    if document.generated.is_none() || document.surface_is_stale() {
+        let generating = document.is_generating();
+        ui.horizontal(|ui| {
+            ui.weak(if document.generated.is_none() {
+                "The layers stand on the surface mesh."
+            } else {
+                "The surface mesh is out of date."
+            });
+            if generating {
+                ui.spinner();
+            } else if ui
+                .button("Generate surface mesh")
+                .on_hover_text("Generate the surface mesh, as Generate in the Surface step does.")
+                .clicked()
+            {
+                document.start_surface();
+                done.message = Some(Ok("Generating the surface mesh…".into()));
+            }
+        });
+        return done;
+    }
+    if let Some(problem) = &document.layers_problem {
+        ui.colored_label(ui.visuals().error_fg_color, problem);
+        return done;
+    }
+    let Some(layers) = &document.layers else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.weak("Making the layers…");
+        });
+        return done;
+    };
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "{} prisms, {} hexahedra",
+            layers.layers.prisms.len(),
+            layers.layers.hexahedra.len()
+        ));
+        if let Some(least) = layers.min_scaled_jacobian {
+            ui.label(format!("· scaled Jacobian ≥ {least:.3}"))
+                .on_hover_text(
+                    "The least scaled Jacobian of the prisms and hexahedra: 1 for a cell \
+                     with right angles, 0 or less for one that is flat or turned inside out.",
+                );
+        }
+        if document.is_layering() {
+            ui.spinner();
+        }
+    });
+    if layers.defects.is_empty() {
+        return done;
+    }
+    ui.colored_label(
+        ui.visuals().error_fg_color,
+        "The layers cannot be made as they are set (marked red in the view):",
+    );
+    let missing = document.missing_bands().len();
+    egui::ScrollArea::vertical()
+        .id_salt("layer defects")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for line in &layers.defects {
+                ui.add(egui::Label::new(egui::RichText::new(format!("• {line}")).small()).wrap());
+            }
+        });
+    if missing > 0
+        && ui
+            .button(format!("Set the layers along {missing} sides of ridges"))
+            .on_hover_text(
+                "Where the layers end at a ridge, the patch across it needs layers of \
+                 the surface mesh along the ridge, with the same first height and growth \
+                 and as many layers: their quadrilaterals are the side of the layers. \
+                 This sets them (as Layers in the Ridges step does) and generates the \
+                 surface mesh again. Undo takes them away.",
+            )
+            .clicked()
+    {
+        done.message = Some(document.set_missing_bands().map(|sides| {
+            document.start_surface();
+            format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
+        }));
+        done.changed = true;
+    }
+    done
+}
+
+/// The settings of the layers of the volume mesh on the selected patches.
 fn patch_layers_ui(
     ui: &mut egui::Ui,
     document: &mut Document,
@@ -4076,10 +4330,6 @@ fn patch_layers_ui(
     settled: &mut bool,
 ) -> Option<String> {
     let mut error = None;
-    ui.horizontal(|ui| {
-        ui.strong("Volume layers");
-        ui.weak("prisms and hexahedra on the patch");
-    });
     let layered: Vec<usize> = patches
         .iter()
         .copied()
@@ -4107,8 +4357,8 @@ fn patch_layers_ui(
                 "Layers of the volume mesh that grow from the faces of the patch into \
                  the region: prisms on triangles, hexahedra on quadrilaterals. Where \
                  they end at a ridge, the patch across it needs layers of its own along \
-                 the ridge, with the same first height and growth and as many layers \
-                 (Ridges, Layers): their quadrilaterals are the side of these. Patches \
+                 the ridge, with the same first height and growth and as many layers: \
+                 their quadrilaterals are the side of these. Patches \
                  with layers that meet at a ridge have the same layers; with layers \
                  along the ridge on both of them, a block of hexahedra is made there.",
             );
@@ -4153,8 +4403,8 @@ fn patch_layers_ui(
                     )
                     .on_hover_text(
                         "The number of layers. All of them are made everywhere on the \
-                         patch; where they do not fit, the volume mesh is not made and \
-                         tells where.",
+                         patch; where they do not fit, the view marks where, and the \
+                         rest of the region is not filled.",
                     );
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();

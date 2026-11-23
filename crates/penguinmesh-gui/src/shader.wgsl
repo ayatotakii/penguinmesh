@@ -120,7 +120,8 @@ struct LineIn {
     @location(1) b: vec3<f32>,
     @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
                                // -3 for a selected ridge, -4 for an edge of
-                               // layers, -5 for an edge where layers end
+                               // layers, -5 for an edge where layers end,
+                               // -6 for a mark of where something is wrong
 }
 
 struct LineOut {
@@ -160,6 +161,12 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
     }
     if (in.ridge < -4.5) {
         width = g.sizes.x * 0.8;
+    }
+    // Marks of where something is wrong lie over everything, in red.
+    if (in.ridge < -5.5) {
+        color = vec3<f32>(1.0, 0.02, 0.02);
+        width = g.sizes.x * 0.8;
+        lift = 0.006;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

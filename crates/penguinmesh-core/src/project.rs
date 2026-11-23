@@ -881,11 +881,24 @@ impl Project {
     /// Write the surfaces of the imported parts (`surfaces`, one for every
     /// part, as [`Project::surfaces`] gives them) to the geometry file of
     /// the project file at `project`. Surfaces no part uses any more are
-    /// left out; without imported parts, nothing is written.
+    /// left out; without imported parts, nothing is written. A surface
+    /// mesh the file had is not kept: see [`Project::write_geometry_with`].
     pub fn write_geometry<M: Borrow<PartSurface>>(
         &self,
         project: &Path,
         surfaces: &[M],
+    ) -> Result<(), Error> {
+        self.write_geometry_with(project, surfaces, None)
+    }
+
+    /// As [`Project::write_geometry`], with a generated surface mesh to
+    /// keep in the file (ADR 0016). With a mesh the file is written
+    /// without imported parts too.
+    pub fn write_geometry_with<M: Borrow<PartSurface>>(
+        &self,
+        project: &Path,
+        surfaces: &[M],
+        mesh: Option<&crate::geom::StoredMesh>,
     ) -> Result<(), Error> {
         let mut stored = BTreeMap::new();
         for (part, surface) in self.parts.iter().zip(surfaces) {
@@ -893,10 +906,42 @@ impl Project {
                 stored.entry(id).or_insert(surface.borrow());
             }
         }
-        if stored.is_empty() {
+        if stored.is_empty() && mesh.is_none() {
             return Ok(());
         }
-        crate::geom::write(&crate::geom::path_of(project), &stored)
+        crate::geom::write(&crate::geom::path_of(project), &stored, mesh)
+    }
+
+    /// What the surface mesh of this project is made from, as text: the
+    /// project without what the surface mesh does not depend on (the view,
+    /// the settings of the volume mesh and of its layers, and how the
+    /// parts are drawn), and the version of the program. A surface mesh
+    /// kept in the geometry file is that of the project only while this
+    /// is what it was made from (ADR 0016).
+    pub fn surface_recipe(&self) -> String {
+        let mut project = self.clone();
+        project.view = None;
+        project.volume_max_size = None;
+        project.volume_growth = None;
+        for part in &mut project.parts {
+            part.visible = true;
+            part.opacity = 1.0;
+            part.patch_layers.clear();
+        }
+        format!(
+            "{} {}",
+            env!("CARGO_PKG_VERSION"),
+            serde_json::to_string(&project).expect("a project is written as JSON")
+        )
+    }
+
+    /// The surface mesh kept in the geometry file of the project file at
+    /// `project`, if there is one and it was made from this project as it
+    /// is now ([`Project::surface_recipe`]). A file that cannot be read
+    /// has none.
+    pub fn stored_surface_mesh(&self, project: &Path) -> Option<crate::geom::StoredMesh> {
+        let stored = crate::geom::read_mesh(&crate::geom::path_of(project)).ok()??;
+        (stored.recipe == self.surface_recipe()).then_some(stored)
     }
 
     /// A number for the surface of a part imported next.

@@ -22,9 +22,22 @@ pub struct Pointer<'a> {
     pub scene: &'a Scene,
     pub position: Vec2,
     pub view_size: Vec2,
+    /// Where the picture is cut open, if it is: the axis, the coordinate
+    /// of the plane, and whether the side with the larger coordinates is
+    /// kept. Triangles on the side taken away are not picked.
+    pub clip: Option<(usize, f64, bool)>,
 }
 
 impl Pointer<'_> {
+    /// Whether a triangle of `mesh` is on the side that is kept where the
+    /// picture is cut open.
+    fn kept(&self, mesh: &TriMesh, triangle: usize) -> bool {
+        self.clip.is_none_or(|(axis, value, flip)| {
+            let middle = mesh.corners(triangle).iter().map(|c| c[axis]).sum::<f64>() / 3.0;
+            (middle < value) != flip
+        })
+    }
+
     fn project(&self, point: [f64; 3]) -> Option<Vec2> {
         self.camera
             .project(self.scene.to_local(point), self.view_size)
@@ -194,7 +207,7 @@ pub fn pick_patches_in_rect(
     let mut depth = vec![f32::INFINITY; columns * rows];
     let mut front = vec![u32::MAX; columns * rows];
     for (t, triangle) in mesh.triangles.iter().enumerate() {
-        if !pointer.scene.is_shown(triangle[0]) {
+        if !pointer.scene.is_shown(triangle[0]) || !pointer.kept(mesh, t) {
             continue;
         }
         let projected: Option<Vec<(Vec2, f32)>> = triangle
@@ -296,7 +309,10 @@ fn first_visible(
 /// Distance along a ray to the nearest triangle of an opaque part that it
 /// hits: hidden and see-through parts hide nothing.
 fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
-    first_hit(mesh, origin, direction, |v| scene.opacity(v) >= 1.0).map(|(distance, _)| distance)
+    first_hit(mesh, origin, direction, |t| {
+        scene.opacity(mesh.triangles[t][0]) >= 1.0
+    })
+    .map(|(distance, _)| distance)
 }
 
 /// The triangle of a shown part under the pointer, the nearest to the eye.
@@ -306,20 +322,23 @@ pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
         .camera
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
-    first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0).map(|(_, t)| t)
+    first_hit(mesh, eye, direction, |t| {
+        pointer.scene.opacity(mesh.triangles[t][0]) > 0.0 && pointer.kept(mesh, t)
+    })
+    .map(|(_, t)| t)
 }
 
 /// The nearest triangle a ray hits (Möller–Trumbore), with the distance
-/// along the ray, among the triangles whose first point `counts`.
+/// along the ray, among the triangles that `counts` takes.
 fn first_hit(
     mesh: &TriMesh,
     origin: DVec3,
     direction: DVec3,
-    counts: impl Fn(u32) -> bool,
+    counts: impl Fn(usize) -> bool,
 ) -> Option<(f64, usize)> {
     let mut nearest: Option<(f64, usize)> = None;
     for t in 0..mesh.triangles.len() {
-        if !counts(mesh.triangles[t][0]) {
+        if !counts(t) {
             continue;
         }
         let [a, b, c] = mesh.corners(t).map(DVec3::from);
@@ -404,6 +423,7 @@ mod tests {
                 scene: &self.scene,
                 position,
                 view_size: SIZE,
+                clip: None,
             }
         }
     }

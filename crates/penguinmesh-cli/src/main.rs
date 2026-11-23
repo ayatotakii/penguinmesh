@@ -29,7 +29,7 @@ use penguinmesh_core::surface::{
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_with_layers,
+    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, make_layers,
 };
 
 #[derive(Parser)]
@@ -191,6 +191,26 @@ enum Command {
         threads: usize,
         /// Write the mesh to this .vtk file, with the quality of every
         /// tetrahedron as cell data.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Write .vtk as text instead of binary.
+        #[arg(long)]
+        ascii: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make the layers of the volume mesh alone: the prisms and hexahedra
+    /// on the patches of a project that have layers (`pmesh project
+    /// patch-layers`), without filling the rest of the region, and a
+    /// report of them. Where the layers cannot be made as they are set,
+    /// the report tells why, and `pmesh volume` does not fill the rest.
+    Layers {
+        /// Project file (.pmesh.json). Its surface mesh is made first,
+        /// from its settings.
+        file: PathBuf,
+        /// Write the prisms and hexahedra to this .vtk file, with their
+        /// scaled Jacobian as cell data.
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
@@ -876,7 +896,7 @@ fn run(cli: Cli) -> Result<()> {
             ascii,
             json,
         } => {
-            let (surface, layers, describe) = read_surface_mesh(&file)?;
+            let (surface, layers, name) = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
                 Some(read_project(&file)?)
@@ -892,8 +912,22 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
                 threads,
             };
-            let mesh = fill_with_layers(&surface, &layers, &options)
-                .map_err(|e| format!("{}: {}", file.display(), describe(&e)))?;
+            // The layers first; the rest is filled when they are made as
+            // they are set.
+            let layers = make_layers(&surface, &layers)
+                .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
+            let defects = layers.defects.describe(&layers.points, &name);
+            if !defects.is_empty() {
+                return Err(format!(
+                    "{}: the layers cannot be made as they are set, and the rest is not \
+                     filled (see `pmesh layers`):\n{}",
+                    file.display(),
+                    defects.join("\n")
+                )
+                .into());
+            }
+            let mesh = fill_layers(&layers, &options)
+                .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             let check = check_volume_with_layers(&surface, &mesh, &options);
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
@@ -906,6 +940,75 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !check.required_hold() {
                 return Err("the generated mesh does not have the required properties".into());
+            }
+        }
+        Command::Layers {
+            file,
+            output,
+            ascii,
+            json,
+        } => {
+            if !is_project_path(&file) {
+                return Err(format!(
+                    "{}: the layers are set on the patches of a project; give a project file",
+                    file.display()
+                )
+                .into());
+            }
+            let (surface, settings, name) = read_surface_mesh(&file)?;
+            let layers = make_layers(&surface, &settings)
+                .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
+            if let Some(path) = &output {
+                penguinmesh_core::io::write_volume(path, &layers.cells(), encoding(ascii))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let defects = &layers.defects;
+            let lines = defects.describe(&layers.points, &name);
+            if json {
+                let report = serde_json::json!({
+                    "points": layers.points.len(),
+                    "prisms": layers.prisms.len(),
+                    "hexahedra": layers.hexahedra.len(),
+                    "min_scaled_jacobian": layers.min_scaled_jacobian(),
+                    "defects": {
+                        "missing_bands": defects.missing_bands.iter().map(|band| serde_json::json!({
+                            "ridge": band.ridge_id,
+                            "patch": band.patch,
+                            "for_patch": band.for_patch,
+                            "first_height": band.setting.first_height,
+                            "growth": band.setting.growth,
+                            "layers": band.setting.layers,
+                            "why": band.why,
+                        })).collect::<Vec<_>>(),
+                        "points_without_curve": defects.no_curve.len(),
+                        "turned": defects.turned.len(),
+                        "open_sides": defects.open_sides.len(),
+                        "cuts": defects.cuts.len(),
+                        "not_closed": defects.not_closed,
+                    },
+                    "messages": lines,
+                });
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", file.display());
+                println!("  points       {}", layers.points.len());
+                println!("  prisms       {}", layers.prisms.len());
+                println!("  hexahedra    {}", layers.hexahedra.len());
+                if let Some(least) = layers.min_scaled_jacobian() {
+                    println!("  scaled Jacobian at least {least:.4}");
+                }
+                println!();
+                if lines.is_empty() {
+                    println!("The layers are made as they are set.");
+                } else {
+                    println!("Defects");
+                    for line in &lines {
+                        println!("  {line}");
+                    }
+                }
+            }
+            if !defects.is_empty() {
+                return Err("the layers cannot be made as they are set".into());
             }
         }
         Command::Project { action } => edit_project(action)?,
@@ -931,14 +1034,14 @@ fn read_surface(path: &Path) -> Result<TriMesh> {
     penguinmesh_core::io::read_surface(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// How an error of the core reads, with the patches it is about named.
-type Describe = Box<dyn Fn(&penguinmesh_core::Error) -> String>;
+/// How a patch is named in what is told about it.
+type PatchName = Box<dyn Fn(u32) -> String>;
 
 /// The surface mesh a volume mesh is made from, and the layers of the
 /// volume mesh on its patches: a file with the mesh, which has no layers,
 /// or the surface mesh of a project, which is made here from its settings.
-/// With them, how an error of the volume mesh reads.
-fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSetting>>, Describe)> {
+/// With them, how the patches are named.
+fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSetting>>, PatchName)> {
     if is_project_path(file) {
         let input = read_input(file, &RidgeOptions::default())?;
         let settings = SurfaceSettings::default();
@@ -957,8 +1060,11 @@ fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSettin
             .parts
             .as_ref()
             .map_or(Vec::new(), |parts| parts.patch_layers(&graph));
-        let describe: Describe = Box::new(move |e| input.describe(&graph, e));
-        return Ok((surface, layers, describe));
+        let name: PatchName = Box::new(move |patch| match &input.parts {
+            Some(parts) => parts.patch_name(&graph, patch as usize),
+            None => format!("patch {patch}"),
+        });
+        return Ok((surface, layers, name));
     }
     let (mesh, quads) = penguinmesh_core::io::read_surface_with_quads(file)
         .map_err(|e| format!("{}: {e}", file.display()))?;
@@ -970,7 +1076,11 @@ fn read_surface_mesh(file: &Path) -> Result<(SurfaceMesh, Vec<Option<LayerSettin
         quads,
         layers: Default::default(),
     };
-    Ok((surface, Vec::new(), Box::new(|e| e.to_string())))
+    Ok((
+        surface,
+        Vec::new(),
+        Box::new(|patch| format!("patch {patch}")),
+    ))
 }
 
 fn print_volume_check(file: &Path, c: &VolumeCheck) {

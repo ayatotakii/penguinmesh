@@ -1,7 +1,7 @@
 //! Measuring a generated surface mesh against the properties it must have
 //! (guide 5.2).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::size_field::{MAX_GRID_CELLS, boundary_edges, size_fields};
 use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
@@ -16,7 +16,7 @@ use crate::volume::predicates::orient;
 
 /// Measurements of a generated surface mesh against the properties it must
 /// have (guide 5.2).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceCheck {
     pub points: usize,
     /// Triangles, without those that are halves of quadrilaterals and
@@ -58,7 +58,7 @@ pub struct SurfaceCheck {
 }
 
 /// Measurements of the layers along ridges (theory: layers 5.2).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerCheck {
     pub quads: usize,
     pub triangles: usize,
@@ -103,7 +103,7 @@ impl SurfaceCheck {
 /// and 6.7). The measures are those of quad-surface-meshing 1.3, against each
 /// quadrilateral's own normal; that the quadrilaterals face as the
 /// surface does is told by `oriented` and `folds`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuadCheck {
     pub quads: usize,
     /// P3 (required): quadrilaterals with a corner whose Jacobian is not
@@ -142,7 +142,7 @@ pub struct QuadCheck {
 
 /// Measurements of the quad-dominant patches of a surface mesh
 /// (quad-surface-meshing 5.2, P8 and P11).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DominantCheck {
     pub quads: usize,
     pub triangles: usize,

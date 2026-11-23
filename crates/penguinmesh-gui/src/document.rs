@@ -36,8 +36,8 @@ use penguinmesh_core::surface::{
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_volume_with_layers,
-    fill_with_layers_watched,
+    Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
+    check_volume_with_layers, fill_layers_watched, make_layers_watched,
 };
 
 use crate::action::Action;
@@ -49,6 +49,10 @@ pub struct Generated {
     pub surface: SurfaceMesh,
     pub check: SurfaceCheck,
     pub scene: Scene,
+    /// What the mesh was made from (`Project::surface_recipe`): it is
+    /// saved with the mesh, and tells on opening whether the mesh is
+    /// still that of the project (ADR 0016).
+    made_from: String,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -58,6 +62,36 @@ pub struct GeneratedVolume {
     /// The tetrahedron across every face, for cutting the mesh open.
     neighbors: Vec<[u32; 4]>,
     pub scene: Scene,
+}
+
+/// The layers of the volume mesh as the settings make them from the
+/// generated surface mesh, before the rest is filled (theory: layers 8.1).
+pub struct GeneratedLayers {
+    pub layers: Layers,
+    /// The cells alone, for their picture.
+    cells: VolumeMesh,
+    /// The least scaled Jacobian of the cells.
+    pub min_scaled_jacobian: Option<f64>,
+    /// Where the layers could not be made as they are set, in words.
+    pub defects: Vec<String>,
+    /// The edges that show where: of the ridges that need layers along
+    /// them, of the open sides, and of the faces that cut each other.
+    pub defect_lines: Vec<[[f64; 3]; 2]>,
+    /// The points without a growth curve.
+    pub defect_points: Vec<[f64; 3]>,
+}
+
+/// Layers being made in the background.
+struct LayersJob {
+    result: Receiver<Result<Layers, penguinmesh_core::Error>>,
+    /// Set to ask the making to stop.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for LayersJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Where a volume mesh is cut open for looking inside.
@@ -97,6 +131,8 @@ type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), penguinmesh_core::Error
 /// A surface mesh being generated in the background.
 struct Job {
     result: Receiver<SurfaceResult>,
+    /// What the mesh is being made from (`Project::surface_recipe`).
+    made_from: String,
     progress: Arc<Mutex<Progress>>,
     /// Set to ask the generation to stop.
     cancel: Arc<AtomicBool>,
@@ -227,6 +263,17 @@ pub struct Document {
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
     volume_job: Option<VolumeJob>,
+    /// The layers of the volume mesh as they are set now, made whenever
+    /// their settings or the surface mesh change. While new ones are being
+    /// made, the ones before stay to look at.
+    pub layers: Option<GeneratedLayers>,
+    /// Why no layers can be made as they are set, if none can.
+    pub layers_problem: Option<String>,
+    layers_job: Option<LayersJob>,
+    /// The surface mesh cut open as the volume mesh is, with the layers
+    /// of the volume mesh on it: what the Volume step shows before the
+    /// rest is filled.
+    cut_surface: Option<Scene>,
     /// The surface mesh was made from ridges or sizes that have changed
     /// since. It stays to look at, but nothing is made from it.
     surface_stale: bool,
@@ -273,6 +320,9 @@ impl Document {
             let problem = project.check_ridges(&surfaces).err();
             let mut document = Self::from_project(project, surfaces, Some(path.to_path_buf()))?;
             document.ridge_problem = problem.map(|e| e.to_string());
+            if document.ridge_problem.is_none() {
+                document.take_saved_surface(path);
+            }
             Ok(document)
         } else {
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
@@ -351,6 +401,10 @@ impl Document {
             volume_growth,
             volume: None,
             volume_job: None,
+            layers: None,
+            layers_problem: None,
+            layers_job: None,
+            cut_surface: None,
             surface_stale: false,
             volume_stale: false,
             view,
@@ -451,6 +505,10 @@ impl Document {
         self.volume_stale = self.volume.is_some();
         self.job = None;
         self.volume_job = None;
+        // The layers of the volume mesh stand on the surface mesh.
+        self.layers = None;
+        self.layers_problem = None;
+        self.layers_job = None;
         self.rebuild_scene();
     }
 
@@ -490,6 +548,7 @@ impl Document {
         if let (Some(generated), Some(scene)) = (&mut self.generated, scene) {
             generated.scene = scene;
         }
+        self.redraw_layers();
         self.scene_version += 1;
     }
 
@@ -565,11 +624,263 @@ impl Document {
     /// stops it being generated.
     fn rebuild_after(&mut self, same_surface: bool) {
         let (stale, job) = (self.surface_stale, self.job.take());
+        // The layers made before stay to look at until the new ones come.
+        let layers = (self.layers.take(), self.layers_problem.take());
         self.rebuild();
         if same_surface {
             self.surface_stale = stale;
             self.job = job;
+            (self.layers, self.layers_problem) = layers;
+            self.redraw_layers();
+            self.refresh_layers();
         }
+    }
+
+    /// Make the layers of the volume mesh again, in the background, from
+    /// the surface mesh and their settings as they are now. Without a
+    /// surface mesh that is up to date, or without layers set, there are
+    /// none.
+    fn refresh_layers(&mut self) {
+        self.layers_job = None; // dropping the job asks it to stop
+        let settings = self.assembly.patch_layers(&self.graph);
+        let surface = match &self.generated {
+            Some(generated) if !self.surface_stale && settings.iter().any(Option::is_some) => {
+                generated.surface.clone()
+            }
+            _ => {
+                if self.layers.take().is_some() {
+                    self.scene_version += 1;
+                }
+                self.layers_problem = None;
+                return;
+            }
+        };
+        let (sender, receiver) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            let mut watch = |_: VolumeProgress| !stop.load(Ordering::Relaxed);
+            // Nobody listens any more if the settings changed meanwhile.
+            let _ = sender.send(make_layers_watched(&surface, &settings, &mut watch));
+        });
+        self.layers_job = Some(LayersJob {
+            result: receiver,
+            cancel,
+        });
+    }
+
+    /// Whether the layers of the volume mesh are being made.
+    pub fn is_layering(&self) -> bool {
+        self.layers_job.is_some()
+    }
+
+    /// Take over layers that have been made. Returns whether they
+    /// arrived.
+    pub fn poll_layers(&mut self) -> bool {
+        let Some(job) = &self.layers_job else {
+            return false;
+        };
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize))),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("making the layers stopped".into()),
+        };
+        self.layers_job = None;
+        match outcome {
+            Ok(layers) => {
+                let defects = layers
+                    .defects
+                    .describe(&layers.points, &|patch| self.patch_name(patch as usize));
+                let at = |v: u32| layers.points[v as usize];
+                let mut lines: Vec<[[f64; 3]; 2]> = Vec::new();
+                let mut around = |corners: &[u32]| {
+                    for k in 0..corners.len() {
+                        lines.push([at(corners[k]), at(corners[(k + 1) % corners.len()])]);
+                    }
+                };
+                for side in &layers.defects.open_sides {
+                    around(side);
+                }
+                for pair in &layers.defects.cuts {
+                    around(&pair[0]);
+                    around(&pair[1]);
+                }
+                if let Some(generated) = &self.generated {
+                    for band in &layers.defects.missing_bands {
+                        if let Some(grid) = generated.surface.ridge_points.get(band.ridge) {
+                            lines.extend(grid.windows(2).map(|pair| [at(pair[0]), at(pair[1])]));
+                        }
+                    }
+                }
+                self.journal.note(&format!(
+                    "layers: {} prisms, {} hexahedra{}{}",
+                    layers.prisms.len(),
+                    layers.hexahedra.len(),
+                    layers
+                        .min_scaled_jacobian()
+                        .map_or(String::new(), |q| format!(
+                            ", scaled Jacobian at least {q:.3}"
+                        )),
+                    if defects.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  -- DEFECTS: {}", defects.join("; "))
+                    }
+                ));
+                self.layers_problem = None;
+                self.layers = Some(GeneratedLayers {
+                    cells: layers.cells(),
+                    min_scaled_jacobian: layers.min_scaled_jacobian(),
+                    defects,
+                    defect_lines: lines,
+                    defect_points: layers.defects.no_curve.iter().map(|&v| at(v)).collect(),
+                    layers,
+                });
+                self.redraw_layers();
+            }
+            Err(e) => {
+                self.journal.note(&format!("layers failed: {e}"));
+                self.layers = None;
+                self.layers_problem = Some(e);
+            }
+        }
+        self.scene_version += 1;
+        true
+    }
+
+    /// Make the picture of the Volume step before the rest is filled
+    /// again: the surface mesh, the layers, where they are cut open or
+    /// which patches are shown has changed.
+    fn redraw_layers(&mut self) {
+        let Some(generated) = &self.generated else {
+            self.cut_surface = None;
+            return;
+        };
+        let surface = &generated.surface;
+        let clip = (
+            self.cut.axis,
+            self.cut_value(&surface.mesh.points),
+            self.cut.flip,
+        );
+        let opacity = self.surface_patch_opacity();
+        let mut scene = self.scene.of_surface_cut(surface, &opacity, Some(clip));
+        if let Some(layers) = &self.layers {
+            // The faces of the cells that lie on faces of the surface mesh
+            // that are drawn are left to the surface mesh.
+            let quad_of = surface.triangle_quads();
+            let mut on_surface: std::collections::HashSet<[u32; 4]> =
+                std::collections::HashSet::new();
+            for (t, tri) in surface.mesh.triangles.iter().enumerate() {
+                let patch = surface.triangle_patch[t] as usize;
+                if opacity.get(patch).copied().unwrap_or(1.0) <= 0.0 {
+                    continue;
+                }
+                let mut key = [u32::MAX; 4];
+                match quad_of[t] {
+                    Some(q) => key = surface.quads.corners[q as usize],
+                    None => key[..3].copy_from_slice(tri),
+                }
+                let corners = if quad_of[t].is_some() {
+                    &key[..]
+                } else {
+                    &key[..3]
+                };
+                if !crate::scene::face_is_kept(&surface.mesh.points, corners, clip) {
+                    continue;
+                }
+                key.sort_unstable();
+                on_surface.insert(key);
+            }
+            let cells = self.scene.of_volume(
+                &layers.cells,
+                &[],
+                &on_surface,
+                clip.0,
+                clip.1,
+                clip.2,
+                self.cut.opacity as f32,
+            );
+            scene = scene.with_faces_of(&cells);
+        }
+        self.cut_surface = Some(scene);
+    }
+
+    /// What the Volume step shows before the rest is filled: the surface
+    /// mesh cut open, with the layers of the volume mesh on it.
+    pub fn cut_surface(&self) -> Option<&Scene> {
+        self.cut_surface.as_ref()
+    }
+
+    /// Where that picture is cut open: the axis, the coordinate of the
+    /// plane, and whether the larger coordinates are kept.
+    pub fn surface_clip(&self) -> Option<(usize, f64, bool)> {
+        let generated = self.generated.as_ref()?;
+        Some((
+            self.cut.axis,
+            self.cut_value(&generated.surface.mesh.points),
+            self.cut.flip,
+        ))
+    }
+
+    /// The layers on the surface that the layers of the volume mesh need
+    /// and do not have (theory: layers 8.2), each once.
+    pub fn missing_bands(&self) -> Vec<&MissingBand> {
+        let Some(layers) = &self.layers else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        layers
+            .layers
+            .defects
+            .missing_bands
+            .iter()
+            .filter(|band| seen.insert((band.ridge, band.patch)))
+            .collect()
+    }
+
+    /// Set the layers on the surface that the layers of the volume mesh
+    /// need and do not have, as one step that can be undone. The surface
+    /// mesh is out of date after it. Returns how many sides of ridges
+    /// were set.
+    pub fn set_missing_bands(&mut self) -> Result<usize, String> {
+        let wanted: Vec<(usize, RidgeSide, LayerSetting)> = self
+            .missing_bands()
+            .into_iter()
+            .filter_map(|band| {
+                let sides = self.ridge_sides.get(band.ridge)?;
+                let side = RidgeSide::BOTH
+                    .into_iter()
+                    .find(|side| sides[side.index()] == Some(band.patch))?;
+                Some((band.ridge, side, band.setting))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Err("no layers along ridges are missing".into());
+        }
+        for &(ridge, side, setting) in &wanted {
+            let key = (self.ridges().lines()[ridge].id, side);
+            self.journal.setting(
+                &format!("layers {:?}", [key]),
+                &Action::RidgeLayers(vec![key], Some(setting)),
+            );
+        }
+        self.dragging = None;
+        self.change_ridges(None, |all| {
+            for &(ridge, side, setting) in &wanted {
+                let mut layers = all.lines()[ridge].layers;
+                // As many layers as there were, if there were more.
+                let most = layers.side(side).map_or(0, |old| old.layers);
+                layers.set(
+                    side,
+                    Some(LayerSetting {
+                        layers: setting.layers.max(most),
+                        ..setting
+                    }),
+                );
+                all.set_layers(ridge, layers);
+            }
+        });
+        Ok(wanted.len())
     }
 
     /// Change the ridges, as ridges of the assembled surface.
@@ -627,6 +938,7 @@ impl Document {
         });
         self.job = Some(Job {
             result: receiver,
+            made_from: self.project_to_save().surface_recipe(),
             progress,
             cancel,
         });
@@ -698,7 +1010,11 @@ impl Document {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
-        self.job = None;
+        let made_from = self
+            .job
+            .take()
+            .map(|job| job.made_from.clone())
+            .unwrap_or_default();
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
                 "surface mesh: {} triangles, {} points, min angle {:.2} deg, edge/size {:.3} to {:.3}, \
@@ -735,8 +1051,12 @@ impl Document {
                 surface,
                 check,
                 scene,
+                made_from,
             });
             self.scene_version += 1;
+            self.layers = None;
+            self.redraw_layers();
+            self.refresh_layers();
         }))
     }
 
@@ -777,16 +1097,27 @@ impl Document {
                 }
                 !stop.load(Ordering::Relaxed)
             };
-            let result = fill_with_layers_watched(&surface, &layers, &options, &mut watch)
+            let name = |patch: u32| match names.get(patch as usize) {
+                Some(name) => name.clone(),
+                None => format!("patch {patch}"),
+            };
+            // The layers first; the rest is filled when they are made as
+            // they are set.
+            let result = make_layers_watched(&surface, &layers, &mut watch)
+                .map_err(|e| e.describe(name))
+                .and_then(|layers| {
+                    let defects = layers.defects.describe(&layers.points, &name);
+                    if !defects.is_empty() {
+                        return Err(format!(
+                            "the layers cannot be made as they are set: {}",
+                            defects.join("; ")
+                        ));
+                    }
+                    fill_layers_watched(&layers, &options, &mut watch).map_err(|e| e.describe(name))
+                })
                 .map(|mesh| {
                     let check = check_volume_with_layers(&surface, &mesh, &options);
                     (mesh, check)
-                })
-                .map_err(|e| {
-                    e.describe(|patch| match names.get(patch as usize) {
-                        Some(name) => name.clone(),
-                        None => format!("patch {patch}"),
-                    })
                 });
             // Nobody listens any more if the surface mesh changed meanwhile.
             let _ = sender.send(result);
@@ -901,15 +1232,16 @@ impl Document {
         if let Some(volume) = self.volume.take() {
             let scene = self.volume_scene(&volume.mesh, &volume.neighbors);
             self.volume = Some(GeneratedVolume { scene, ..volume });
-            self.scene_version += 1;
         }
+        self.redraw_layers();
+        self.scene_version += 1;
     }
 
     /// The coordinate of the cutting plane along its axis.
-    fn cut_value(&self, mesh: &VolumeMesh) -> f64 {
+    fn cut_value(&self, points: &[[f64; 3]]) -> f64 {
         let axis = self.cut.axis;
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in &mesh.points {
+        for p in points {
             low = low.min(p[axis]);
             high = high.max(p[axis]);
         }
@@ -919,18 +1251,20 @@ impl Document {
     /// The coordinate of the plane the volume mesh is cut open at, along
     /// the axis of the cut.
     pub fn cut_coordinate(&self) -> Option<f64> {
-        self.volume
-            .as_ref()
-            .map(|volume| self.cut_value(&volume.mesh))
+        match &self.volume {
+            Some(volume) => Some(self.cut_value(&volume.mesh.points)),
+            None => self.surface_clip().map(|(_, value, _)| value),
+        }
     }
 
     /// The picture of a volume mesh cut open where `cut` says.
     fn volume_scene(&self, mesh: &VolumeMesh, neighbors: &[[u32; 4]]) -> Scene {
         let axis = self.cut.axis;
-        let value = self.cut_value(mesh);
+        let value = self.cut_value(&mesh.points);
         self.scene.of_volume(
             mesh,
             neighbors,
+            &std::collections::HashSet::new(),
             axis,
             value,
             self.cut.flip,
@@ -1536,6 +1870,29 @@ impl Document {
         if !is_project_path(path) {
             return Err(context(&"a project file ends with .pmesh.json"));
         }
+        let project = self.project_to_save();
+        // The surface mesh is kept with what it was made from, so that
+        // it need not be generated again when the project is opened.
+        let mesh = self
+            .generated
+            .as_ref()
+            .map(|generated| penguinmesh_core::geom::StoredMesh {
+                recipe: generated.made_from.clone(),
+                check: Some(generated.check.clone()),
+                surface: generated.surface.clone(),
+            });
+        // The surfaces first: the project file names them.
+        project
+            .write_geometry_with(path, &self.state.surfaces, mesh.as_ref())
+            .map_err(|e| context(&e))?;
+        project.write(path).map_err(|e| context(&e))?;
+        self.path = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// The project as it is saved: with the sizes of the meshes and the
+    /// view.
+    fn project_to_save(&self) -> Project {
         let mut project = self.state.project.clone();
         project.surface_max_size = Some(self.surface_max_size);
         project.surface_growth = Some(self.surface_growth);
@@ -1543,13 +1900,51 @@ impl Document {
         project.view = self.view;
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
-        // The surfaces first: the project file names them.
         project
-            .write_geometry(path, &self.state.surfaces)
-            .map_err(|e| context(&e))?;
-        project.write(path).map_err(|e| context(&e))?;
-        self.path = Some(path.to_path_buf());
-        Ok(())
+    }
+
+    /// Take the surface mesh that was saved with the project at `path`, if
+    /// it was made from the project as it is now (ADR 0016). Returns
+    /// whether there was one.
+    fn take_saved_surface(&mut self, path: &Path) -> bool {
+        let Some(stored) = self.project_to_save().stored_surface_mesh(path) else {
+            return false;
+        };
+        let surface = stored.surface;
+        // It is the mesh of these patches and ridges.
+        let patches = self.graph.patches.len();
+        if surface.ridge_points.len() != self.graph.ridges.len()
+            || surface.triangle_patch.len() != surface.mesh.triangles.len()
+            || surface
+                .triangle_patch
+                .iter()
+                .any(|&p| p as usize >= patches)
+        {
+            return false;
+        }
+        // Its measurements as they were saved; taken again if they are
+        // not read.
+        let check = stored.check.unwrap_or_else(|| {
+            check_surface(
+                self.mesh(),
+                &self.graph,
+                &self.grid,
+                &self.surface_options(),
+                &surface,
+            )
+        });
+        let scene = self.surface_scene(&surface);
+        self.generated = Some(Generated {
+            surface,
+            check,
+            scene,
+            made_from: stored.recipe,
+        });
+        self.surface_stale = false;
+        self.scene_version += 1;
+        self.redraw_layers();
+        self.refresh_layers();
+        true
     }
 
     /// Add surface files as parts, with ridges detected by the current
@@ -2254,6 +2649,75 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    // ADR 0016: the surface mesh is saved with the project and is there
+    // when the project is opened, with the layers of the volume mesh made
+    // on it; a project whose settings changed since has none.
+    #[test]
+    fn a_saved_project_opens_with_its_surface_mesh() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        doc.set_patch_layers(&[0], Some(setting)).unwrap();
+        doc.end_drag();
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("case.pmesh.json");
+        doc.save(&file).unwrap();
+
+        let mut fresh = Document::open(&file).unwrap();
+        let (saved, read) = (
+            doc.generated.as_ref().unwrap(),
+            fresh.generated.as_ref().unwrap(),
+        );
+        assert_eq!(read.surface, saved.surface);
+        assert_eq!(read.check, saved.check);
+        assert!(!fresh.surface_is_stale());
+        // The layers of the volume mesh are made on it right away.
+        assert!(fresh.is_layering());
+        while !fresh.poll_layers() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!fresh.layers.as_ref().unwrap().layers.prisms.is_empty());
+        // What the surface mesh does not depend on can change: the mesh
+        // is still that of the project.
+        fresh.set_patch_layers(&[0], None).unwrap();
+        fresh.volume_growth = 0.4;
+        fresh.set_part_visible(0, false);
+        fresh.save(&file).unwrap();
+        assert!(Document::open(&file).unwrap().generated.is_some());
+        // A project saved with a mesh that is out of date opens without.
+        fresh.set_segment_size(0.3);
+        assert!(fresh.surface_is_stale());
+        fresh.save(&file).unwrap();
+        assert!(Document::open(&file).unwrap().generated.is_none());
+        // So does one whose settings were changed from outside.
+        fresh.undo();
+        fresh.start_surface();
+        while fresh.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fresh.save(&file).unwrap();
+        assert!(Document::open(&file).unwrap().generated.is_some());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"segment_size\": 0.25"), "{text}");
+        std::fs::write(
+            &file,
+            text.replace("\"segment_size\": 0.25", "\"segment_size\": 0.26"),
+        )
+        .unwrap();
+        assert!(Document::open(&file).unwrap().generated.is_none());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn parts_are_added_hidden_and_removed() {
         let mut doc = sample();
@@ -2821,9 +3285,10 @@ mod tests {
                 .is_err()
         );
 
-        // Saving writes the project file and its geometry, and nothing else: a generated
-        // mesh is written only where the user exports it. The settings of
-        // the meshes are saved.
+        // Saving writes the project file and its geometry file, and nothing
+        // else. The surface mesh is kept in the geometry file (ADR 0016);
+        // a volume mesh is written only where the user exports it. The
+        // settings of the meshes are saved.
         let folder = std::env::temp_dir().join(format!("pmesh-gui-save-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let project = folder.join("case.pmesh.json");
@@ -2841,11 +3306,15 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         written.sort();
-        // The project file, and the surface of the part imported from a
-        // file, which the project keeps.
+        // The project file, and the geometry file with the surface of the
+        // part imported from a file and the surface mesh.
         assert_eq!(written, ["case.pmesh.geom", "case.pmesh.json"]);
         let opened = Document::open(&project).unwrap();
-        assert!(opened.generated.is_none());
+        assert_eq!(
+            opened.generated.as_ref().map(|g| &g.surface),
+            doc.generated.as_ref().map(|g| &g.surface)
+        );
+        assert!(opened.volume.is_none());
         assert_eq!(opened.view, doc.view);
         assert_eq!(opened.surface_max_size, 0.2);
         assert_eq!(
@@ -2987,6 +3456,95 @@ mod tests {
         // A change of the ridges does make it out of date.
         doc.set_segment_size(0.25);
         assert!(doc.surface_is_stale());
+    }
+
+    // The layers of the volume mesh are made whenever they are set, with
+    // what is wrong told; the layers along ridges they need can be set
+    // from there, and the rest is filled once nothing is wrong.
+    #[test]
+    fn layers_of_the_volume_mesh_are_made_as_they_are_set() {
+        fn wait_for_surface(doc: &mut Document) {
+            doc.start_surface();
+            while doc.poll_surface().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn wait_for_layers(doc: &mut Document) {
+            assert!(doc.is_layering());
+            while !doc.poll_layers() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        // Without a surface mesh there is nothing to make them on.
+        doc.set_patch_layers(&[0], Some(setting)).unwrap();
+        doc.end_drag();
+        assert!(!doc.is_layering() && doc.layers.is_none());
+        wait_for_surface(&mut doc);
+        assert!(doc.cut_surface().is_some());
+        wait_for_layers(&mut doc);
+        // Nothing bears their side: they are made, with that told.
+        let layers = doc.layers.as_ref().unwrap();
+        assert!(!layers.layers.prisms.is_empty());
+        assert!(!layers.defects.is_empty());
+        assert!(!layers.defect_lines.is_empty());
+        let missing = doc.missing_bands().len();
+        assert!(missing > 0);
+        assert!(doc.start_volume().is_ok());
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_volume() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            outcome
+                .unwrap_err()
+                .contains("must have layers on the surface")
+        );
+        // Set what is missing: the surface mesh is out of date, and the
+        // layers go with it.
+        assert_eq!(doc.set_missing_bands().unwrap(), missing);
+        assert!(doc.surface_is_stale());
+        assert!(doc.layers.is_none() && !doc.is_layering());
+        assert_eq!(doc.layered_sides().len(), missing);
+        wait_for_surface(&mut doc);
+        wait_for_layers(&mut doc);
+        let layers = doc.layers.as_ref().unwrap();
+        assert!(layers.defects.is_empty(), "{:?}", layers.defects);
+        assert!(layers.min_scaled_jacobian.unwrap() > 0.3);
+        // Another number of layers makes them again, on the same surface
+        // mesh; the ones before stay until the new ones come.
+        let more = LayerSetting {
+            layers: 2,
+            ..setting
+        };
+        doc.set_patch_layers(&[0], Some(more)).unwrap();
+        doc.end_drag();
+        assert!(!doc.surface_is_stale());
+        let before = doc.layers.as_ref().unwrap().layers.prisms.len();
+        wait_for_layers(&mut doc);
+        let after = doc.layers.as_ref().unwrap().layers.prisms.len();
+        assert_eq!(3 * after, 2 * before);
+        doc.start_volume().unwrap();
+        let outcome = loop {
+            if let Some(outcome) = doc.poll_volume() {
+                break outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        outcome.unwrap();
+        assert!(doc.volume.as_ref().unwrap().check.required_hold());
+        // Without layers there are none.
+        doc.set_patch_layers(&[0], None).unwrap();
+        assert!(doc.layers.is_none() && !doc.is_layering());
     }
 
     #[test]
