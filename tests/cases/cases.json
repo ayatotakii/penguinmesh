@@ -476,6 +476,26 @@
     }
   },
   {
+    "name": "layers_bent_side_plate",
+    "file": "bent_side_plate.stl",
+    "size": 0.1,
+    "layers": {
+      "first_height": 0.01,
+      "growth": 1.2,
+      "layers": 5,
+      "ridges": [0]
+    },
+    "checks": "layers that end against a ridge that bends within their thickness: the side of the plate leaves the corner at a right angle and leans by 30 degrees from 0.03 up, and the layers along the bottom are 0.074 thick. The grid points on the side are where it is as high as each layer, and the growth curves at that end go as the side does in every layer (layers 6.2 and 6.3)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.8,
+      "max_fewer": 0
+    }
+  },
+  {
     "name": "volume_layers_cube",
     "file": "cube.stl",
     "size": 0.1,

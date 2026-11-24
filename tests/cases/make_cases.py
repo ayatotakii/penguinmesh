@@ -44,6 +44,24 @@ def notched_plate():
     ]
 
 
+def bent_side_plate():
+    """A plate in z = 0, facing +z, over the segment from (0, 0) to (1, 0)
+    and 1 high. Its left side goes straight up to 0.03 and leans by 30
+    degrees from there on: layers along the bottom that are thicker than
+    0.03 end against a side that bends within their thickness.
+    """
+    bend, lean = 0.03, math.tan(math.radians(30.0))
+    left = lambda y: lean * max(y - bend, 0.0)
+    rows, n = [0.0, bend, 0.25, 0.5, 0.75, 1.0], 4
+    p = lambda i, j: (left(rows[j]) + (1.0 - left(rows[j])) * i / n, rows[j], 0.0)
+    tris = []
+    for j in range(len(rows) - 1):
+        for i in range(n):
+            tris.append((p(i, j), p(i + 1, j), p(i + 1, j + 1)))
+            tris.append((p(i, j), p(i + 1, j + 1), p(i, j + 1)))
+    return tris
+
+
 def grid_square(n):
     """Unit square in z = 0 from an n x n grid of squares, each cut into two
     triangles. Unlike CAD output, it has points inside the face."""
@@ -289,6 +307,7 @@ def main():
     write("flat_square", flat_square())
     write("grid_square", grid_square(10))
     write("notched_plate", notched_plate())
+    write("bent_side_plate", bent_side_plate())
     write("cube", box(1.0, 1.0, 1.0))
     write("sphere", sphere(2))
     write("thin_plate", box(1.0, 1.0, 0.02))
