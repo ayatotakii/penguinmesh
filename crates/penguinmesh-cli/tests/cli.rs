@@ -1723,6 +1723,110 @@ fn ridges_of_a_project_can_have_fans() {
 
 // Parts are cut at a plane across an axis, the border the cut leaves is
 // listed, and closed with a part.
+// A line is scored into a face of a box: the box gets points along the
+// line, which a ridge can be drawn through, and stays the shape it was.
+#[test]
+fn a_line_is_scored_into_a_part_for_a_ridge() {
+    let dir = workdir("knife");
+    let run = |args: &[&str]| ok(args, &dir);
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    let project = "p.pmesh.json";
+    run(&["project", "add-box", project, "--min=0,0,0", "--max=1,1,1"]);
+    let before = json(&["info", project, "--json"]);
+    // Across the top face, from above: between two positions inside it.
+    let knife = [
+        "project",
+        "knife",
+        project,
+        "--part",
+        "0",
+        "--through",
+        "0.2,0.3,1",
+        "--through",
+        "0.9,0.6,1",
+    ];
+    let seen = |how: &'static str| [&knife[..], &[how]].concat();
+    let text = run(&seen("--along=0,0,-1"));
+    assert!(text.contains("scored a line into 'box'"), "{text}");
+    let points = text.split("points ").nth(1).unwrap().trim().to_string();
+    assert!(points.split(',').count() >= 3, "{text}");
+    let after = json(&["info", project, "--json"]);
+    assert!(after["points"].as_u64() > before["points"].as_u64());
+    assert_eq!(after["bounding_box"], before["bounding_box"]);
+    assert_eq!(after["watertight"], before["watertight"]);
+    // The points of the line are joined by edges: a ridge goes through.
+    let text = run(&[
+        "project",
+        "add-ridge",
+        project,
+        "--part",
+        "0",
+        "--through",
+        &points,
+    ]);
+    assert!(text.contains("13 ridges, was 12"), "{text}");
+    // The same line again changes nothing.
+    let text = run(&seen("--from=0.5,0.5,9"));
+    assert!(text.contains("runs along edges"), "{text}");
+    // Seen from above, a line from beside the box to beside it is scored
+    // across its top, from edge to edge.
+    let across = [
+        "project",
+        "knife",
+        project,
+        "--part=0",
+        "--through=-0.5,0.8,1",
+        "--through=1.5,0.7,1",
+        "--from=0.5,0.5,9",
+    ];
+    let text = run(&across);
+    assert!(text.contains("scored a line into 'box'"), "{text}");
+    let after = json(&["info", project, "--json"]);
+    assert_eq!(after["bounding_box"], before["bounding_box"]);
+    assert_eq!(after["watertight"], before["watertight"]);
+    // Cut through, the same line goes all round the box: over the top,
+    // down the sides and under it, back to where it starts.
+    let text = run(&[&across[..], &["--cut-through"]].concat());
+    assert!(text.contains("scored a line into 'box'"), "{text}");
+    let round: Vec<&str> = (text.split("points ").nth(1).unwrap().trim())
+        .split(',')
+        .collect();
+    assert_eq!(round.first(), round.last(), "{text}");
+    let after = json(&["info", project, "--json"]);
+    assert_eq!(after["bounding_box"], before["bounding_box"]);
+    assert_eq!(after["watertight"], before["watertight"]);
+    let text = fails(
+        &[&seen("--along=0,0,-1")[..], &["--cut-through"]].concat(),
+        &dir,
+    );
+    assert!(text.contains("--from"), "{text}");
+    let beside = [
+        "project",
+        "knife",
+        project,
+        "--part=0",
+        "--through=-3,0,1",
+        "--through=-2,1,1",
+        "--from=0.5,0.5,9",
+    ];
+    let text = fails(&beside, &dir);
+    assert!(text.contains("does not lie over the surface"), "{text}");
+    // What cannot be done is told, and nothing is changed.
+    let unknown = [
+        "project",
+        "knife",
+        project,
+        "--part=0",
+        "--through=0",
+        "--through=999",
+        "--along=0,0,-1",
+    ];
+    let text = fails(&unknown, &dir);
+    assert!(text.contains("no point 999"), "{text}");
+    assert!(fails(&knife, &dir).contains("--from"));
+    assert_eq!(json(&["info", project, "--json"]), after);
+}
+
 #[test]
 fn parts_are_cut_at_a_plane_and_closed() {
     let dir = workdir("cut");

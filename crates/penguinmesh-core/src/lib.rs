@@ -17,6 +17,7 @@ pub mod quality;
 pub mod recipe;
 pub mod report;
 pub mod ridge;
+pub mod score;
 pub mod spacing;
 pub mod surface;
 pub mod topology;

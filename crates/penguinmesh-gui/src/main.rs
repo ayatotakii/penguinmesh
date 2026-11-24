@@ -8,6 +8,7 @@ mod document;
 mod headless;
 mod icons;
 mod journal;
+mod knife_tool;
 mod messages;
 mod pick;
 mod renderer;
@@ -82,6 +83,11 @@ struct Args {
     /// above or below for the side that stays.
     #[arg(long, value_name = "AXIS,AT,SIDE", hide = true, value_parser = parse_cut)]
     view_cut: Vec<penguinmesh_core::knife::Cut>,
+    /// Start with the knife of the Geometry step in hand: `free`, or `x`,
+    /// `y` or `z` for a line along that axis; with `-through` after it
+    /// (`free-through`), for a line cut through the part.
+    #[arg(long, value_name = "LINE", hide = true)]
+    knife: Option<String>,
 }
 
 fn parse_cut(text: &str) -> Result<penguinmesh_core::knife::Cut, String> {
@@ -240,7 +246,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     args.select,
                 )
                 .with_drags(&drags)
-                .with_view_cuts(&args.view_cut),
+                .with_view_cuts(&args.view_cut)
+                .with_knife(args.knife.as_deref()),
             ))
         }),
     )?;

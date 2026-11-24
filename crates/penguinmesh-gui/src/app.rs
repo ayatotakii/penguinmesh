@@ -32,6 +32,7 @@ use crate::icons::{
     Icon, MeshState, clip_switch, eye, icon, padlock, primary_button, state_dot, step, turn_button,
 };
 use crate::journal::Journal;
+use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
 use crate::messages::Messages;
 use crate::pick::{
     Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge,
@@ -226,6 +227,9 @@ pub struct App {
     select_patches: bool,
     /// Geometry step: a click picks connected faces instead of a part.
     pick_faces: bool,
+    /// The knife of the Geometry step: a line dragged over a part in the
+    /// view is cut into its surface.
+    knife: KnifeTool,
     /// Geometry step: the planes across x, y and z that the view of the
     /// parts is cut at, and that Cut cuts the parts at.
     cuts: [ViewCut; 3],
@@ -320,6 +324,7 @@ impl App {
             patch_anchor: None,
             select_patches: false,
             pick_faces: false,
+            knife: KnifeTool::default(),
             cuts: [ViewCut {
                 on: false,
                 at: 0.0,
@@ -533,6 +538,7 @@ impl App {
         }
         self.box_start = None;
         self.hovered = None;
+        self.knife.cancel();
         self.cancel_stroke();
     }
 
@@ -814,6 +820,20 @@ impl App {
             Mode::Geometry => planes_of(&self.cuts),
             _ => Vec::new(),
         }
+    }
+
+    /// For pictures of the window: start with the knife of the Geometry
+    /// step in hand, for a line along the axis named, or a free one; with
+    /// `-through` after it, for a line cut through the part.
+    pub fn with_knife(mut self, line: Option<&str>) -> Self {
+        if let Some(line) = line {
+            self.knife.on = true;
+            self.knife.through = line.ends_with("-through");
+            let line = line.trim_end_matches("-through");
+            self.knife.axis = ["x", "y", "z"].iter().position(|&axis| axis == line);
+            self.style.triangle_edges = true;
+        }
+        self
     }
 
     /// For pictures of the window: cut the view of the parts at these
@@ -2071,11 +2091,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Pick");
             if ui
-                .selectable_label(!self.pick_faces, "Parts")
+                .selectable_label(!self.pick_faces && !self.knife.on, "Parts")
                 .on_hover_text("A click in the view selects the part under the pointer.")
                 .clicked()
             {
                 self.pick_faces = false;
+                self.knife.on = false;
             }
             if ui
                 .selectable_label(self.pick_faces, "Connected faces")
@@ -2087,8 +2108,61 @@ impl App {
                 .clicked()
             {
                 self.pick_faces = true;
+                self.knife.on = false;
+            }
+            if ui
+                .selectable_label(self.knife.on, "Knife")
+                .on_hover_text(
+                    "Drag in the view to draw a line: it is cut into the surface of the part \
+                     under it, which gets points along the line, joined by edges, for ridges \
+                     to run through. Nothing is taken away. The line may start and end beside \
+                     the part: it is cut wherever the part is seen under it. Where it starts \
+                     or ends on the part, it does so at a point or an edge of the surface if \
+                     the pointer is close to one.",
+                )
+                .clicked()
+            {
+                self.knife.on = true;
+                self.pick_faces = false;
             }
         });
+        if self.knife.on {
+            ui.horizontal(|ui| {
+                ui.label("Line");
+                let free = self.knife.axis.is_none();
+                if ui
+                    .selectable_label(free, "Free")
+                    .on_hover_text(
+                        "The line follows the pointer. Hold Shift for a straight line from \
+                         where the drag began.",
+                    )
+                    .clicked()
+                {
+                    self.knife.axis = None;
+                }
+                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    if ui
+                        .selectable_label(self.knife.axis == Some(axis), name)
+                        .on_hover_text(format!(
+                            "A straight line along the {} axis, as the view shows it, from \
+                             where the drag began. Key {name} in the view switches it on \
+                             and off.",
+                            name.to_lowercase()
+                        ))
+                        .clicked()
+                    {
+                        self.knife.axis = Some(axis);
+                    }
+                }
+                ui.checkbox(&mut self.knife.through, "Cut through")
+                    .on_hover_text(
+                        "Cut the line into all of the part under it: into the faces behind \
+                         those that are seen as well, so that a line across a body goes all \
+                         round it. Without this, only the faces that are seen are cut. Key C \
+                         in the view switches it on and off.",
+                    );
+            });
+        }
         if self.pick_faces
             && !self.faces.is_empty()
             && ui
@@ -3269,6 +3343,10 @@ impl App {
                     (Mode::Surface | Mode::Volume, _) => {
                         "Click / drag: select patches · Shift: add · "
                     }
+                    (Mode::Geometry, _) if self.knife.on => {
+                        "Drag across a part: cut a line into it · Shift: straight · \
+                         X / Y / Z: along an axis · C: cut through · Esc: cancel · "
+                    }
                     (Mode::Geometry, _) if self.pick_faces => {
                         "Click: select connected faces · Shift: add · Delete: remove them · "
                     }
@@ -3418,6 +3496,55 @@ impl App {
         // Tools.
         let mut finish = false;
         let view_cuts = self.view_cuts();
+        // The knife of the Geometry step: a left drag draws the line.
+        if self.mode == Mode::Geometry && self.knife.on && parts_shown {
+            if response.hovered() && !ui.ctx().egui_wants_keyboard_input() {
+                // The keys alone: with Ctrl they undo, do again and copy.
+                let pressed = ui.input(|i| {
+                    [egui::Key::X, egui::Key::Y, egui::Key::Z, egui::Key::C]
+                        .map(|key| i.key_pressed(key))
+                });
+                let with_command =
+                    ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt);
+                match key_alone(pressed, with_command) {
+                    Some(3) => self.knife.through = !self.knife.through,
+                    Some(axis) => {
+                        self.knife.axis = (self.knife.axis != Some(axis)).then_some(axis);
+                    }
+                    None => {}
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.knife.cancel();
+            }
+            let dragging = response.dragged_by(egui::PointerButton::Primary) && !ctrl;
+            let input = KnifeInput {
+                pressed: (response.drag_started_by(egui::PointerButton::Primary) && !ctrl)
+                    .then(|| ui.input(|i| i.pointer.press_origin()))
+                    .flatten()
+                    .map(in_view),
+                held: response
+                    .interact_pointer_pos()
+                    .filter(|_| dragging)
+                    .map(in_view),
+                released: response.drag_stopped() && self.knife.is_drawing(),
+                straight: shift,
+            };
+            if let Some(document) = &mut self.document
+                && let Some(done) =
+                    (self.knife).follow(&input, document, &self.camera, view_size, &view_cuts)
+            {
+                self.message = match done {
+                    Ok(done) => {
+                        self.messages.settle("Could not cut the line");
+                        done
+                    }
+                    Err(e) => self.messages.fail("Could not cut the line", e),
+                };
+            }
+        } else {
+            self.knife.cancel();
+        }
         if let Some(document) = &mut self.document {
             let pointer = response
                 .hover_pos()
@@ -3472,6 +3599,7 @@ impl App {
                     // as its row in the outliner does.
                     if self.mode == Mode::Geometry
                         && !self.pick_faces
+                        && !self.knife.on
                         && parts_shown
                         && response.clicked()
                     {
@@ -3854,7 +3982,8 @@ impl App {
 
         let style = ViewStyle {
             dark: ui.visuals().dark_mode,
-            mesh_points: self.mode == Mode::Ridges && self.tool == Tool::Add,
+            mesh_points: (self.mode == Mode::Ridges && self.tool == Tool::Add)
+                || (self.mode == Mode::Geometry && self.knife.on),
             hovered: self.hovered,
             patch_selection: (picks_patches
                 && !self.patch_triangles.is_empty()
@@ -4031,6 +4160,23 @@ impl App {
             }
         }
 
+        // The line the knife is drawing, over the view.
+        if let Some(document) = &self.document {
+            let _ = document;
+            let seen: Vec<egui::Pos2> = (self.knife.pixels().iter())
+                .map(|pixel| rect.min + egui::vec2(pixel.x, pixel.y))
+                .collect();
+            let painter = ui.painter().with_clip_rect(rect);
+            let color = ui.visuals().selection.bg_fill;
+            painter.add(egui::Shape::line(
+                seen.clone(),
+                egui::Stroke::new(2.0, color),
+            ));
+            if let (Some(&first), Some(&last)) = (seen.first(), seen.last()) {
+                painter.circle_filled(first, 3.5, color);
+                painter.circle_filled(last, 3.5, color);
+            }
+        }
         // The selection rectangle being dragged.
         if let (Some(start), Some(now)) = (self.box_start, response.interact_pointer_pos()) {
             let area = egui::Rect::from_two_pos(start, now).intersect(rect);

@@ -22,6 +22,7 @@ use penguinmesh_core::ridge::{
     Edge, EdgeNet, PathCost, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
     describe_ridges,
 };
+use penguinmesh_core::score::{Glance, Place, score_seen, score_through};
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
     distribute_points_keeping,
@@ -1770,6 +1771,14 @@ impl Document {
             RestorePart(part) => {
                 self.restore_part(self.has_part(*part)?)?;
             }
+            Knife {
+                part,
+                eye,
+                pieces,
+                through,
+            } => {
+                self.score(self.has_part(*part)?, *eye, pieces, *through)?;
+            }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
             PartCurved(part, curved) => self.set_part_curved(self.has_part(*part)?, *curved),
@@ -2758,6 +2767,20 @@ impl Document {
         ))
     }
 
+    /// A place on the parts side by side, in the triangle `triangle` of
+    /// them, as a place of the part the triangle belongs to: the part, and
+    /// the place by the part's own points and triangles.
+    pub fn own_place(&self, triangle: usize, place: Place) -> Option<(usize, Place)> {
+        let (part, own_triangle) = self.part_triangle(triangle)?;
+        let own = |point: u32| self.assembly.own_point(part, point);
+        let place = match place {
+            Place::Point(v) => Place::Point(own(v)?),
+            Place::Edge(a, b, part) => Place::Edge(own(a)?, own(b)?, part),
+            Place::Face(_, at) => Place::Face(own_triangle, at),
+        };
+        Some((part, place))
+    }
+
     /// The patches of a part.
     pub fn patches_of_part(&self, part: usize) -> std::collections::BTreeSet<usize> {
         let none = std::collections::BTreeSet::new();
@@ -3000,6 +3023,61 @@ impl Document {
         }
         self.change(None, |state| state.project = project);
         Ok(())
+    }
+
+    /// Score a line into a part as it is drawn over the part seen from the
+    /// position `eye` (see [`score_seen`] and [`Project::score_part`]):
+    /// in straight `pieces`, each as looks along it, with places told by
+    /// the points and triangles of the part. The part gets points along
+    /// the line wherever it is seen under it, joined by edges, and keeps
+    /// its shape, its ridges and the settings of its patches. This can be
+    /// undone. Returns what was done, in words.
+    pub fn score(
+        &mut self,
+        part: usize,
+        eye: [f64; 3],
+        pieces: &[Vec<Glance>],
+        through: bool,
+    ) -> Result<String, String> {
+        self.journal.action(&Action::Knife {
+            part,
+            eye,
+            pieces: pieces.to_vec(),
+            through,
+        });
+        let mut state = self.state.clone();
+        let surface = Arc::clone(&state.surfaces[part]);
+        let (scored, line) = state
+            .project
+            .score_part(part, &surface, |mesh| {
+                if through {
+                    score_through(mesh, eye, pieces.first().map_or(&[], |corners| corners))
+                } else {
+                    score_seen(mesh, eye, pieces)
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let name = &state.project.parts[part].name;
+        let Some(scored) = scored else {
+            return Ok(format!(
+                "The line runs along edges of '{name}' already: nothing to cut"
+            ));
+        };
+        let points: usize = line.lines.iter().map(Vec::len).sum();
+        let mut done = match line.lines.len() {
+            1 => format!("Cut a line of {points} points into '{name}'"),
+            lines => format!("Cut {lines} lines of {points} points into '{name}'"),
+        };
+        done.push_str(&format!(": {} triangles", scored.mesh.triangles.len()));
+        if line.skipped > 0 {
+            done.push_str(&format!(
+                "; {} stretches were left out, where the surface does not go on under the line",
+                line.skipped
+            ));
+        }
+        state.surfaces[part] = Arc::new(scored);
+        self.change(None, |current| *current = state);
+        Ok(done)
     }
 
     /// Read an imported part again from the file it came from, in place of

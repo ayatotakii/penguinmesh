@@ -75,6 +75,16 @@ pmesh project borders case.pmesh.json
 pmesh project fill    case.pmesh.json --name symmetry
 ```
 
+The **Knife** of the Geometry step (*Pick* › *Knife*) cuts a line into the surface of a part without taking anything away: the triangles along the line are split, so that the part gets points on the line, joined by edges. It is for ridges that run where the surface has no points: after a line is cut, the Draw tool of the Ridges step can lay a ridge through its points. A drag in the view draws the line, from anywhere to anywhere: it may begin and end beside the part, and is cut wherever the part is seen under it, out to the border of the surface or to the edge where the surface turns away from the eye. A line drawn by hand is cut as the few straight pieces that follow it; with Shift it is one straight piece from where the drag began, and with *X*, *Y* or *Z* (or the keys in the view) one straight piece along that axis as the view shows it. Points are made only where the line crosses edges of the surface, where it turns, and where it begins or ends on the part; there it begins or ends at a point or an edge of the surface if the pointer is close to one. With *Cut through* (or the key *C* in the view), the line is cut into all of the part under it, into the faces behind those that are seen as well: a line drawn across a blade goes all round it, as the section of the blade in the plane of the line and the eye. Esc drops the line while it is drawn. The line is cut into one part, the first it is seen over; where another part hides that one, the line stops and goes on behind it. The shape stays exactly as it is, and ridges and the settings of patches stay with it; like a part that is cut at a plane, a part that got a line is kept as it is placed, without its transform.
+
+```
+pmesh project knife case.pmesh.json --part wing --through 0.2,0.3,1 --through 0.9,0.6,1 --along 0,0,-1
+pmesh project knife case.pmesh.json --part wing --through -1,0.3,1 --through 2,0.6,1 --from 0.5,0.5,9
+pmesh project knife case.pmesh.json --part wing --through -1,0.3,1 --through 2,0.6,1 --from 0.5,0.5,9 --cut-through
+```
+
+A place is a position or the number of a point of the part. With `--from`, the line is drawn over the part as it is seen from that position, straight from each place to the next, and the places may lie beside the part, as in the window; `--steps` tells how many looks are taken along each piece to find where the part is seen. With `--along`, the places are put on the nearest place of the surface, and between two of them the line follows the surface in the plane through both that holds the direction. The numbers of the points along the line are printed as `pmesh project add-ridge --through` takes them.
+
 The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
 ```

@@ -24,6 +24,7 @@ use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{Edge, RidgeGraph, RidgeLine, RidgeOptions, RidgeReport, RidgeSet};
+use crate::score::Scored;
 use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
 use crate::topology::{connected_faces, sorted_sides};
 use crate::transform::Transform;
@@ -1190,6 +1191,75 @@ impl Project {
         }))
     }
 
+    /// Score a line into `surface`, the surface of the part at `part`, as
+    /// the part is placed: `line` scores it into that surface (see
+    /// [`score`] and [`score_seen`]), with places told by the points and
+    /// triangles of the part and positions where the part is placed.
+    /// Returns the surface with the line and what was scored, or no
+    /// surface if the line runs along edges that are there already, which
+    /// changes nothing.
+    ///
+    /// A part that is scored is kept as it is placed, without its
+    /// transform, and a box or sphere as a surface. Its points keep their
+    /// numbers and its triangles theirs, each for one of its pieces, so
+    /// that ridges and the settings of patches stay; a ridge along an edge
+    /// that is split passes the point made on it. A quadrilateral that is
+    /// kept as it is (a patch set to keep its faces) is two triangles if
+    /// one of them is split.
+    pub fn score_part(
+        &mut self,
+        part: usize,
+        surface: &PartSurface,
+        line: impl FnOnce(&TriMesh) -> Result<Scored, Error>,
+    ) -> Result<(Option<PartSurface>, Scored), Error> {
+        let entry = &self.parts[part];
+        let transform = entry.transform;
+        let placed = transform.apply(&surface.mesh);
+        let scored = line(&placed)?;
+        if scored.mesh.points.len() == placed.points.len() {
+            return Ok((None, scored));
+        }
+        let mirrors = transform.mirrors();
+        let mut quads = Quads::default();
+        for (corners, pair) in surface.quads.corners.iter().zip(&surface.quads.triangles) {
+            if pair.iter().all(|&t| scored.is_whole(t)) {
+                let [p, q, r, s] = *corners;
+                // A mirror turns the triangles over, and the
+                // quadrilaterals with them.
+                quads
+                    .corners
+                    .push(if mirrors { [s, r, q, p] } else { [p, q, r, s] });
+                quads.triangles.push(*pair);
+            }
+        }
+        let lines = (entry.ridges.lines().iter())
+            .map(|line| RidgeLine {
+                points: scored.follow(&line.points),
+                layers: if mirrors {
+                    line.layers.swapped()
+                } else {
+                    line.layers
+                },
+                ..line.clone()
+            })
+            .collect();
+        let from = match &entry.source {
+            Source::Imported { from, .. } => from.clone(),
+            other => PathBuf::from(other.default_name()),
+        };
+        let id = self.next_import_id();
+        let entry = &mut self.parts[part];
+        entry.source = Source::Imported { id, from };
+        entry.transform = Transform::IDENTITY;
+        entry.geometry = GeometrySize::of(&scored.mesh);
+        entry.ridges = RidgeSet::from_lines(lines);
+        let surface = PartSurface {
+            mesh: scored.mesh.clone(),
+            quads,
+        };
+        Ok((Some(surface), scored))
+    }
+
     /// Close `borders`, borders of `assembly` (see [`crate::cap::borders`])
     /// that each lie in a plane across an axis, with faces that are added
     /// as a part, named `name` or `cap`. The faces go round the outermost
@@ -2248,6 +2318,73 @@ mod tests {
         let assembly = project.assemble(&surfaces);
         assert_eq!(assembly.seams.len(), 1);
         assert_eq!(assembly.mesh.points.len(), 6);
+    }
+
+    // A line scored into a face of a box: the box keeps its points, its
+    // ridges and its settings, a ridge the line crosses passes the point
+    // made on it, and the points of the line are joined by edges.
+    #[test]
+    fn a_line_is_scored_into_a_part() {
+        use crate::score::{self, Sight, score};
+        let whole = box_surface([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let (mut project, mut surfaces) = project_of(vec![whole]);
+        let before = surfaces[0].mesh.clone();
+        let top = |mesh: &TriMesh, t: usize| mesh.corners(t).iter().all(|p| p[2] == 1.0);
+        let face = (0..before.triangles.len())
+            .find(|&t| top(&before, t))
+            .unwrap() as u32;
+        project.parts[0].patch_methods = vec![PatchSetting {
+            triangle: face,
+            method: PatchMethod::StructuredQuads,
+        }];
+        // From a point of the top face to the middle of an edge of the
+        // box, seen from above.
+        let edge = (project.parts[0].ridges.lines().iter())
+            .map(|line| (line.points[0], line.points[1]))
+            .find(|&(a, b)| {
+                let (p, q) = (before.points[a as usize], before.points[b as usize]);
+                p[2] == 1.0 && q[2] == 1.0 && p[1] == 1.0 && q[1] == 1.0
+            })
+            .unwrap();
+        let places = [
+            score::Place::Face(face, {
+                let [a, b, c] = before.corners(face as usize);
+                [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0)
+            }),
+            score::Place::Edge(edge.0, edge.1, 0.5),
+        ];
+        let sight = Sight::Along([0.0, 0.0, -1.0]);
+        let (scored, line) = project
+            .score_part(0, &surfaces[0], |mesh| score(mesh, &places, sight))
+            .unwrap();
+        let line = line.lines[0].clone();
+        surfaces[0] = scored.expect("the line splits triangles");
+        project.check_ridges(&surfaces).unwrap();
+        let mesh = &surfaces[0].mesh;
+        assert_eq!(mesh.points[..before.points.len()], before.points[..]);
+        assert_eq!(project.parts[0].geometry, GeometrySize::of(mesh));
+        assert!(matches!(project.parts[0].source, Source::Imported { .. }));
+        assert_eq!(project.parts[0].ridges.len(), 12);
+        let end = *line.last().unwrap();
+        assert_eq!(mesh.points[end as usize], [0.5, 1.0, 1.0]);
+        let split = (project.parts[0].ridges.lines().iter())
+            .find(|ridge| ridge.points.contains(&end))
+            .expect("a ridge passes the point made on it");
+        assert_eq!(split.points.len(), 3);
+        assert!(top(
+            mesh,
+            project.parts[0].patch_methods[0].triangle as usize
+        ));
+        // The same line again runs along the edges that are there now.
+        let again = [score::Place::Point(line[0]), score::Place::Point(end)];
+        let (same, along) = project
+            .score_part(0, &surfaces[0], |mesh| score(mesh, &again, sight))
+            .unwrap();
+        assert!(same.is_none());
+        assert_eq!(along.lines[0], line);
+        // The patch is one still, with its setting.
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.graph(&assembly.ridges).patches.len(), 6);
     }
 
     // A part cut at a plane and closed there: the ridges are left as far

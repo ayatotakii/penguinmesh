@@ -7,6 +7,7 @@ use glam::{DVec3, Vec2};
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::knife::Cut;
 use penguinmesh_core::ridge::{Edge, RidgeGraph};
+use penguinmesh_core::score::Place;
 
 use crate::camera::Camera;
 use crate::scene::Scene;
@@ -317,6 +318,63 @@ pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
         pointer.scene.face_opacity(mesh, t) > 0.0
     })
     .map(|(_, t)| t)
+}
+
+/// The place of the surface of a shown part under the pointer, for a line
+/// that is cut into it: the triangle there, the place and its position.
+/// With `snap`, the place is a corner of the triangle if the pointer is
+/// within reach of one, and an edge of it if it is within half the reach
+/// of one; else it is the position in the triangle.
+pub fn pick_place(
+    mesh: &TriMesh,
+    pointer: &Pointer,
+    snap: bool,
+) -> Option<(usize, Place, [f64; 3])> {
+    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
+    let direction = pointer
+        .camera
+        .ray(pointer.position, pointer.view_size)
+        .as_dvec3();
+    let (distance, t) = first_hit(mesh, eye, direction, pointer.cuts, |t| {
+        pointer.scene.face_opacity(mesh, t) > 0.0
+    })?;
+    let at = eye + distance * direction;
+    if !snap {
+        return Some((t, Place::Face(t as u32, at.to_array()), at.to_array()));
+    }
+    let ids = mesh.triangles[t];
+    let corners = ids.map(|v| mesh.points[v as usize]);
+    let pixels = corners.map(|corner| pointer.project(corner));
+    let away = |pixel: Option<Vec2>| pixel.map_or(f32::INFINITY, |p| p.distance(pointer.position));
+    let nearest = (0..3)
+        .min_by(|&a, &b| away(pixels[a]).total_cmp(&away(pixels[b])))
+        .expect("three corners");
+    if away(pixels[nearest]) <= REACH {
+        return Some((t, Place::Point(ids[nearest]), corners[nearest]));
+    }
+    let mut on_edge: Option<(f32, usize)> = None;
+    for k in 0..3 {
+        if let (Some(a), Some(b)) = (pixels[k], pixels[(k + 1) % 3]) {
+            let (_, off) = nearest_on_segment(pointer.position, a, b);
+            if off <= REACH / 2.0 && on_edge.is_none_or(|(least, _)| off < least) {
+                on_edge = Some((off, k));
+            }
+        }
+    }
+    if let Some((_, k)) = on_edge {
+        // Where the edge passes the line of sight most closely.
+        let (a, b) = (DVec3::from(corners[k]), DVec3::from(corners[(k + 1) % 3]));
+        let (along, to) = (b - a, a - eye);
+        let (bd, cd) = (direction.dot(along), along.dot(along));
+        let (dd, ed) = (direction.dot(to), along.dot(to));
+        let part = (bd * dd - ed) / (cd - bd * bd);
+        if part > 0.0 && part < 1.0 {
+            let at = a + part * along;
+            let place = Place::Edge(ids[k], ids[(k + 1) % 3], part);
+            return Some((t, place, at.to_array()));
+        }
+    }
+    Some((t, Place::Face(t as u32, at.to_array()), at.to_array()))
 }
 
 /// How far from the eye the surface of a shown part lies under the

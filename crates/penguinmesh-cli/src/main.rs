@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::cap;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
 use penguinmesh_core::knife::Cut;
@@ -20,6 +21,7 @@ use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     EdgeNet, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
 };
+use penguinmesh_core::score::{Glance, Place, Sight, score, score_seen, score_through};
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
     distribute_points_keeping,
@@ -487,6 +489,72 @@ enum ProjectAction {
         /// Parts to cut, by name or number. Default: all.
         #[arg(long, value_name = "PARTS", value_delimiter = ',')]
         part: Vec<String>,
+    },
+    /// Score a line into the surface of a part: the triangles along it are
+    /// split, so that the part gets points on the line, joined by edges,
+    /// for ridges to run through where the surface had no points. Nothing
+    /// is taken away and the shape stays as it is. With `--from`, the
+    /// line is drawn over the part as it is seen from that position,
+    /// straight from each place to the next: the places may lie beside
+    /// the part, and the line is scored wherever the part is seen under
+    /// it, out to its border or to where it turns away. With
+    /// `--cut-through` as well, the line is scored into all of the part
+    /// under it: into the faces behind those that are seen too, so that a
+    /// line across a body goes all round it. With `--along`,
+    /// the places are on the part, and between two of them the line
+    /// follows the surface in the plane through both that holds the
+    /// direction. The numbers of the points along the line are printed,
+    /// as `pmesh project add-ridge --through` takes them; a line that is
+    /// scored in several, where it leaves the part and comes back or goes
+    /// round it, is printed as several, and one that is closed ends at
+    /// the point it starts at. A part that is
+    /// scored is kept as it is placed, without its transform, and a box or
+    /// sphere as a surface; its points keep their numbers, and its ridges
+    /// and the settings of its patches stay.
+    Knife {
+        /// Project file to change.
+        project: PathBuf,
+        /// Name or number of the part.
+        #[arg(long)]
+        part: String,
+        /// A place the line goes through; given once for every place, in
+        /// order, twice at least. The number of a point of the part, or a
+        /// position X,Y,Z where the part is placed. With `--along`, a
+        /// position is put on the nearest place of the surface (a point
+        /// or an edge of it, if that is nearest).
+        #[arg(
+            long,
+            value_name = "PLACE",
+            required = true,
+            allow_hyphen_values = true
+        )]
+        through: Vec<String>,
+        /// The position the line is seen from.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            conflicts_with = "along",
+            required_unless_present = "along"
+        )]
+        from: Vec<f64>,
+        /// The direction the line is seen along, instead of `--from`.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        along: Vec<f64>,
+        /// With `--from`: how many looks are taken along each straight
+        /// piece of the line to tell where the part is seen under it.
+        #[arg(long, value_name = "COUNT", default_value_t = 200)]
+        steps: usize,
+        /// With `--from`: score the line into all of the part under it,
+        /// behind what is seen as well.
+        #[arg(long)]
+        cut_through: bool,
     },
     /// List the borders of the surface of all parts: the edges with one
     /// triangle that hang together, as round a hole. Parts whose borders
@@ -2165,6 +2233,126 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     removed.join(", ")
                 ));
             }
+            project.write_geometry(&path, &surfaces).map_err(context)?;
+            (path, project, done)
+        }
+        ProjectAction::Knife {
+            project: path,
+            part,
+            through,
+            from,
+            along,
+            steps,
+            cut_through,
+        } => {
+            let mut project = read_project(&path)?;
+            let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+            let mut surfaces = project.surfaces(&path).map_err(context)?;
+            let part = find_parts(std::slice::from_ref(&part), &project)?[0];
+            let three = |values: &[f64], what: &str| {
+                <[f64; 3]>::try_from(values).map_err(|_| format!("{what} takes X,Y,Z"))
+            };
+            let placed = project.parts[part].transform.apply(&surfaces[part].mesh);
+            // A place: a point of the part, or a position.
+            let mut given = Vec::with_capacity(through.len());
+            for text in &through {
+                given.push(if text.contains(',') {
+                    let position: std::result::Result<Vec<f64>, _> =
+                        text.split(',').map(|x| x.trim().parse::<f64>()).collect();
+                    let position = position
+                        .map_err(|_| format!("'{text}' is not a position X,Y,Z"))
+                        .and_then(|p| three(&p, &format!("the position '{text}'")))?;
+                    (None, position)
+                } else {
+                    let point: u32 = text
+                        .parse()
+                        .map_err(|_| format!("'{text}' is not the number of a point"))?;
+                    let position = placed
+                        .points
+                        .get(point as usize)
+                        .ok_or(format!("the part has no point {point}"))?;
+                    (Some(point), *position)
+                });
+            }
+            let name = project.parts[part].name.clone();
+            if cut_through && !along.is_empty() {
+                return Err("--cut-through takes the position the line is seen from, \
+                            --from, not --along"
+                    .into());
+            }
+            let (scored, line) = if along.is_empty() {
+                // As the part is seen from a position: the places tell
+                // where the line is drawn, on the part or beside it.
+                let eye = three(&from, "--from")?;
+                let look = |at: [f64; 3]| [0, 1, 2].map(|k| at[k] - eye[k]);
+                if cut_through {
+                    // The corners of the line: a point of the part is one
+                    // the line goes through.
+                    let corners: Vec<Glance> = given
+                        .iter()
+                        .map(|&(point, position)| Glance {
+                            direction: look(position),
+                            place: point.map(Place::Point),
+                        })
+                        .collect();
+                    project.score_part(part, &surfaces[part], |mesh| {
+                        score_through(mesh, eye, &corners)
+                    })
+                } else {
+                    let pieces: Vec<Vec<Glance>> = given
+                        .windows(2)
+                        .map(|w| Glance::along(&placed, eye, look(w[0].1), look(w[1].1), steps))
+                        .collect();
+                    project.score_part(part, &surfaces[part], |mesh| score_seen(mesh, eye, &pieces))
+                }
+            } else {
+                let sight = Sight::Along(three(&along, "--along")?);
+                let tree = Bvh::new(
+                    (placed.triangles.iter())
+                        .map(|t| t.map(|v| placed.points[v as usize]))
+                        .collect(),
+                );
+                let places: Vec<Place> = given
+                    .iter()
+                    .map(|&(point, position)| match point {
+                        Some(point) => Some(Place::Point(point)),
+                        None => Place::near(&placed, &tree, position),
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or("the part has no faces")?;
+                project.score_part(part, &surfaces[part], |mesh| score(mesh, &places, sight))
+            }
+            .map_err(context)?;
+            let skipped = match line.skipped {
+                0 => String::new(),
+                n => format!(
+                    "; {n} stretches of it were left out, where the surface does not go on \
+                     under the line"
+                ),
+            };
+            // Every line as its points, the lines apart.
+            let numbers: Vec<String> = (line.lines.iter())
+                .map(|line| {
+                    let numbers: Vec<String> = line.iter().map(u32::to_string).collect();
+                    format!("points {}", numbers.join(","))
+                })
+                .collect();
+            let numbers = numbers.join("; ");
+            let done = match scored {
+                Some(surface) => {
+                    let lines = match line.lines.len() {
+                        1 => "a line".to_string(),
+                        n => format!("{n} lines"),
+                    };
+                    let done = format!(
+                        "scored {lines} into '{name}' ({} triangles): {numbers}{skipped}",
+                        surface.mesh.triangles.len(),
+                    );
+                    surfaces[part] = surface;
+                    done
+                }
+                None => format!("the line runs along edges of '{name}' already: {numbers}"),
+            };
             project.write_geometry(&path, &surfaces).map_err(context)?;
             (path, project, done)
         }

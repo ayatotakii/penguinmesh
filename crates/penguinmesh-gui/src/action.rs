@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::Source;
+use penguinmesh_core::score::{Glance, Place};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
 
@@ -74,6 +75,17 @@ pub enum Action {
         at: f64,
         keep_above: bool,
     },
+    /// Score a line into a part as it is drawn over the part seen from a
+    /// position: in straight pieces, each as looks along it, with places
+    /// told by the points and triangles of the part. With `through`, the
+    /// line is cut through all of the part under it, and there is one
+    /// piece, which holds the corners of the line.
+    Knife {
+        part: usize,
+        eye: [f64; 3],
+        pieces: Vec<Vec<Glance>>,
+        through: bool,
+    },
     /// Close borders of the surface of all parts with faces, by their
     /// numbers; without numbers, all that lie in a plane across an axis.
     FillBorders(Vec<usize>),
@@ -125,6 +137,11 @@ pub enum Action {
     ExportSurface(PathBuf),
     ExportVolume(PathBuf),
     ExportPart(usize, PathBuf),
+}
+
+/// Three numbers, as a position has.
+fn three(numbers: &[f64]) -> Result<[f64; 3], String> {
+    <[f64; 3]>::try_from(numbers).map_err(|_| "a position has three numbers".to_string())
 }
 
 fn list<T: fmt::Display>(items: &[T]) -> String {
@@ -237,6 +254,28 @@ impl fmt::Display for Action {
             } => {
                 let side = if *keep_above { "above" } else { "below" };
                 write!(f, "cut {} {at} {side}", ["x", "y", "z"][*axis % 3])
+            }
+            Knife {
+                part,
+                eye,
+                pieces,
+                through,
+            } => {
+                let word = if *through { "knife-through" } else { "knife" };
+                write!(f, "{word} {part} {}", list(eye))?;
+                for piece in pieces {
+                    write!(f, " /")?;
+                    for glance in piece {
+                        write!(f, " d{}", list(&glance.direction))?;
+                        match glance.place {
+                            Some(Place::Point(v)) => write!(f, " p{v}")?,
+                            Some(Place::Edge(a, b, part)) => write!(f, " e{a},{b},{part}")?,
+                            Some(Place::Face(t, at)) => write!(f, " f{t},{}", list(&at))?,
+                            None => {}
+                        }
+                    }
+                }
+                Ok(())
             }
             FillBorders(borders) if borders.is_empty() => write!(f, "fill-borders all"),
             FillBorders(borders) => write!(f, "fill-borders {}", list(borders)),
@@ -505,6 +544,53 @@ impl std::str::FromStr for Action {
                     keep_above,
                 }
             }
+            "knife" | "knife-through" => {
+                let through = name == "knife-through";
+                let part = a.value()?;
+                let eye = three(&a.list::<f64>()?)?;
+                let mut pieces: Vec<Vec<Glance>> = Vec::new();
+                while let Ok(word) = a.text() {
+                    let unknown = || format!("'{word}' is not understood");
+                    if word == "/" {
+                        pieces.push(Vec::new());
+                        continue;
+                    }
+                    let numbers = |from: usize| -> Result<Vec<f64>, String> {
+                        (word[1..].split(',').skip(from))
+                            .map(|x| x.parse().map_err(|_| unknown()))
+                            .collect()
+                    };
+                    let index = |at: usize| -> Result<u32, String> {
+                        (word[1..].split(',').nth(at))
+                            .and_then(|x| x.parse().ok())
+                            .ok_or_else(unknown)
+                    };
+                    let piece = pieces.last_mut().ok_or_else(unknown)?;
+                    let place = match word.chars().next() {
+                        Some('d') => {
+                            piece.push(Glance {
+                                direction: three(&numbers(0)?)?,
+                                place: None,
+                            });
+                            continue;
+                        }
+                        Some('p') => Place::Point(index(0)?),
+                        Some('e') => match numbers(2)?[..] {
+                            [part] => Place::Edge(index(0)?, index(1)?, part),
+                            _ => return Err(unknown()),
+                        },
+                        Some('f') => Place::Face(index(0)?, three(&numbers(1)?)?),
+                        _ => return Err(unknown()),
+                    };
+                    piece.last_mut().ok_or_else(unknown)?.place = Some(place);
+                }
+                Knife {
+                    part,
+                    eye,
+                    pieces,
+                    through,
+                }
+            }
             "fill-borders" => {
                 let borders = a.text()?;
                 if borders == "all" {
@@ -686,6 +772,48 @@ mod tests {
                 axis: 1,
                 at: -0.25,
                 keep_above: false,
+            },
+            Knife {
+                part: 1,
+                eye: [0.5, -2.0, 3.25],
+                pieces: vec![
+                    vec![
+                        Glance {
+                            direction: [0.5, -1.0, 0.25],
+                            place: None,
+                        },
+                        Glance {
+                            direction: [0.5, -1.0, 0.125],
+                            place: Some(Place::Point(7)),
+                        },
+                    ],
+                    vec![
+                        Glance {
+                            direction: [0.5, -1.0, 0.125],
+                            place: Some(Place::Edge(3, 9, 0.375)),
+                        },
+                        Glance {
+                            direction: [0.25, -1.0, 0.0],
+                            place: Some(Place::Face(12, [0.1, -0.2, 1e-3])),
+                        },
+                    ],
+                ],
+                through: false,
+            },
+            Knife {
+                part: 0,
+                eye: [0.5, -2.0, 3.25],
+                pieces: vec![vec![
+                    Glance {
+                        direction: [0.5, -1.0, 0.25],
+                        place: None,
+                    },
+                    Glance {
+                        direction: [0.5, -1.0, 0.125],
+                        place: Some(Place::Point(7)),
+                    },
+                ]],
+                through: true,
             },
             FillBorders(vec![0, 3]),
             FillBorders(Vec::new()),
