@@ -47,7 +47,8 @@ use structured::{Along, Grid, Vertex, structured_grid};
 use working_mesh::{EdgeKey, Work, distance, key, midpoint};
 
 use crate::bvh::Bvh;
-use crate::math::Vec3;
+use crate::math::{Vec3, norm, sub};
+use crate::quality::triangle_shape;
 use crate::ridge::{RidgeGraph, RidgeOptions};
 use crate::spacing::RidgePoints;
 use crate::{Error, TriMesh};
@@ -429,12 +430,20 @@ pub fn generate_surface_watched(
     // Step 1: replace the ridges by their grid points.
     let mut work = Work::new(mesh, &graph.triangle_patch);
     let mut ridge_points = Vec::with_capacity(grid.len());
+    // The points of the ridges, and of those made on them.
+    let mut on_ridge = vec![false; work.points.len()];
+    for ridge in &graph.ridges {
+        for &v in &ridge.points {
+            on_ridge[v as usize] = true;
+        }
+    }
     for (ridge, points) in graph.ridges.iter().zip(grid) {
         ridge_points.push(put_grid_points_on_ridge(
             &mut work,
             ridge.id,
             &ridge.points,
             points,
+            &mut on_ridge,
         )?);
     }
     // Layers 6.3 to 6.6: the layers of every patch that has them. What is
@@ -1377,12 +1386,17 @@ fn put_grid_points_on_ridge(
     ridge: u32,
     chain: &[u32],
     grid: &RidgePoints,
+    on_ridge: &mut Vec<bool>,
 ) -> Result<Vec<u32>, Error> {
     let failed = |what: &str| Error::InvalidInput(format!("ridge {ridge}: {what}"));
     let (grid_points, line) = split_at_grid_points(work, ridge, chain, grid)?;
+    on_ridge.resize(work.points.len(), false);
+    for &v in &line {
+        on_ridge[v as usize] = true;
+    }
     let mut kept = grid_points.clone();
     kept.sort_unstable();
-    if !collapse_along(work, &line, &kept) {
+    if !collapse_along(work, &line, &kept, on_ridge) {
         return Err(failed(
             "the surface next to the ridge cannot follow its grid points; \
              try more grid points on this ridge",
@@ -1393,9 +1407,10 @@ fn put_grid_points_on_ridge(
 
 /// Guide 6.2, step 1, second half: take away the points of `line` that are
 /// not in `kept` (sorted), by collapsing each along the line. The first
-/// and the last point of the line must be kept. Returns false if a point
-/// cannot be taken away.
-fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32]) -> bool {
+/// and the last point of the line must be kept. `on_ridge` tells the points
+/// of the ridges, for the points the surface had before the line was split.
+/// Returns false if a point cannot be taken away.
+fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32], on_ridge: &[bool]) -> bool {
     // A point next to both ends of the edge, other than the points opposite
     // it, stands in the way of collapsing the edge.
     let blocking = |work: &Work, v: u32, w: u32| {
@@ -1418,7 +1433,14 @@ fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32]) -> bool {
         // The last point of the line is a grid point, so there is a next one.
         // Collapse onto the point before, or else onto the one after: the
         // triangles around `v` can go flat on the way to one of them.
-        // Splitting the edge to a blocking point clears the way.
+        // Splitting the edge to a blocking point clears the way. Where the
+        // triangles round `v` would turn over or too far on the way to
+        // either, an edge at `v` that is not of the ridge is flipped, which
+        // leaves one triangle less round `v`: the edge whose flip makes
+        // the better triangles. Failing that, a point next to `v` that lies
+        // on no ridge and on no border of a patch is taken away first, by
+        // collapsing it onto a point next to it: the nearest to `v` that
+        // can be, onto the nearest to it that it can be.
         let next = line[i + 1];
         let mut done = false;
         for _ in 0..RIDGE_ATTEMPTS {
@@ -1430,12 +1452,44 @@ fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32]) -> bool {
                 done = true;
                 break;
             }
-            let Some(blocking) = blocking(work, v, previous).or_else(|| blocking(work, v, next))
+            if let Some(blocking) = blocking(work, v, previous).or_else(|| blocking(work, v, next))
+            {
+                let middle = midpoint(work.points[v as usize], work.points[blocking as usize]);
+                work.split(v, blocking, middle);
+                continue;
+            }
+            if flip_at(work, v, [previous, next]) {
+                continue;
+            }
+            let inside = |work: &Work, x: u32| {
+                let around = &work.around[x as usize];
+                !on_ridge.get(x as usize).copied().unwrap_or(false)
+                    && around
+                        .iter()
+                        .all(|&t| work.patch[t as usize] == work.patch[around[0] as usize])
+                    && work
+                        .neighbors(x)
+                        .into_iter()
+                        .all(|y| work.edge_triangles(x, y).len() == 2)
+            };
+            // The points next to `x`, the nearest first.
+            let nearest = |work: &Work, x: u32| {
+                let at = work.points[x as usize];
+                let mut near: Vec<(f64, u32)> = work
+                    .neighbors(x)
+                    .into_iter()
+                    .map(|y| (norm(sub(work.points[y as usize], at)), y))
+                    .collect();
+                near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                near.into_iter().map(|(_, y)| y)
+            };
+            let Some((free, onto)) = nearest(work, v)
+                .filter(|&x| inside(work, x))
+                .find_map(|x| Some((x, nearest(work, x).find(|&y| work.can_collapse(x, y))?)))
             else {
                 break;
             };
-            let middle = midpoint(work.points[v as usize], work.points[blocking as usize]);
-            work.split(v, blocking, middle);
+            work.collapse(free, onto);
         }
         if !done {
             return false;
@@ -1444,11 +1498,37 @@ fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32]) -> bool {
     true
 }
 
+/// Guide 6.2, step 1: flip one of the edges at `v` other than those to
+/// `ends`, the points before and after it on its ridge: the one whose flip
+/// leaves the better of the worse of its two triangles, by their shape.
+/// Returns false if none can be flipped.
+fn flip_at(work: &mut Work, v: u32, ends: [u32; 2]) -> bool {
+    let p = |work: &Work, x: u32| work.points[x as usize];
+    let mut flips: Vec<(f64, u32)> = work
+        .neighbors(v)
+        .into_iter()
+        .filter(|x| !ends.contains(x))
+        .filter_map(|x| {
+            let (_, _, c, d) = work.wings(v, x)?;
+            let made = [
+                [p(work, v), p(work, d), p(work, c)],
+                [p(work, d), p(work, x), p(work, c)],
+            ];
+            let worse = made
+                .iter()
+                .map(triangle_shape)
+                .fold(f64::INFINITY, f64::min);
+            Some((worse, x))
+        })
+        .collect();
+    flips.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    flips.into_iter().any(|(_, x)| work.flip(v, x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::working_mesh::area_normal;
     use super::*;
-    use crate::math::norm;
     use crate::ridge::{RidgeOptions, RidgeSet};
     use crate::spacing::distribute_points;
     use crate::testutil::cube;

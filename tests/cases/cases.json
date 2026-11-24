@@ -10,6 +10,16 @@
     }
   },
   {
+    "name": "notched_plate",
+    "file": "notched_plate.stl",
+    "size": 0.8,
+    "checks": "taking a point of a ridge away that can be collapsed onto neither of the points beside it: one triangle lies on three points of the border in a row, where the border turns inwards a little, as on a face without points inside that closes a border. Collapsing the first of the three onto the second leaves a triangle without area, and onto the point before it one that is turned over; an edge at the point is flipped first (surface-meshing 6.2, step 1)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
     "name": "grid_square",
     "file": "grid_square.stl",
     "size": 0.05,
@@ -571,6 +581,95 @@
       "dihedral_deg": [15.0, 160.0],
       "size_ratio": [0.2, 3.0],
       "pyramid_deg": [15.0, 160.0]
+    }
+  },
+  {
+    "name": "joined_pot_and_lid",
+    "parts": [
+      { "file": "cube_pot.stl" },
+      { "file": "cube_lid.stl" }
+    ],
+    "size": 0.1,
+    "checks": "two parts joined where their borders lie on each other (ADR 0018): a cube as all but its top, and its top. Both parts have ridges along the joined edges, of which those of the first stay; the surface mesh closes there and the region is filled",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
+    }
+  },
+  {
+    "name": "joined_mirror_halves",
+    "parts": [
+      { "file": "quarter_cylinder_open.stl" },
+      { "file": "quarter_cylinder_open.stl", "scale": [-1.0, 1.0, 1.0] }
+    ],
+    "size": 0.1,
+    "checks": "a part joined with its mirror image along the plane of the mirror, where the coordinate is a zero of either sign (ADR 0018): half a cylinder from a quarter without its side in the plane. The joined edges run across flat faces and along the curved face, which goes on smoothly across them",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
+    }
+  },
+  {
+    "name": "joined_in_a_flat_face",
+    "parts": [
+      { "file": "grid_square.stl" },
+      { "file": "grid_square.stl", "translate": [1.0, 0.0, 0.0] }
+    ],
+    "ridges": "whole",
+    "size": 0.05,
+    "checks": "two parts joined along a side in one flat face (ADR 0018), with the ridges found on the two together: detection finds the outline alone, whose ridges are cut where they pass from one part to the other, and the joined edges get the ridge they lack (ADR 0019), with grid points of the target size, in which the faces of the two parts meet",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    }
+  },
+  {
+    "name": "cut_wing_in_a_box",
+    "parts": [
+      { "file": "naca_wing.stl" },
+      { "file": "cube.stl", "scale": [1.6, 0.8, 0.9], "translate": [-0.3, -0.4, -0.2] }
+    ],
+    "cut": { "axis": 2, "at": 0.25, "keep_above": false },
+    "size": 0.05,
+    "checks": "a wing in a box, both cut at a plane across the span and closed there: the face that closes them lies between the border of the box and that of the wing, which stays a hole in it; the wing, turned to its own outside, is turned over, and the region between the three parts is filled",
+    "limits": {
+      "min_angle_deg": 14.0,
+      "size_ratio": [0.25, 1.55],
+      "why": "as naca_wing: the end face that is left ends in a corner of 16.5 degrees at the trailing edge"
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.2, 3.0]
+    }
+  },
+  {
+    "name": "quarter_sphere_in_a_box",
+    "parts": [
+      { "file": "sphere.stl" },
+      { "file": "cube.stl", "scale": [3.0, 3.0, 3.0], "translate": [-1.5, -1.5, -1.5] }
+    ],
+    "ridges": "whole",
+    "cut": [
+      { "axis": 0, "at": 0.25, "keep_above": true },
+      { "axis": 1, "at": 0.125, "keep_above": true }
+    ],
+    "size": 0.15,
+    "checks": "a sphere in a box, cut and closed at a plane and then at another across it: the face that closed the first border is cut with the parts and stays joined to them, the second border runs over the parts and that face, and the region between the four parts is filled. The first plane passes close to points of the sphere, which leaves thin triangles along the border; where the two planes meet, a point of the border can only be taken away after a point beside it (surface-meshing 6.2, step 1)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "volume": {
+      "dihedral_deg": [20.0, 155.0],
+      "size_ratio": [0.3, 3.0]
     }
   }
 ]

@@ -176,14 +176,14 @@ impl GeometrySize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ridge::RidgeOptions;
+    use crate::ridge::{RidgeOptions, bounding_edges};
     use crate::spacing::RidgeRule;
     use crate::testutil::cube;
 
     fn edited_cube_recipe() -> Recipe {
         let mesh = cube();
         let mut ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
-        ridges.remove(&mesh, &[0], 45.0);
+        ridges.remove(&mesh, &[0], 45.0, &bounding_edges(&mesh));
         ridges.add(&[0, 3]); // a face diagonal
         ridges.set_rule(
             1,

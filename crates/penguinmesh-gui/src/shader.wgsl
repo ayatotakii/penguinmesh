@@ -19,6 +19,9 @@ struct Globals {
     hovered_color: vec4<f32>,
     corner_color: vec4<f32>,
     vertex_color: vec4<f32>,   // mesh points shown while drawing
+    // Planes that the view is cut at: nothing is drawn where the product
+    // of xyz and the position is larger than w. All zero for none.
+    cuts: array<vec4<f32>, 3>,
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -41,6 +44,14 @@ fn is_selected(patch_id: f32) -> bool {
 // the camera keeps them from flickering against it.
 fn towards_eye(p: vec3<f32>, amount: f32) -> vec3<f32> {
     return p + (g.eye.xyz - p) * amount;
+}
+
+// Whether a position lies on the side of a plane of `g.cuts` that is not
+// drawn.
+fn cut_away(p: vec3<f32>) -> bool {
+    return dot(g.cuts[0].xyz, p) > g.cuts[0].w
+        || dot(g.cuts[1].xyz, p) > g.cuts[1].w
+        || dot(g.cuts[2].xyz, p) > g.cuts[2].w;
 }
 
 fn encode(linear: vec3<f32>) -> vec4<f32> {
@@ -82,6 +93,9 @@ fn surface_vs(in: SurfaceIn) -> SurfaceOut {
 
 @fragment
 fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (cut_away(in.world)) {
+        discard;
+    }
     // Headlight: the light sits at the camera, so nothing visible is unlit.
     let n = normalize(in.normal);
     let v = normalize(g.eye.xyz - in.world);
@@ -127,6 +141,7 @@ struct LineIn {
 struct LineOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
+    @location(1) world: vec3<f32>,
 }
 
 @vertex
@@ -174,6 +189,7 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
 
     var out: LineOut;
     out.color = color;
+    out.world = mix(in.a, in.b, along);
 
     // Clip against the near plane; w is the distance in front of the camera.
     let near = g.viewport.z;
@@ -210,6 +226,9 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
 
 @fragment
 fn line_fs(in: LineOut) -> @location(0) vec4<f32> {
+    if (cut_away(in.world)) {
+        discard;
+    }
     return encode(in.color);
 }
 
@@ -222,6 +241,7 @@ struct PointOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) kind: f32,
+    @location(2) world: vec3<f32>,
 }
 
 @vertex
@@ -253,6 +273,7 @@ fn point_vs(
     var out: PointOut;
     out.uv = uv;
     out.kind = kind;
+    out.world = position;
     out.clip = vec4<f32>(c.xy + uv * size / g.viewport.xy * c.w, c.z, c.w);
     return out;
 }
@@ -260,7 +281,7 @@ fn point_vs(
 @fragment
 fn point_fs(in: PointOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);
-    if (r > 1.0) {
+    if (r > 1.0 || cut_away(in.world)) {
         discard;
     }
     if (in.kind > 0.5 && in.kind < 1.5) {

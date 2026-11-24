@@ -326,7 +326,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../samples/box_cylinder.stl"
         );
-        Document::open(Path::new(path)).unwrap()
+        Document::open_detected(Path::new(path))
     }
 
     // A patch set to a quad grid that cannot be one any more is warned of

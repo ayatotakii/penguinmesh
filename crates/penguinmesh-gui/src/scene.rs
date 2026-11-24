@@ -95,8 +95,15 @@ pub struct Scene {
     /// The opacity of the part of each point of the mesh: 0 for a hidden
     /// part, which is neither drawn nor picked; below 1 for a see-through
     /// part, which hides nothing from picking. Empty if every part is
-    /// opaque.
+    /// opaque. A point at which parts are joined has the opacity of the
+    /// part that is seen best.
     pub opacity: Vec<f32>,
+    /// The opacity of the part of each triangle of the mesh. Empty if the
+    /// first point of a triangle tells it.
+    face_opacity: Vec<f32>,
+    /// For each ridge, whether it is drawn: whether a patch beside it is.
+    /// Empty if the first point of a ridge tells it.
+    ridge_shown: Vec<bool>,
 }
 
 impl Scene {
@@ -104,16 +111,20 @@ impl Scene {
     /// point the opacity of its part (see [`Scene::opacity`]); an empty
     /// list draws everything opaque.
     pub fn new(mesh: &TriMesh, graph: &RidgeGraph, opacity: Vec<f32>) -> Self {
-        Self::with_quads(mesh, &Quads::default(), graph, opacity)
+        Self::with_quads(mesh, &Quads::default(), graph, opacity, Vec::new())
     }
 
     /// [`Scene::new`], with the quadrilaterals of the surface, each as two
-    /// of its triangles, drawn without their diagonals.
+    /// of its triangles, drawn without their diagonals. `face_opacity`
+    /// gives for every triangle the opacity of its part, where the points
+    /// do not tell it: parts that are joined share points (an empty list
+    /// takes the opacity of the first point of each triangle).
     pub fn with_quads(
         mesh: &TriMesh,
         quads: &Quads,
         graph: &RidgeGraph,
         opacity: Vec<f32>,
+        face_opacity: Vec<f32>,
     ) -> Self {
         let (origin, radius) = match mesh.bounding_box() {
             Some(bb) => {
@@ -125,13 +136,32 @@ impl Scene {
         let local = |i: u32| (DVec3::from(mesh.points[i as usize]) - origin).as_vec3();
         let alpha = |i: u32| opacity.get(i as usize).copied().unwrap_or(1.0);
         let is_shown = |i: u32| alpha(i) > 0.0;
+        let face_alpha = |t: usize| {
+            let own = face_opacity.get(t).copied();
+            own.unwrap_or_else(|| alpha(mesh.triangles[t][0]))
+        };
+        // A ridge is drawn with the patches beside it.
+        let ridge_shown: Vec<bool> = graph
+            .ridges
+            .iter()
+            .map(|ridge| {
+                let mut beside = ridge.patches.iter().filter_map(|&patch| {
+                    let first = graph.patches[patch as usize].triangles.first()?;
+                    Some(face_alpha(*first as usize) > 0.0)
+                });
+                match beside.next() {
+                    Some(first) => first || beside.any(|shown| shown),
+                    None => is_shown(ridge.points[0]),
+                }
+            })
+            .collect();
 
         const BARY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut surface = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut transparent = Vec::new();
         let diagonal = diagonal_corners(mesh, quads);
         for (t, tri) in mesh.triangles.iter().enumerate() {
-            let a = alpha(tri[0]);
+            let a = face_alpha(t);
             if a <= 0.0 {
                 continue;
             }
@@ -163,7 +193,7 @@ impl Scene {
 
         let mut lines = Vec::new();
         for (id, ridge) in graph.ridges.iter().enumerate() {
-            if !is_shown(ridge.points[0]) {
+            if !ridge_shown[id] {
                 continue;
             }
             for segment in ridge.points.windows(2) {
@@ -204,6 +234,8 @@ impl Scene {
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity,
+            face_opacity,
+            ridge_shown,
         }
     }
 
@@ -241,6 +273,19 @@ impl Scene {
     /// Whether a point of the mesh is drawn.
     pub fn is_shown(&self, point: u32) -> bool {
         self.opacity(point) > 0.0
+    }
+
+    /// The opacity of the part of a triangle of `mesh`, the mesh of the
+    /// scene.
+    pub fn face_opacity(&self, mesh: &TriMesh, triangle: usize) -> f32 {
+        let own = self.face_opacity.get(triangle).copied();
+        own.unwrap_or_else(|| self.opacity(mesh.triangles[triangle][0]))
+    }
+
+    /// Whether a ridge of `graph`, the ridge graph of the scene, is drawn.
+    pub fn ridge_is_shown(&self, graph: &RidgeGraph, ridge: usize) -> bool {
+        let own = self.ridge_shown.get(ridge).copied();
+        own.unwrap_or_else(|| self.is_shown(graph.ridges[ridge].points[0]))
     }
 
     /// The scene of a generated surface mesh: its faces, without the
@@ -301,6 +346,8 @@ impl Scene {
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity: Vec::new(),
+            face_opacity: Vec::new(),
+            ridge_shown: Vec::new(),
         }
     }
 
@@ -319,6 +366,8 @@ impl Scene {
             grid_points: self.grid_points.clone(),
             layer_lines: self.layer_lines.clone(),
             opacity: Vec::new(),
+            face_opacity: Vec::new(),
+            ridge_shown: Vec::new(),
         }
     }
 
@@ -379,6 +428,8 @@ impl Scene {
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity: Vec::new(),
+            face_opacity: Vec::new(),
+            ridge_shown: Vec::new(),
         }
     }
 
@@ -701,6 +752,8 @@ impl Scene {
             grid_points: Vec::new(),
             layer_lines: Vec::new(),
             opacity: Vec::new(),
+            face_opacity: Vec::new(),
+            ridge_shown: Vec::new(),
         }
     }
 
@@ -708,8 +761,8 @@ impl Scene {
     /// points of open ridges are corners, which are shown as such.
     pub fn set_grid(&mut self, graph: &RidgeGraph, ridges: &[Vec<[f64; 3]>]) {
         self.grid_points.clear();
-        for (ridge, points) in graph.ridges.iter().zip(ridges) {
-            if !self.is_shown(ridge.points[0]) {
+        for (id, (ridge, points)) in graph.ridges.iter().zip(ridges).enumerate() {
+            if !self.ridge_is_shown(graph, id) {
                 continue;
             }
             let n = points.len();
@@ -857,6 +910,32 @@ mod tests {
             normal,
             offset: away * value,
         }
+    }
+
+    // Parts that are joined share points (ADR 0018): a hidden part is
+    // told by its triangles, and a ridge is drawn while a patch beside it
+    // is.
+    #[test]
+    fn a_hidden_part_joined_to_a_shown_one_is_not_drawn() {
+        use penguinmesh_core::ridge::RidgeSet;
+        // Two triangles of two parts, joined along the edge 1-2.
+        let mesh = TriMesh {
+            points: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2], [1, 3, 2]],
+        };
+        let mut ridges = RidgeSet::default();
+        assert!(ridges.add(&[1, 2]));
+        assert!(ridges.add(&[2, 3]));
+        let graph = ridges.graph_bounded(&mesh, &[(1, 2)]);
+        // The points 1 and 2 are points of both parts.
+        let (opacity, faces) = (vec![1.0, 1.0, 1.0, 0.0], vec![1.0, 0.0]);
+        let scene = Scene::with_quads(&mesh, &Quads::default(), &graph, opacity, faces);
+        assert_eq!(scene.surface.len(), 3);
+        assert_eq!(scene.face_opacity(&mesh, 0), 1.0);
+        assert_eq!(scene.face_opacity(&mesh, 1), 0.0);
+        assert!(scene.ridge_is_shown(&graph, 0));
+        assert!(!scene.ridge_is_shown(&graph, 1));
+        assert_eq!(scene.lines.len(), 1);
     }
 
     fn tetrahedron() -> TriMesh {

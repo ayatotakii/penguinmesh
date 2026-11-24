@@ -20,6 +20,30 @@ def flat_square():
     return [(a, b, c), (a, c, d)]
 
 
+def notched_plate():
+    """A plate in z = 0, facing +z, whose top edge runs down to a point, a
+    little up to the next, and on along a straight line: the plate turns by
+    more than a half turn at the first and by a little less at the second,
+    and one triangle lies on these two points and the one after them, as on
+    a face without points inside that closes a border.
+    """
+    left, low = (0.0, -2.0, 0.0), (4.0, -2.0, 0.0)
+    start, down, up, on, end = (
+        (0.0, 0.2, 0.0),
+        (1.0, -0.002, 0.0),
+        (1.5, 0.0, 0.0),
+        (2.5, 0.0, 0.0),
+        (4.0, 0.0, 0.0),
+    )
+    return [
+        (down, on, up),
+        (start, left, down),
+        (down, left, low),
+        (down, low, on),
+        (on, low, end),
+    ]
+
+
 def grid_square(n):
     """Unit square in z = 0 from an n x n grid of squares, each cut into two
     triangles. Unlike CAD output, it has points inside the face."""
@@ -264,6 +288,7 @@ def write(name, tris):
 def main():
     write("flat_square", flat_square())
     write("grid_square", grid_square(10))
+    write("notched_plate", notched_plate())
     write("cube", box(1.0, 1.0, 1.0))
     write("sphere", sphere(2))
     write("thin_plate", box(1.0, 1.0, 0.02))
@@ -272,6 +297,14 @@ def main():
     write("quarter_cylinder", quarter_cylinder(24))
     write("arched_block", arched_block(8, 0.5))
     write("twisted_prism", twisted_prism(8, 24, 90.0, 2.0))
+    # Parts whose borders lie on each other (ADR 0018): a cube as all but
+    # its top and its top, and a quarter cylinder without its side in
+    # x = 0, which closes with its mirror image.
+    on_top = lambda tri: all(p[2] == 1.0 for p in tri)
+    write("cube_pot", [tri for tri in box(1.0, 1.0, 1.0) if not on_top(tri)])
+    write("cube_lid", [tri for tri in box(1.0, 1.0, 1.0) if on_top(tri)])
+    in_plane = lambda tri: all(p[0] == 0.0 for p in tri)
+    write("quarter_cylinder_open", [tri for tri in quarter_cylinder(24) if not in_plane(tri)])
 
 
 if __name__ == "__main__":

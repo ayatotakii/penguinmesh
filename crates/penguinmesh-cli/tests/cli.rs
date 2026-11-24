@@ -327,8 +327,9 @@ fn ridge_commands_edit_the_project_step_by_step() {
     let run = |args: &[&str]| ok(args, &dir);
     let sample = sample();
     let text = run(&["project", "import", "r.pmesh.json", &sample]);
+    run(&["project", "detect", "r.pmesh.json"]);
     assert!(
-        text.contains("added 'box_cylinder' (140 triangles, 14 ridges)"),
+        text.contains("added 'box_cylinder' (140 triangles, 0 ridges)"),
         "{text}"
     );
     let text = run(&["project", "remove-ridge", "r.pmesh.json", "--ridge", "0,3"]);
@@ -354,6 +355,7 @@ fn ridge_commands_edit_the_project_step_by_step() {
 
     // A line drawn on a tetrahedron that has no ridges left.
     run(&["project", "import", "t.pmesh.json", "tetra.stl"]);
+    run(&["project", "detect", "t.pmesh.json"]);
     run(&[
         "project",
         "remove-ridge",
@@ -466,6 +468,7 @@ fn added_ridges_keep_to_creases_unless_the_shortest_path_is_asked_for() {
     let dir = workdir("add-ridge-cost");
     let run = |args: &[&str]| ok(args, &dir);
     run(&["project", "import", "r.pmesh.json", &sample()]);
+    run(&["project", "detect", "r.pmesh.json"]);
     let listed = run(&["ridges", "r.pmesh.json", "--json"]);
     let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
     let ids: Vec<String> = listed["ridges"]
@@ -533,6 +536,7 @@ fn parts_are_transformed_and_duplicated() {
         "--name",
         "body",
     ]);
+    run(&["project", "detect", "p.pmesh.json"]);
     fails(&["project", "transform", "p.pmesh.json", "body"], &dir);
     fails(
         &[
@@ -629,6 +633,7 @@ fn parts_are_added_listed_renamed_hidden_and_removed() {
         "--name",
         "body",
     ]);
+    run(&["project", "detect", "p.pmesh.json"]);
     let text = run(&[
         "project",
         "add-box",
@@ -836,6 +841,7 @@ fn patches_of_a_project_can_be_structured_grids_of_quadrilaterals() {
     let sample = sample();
     let run = |args: &[&str]| ok(args, &dir);
     run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "detect", "p.pmesh.json"]);
     run(&["project", "set", "p.pmesh.json", "--size", "0.1"]);
     // The bottom of the box by its number, a side by a triangle of the part.
     let text = run(&[
@@ -980,6 +986,7 @@ fn patches_of_a_project_can_be_mostly_quadrilaterals() {
     let sample = sample();
     let run = |args: &[&str]| ok(args, &dir);
     run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "detect", "p.pmesh.json"]);
     run(&["project", "set", "p.pmesh.json", "--size", "0.05"]);
     // The top of the box has a hole and cannot be a grid; quad-dominant
     // has no conditions (quad-surface-meshing 7.1).
@@ -1134,6 +1141,7 @@ fn the_surface_of_a_volume_mesh_comes_in_as_a_part() {
         serde_json::from_str(&ok(&["info", "cube.vtk", "--json"], &dir)).unwrap();
     assert_eq!(info["triangles"], 12);
     ok(&["project", "import", "p.pmesh.json", "cube.vtk"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     ok(&["project", "set", "p.pmesh.json", "--size", "0.5"], &dir);
     ok(
         &[
@@ -1170,6 +1178,7 @@ fn a_ridge_runs_on_from_an_edge() {
     }
     std::fs::write(dir.join("grid.obj"), text).unwrap();
     ok(&["project", "import", "p.pmesh.json", "grid.obj"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     // The points are numbered as the faces first use them: the middle row
     // is 3, 2, 5.
     let done = ok(
@@ -1221,6 +1230,7 @@ fn a_ridge_runs_on_from_an_edge() {
 fn an_imported_surface_is_kept_by_the_project() {
     let dir = workdir("kept_surface");
     ok(&["project", "import", "p.pmesh.json", "tetra.stl"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     assert!(dir.join("p.pmesh.geom").exists());
     std::fs::remove_file(dir.join("tetra.stl")).unwrap();
     let ridges = ok(&["ridges", "p.pmesh.json"], &dir);
@@ -1228,6 +1238,7 @@ fn an_imported_surface_is_kept_by_the_project() {
     // Another file imported later keeps the first surface.
     std::fs::write(dir.join("again.stl"), TETRAHEDRON).unwrap();
     ok(&["project", "import", "p.pmesh.json", "again.stl"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     let listed = ok(&["project", "list", "p.pmesh.json"], &dir);
     assert!(listed.contains("parts         2"), "{listed}");
     ok(&["ridges", "p.pmesh.json"], &dir);
@@ -1258,6 +1269,7 @@ fn connected_faces_are_removed_from_a_part() {
     }
     std::fs::write(dir.join("two.obj"), obj).unwrap();
     ok(&["project", "import", "p.pmesh.json", "two.obj"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     ok(
         &[
             "project",
@@ -1323,6 +1335,7 @@ fn connected_faces_are_removed_from_a_part() {
 fn a_part_can_stay_on_its_flat_triangles() {
     let dir = workdir("flat_triangles");
     ok(&["project", "import", "p.pmesh.json", "tetra.stl"], &dir);
+    ok(&["project", "detect", "p.pmesh.json"], &dir);
     // A part starts on its flat triangles; the file says so, as a file
     // that does not is of the time when parts started curved.
     let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
@@ -1369,6 +1382,7 @@ fn a_ridge_can_stay_the_line_of_edges_it_is() {
     let sample = sample();
     let run = |args: &[&str]| ok(args, &dir);
     run(&["project", "import", "p.pmesh.json", &sample]);
+    run(&["project", "detect", "p.pmesh.json"]);
     run(&["project", "set", "p.pmesh.json", "--size", "0.1"]);
     let listed: serde_json::Value =
         serde_json::from_str(&run(&["ridges", "p.pmesh.json", "--json"])).unwrap();
@@ -1650,5 +1664,71 @@ fn ridges_of_a_project_can_have_fans() {
     ]);
     let saved = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
     assert!(!saved.contains("\"fan\""), "{saved}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Parts are cut at a plane across an axis, the border the cut leaves is
+// listed, and closed with a part.
+#[test]
+fn parts_are_cut_at_a_plane_and_closed() {
+    let dir = workdir("cut");
+    let run = |args: &[&str]| ok(args, &dir);
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    run(&["project", "import", "p.pmesh.json", &sample()]);
+    let whole = json(&["info", "p.pmesh.json", "--json"]);
+    let (min, max) = (
+        whole["bounding_box"]["min"][0].as_f64().unwrap(),
+        whole["bounding_box"]["max"][0].as_f64().unwrap(),
+    );
+    let middle = (0.5 * (min + max)).to_string();
+    let cut = |at: &str, keep: &str| {
+        let at = format!("--at={at}");
+        vec![
+            "project".to_string(),
+            "cut".into(),
+            "p.pmesh.json".into(),
+            "--axis".into(),
+            "x".into(),
+            at,
+            "--keep".into(),
+            keep.into(),
+        ]
+    };
+    let args = |list: &[String]| -> Vec<String> { list.to_vec() };
+    let beyond = args(&cut("-1000", "above"));
+    let beyond: Vec<&str> = beyond.iter().map(String::as_str).collect();
+    assert!(fails(&beyond, &dir).contains("nothing is cut"));
+    let here = args(&cut(&middle, "above"));
+    let here: Vec<&str> = here.iter().map(String::as_str).collect();
+    let text = run(&here);
+    assert!(text.contains("'box_cylinder'"), "{text}");
+    let half = json(&["info", "p.pmesh.json", "--json"]);
+    assert_eq!(
+        half["bounding_box"]["min"][0].as_f64().unwrap(),
+        0.5 * (min + max)
+    );
+    assert_eq!(half["topology"]["watertight"], false);
+    let borders = json(&["project", "borders", "p.pmesh.json", "--json"]);
+    let borders = borders.as_array().unwrap();
+    assert!(!borders.is_empty());
+    for border in borders {
+        assert_eq!(border["plane"]["axis"], "x");
+        assert_eq!(border["plane"]["at"].as_f64().unwrap(), 0.5 * (min + max));
+        assert_eq!(border["parts"][0], "box_cylinder");
+    }
+    assert!(
+        fails(&["project", "fill", "p.pmesh.json", "--border", "99"], &dir)
+            .contains("no border 99")
+    );
+    let text = run(&["project", "fill", "p.pmesh.json", "--name", "symmetry"]);
+    assert!(text.contains("with part 'symmetry'"), "{text}");
+    let closed = json(&["info", "p.pmesh.json", "--json"]);
+    assert_eq!(closed["topology"]["watertight"], true);
+    assert_eq!(closed["topology"]["misoriented_edges"], 0);
+    assert!(closed["joined_edges"].as_u64().unwrap() > 0);
+    assert!(run(&["project", "borders", "p.pmesh.json"]).contains("borders  0"));
+    assert!(
+        fails(&["project", "fill", "p.pmesh.json"], &dir).contains("no border lies in a plane")
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }

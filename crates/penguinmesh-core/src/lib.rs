@@ -4,9 +4,11 @@
 //! interface. The CLI, the GUI and (later) the MCP server are thin callers.
 
 pub mod bvh;
+pub mod cap;
 mod exact;
 pub mod geom;
 pub mod io;
+pub mod knife;
 pub mod math;
 pub mod mesh;
 pub mod primitive;

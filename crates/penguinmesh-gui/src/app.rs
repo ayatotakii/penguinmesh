@@ -12,6 +12,7 @@ use glam::Vec2;
 
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::{SURFACE_EXTENSIONS, VOLUME_EXTENSIONS};
+use penguinmesh_core::knife::Cut;
 use penguinmesh_core::primitive::MAX_SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
@@ -24,7 +25,7 @@ use crate::action::Action;
 /// The colour that marks layers in the panels.
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
-use crate::clip::{Clip, Drag, Grip, Handle, KNOB};
+use crate::clip::{Clip, Drag, Grip, Handle, KNOB, Plane};
 use crate::document::{ClipTarget, Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
@@ -123,6 +124,50 @@ struct View {
     patch_bits: Option<Vec<u32>>,
 }
 
+/// A plane across an axis that the view of the parts is cut at in the
+/// Geometry step, before the parts are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewCut {
+    pub on: bool,
+    /// The coordinate of the plane along its axis.
+    pub at: f64,
+    /// Whether the side with the larger coordinates stays.
+    pub keep_above: bool,
+}
+
+/// The planes that are on, by their axes.
+fn planes_of(cuts: &[ViewCut; 3]) -> Vec<Cut> {
+    let on = cuts.iter().enumerate().filter(|(_, cut)| cut.on);
+    on.map(|(axis, cut)| Cut {
+        axis,
+        at: cut.at,
+        keep_above: cut.keep_above,
+    })
+    .collect()
+}
+
+/// Planes for the renderer, in the coordinates of `scene` (see
+/// [`ViewStyle::cuts`]). What lies in a plane is drawn.
+fn cuts_in_scene(planes: &[Cut], scene: &crate::scene::Scene) -> [[f32; 4]; 3] {
+    let mut cuts = [[0.0; 4]; 3];
+    for (cut, plane) in cuts.iter_mut().zip(planes) {
+        let away = if plane.keep_above { -1.0 } else { 1.0 };
+        let offset = away * (plane.at - scene.origin[plane.axis]);
+        plane_of(
+            cut,
+            plane.axis,
+            away as f32,
+            offset as f32 + 1e-5 * scene.radius,
+        );
+    }
+    cuts
+}
+
+fn plane_of(cut: &mut [f32; 4], axis: usize, away: f32, offset: f32) {
+    cut[axis] = away;
+    cut[3] = offset;
+}
+
 pub struct App {
     document: Option<Document>,
     /// Outcome of the last action, shown in the status bar.
@@ -181,6 +226,14 @@ pub struct App {
     select_patches: bool,
     /// Geometry step: a click picks connected faces instead of a part.
     pick_faces: bool,
+    /// Geometry step: the planes across x, y and z that the view of the
+    /// parts is cut at, and that Cut cuts the parts at.
+    cuts: [ViewCut; 3],
+    /// Geometry step: the borders chosen to be closed, by their numbers,
+    /// and whether the borders are drawn in the view (while their list is
+    /// open).
+    borders_chosen: BTreeSet<usize>,
+    borders_open: bool,
     /// The selected connected faces, each given by its part and its first
     /// triangle of the part's own surface: the triangles of a part are
     /// numbered again only when its own surface changes.
@@ -227,7 +280,7 @@ pub struct App {
     /// Debug: what the pointer is made to do before the picture of the
     /// window is taken, one event for every frame, the next one first at
     /// the end.
-    pointer_script: Vec<egui::Event>,
+    pointer_script: Vec<Vec<egui::Event>>,
 }
 
 impl App {
@@ -267,6 +320,13 @@ impl App {
             patch_anchor: None,
             select_patches: false,
             pick_faces: false,
+            cuts: [ViewCut {
+                on: false,
+                at: 0.0,
+                keep_above: true,
+            }; 3],
+            borders_chosen: BTreeSet::new(),
+            borders_open: false,
             faces: BTreeSet::new(),
             face_patches: None,
             part_name: None,
@@ -570,10 +630,19 @@ impl App {
         }
         let ridges: Vec<usize> = self.selected.iter().copied().collect();
         let first = document.info.ridges[ridges[0]].id;
+        let stay = document.ridges_on_borders(&ridges);
         document.delete_ridges(&ridges);
-        self.message = match ridges.as_slice() {
-            [_] => format!("Deleted ridge {first}"),
-            _ => format!("Deleted {} ridges", ridges.len()),
+        self.message = match (ridges.as_slice(), stay) {
+            ([_], 0) => format!("Deleted ridge {first}"),
+            ([_], _) => format!(
+                "Ridge {first} stays where it runs along the border of a part, which always has a ridge"
+            ),
+            (_, 0) => format!("Deleted {} ridges", ridges.len()),
+            _ => format!(
+                "Deleted {} ridges; {stay} stay where they run along the border of a part, \
+                 which always has a ridge",
+                ridges.len() - stay
+            ),
         };
         self.clear_interaction();
     }
@@ -736,6 +805,28 @@ impl App {
             }
             _ => Picture::Parts,
         }
+    }
+
+    /// The planes that the view of the parts is cut at: those that are on,
+    /// in the Geometry step.
+    fn view_cuts(&self) -> Vec<Cut> {
+        match self.mode {
+            Mode::Geometry => planes_of(&self.cuts),
+            _ => Vec::new(),
+        }
+    }
+
+    /// For pictures of the window: cut the view of the parts at these
+    /// planes from the start.
+    pub fn with_view_cuts(mut self, cuts: &[Cut]) -> Self {
+        for cut in cuts {
+            self.cuts[cut.axis % 3] = ViewCut {
+                on: true,
+                at: cut.at,
+                keep_above: cut.keep_above,
+            };
+        }
+        self
     }
 
     /// What the plane in the view and the Clip settings of the Volume
@@ -1139,7 +1230,8 @@ impl App {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(format!("{} ridges", part.ridges.len()));
+                        let ridges = document.ridges_of_part.get(i).copied().unwrap_or(0);
+                        ui.weak(format!("{ridges} ridges"));
                     });
                 })
                 .body(|ui| {
@@ -1982,6 +2074,159 @@ impl App {
         ui.separator();
     }
 
+    /// Geometry step: cutting the parts at a plane, and closing borders.
+    /// Returns whether the parts changed.
+    fn shape_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(document) = &mut self.document else {
+            return false;
+        };
+        let mut done: Option<Result<String, String>> = None;
+        let cuts = &mut self.cuts;
+        let planes = planes_of(cuts);
+        egui::CollapsingHeader::new("Cut")
+            .id_salt("cut parts")
+            .show(ui, |ui| {
+                let extent = document.scene.radius as f64;
+                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    let cut = &mut cuts[axis];
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut cut.on, name).on_hover_text(
+                            "Cut the view at a plane across this axis: what lies on one \
+                             side of it is not drawn. The parts stay whole until 'Cut and \
+                             close'.",
+                        );
+                        ui.add_enabled_ui(cut.on, |ui| {
+                            ui.label("at");
+                            ui.add(
+                                egui::DragValue::new(&mut cut.at)
+                                    .speed(0.005 * extent)
+                                    .max_decimals(6),
+                            )
+                            .on_hover_text(
+                                "The coordinate of the plane along the axis. The border a \
+                                 cut leaves has exactly this coordinate.",
+                            );
+                            ui.label("keep");
+                            ui.selectable_value(&mut cut.keep_above, true, "Above")
+                                .on_hover_text("What lies where the coordinate is larger stays.");
+                            ui.selectable_value(&mut cut.keep_above, false, "Below")
+                                .on_hover_text("What lies where the coordinate is smaller stays.");
+                        });
+                    });
+                }
+                if !planes.is_empty() {
+                    ui.weak("The view is cut in this step; the parts are whole.");
+                }
+                if ui
+                    .add_enabled(!planes.is_empty(), egui::Button::new("Cut and close"))
+                    .on_hover_text(
+                        "Cut every part at the planes that are on and leave what lies on \
+                         the side that stays, then close the borders in each plane with \
+                         faces, added as a part. A part that is cut is kept as it is \
+                         placed, and a box or sphere as a surface: move the parts and set \
+                         their sizes before. Undo brings everything back.",
+                    )
+                    .clicked()
+                {
+                    done = Some(document.cut_and_close(&planes));
+                    if matches!(done, Some(Ok(_))) {
+                        for cut in cuts.iter_mut() {
+                            cut.on = false;
+                        }
+                    }
+                }
+            });
+
+        let count = document.borders().len();
+        let chosen = &mut self.borders_chosen;
+        chosen.retain(|&number| number < count);
+        let borders = egui::CollapsingHeader::new(format!("Borders ({count})"))
+            .id_salt("borders")
+            .show(ui, |ui| {
+                if count == 0 {
+                    ui.weak("The surface of all parts has no border: it is closed.");
+                    return;
+                }
+                ui.weak("Edges with one triangle, as round a hole.");
+                let flat = document.borders().iter().filter(|b| b.plane.is_some());
+                let flat = flat.count();
+                egui::ScrollArea::vertical()
+                    .id_salt("border list")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        const MOST: usize = 200;
+                        for (number, border) in document.borders().iter().enumerate().take(MOST) {
+                            let plane = match border.plane {
+                                Some((axis, at)) => format!("{} = {at}", ["x", "y", "z"][axis]),
+                                None => "not in a plane".into(),
+                            };
+                            let row = format!("{number}   {} edges   {plane}", border.edges.len());
+                            let on = chosen.contains(&number);
+                            if ui
+                                .selectable_label(on, row)
+                                .on_hover_text(
+                                    "Click to choose the border, or to leave it out again: it \
+                                     is drawn in the view.",
+                                )
+                                .clicked()
+                                && !chosen.remove(&number)
+                            {
+                                chosen.insert(number);
+                            }
+                        }
+                        if count > MOST {
+                            ui.weak(format!("… and {} more", count - MOST));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    let some = !chosen.is_empty();
+                    if ui
+                        .add_enabled(some, egui::Button::new("Close chosen"))
+                        .on_hover_text(
+                            "Close the chosen borders with faces, added as a part. Only \
+                             borders in a plane across an axis can be closed, as Cut leaves \
+                             them; those in one plane are closed together, and a border \
+                             inside another stays a hole in the face.",
+                        )
+                        .clicked()
+                    {
+                        let numbers: Vec<usize> = chosen.iter().copied().collect();
+                        done = Some(document.fill_borders(&numbers));
+                    }
+                    if ui
+                        .add_enabled(
+                            flat > 0,
+                            egui::Button::new(format!("Close all {flat} in planes")),
+                        )
+                        .on_hover_text(
+                            "Close every border that lies in a plane across an axis with \
+                             faces, added as a part. Faces of a part that face the other way \
+                             than the outermost border asks are turned over.",
+                        )
+                        .clicked()
+                    {
+                        done = Some(document.fill_borders(&[]));
+                    }
+                });
+            });
+        self.borders_open = borders.fully_open();
+        ui.separator();
+        match done {
+            Some(Ok(message)) => {
+                self.message = message;
+                self.borders_chosen.clear();
+                self.faces.clear();
+                self.clear_interaction();
+                true
+            }
+            Some(Err(message)) => {
+                self.message = message;
+                false
+            }
+            None => false,
+        }
+    }
+
     /// The settings of the step of the work that is open.
     fn mode_panel(&mut self, ui: &mut egui::Ui) {
         if self.document.is_none() {
@@ -1996,6 +2241,9 @@ impl App {
         }
         if mode == Mode::Geometry && self.part_settings(ui) {
             return; // the parts changed: everything below is out of date
+        }
+        if mode == Mode::Geometry && self.shape_ui(ui) {
+            return;
         }
         let encoding = self.encoding();
         let Some(document) = &mut self.document else {
@@ -2019,6 +2267,9 @@ impl App {
                     let topology = &report.topology;
                     let closed = if topology.watertight { "yes" } else { "no" };
                     row(ui, "Watertight", closed.to_string());
+                    if document.joined_edges() > 0 {
+                        row(ui, "Joined edges", document.joined_edges().to_string());
+                    }
                     if topology.boundary_edges > 0 {
                         row(ui, "Border edges", topology.boundary_edges.to_string());
                     }
@@ -2150,11 +2401,19 @@ impl App {
                 }
                 if ui
                     .button("Clear")
-                    .on_hover_text("Remove all ridges, to draw them by hand.")
+                    .on_hover_text(
+                        "Remove all ridges, to draw them by hand. The ridges along the \
+                         border of a part stay: it always has a ridge.",
+                    )
                     .clicked()
                 {
                     changed |= document.clear_ridges();
-                    self.message = "Removed all ridges".into();
+                    self.message = match document.graph.ridges.len() {
+                        0 => "Removed all ridges".into(),
+                        left => {
+                            format!("Removed the ridges; {left} along the borders of parts stay")
+                        }
+                    };
                 }
             });
         }
@@ -3138,6 +3397,7 @@ impl App {
 
         // Tools.
         let mut finish = false;
+        let view_cuts = self.view_cuts();
         if let Some(document) = &mut self.document {
             let pointer = response
                 .hover_pos()
@@ -3147,6 +3407,7 @@ impl App {
                     scene: &document.scene,
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
                     view_size,
+                    cuts: &view_cuts,
                 });
             let tool = (self.mode == Mode::Ridges).then_some(self.tool);
             match tool {
@@ -3233,6 +3494,7 @@ impl App {
                                     scene: &document.scene,
                                     position: local(end),
                                     view_size,
+                                    cuts: &[],
                                 };
                                 let seen = pick_patches_in_rect(
                                     document.mesh(),
@@ -3330,6 +3592,7 @@ impl App {
                                 scene: &document.scene,
                                 position: local(end),
                                 view_size,
+                                cuts: &[],
                             };
                             if patches {
                                 let seen = if pickable {
@@ -3584,6 +3847,10 @@ impl App {
                     }
                     && picture == Picture::Parts),
             pixels_per_point,
+            cuts: match (&self.document, picture) {
+                (Some(document), Picture::Parts) => cuts_in_scene(&view_cuts, &document.scene),
+                _ => [[0.0; 4]; 3],
+            },
             // The colours of the volume mesh tell its quality: they are
             // not the colours of faces, which can be switched off.
             patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
@@ -3669,6 +3936,81 @@ impl App {
             }
         }
 
+        // Geometry step: the borders, those chosen to be closed brighter,
+        // and the plane that Cut cuts at.
+        if let (Mode::Geometry, Some(document)) = (self.mode, &self.document) {
+            let painter = ui.painter().with_clip_rect(rect);
+            if self.borders_open {
+                // So many edges at most, so that a surface in a poor state
+                // does not hold the window up.
+                const MOST: usize = 30_000;
+                let mesh = document.mesh();
+                let planes = planes_of(&self.cuts);
+                let on_screen = |v: u32| {
+                    let point = mesh.points[v as usize];
+                    if planes.iter().any(|cut| cut.cuts_away(point)) {
+                        return None;
+                    }
+                    let local = document.scene.to_local(point);
+                    let at = self.camera.project(local, view_size)?.0;
+                    Some(egui::pos2(rect.min.x + at.x, rect.min.y + at.y))
+                };
+                let mut drawn = 0;
+                for (number, border) in document.borders().iter().enumerate() {
+                    let chosen = self.borders_chosen.contains(&number);
+                    let stroke = if chosen {
+                        egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 196, 64))
+                    } else {
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(236, 110, 60))
+                    };
+                    for &(a, b) in border.edges.iter().take(MOST.saturating_sub(drawn)) {
+                        if let (Some(a), Some(b)) = (on_screen(a), on_screen(b)) {
+                            painter.line_segment([a, b], stroke);
+                        }
+                    }
+                    drawn += border.edges.len();
+                }
+            }
+            let planes = planes_of(&self.cuts);
+            if let (false, Some(bounds)) = (planes.is_empty(), document.mesh().bounding_box()) {
+                let (low, high) = (glam::DVec3::from(bounds.min), glam::DVec3::from(bounds.max));
+                let margin = 0.04 * (high - low).length();
+                let around = (
+                    (low - glam::DVec3::splat(margin)).to_array(),
+                    (high + glam::DVec3::splat(margin)).to_array(),
+                );
+                for cut in &planes {
+                    // The normal points to the side that goes.
+                    let away = if cut.keep_above { -1.0 } else { 1.0 };
+                    let mut normal = [0.0; 3];
+                    normal[cut.axis] = away;
+                    let plane = Plane {
+                        normal,
+                        offset: away * cut.at,
+                    };
+                    let outline: Vec<glam::Vec3> = plane
+                        .outline(&around)
+                        .iter()
+                        .map(|p| document.scene.to_local(p.to_array()))
+                        .collect();
+                    let normal = glam::DVec3::from(normal).as_vec3();
+                    let handle = Handle::new(&self.camera, view_size, &outline, normal, None);
+                    if let Some(handle) = handle {
+                        let label = format!("{} = {}", ["x", "y", "z"][cut.axis], cut.at);
+                        paint_clip_handle(
+                            &painter,
+                            rect,
+                            &handle,
+                            None,
+                            false,
+                            Some(cut.axis),
+                            Some(label),
+                        );
+                    }
+                }
+            }
+        }
+
         // The selection rectangle being dragged.
         if let (Some(start), Some(now)) = (self.box_start, response.interact_pointer_pos()) {
             let area = egui::Rect::from_two_pos(start, now).intersect(rect);
@@ -3704,15 +4046,21 @@ impl App {
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            events.push(egui::Event::PointerMoved(from));
-            events.push(button(from, true));
+            events.push(vec![egui::Event::PointerMoved(from)]);
+            if from == to {
+                // A click: down and up in one frame, however slowly the
+                // frames come.
+                events.push(vec![button(from, true), button(to, false)]);
+                continue;
+            }
+            events.push(vec![button(from, true)]);
             for step in 1..=8 {
-                events.push(egui::Event::PointerMoved(
+                events.push(vec![egui::Event::PointerMoved(
                     from + (to - from) * (step as f32 / 8.0),
-                ));
+                )]);
             }
             if drag.get(4).is_none_or(|&hold| hold == 0.0) {
-                events.push(button(to, false));
+                events.push(vec![button(to, false)]);
             }
         }
         events.reverse();
@@ -3770,7 +4118,9 @@ impl eframe::App for App {
         }
         self.frames += 1;
         if self.frames > 5 {
-            raw_input.events.extend(self.pointer_script.pop());
+            raw_input
+                .events
+                .extend(self.pointer_script.pop().into_iter().flatten());
             if self.pointer_script.is_empty() {
                 self.frames = 0;
             }

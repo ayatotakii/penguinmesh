@@ -61,6 +61,16 @@ pub enum Action {
     /// Remove from parts the connected faces that hold these triangles,
     /// each a part and a triangle of its own surface.
     RemoveConnectedFaces(Vec<(usize, u32)>),
+    /// Cut all parts at the plane across an axis (0, 1 or 2 for x, y or
+    /// z) at a coordinate, and leave the side above it or below.
+    Cut {
+        axis: usize,
+        at: f64,
+        keep_above: bool,
+    },
+    /// Close borders of the surface of all parts with faces, by their
+    /// numbers; without numbers, all that lie in a plane across an axis.
+    FillBorders(Vec<usize>),
     SegmentSize(f64),
     RidgeSegments(Vec<u32>, u32),
     RidgeSize(Vec<u32>, f64),
@@ -210,6 +220,16 @@ impl fmt::Display for Action {
             RemoveConnectedFaces(triangles) => {
                 write!(f, "remove-connected-faces {}", part_triangles(triangles))
             }
+            Cut {
+                axis,
+                at,
+                keep_above,
+            } => {
+                let side = if *keep_above { "above" } else { "below" };
+                write!(f, "cut {} {at} {side}", ["x", "y", "z"][*axis % 3])
+            }
+            FillBorders(borders) if borders.is_empty() => write!(f, "fill-borders all"),
+            FillBorders(borders) => write!(f, "fill-borders {}", list(borders)),
             SegmentSize(size) => write!(f, "segment-size {size}"),
             RidgeSegments(ridges, count) => write!(f, "ridge-segments {} {count}", list(ridges)),
             RidgeSize(ridges, size) => write!(f, "ridge-size {} {size}", list(ridges)),
@@ -455,6 +475,31 @@ impl std::str::FromStr for Action {
                 PatchLayers(patches, setting)
             }
             "remove-connected-faces" => RemoveConnectedFaces(a.part_triangles()?),
+            "cut" => {
+                let axis = a.text()?;
+                let axis = ["x", "y", "z"].iter().position(|name| *name == axis);
+                let at = a.value()?;
+                let keep_above = match a.text()?.as_str() {
+                    "above" => true,
+                    "below" => false,
+                    side => return Err(format!("'{side}' is not above or below")),
+                };
+                Cut {
+                    axis: axis.ok_or("the axis is not x, y or z")?,
+                    at,
+                    keep_above,
+                }
+            }
+            "fill-borders" => {
+                let borders = a.text()?;
+                if borders == "all" {
+                    FillBorders(Vec::new())
+                } else {
+                    let numbers = borders.split(',').map(str::parse);
+                    let numbers: Result<Vec<usize>, _> = numbers.collect();
+                    FillBorders(numbers.map_err(|_| format!("'{borders}' is not understood"))?)
+                }
+            }
             "segment-size" => SegmentSize(a.value()?),
             "ridge-segments" => RidgeSegments(a.list()?, a.value()?),
             "ridge-size" => RidgeSize(a.list()?, a.value()?),
@@ -620,6 +665,13 @@ mod tests {
             ),
             PatchLayers(vec![(2, 0)], None),
             RemoveConnectedFaces(vec![(0, 12), (2, 400)]),
+            Cut {
+                axis: 1,
+                at: -0.25,
+                keep_above: false,
+            },
+            FillBorders(vec![0, 3]),
+            FillBorders(Vec::new()),
             SegmentSize(0.09),
             RidgeSegments(vec![3, 14], 12),
             RidgeSize(vec![7], 0.065),

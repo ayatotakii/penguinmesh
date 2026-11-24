@@ -37,6 +37,10 @@ pub struct ViewStyle {
     /// Size of one logical pixel in physical pixels, to keep line widths
     /// the same on high-resolution screens.
     pub pixels_per_point: f32,
+    /// Planes that the picture is cut at, in the coordinates of the scene:
+    /// nothing is drawn where the product of the first three numbers and
+    /// the position is larger than the fourth. All zero for none.
+    pub cuts: [[f32; 4]; 3],
 }
 
 impl Default for ViewStyle {
@@ -53,6 +57,7 @@ impl Default for ViewStyle {
             hovered: None,
             patch_selection: false,
             pixels_per_point: 1.0,
+            cuts: [[0.0; 4]; 3],
         }
     }
 }
@@ -74,6 +79,7 @@ struct Globals {
     hovered_color: [f32; 4],
     corner_color: [f32; 4],
     vertex_color: [f32; 4],
+    cuts: [[f32; 4]; 3],
 }
 
 /// Colour, depth and resolved textures of one size.
@@ -406,6 +412,7 @@ impl Renderer {
             hovered_color: color(0xffb000, 1.0),
             corner_color: color(0xffffff, 1.0),
             vertex_color: color(0x27323d, 1.0),
+            cuts: style.cuts,
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 

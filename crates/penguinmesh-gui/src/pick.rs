@@ -5,6 +5,7 @@
 
 use glam::{DVec3, Vec2};
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::knife::Cut;
 use penguinmesh_core::ridge::{Edge, RidgeGraph};
 
 use crate::camera::Camera;
@@ -22,6 +23,9 @@ pub struct Pointer<'a> {
     pub scene: &'a Scene,
     pub position: Vec2,
     pub view_size: Vec2,
+    /// Planes that the view is cut at: what lies on the side of one that
+    /// goes is not drawn, and is not under the pointer.
+    pub cuts: &'a [Cut],
 }
 
 impl Pointer<'_> {
@@ -59,7 +63,7 @@ fn nearest_on_segment(position: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
 pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Option<usize> {
     let mut candidates = Vec::new();
     for (id, ridge) in graph.ridges.iter().enumerate() {
-        if !pointer.scene.is_shown(ridge.points[0]) {
+        if !pointer.scene.ridge_is_shown(graph, id) {
             continue;
         }
         for segment in ridge.points.windows(2) {
@@ -109,7 +113,7 @@ pub fn pick_edge(
     let mut candidates = Vec::new();
     let mut ends = Vec::new();
     for (a, b) in edges {
-        if !pointer.scene.is_shown(a) {
+        if !(pointer.scene.is_shown(a) && pointer.scene.is_shown(b)) {
             continue;
         }
         let (pa, pb) = (mesh.points[a as usize], mesh.points[b as usize]);
@@ -168,7 +172,7 @@ pub fn pick_ridges_in_rect(
         })
     };
     (0..graph.ridges.len())
-        .filter(|&id| pointer.scene.is_shown(graph.ridges[id].points[0]))
+        .filter(|&id| pointer.scene.ridge_is_shown(graph, id))
         .filter(|&id| inside(&graph.ridges[id]))
         .collect()
 }
@@ -194,7 +198,7 @@ pub fn pick_patches_in_rect(
     let mut depth = vec![f32::INFINITY; columns * rows];
     let mut front = vec![u32::MAX; columns * rows];
     for (t, triangle) in mesh.triangles.iter().enumerate() {
-        if !pointer.scene.is_shown(triangle[0]) {
+        if pointer.scene.face_opacity(mesh, t) <= 0.0 {
             continue;
         }
         let projected: Option<Vec<(Vec2, f32)>> = triangle
@@ -296,7 +300,10 @@ fn first_visible(
 /// Distance along a ray to the nearest triangle of an opaque part that it
 /// hits: hidden and see-through parts hide nothing.
 fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
-    first_hit(mesh, origin, direction, |v| scene.opacity(v) >= 1.0).map(|(distance, _)| distance)
+    first_hit(mesh, origin, direction, &[], |t| {
+        scene.face_opacity(mesh, t) >= 1.0
+    })
+    .map(|(distance, _)| distance)
 }
 
 /// The triangle of a shown part under the pointer, the nearest to the eye.
@@ -306,7 +313,10 @@ pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
         .camera
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
-    first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0).map(|(_, t)| t)
+    first_hit(mesh, eye, direction, pointer.cuts, |t| {
+        pointer.scene.face_opacity(mesh, t) > 0.0
+    })
+    .map(|(_, t)| t)
 }
 
 /// How far from the eye the surface of a shown part lies under the
@@ -317,21 +327,25 @@ pub fn pick_distance(mesh: &TriMesh, pointer: &Pointer) -> Option<f64> {
         .camera
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
-    first_hit(mesh, eye, direction, |v| pointer.scene.opacity(v) > 0.0)
-        .map(|(distance, _)| distance)
+    first_hit(mesh, eye, direction, pointer.cuts, |t| {
+        pointer.scene.face_opacity(mesh, t) > 0.0
+    })
+    .map(|(distance, _)| distance)
 }
 
 /// The nearest triangle a ray hits (Möller–Trumbore), with the distance
-/// along the ray, among the triangles whose first point `counts`.
+/// along the ray, among the triangles that `counts`. Where the ray hits a
+/// triangle on the side of a plane of `cuts` that goes, it passes.
 fn first_hit(
     mesh: &TriMesh,
     origin: DVec3,
     direction: DVec3,
-    counts: impl Fn(u32) -> bool,
+    cuts: &[Cut],
+    counts: impl Fn(usize) -> bool,
 ) -> Option<(f64, usize)> {
     let mut nearest: Option<(f64, usize)> = None;
     for t in 0..mesh.triangles.len() {
-        if !counts(mesh.triangles[t][0]) {
+        if !counts(t) {
             continue;
         }
         let [a, b, c] = mesh.corners(t).map(DVec3::from);
@@ -350,6 +364,10 @@ fn first_hit(
         }
         let distance = edge2.dot(q) / determinant;
         if distance > 0.0 && nearest.is_none_or(|(n, _)| distance < n) {
+            let at = (origin + distance * direction).to_array();
+            if cuts.iter().any(|cut| cut.cuts_away(at)) {
+                continue;
+            }
             nearest = Some((distance, t));
         }
     }
@@ -416,6 +434,7 @@ mod tests {
                 scene: &self.scene,
                 position,
                 view_size: SIZE,
+                cuts: &[],
             }
         }
     }
@@ -519,6 +538,30 @@ mod tests {
         let mut away = f.pointer_at([1.0, 0.0, 1.0]);
         away.position = Vec2::new(1.0, 1.0);
         assert_eq!(pick_triangle(&f.mesh, &away), None);
+    }
+
+    // Where the view is cut at a plane, what lies on the side that goes is
+    // not under the pointer: the face behind it is.
+    #[test]
+    fn what_the_view_cuts_away_is_not_picked() {
+        let f = Fixture::new();
+        // The face x = 1 at its middle, with a thin slice at that face cut
+        // away: the ray goes on to the face through which it leaves the
+        // cube.
+        let cuts = [Cut {
+            axis: 0,
+            at: 0.999,
+            keep_above: false,
+        }];
+        let pointer = Pointer {
+            cuts: &cuts,
+            ..f.pointer_at([1.0, 0.5, 0.5])
+        };
+        let t = pick_triangle(&f.mesh, &pointer).expect("a triangle");
+        let corners = f.mesh.corners(t);
+        assert!(corners.iter().any(|c| c[0] < 1.0), "{corners:?}");
+        let whole = pick_distance(&f.mesh, &f.pointer_at([1.0, 0.5, 0.5])).unwrap();
+        assert!(pick_distance(&f.mesh, &pointer).unwrap() > whole);
     }
 
     #[test]

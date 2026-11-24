@@ -28,21 +28,129 @@
 //! listed under `"patches"`, the least scaled Jacobian that passes, and,
 //! under `"fans"`, the ridges that have a fan, by their place, and the
 //! parts of the fans (layers 8.5).
+//!
+//! A case may be made of several parts, as a project is (ADR 0018):
+//! `"parts"` lists them in place of `"file"`, each with its file and, if
+//! it has them, the factors `"scale"` and the shift `"translate"` of its
+//! transform. The parts are joined where their borders lie on each other.
+//! Every part gets the ridges found on it; with `"ridges": "whole"` the
+//! ridges are found on the parts put together, as Detect in the window
+//! finds them, which does not find the joined edges in a flat face. The
+//! borders of the parts get the ridges they lack (ADR 0019). With `"cut"`,
+//! an axis, a coordinate and the side that stays, the parts are cut at
+//! that plane and the borders the cut leaves are closed with a part; a
+//! list of such planes is cut at one after the other.
 
 use std::path::{Path, PathBuf};
 
+use penguinmesh_core::TriMesh;
+use penguinmesh_core::cap;
 use penguinmesh_core::io::read_surface;
-use penguinmesh_core::ridge::{RidgeOptions, RidgeSet};
+use penguinmesh_core::knife::Cut;
+use penguinmesh_core::project::{CutPart, PartSurface, Project, Source};
+use penguinmesh_core::ridge::{Edge, RidgeGraph, RidgeOptions, RidgeSet};
 use penguinmesh_core::spacing::distribute_points_keeping;
 use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, RidgeLayers, RidgeSide, SurfaceOptions, check_surface,
     generate_surface, kept_ridges, ridge_sides, structured_grid_obstacles,
 };
+use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{VolumeOptions, check_volume_with_layers, fill_with_layers};
 use serde_json::Value;
 
 fn cases_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cases")
+}
+
+/// The surface of a case made of parts, its ridges and the edges along
+/// which the parts are joined: the parts as a project assembles them.
+fn joined_parts(name: &str, case: &Value, parts: &[Value]) -> (TriMesh, RidgeSet, Vec<Edge>) {
+    let whole = case["ridges"].as_str() == Some("whole");
+    let vector = |value: &Value, or: f64| -> [f64; 3] {
+        std::array::from_fn(|k| value[k].as_f64().unwrap_or(or))
+    };
+    let mut project = Project::new();
+    let mut surfaces = Vec::new();
+    for (id, part) in parts.iter().enumerate() {
+        let file = part["file"].as_str().unwrap();
+        let mesh = read_surface(cases_dir().join(file)).unwrap();
+        let transform = Transform {
+            scale: vector(&part["scale"], 1.0),
+            translate: vector(&part["translate"], 0.0),
+            ..Transform::IDENTITY
+        };
+        // Ridges are found on the part as it is placed.
+        let ridges = if whole {
+            RidgeSet::default()
+        } else {
+            RidgeSet::detect(&transform.apply(&mesh), &RidgeOptions::default())
+        };
+        let source = Source::Imported {
+            id: id as u32,
+            from: file.into(),
+        };
+        let at = project.add(None, source, &mesh, ridges).unwrap();
+        project.set_transform(at, transform).unwrap();
+        surfaces.push(PartSurface::from(mesh));
+    }
+    // One plane, or several that are cut at one after the other.
+    let planes = match case.get("cut") {
+        Some(serde_json::Value::Array(planes)) => planes.clone(),
+        Some(plane) => vec![plane.clone()],
+        None => Vec::new(),
+    };
+    for plane in planes {
+        let plane = Cut {
+            axis: plane["axis"].as_u64().unwrap() as usize,
+            at: plane["at"].as_f64().unwrap(),
+            keep_above: plane["keep_above"].as_bool().unwrap(),
+        };
+        for (part, surface) in surfaces.iter_mut().enumerate() {
+            match project.cut_part(part, surface, &plane).unwrap() {
+                CutPart::Cut(left) => *surface = left,
+                other => panic!("{name}: part {part} is not cut: {other:?}"),
+            }
+        }
+        let open = project.assemble(&surfaces);
+        let borders = cap::borders(&open.mesh);
+        let all: Vec<&cap::Border> = borders.iter().collect();
+        assert!(!all.is_empty(), "{name}: the cut leaves no border");
+        let closed = project.close_borders(&surfaces, &open, &all, None).unwrap();
+        for (part, surface) in closed.turned {
+            surfaces[part] = surface;
+        }
+        surfaces.push(closed.surface);
+        project.check_ridges(&surfaces).unwrap();
+    }
+    let mut assembly = project.assemble(&surfaces);
+    assert!(!assembly.seams.is_empty(), "{name}: no parts are joined");
+    if whole {
+        // Parts that were only opened have no ridges.
+        assert!(assembly.ridges.is_empty(), "{name}");
+        let found = RidgeSet::detect(&assembly.mesh, &RidgeOptions::default());
+        project.take_ridges(&assembly, &found).unwrap();
+        assembly = project.assemble(&surfaces);
+    }
+    let ridges = assembly.ridges.clone();
+    // What is handed back to the parts is what is assembled again.
+    project.take_ridges(&assembly, &ridges).unwrap();
+    project.check_ridges(&surfaces).unwrap();
+    assert_eq!(project.assemble(&surfaces), assembly, "{name}");
+    // Every border edge of a part has a ridge.
+    let mut on_ridge: Vec<Edge> = ridges
+        .lines()
+        .iter()
+        .flat_map(|line| line.points.windows(2))
+        .map(|pair| (pair[0].min(pair[1]), pair[0].max(pair[1])))
+        .collect();
+    on_ridge.sort_unstable();
+    let bare = |edge: &&Edge| on_ridge.binary_search(edge).is_err();
+    assert_eq!(
+        assembly.bounds.iter().filter(bare).count(),
+        0,
+        "{name}: border edges of parts without a ridge"
+    );
+    (assembly.mesh, ridges, assembly.seams)
 }
 
 #[test]
@@ -64,14 +172,23 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     for case in &cases {
         let name = case["name"].as_str().unwrap();
         let size = case["size"].as_f64().unwrap();
-        let mesh = read_surface(cases_dir().join(case["file"].as_str().unwrap())).unwrap();
-        // A shape may be meshed without any ridge, its corners and creases
-        // left to the faces.
-        let mut ridges = if case["ridges"].as_str() == Some("none") {
-            RidgeSet::default()
-        } else {
-            RidgeSet::detect(&mesh, &RidgeOptions::default())
+        let (mesh, mut ridges, seams) = match case["parts"].as_array() {
+            Some(parts) => joined_parts(name, case, parts),
+            None => {
+                let file = cases_dir().join(case["file"].as_str().unwrap());
+                let mesh = read_surface(file).unwrap();
+                // A shape may be meshed without any ridge, its corners and
+                // creases left to the faces.
+                let ridges = if case["ridges"].as_str() == Some("none") {
+                    RidgeSet::default()
+                } else {
+                    RidgeSet::detect(&mesh, &RidgeOptions::default())
+                };
+                (mesh, ridges, Vec::new())
+            }
         };
+        // The patches end at the joined edges too.
+        let graph_of = |ridges: &RidgeSet| -> RidgeGraph { ridges.graph_bounded(&mesh, &seams) };
         if let Some(lines) = case["add_ridges"].as_array() {
             for line in lines {
                 let path: Vec<u32> = line
@@ -92,7 +209,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 growth: layers["growth"].as_f64().unwrap(),
                 layers: layers["layers"].as_u64().unwrap() as u32,
             };
-            let sides = ridge_sides(&mesh, &ridges.graph(&mesh));
+            let sides = ridge_sides(&mesh, &graph_of(&ridges));
             let which: Vec<usize> = match layers["ridges"].as_array() {
                 Some(list) => list
                     .iter()
@@ -119,7 +236,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 ridges.set_layers(r, both);
             }
         }
-        let graph = ridges.graph(&mesh);
+        let graph = graph_of(&ridges);
         // The faces may have a limit of their own, apart from the ridges.
         let max_size = case["max_size"].as_f64().unwrap_or(size);
         let mut options = SurfaceOptions::new(max_size);

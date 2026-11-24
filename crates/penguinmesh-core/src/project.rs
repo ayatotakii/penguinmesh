@@ -18,11 +18,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cap::{Border, Filled, fill};
+use crate::knife::{Cut, cut};
 use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
-use crate::ridge::{RidgeGraph, RidgeLine, RidgeReport, RidgeSet};
+use crate::ridge::{Edge, RidgeGraph, RidgeLine, RidgeOptions, RidgeReport, RidgeSet};
 use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
+use crate::topology::{connected_faces, sorted_sides};
 use crate::transform::Transform;
 use crate::{Error, TriMesh};
 
@@ -271,15 +274,57 @@ impl Source {
     }
 }
 
-/// The surfaces of all parts side by side in one surface.
+/// What a cut leaves of a part (see [`Project::cut_part`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CutPart {
+    /// All of the part lies on the side that stays: nothing is changed.
+    Untouched,
+    /// The surface that is left of it.
+    Cut(PartSurface),
+    /// Nothing is left of it: it is to be removed.
+    Gone,
+}
+
+/// What closing borders did (see [`Project::close_borders`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closed {
+    /// The position of the part that closes the borders, and its surface.
+    pub cap: usize,
+    pub surface: PartSurface,
+    /// The parts of which faces were turned over, each with its surface
+    /// as it is now.
+    pub turned: Vec<(usize, PartSurface)>,
+}
+
+/// The surfaces of all parts side by side in one surface, joined where
+/// the borders of different parts lie on each other (ADR 0018).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assembly {
     pub mesh: TriMesh,
     /// Ridges of all parts, as points of `mesh`.
     pub ridges: RidgeSet,
-    /// For every part, its points and triangles in `mesh`.
-    pub points: Vec<Range<u32>>,
+    /// For every part, the point of `mesh` that every point of its own
+    /// surface is. A point on a joined edge is a point of several parts.
+    pub points: Vec<Vec<u32>>,
+    /// For every part, its triangles in `mesh`.
     pub triangles: Vec<Range<usize>>,
+    /// The edges of `mesh` along which parts were joined, sorted. Patches
+    /// do not continue across them.
+    pub seams: Vec<Edge>,
+    /// The edges of `mesh` that always have a ridge (ADR 0019), sorted: the
+    /// edges of a part with one triangle of it (its border, joined to
+    /// another part or not) or with more than two, of the parts that have
+    /// ridges at all.
+    pub bounds: Vec<Edge>,
+    /// For every point of `mesh`, the first part it is a point of, and
+    /// which point of that part's own surface it is.
+    origin: Vec<(u32, u32)>,
+    /// For every point of `mesh` that parts were joined at, all the parts
+    /// it is a point of, each with the point of its own surface.
+    joined: BTreeMap<u32, Vec<(u32, u32)>>,
+    /// The edges of `mesh` between two such points, each with every part
+    /// that has it, sorted.
+    between_joined: Vec<(Edge, u32)>,
     /// For every part, its name.
     pub names: Vec<String>,
     /// For every part, its own mesh size if it has one.
@@ -296,9 +341,90 @@ pub struct Assembly {
 }
 
 impl Assembly {
-    /// The part a point of the assembled surface belongs to.
+    /// The part a point of the assembled surface belongs to: the first, if
+    /// parts were joined at the point.
     pub fn part_of_point(&self, point: u32) -> Option<usize> {
-        self.points.iter().position(|range| range.contains(&point))
+        self.origin
+            .get(point as usize)
+            .map(|&(part, _)| part as usize)
+    }
+
+    /// Which point of the own surface of `part` a point of the assembled
+    /// surface is, if it is one.
+    pub fn own_point(&self, part: usize, point: u32) -> Option<u32> {
+        let &(first, own) = self.origin.get(point as usize)?;
+        if first as usize == part {
+            return Some(own);
+        }
+        self.joined
+            .get(&point)?
+            .iter()
+            .find(|&&(other, _)| other as usize == part)
+            .map(|&(_, own)| own)
+    }
+
+    /// The parts that have the edge between two points of the assembled
+    /// surface, in ascending order: more than one along a joined edge.
+    pub fn parts_of_edge(&self, a: u32, b: u32) -> Vec<usize> {
+        // An end at which no parts were joined tells the part.
+        for (end, other) in [(a, b), (b, a)] {
+            if !self.joined.contains_key(&end) {
+                return self
+                    .part_of_point(end)
+                    .filter(|&part| self.own_point(part, other).is_some())
+                    .into_iter()
+                    .collect();
+            }
+        }
+        let edge = (a.min(b), a.max(b));
+        let start = self.between_joined.partition_point(|&(e, _)| e < edge);
+        self.between_joined[start..]
+            .iter()
+            .take_while(|&&(e, _)| e == edge)
+            .map(|&(_, part)| part as usize)
+            .collect()
+    }
+
+    /// The part that a line along edges of the assembled surface lies on:
+    /// the first part that has all its edges (ADR 0018, 3).
+    pub fn part_of_line(&self, points: &[u32]) -> Option<usize> {
+        if self.joined.is_empty() {
+            return self.part_of_point(*points.first()?);
+        }
+        let mut parts: Option<Vec<usize>> = None;
+        for w in points.windows(2) {
+            let here = self.parts_of_edge(w[0], w[1]);
+            parts = Some(match parts {
+                Some(parts) => parts.into_iter().filter(|p| here.contains(p)).collect(),
+                None => here,
+            });
+        }
+        parts?.first().copied()
+    }
+
+    /// The ridge graph of `ridges`, ridges of the assembled surface: the
+    /// edges along which parts were joined bound its patches too, so that
+    /// every patch lies on one part.
+    pub fn graph(&self, ridges: &RidgeSet) -> RidgeGraph {
+        ridges.graph_bounded(&self.mesh, &self.seams)
+    }
+
+    /// The surface of one part as it is placed, with its own points.
+    pub fn part_mesh(&self, part: usize) -> TriMesh {
+        let mut own = vec![u32::MAX; self.mesh.points.len()];
+        for (i, &point) in self.points[part].iter().enumerate() {
+            own[point as usize] = i as u32;
+        }
+        TriMesh {
+            points: self.points[part]
+                .iter()
+                .map(|&point| self.mesh.points[point as usize])
+                .collect(),
+            triangles: self.mesh.triangles[self.triangles[part].clone()]
+                .iter()
+                .map(|t| t.map(|v| own[v as usize]))
+                .collect(),
+        }
     }
 
     /// The target segment length of every one of `ridges`, ridges of the
@@ -307,7 +433,11 @@ impl Assembly {
         ridges
             .lines()
             .iter()
-            .map(|line| self.size_of_point(line.points[0]).unwrap_or(size))
+            .map(|line| {
+                self.part_of_line(&line.points)
+                    .and_then(|part| self.mesh_sizes[part])
+                    .unwrap_or(size)
+            })
             .collect()
     }
 
@@ -315,9 +445,12 @@ impl Assembly {
     /// the assembled surface: the mesh size of its part, or `max_size`.
     pub fn patch_max_sizes(&self, graph: &RidgeGraph, max_size: f64) -> Vec<f64> {
         let mut sizes = vec![max_size; graph.patches.len()];
-        for (t, &patch) in graph.triangle_patch.iter().enumerate() {
-            if let Some(size) = self.size_of_point(self.mesh.triangles[t][0]) {
-                sizes[patch as usize] = size;
+        for (range, size) in self.triangles.iter().zip(&self.mesh_sizes) {
+            let Some(size) = *size else { continue };
+            for t in range.clone() {
+                if let Some(&patch) = graph.triangle_patch.get(t) {
+                    sizes[patch as usize] = size;
+                }
             }
         }
         sizes
@@ -430,11 +563,6 @@ impl Assembly {
                 info.part_triangle = Some(triangle);
             }
         }
-    }
-
-    fn size_of_point(&self, point: u32) -> Option<f64> {
-        self.part_of_point(point)
-            .and_then(|part| self.mesh_sizes[part])
     }
 
     /// The part a triangle of the assembled surface belongs to.
@@ -835,6 +963,240 @@ impl Project {
         Ok(left)
     }
 
+    /// Cut the part at `part`, whose surface is `surface`, at the plane of
+    /// `cut`, and leave the side of it that stays. The plane is where the
+    /// part is placed: what is left is kept as it is placed, and the part
+    /// has no transform any more. A box or a sphere becomes a surface as an
+    /// imported part has it. Points and triangles are numbered again, and
+    /// what refers to them follows: a ridge is left as far as its edges
+    /// are, the first stretch of it with its number and settings; patch
+    /// settings stay with a triangle that is left of theirs; a
+    /// quadrilateral that is cut leaves triangles. The part gets a surface
+    /// of its own in the geometry file (ADR 0014).
+    pub fn cut_part(
+        &mut self,
+        part: usize,
+        surface: &PartSurface,
+        plane: &Cut,
+    ) -> Result<CutPart, Error> {
+        let entry = &self.parts[part];
+        let transform = entry.transform;
+        let placed = transform.apply(&surface.mesh);
+        let left = cut(&placed, plane);
+        if left.is_untouched() {
+            return Ok(CutPart::Untouched);
+        }
+        if left.mesh.triangles.is_empty() {
+            return Ok(CutPart::Gone);
+        }
+        // The first triangle left of every triangle, and the one it is if
+        // it is left whole.
+        let mut first: Vec<Option<u32>> = vec![None; placed.triangles.len()];
+        for (t, &from) in left.from.iter().enumerate() {
+            first[from as usize].get_or_insert(t as u32);
+        }
+        let whole = |t: u32| first[t as usize].filter(|_| left.whole[t as usize]);
+        let mirrors = transform.mirrors();
+        let mut quads = Quads::default();
+        for (corners, pair) in surface.quads.corners.iter().zip(&surface.quads.triangles) {
+            let corners = corners.map(|v| left.point[v as usize]);
+            if let ([Some(a), Some(b)], [Some(p), Some(q), Some(r), Some(s)]) =
+                (pair.map(whole), corners)
+            {
+                // A mirror turns the triangles over, and the
+                // quadrilaterals with them.
+                quads
+                    .corners
+                    .push(if mirrors { [s, r, q, p] } else { [p, q, r, s] });
+                quads.triangles.push([a, b]);
+            }
+        }
+        // The edges left, each the way a triangle goes round it.
+        let sides: BTreeSet<(u32, u32)> = left
+            .mesh
+            .triangles
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .collect();
+        let is_left = |&(a, b): &(u32, u32)| sides.contains(&(a, b)) || sides.contains(&(b, a));
+        let mut next_id = self.next_ridge_id();
+        let mut lines = Vec::new();
+        for line in entry.ridges.lines() {
+            let runs = line.stretches_left(|a, b| left.edge(a, b).filter(is_left));
+            for (i, run) in runs.iter().enumerate() {
+                let mut piece = if i == 0 {
+                    RidgeLine {
+                        points: run.clone(),
+                        layers: if mirrors {
+                            line.layers.swapped()
+                        } else {
+                            line.layers
+                        },
+                        ..line.clone()
+                    }
+                } else {
+                    line.piece(false, run, &mut next_id)
+                };
+                // No layers on a side that has no face (ADR 0013).
+                if !sides.contains(&(run[0], run[1])) {
+                    piece.layers.left = None;
+                }
+                if !sides.contains(&(run[1], run[0])) {
+                    piece.layers.right = None;
+                }
+                lines.push(piece);
+            }
+        }
+        let from = match &entry.source {
+            Source::Imported { from, .. } => from.clone(),
+            other => PathBuf::from(other.default_name()),
+        };
+        let id = self.next_import_id();
+        let entry = &mut self.parts[part];
+        entry.source = Source::Imported { id, from };
+        entry.transform = Transform::IDENTITY;
+        entry.geometry = GeometrySize::of(&left.mesh);
+        entry.ridges = RidgeSet::from_lines(lines);
+        let follow = |triangle: &mut u32| match first.get(*triangle as usize).copied().flatten() {
+            Some(t) => {
+                *triangle = t;
+                true
+            }
+            None => false,
+        };
+        entry
+            .patch_methods
+            .retain_mut(|setting| follow(&mut setting.triangle));
+        entry
+            .patch_layers
+            .retain_mut(|setting| follow(&mut setting.triangle));
+        Ok(CutPart::Cut(PartSurface {
+            mesh: left.mesh,
+            quads,
+        }))
+    }
+
+    /// Close `borders`, borders of `assembly` (see [`crate::cap::borders`])
+    /// that each lie in a plane across an axis, with faces that are added
+    /// as a part, named `name` or `cap`. The faces go round the outermost
+    /// borders as the surface there asks. Where the surface at a border
+    /// faces the other way, as a body inside an outer boundary does that
+    /// is turned to its own outside, the connected faces there are turned
+    /// over, so that the parts and the faces that close them face one way
+    /// all round the region they enclose.
+    pub fn close_borders<M: Borrow<PartSurface>>(
+        &mut self,
+        surfaces: &[M],
+        assembly: &Assembly,
+        borders: &[&Border],
+        name: Option<&str>,
+    ) -> Result<Closed, Error> {
+        let filled = fill(&assembly.mesh, borders)?;
+        // The triangles at the edges where the surface faces the other
+        // way, by their parts.
+        let sides = sorted_sides(&assembly.mesh);
+        let mut seeds: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for &(a, b) in &filled.against {
+            let edge = (a.min(b), a.max(b));
+            let at = sides.partition_point(|side| (side.0, side.1) < edge);
+            let triangle = sides[at].2;
+            if let Some(part) = assembly.part_of_triangle(triangle) {
+                let own = triangle - assembly.triangles[part].start;
+                seeds.entry(part).or_default().push(own as u32);
+            }
+        }
+        let mut turned = Vec::new();
+        for (part, seeds) in seeds {
+            let surface = surfaces[part].borrow();
+            let faces = connected_faces(&surface.mesh, &seeds);
+            turned.push((part, self.turn_over(part, surface, &faces)?));
+        }
+        let (cap, surface) = self.add_cap(name, &filled)?;
+        Ok(Closed {
+            cap,
+            surface,
+            turned,
+        })
+    }
+
+    /// Turn the triangles `triangles` of `surface`, the surface of the
+    /// imported part at `part`, over, so that they face the other way, and
+    /// return the surface. Points and triangles keep their numbers. The
+    /// quadrilaterals among them turn with them, and the ridges along them
+    /// have their left and right the other way round (ADR 0013). The part
+    /// gets a surface of its own in the geometry file (ADR 0014).
+    pub fn turn_over(
+        &mut self,
+        part: usize,
+        surface: &PartSurface,
+        triangles: &[u32],
+    ) -> Result<PartSurface, Error> {
+        let name = &self.parts[part].name;
+        let Source::Imported { from, .. } = &self.parts[part].source else {
+            return Err(Error::InvalidInput(format!(
+                "part '{name}' is made from its dimensions: faces can be turned over on imported parts only"
+            )));
+        };
+        let from = from.clone();
+        let mut over = vec![false; surface.mesh.triangles.len()];
+        for &t in triangles {
+            if let Some(over) = over.get_mut(t as usize) {
+                *over = true;
+            }
+        }
+        let mut turned = surface.clone();
+        let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for (triangle, _) in turned
+            .mesh
+            .triangles
+            .iter_mut()
+            .zip(&over)
+            .filter(|(_, o)| **o)
+        {
+            let [a, b, c] = *triangle;
+            edges.extend([(a, b), (b, c), (c, a)].map(|(a, b)| (a.min(b), a.max(b))));
+            triangle.swap(1, 2);
+        }
+        for (corners, pair) in turned.quads.corners.iter_mut().zip(&turned.quads.triangles) {
+            if pair.iter().all(|&t| over[t as usize]) {
+                corners.reverse();
+            }
+        }
+        let id = self.next_import_id();
+        let entry = &mut self.parts[part];
+        let lines = entry.ridges.clone().into_lines().into_iter().map(|line| {
+            let (a, b) = (line.points[0], line.points[1]);
+            RidgeLine {
+                layers: if edges.contains(&(a.min(b), a.max(b))) {
+                    line.layers.swapped()
+                } else {
+                    line.layers
+                },
+                ..line
+            }
+        });
+        entry.ridges = RidgeSet::from_lines(lines.collect());
+        entry.source = Source::Imported { id, from };
+        Ok(turned)
+    }
+
+    /// Add faces that close borders (see [`crate::cap::fill`]) as a part,
+    /// named `name` or `cap`. It has the points of the borders, at which
+    /// it is joined to the parts it closes (ADR 0018). Returns its
+    /// position and its surface.
+    pub fn add_cap(
+        &mut self,
+        name: Option<&str>,
+        filled: &Filled,
+    ) -> Result<(usize, PartSurface), Error> {
+        let source = Source::Imported {
+            id: self.next_import_id(),
+            from: PathBuf::from("cap"),
+        };
+        let part = self.add(name, source, &filled.mesh, RidgeSet::default())?;
+        Ok((part, PartSurface::from(filled.mesh.clone())))
+    }
+
     /// The surfaces of all parts, in order, for the project file at
     /// `project`: imported surfaces are in its geometry file. Fails if a
     /// surface does not have the size its part recorded. The ridges are not
@@ -982,37 +1344,85 @@ impl Project {
 
     /// Put the surfaces of the parts (as given by [`Project::surfaces`])
     /// side by side into one surface, each moved by the transform of its
-    /// part. Points are not joined, so the parts stay apart even where they
-    /// touch.
+    /// part. Where border edges of different parts lie on each other, the
+    /// parts are joined: the ends of such an edge are one point of the
+    /// surface (ADR 0018). Parts that only touch stay apart. The border
+    /// edges that no ridge runs along get one, of the parts that have
+    /// ridges at all (ADR 0019).
     pub fn assemble<M: Borrow<PartSurface>>(&self, surfaces: &[M]) -> Assembly {
         assert_eq!(surfaces.len(), self.parts.len(), "one surface per part");
+        let placed: Vec<TriMesh> = self
+            .parts
+            .iter()
+            .zip(surfaces)
+            .map(|(part, surface)| part.transform.apply(&surface.borrow().mesh))
+            .collect();
+        // The edges of every part with one triangle of it, its border, or
+        // with more than two; with whether it is of the border.
+        let part_bounds: Vec<Vec<(Edge, bool)>> = placed
+            .iter()
+            .map(|mesh| {
+                sorted_sides(mesh)
+                    .chunk_by(|x, y| (x.0, x.1) == (y.0, y.1))
+                    .filter(|sides| sides.len() != 2)
+                    .map(|sides| ((sides[0].0, sides[0].1), sides.len() == 1))
+                    .collect()
+            })
+            .collect();
+        let at_seam = points_to_join(&placed, &part_bounds);
+
         let mut mesh = TriMesh::default();
         let mut quads = Quads::default();
         let (mut points, mut triangles, mut lines) = (Vec::new(), Vec::new(), Vec::new());
-        for (part, surface) in self.parts.iter().zip(surfaces) {
-            let PartSurface {
-                mesh: surface,
-                quads: own,
-            } = surface.borrow();
-            let offset = mesh.points.len() as u32;
-            let transform = &part.transform;
-            mesh.points
-                .extend(surface.points.iter().map(|&p| transform.point(p)));
+        let mut origin: Vec<(u32, u32)> = Vec::new();
+        let mut joined: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut joined_at: BTreeMap<Place, u32> = BTreeMap::new();
+        let mut bounds: Vec<Edge> = Vec::new();
+        for (index, ((part, surface), placed)) in
+            self.parts.iter().zip(surfaces).zip(&placed).enumerate()
+        {
+            let own = &surface.borrow().quads;
+            let mut numbers = Vec::with_capacity(placed.points.len());
+            for (i, &p) in placed.points.iter().enumerate() {
+                let fresh = mesh.points.len() as u32;
+                let number = if at_seam[index][i] {
+                    let number = *joined_at.entry(place(p)).or_insert(fresh);
+                    joined
+                        .entry(number)
+                        .or_default()
+                        .push((index as u32, i as u32));
+                    number
+                } else {
+                    fresh
+                };
+                if number == fresh {
+                    mesh.points.push(p);
+                    origin.push((index as u32, i as u32));
+                }
+                numbers.push(number);
+            }
             let first = mesh.triangles.len();
             mesh.triangles.extend(
-                transform
-                    .triangles(&surface.triangles)
-                    .into_iter()
-                    .map(|t| t.map(|v| v + offset)),
+                placed
+                    .triangles
+                    .iter()
+                    .map(|t| t.map(|v| numbers[v as usize])),
             );
-            points.push(offset..mesh.points.len() as u32);
+            // A part without any ridge is left as it is: ridges are not
+            // made for a surface that was only opened.
+            if !part.ridges.is_empty() {
+                bounds.extend(part_bounds[index].iter().map(|&((a, b), _)| {
+                    let (a, b) = (numbers[a as usize], numbers[b as usize]);
+                    (a.min(b), a.max(b))
+                }));
+            }
             triangles.push(first..mesh.triangles.len());
             // A mirror turns the triangles over, so that the patch left of a
             // ridge in the part's own surface is right of it here; and the
             // quadrilaterals with them.
-            let mirrors = transform.mirrors();
+            let mirrors = part.transform.mirrors();
             for (corners, halves) in own.corners.iter().zip(&own.triangles) {
-                let mut corners = corners.map(|v| v + offset);
+                let mut corners = corners.map(|v| numbers[v as usize]);
                 if mirrors {
                     corners.reverse();
                 }
@@ -1020,7 +1430,7 @@ impl Project {
                 quads.triangles.push(halves.map(|t| t + first as u32));
             }
             lines.extend(part.ridges.lines().iter().map(|line| RidgeLine {
-                points: line.points.iter().map(|&v| v + offset).collect(),
+                points: line.points.iter().map(|&v| numbers[v as usize]).collect(),
                 layers: if mirrors {
                     line.layers.swapped()
                 } else {
@@ -1028,12 +1438,54 @@ impl Project {
                 },
                 ..line.clone()
             }));
+            points.push(numbers);
         }
-        Assembly {
+
+        // The edges between two points that parts were joined at, with
+        // their parts: along the joined edges, and across a corner of one
+        // part between them.
+        let mut between_joined: Vec<(Edge, u32)> = Vec::new();
+        if !joined.is_empty() {
+            for (part, range) in triangles.iter().enumerate() {
+                for t in &mesh.triangles[range.clone()] {
+                    for k in 0..3 {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        if joined.contains_key(&a) && joined.contains_key(&b) {
+                            between_joined.push(((a.min(b), a.max(b)), part as u32));
+                        }
+                    }
+                }
+            }
+            between_joined.sort_unstable();
+            between_joined.dedup();
+        }
+        let seams: Vec<Edge> = between_joined
+            .chunk_by(|x, y| x.0 == y.0)
+            .filter(|parts| parts.len() > 1)
+            .map(|parts| parts[0].0)
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        // Along a joined edge the parts on both sides may have a ridge.
+        let mut ridges = if seams.is_empty() {
+            RidgeSet::from_lines(lines)
+        } else {
+            RidgeSet::settled(lines)
+        };
+        // The angle is that of detection as it is unless set otherwise: it
+        // is not kept with the project (ADR 0004).
+        let added = ridges.cover(&mesh, &bounds, RidgeOptions::default().corner_angle_deg);
+        let regroup = !seams.is_empty() || added > 0;
+        let mut assembly = Assembly {
             mesh,
-            ridges: RidgeSet::from_lines(lines),
+            ridges,
             points,
             triangles,
+            seams,
+            bounds,
+            origin,
+            joined,
+            between_joined,
             names: self.parts.iter().map(|part| part.name.clone()).collect(),
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
             curved: self.parts.iter().map(|part| part.curved).collect(),
@@ -1048,35 +1500,65 @@ impl Project {
                 .map(|part| part.patch_layers.clone())
                 .collect(),
             quads,
+        };
+        // The ridges come in the order in which the parts keep them, each
+        // with the part that has all its edges: handing them back to the
+        // parts and putting the parts together again leaves the order.
+        if regroup {
+            let mut lines = std::mem::take(&mut assembly.ridges).into_lines();
+            lines.sort_by_cached_key(|line| {
+                let part = assembly.part_of_line(&line.points);
+                part.unwrap_or(usize::MAX)
+            });
+            assembly.ridges = RidgeSet::from_lines(lines);
         }
+        assembly
     }
 
     /// Hand ridges edited on the assembled surface back to the parts. A
-    /// ridge belongs to the part of its points; parts are apart, so a ridge
-    /// never runs through two.
+    /// ridge belongs to the first part that has all its edges. A ridge
+    /// that runs on from one part into another across an edge at which
+    /// they are joined is cut where it leaves the part (ADR 0018, 3); its
+    /// pieces are as [`RidgeLine::piece`] makes them.
     pub fn take_ridges(&mut self, assembly: &Assembly, ridges: &RidgeSet) -> Result<(), Error> {
+        let mut next_id = ridges
+            .lines()
+            .iter()
+            .map(|line| line.id + 1)
+            .max()
+            .unwrap_or(0);
         let mut parts: Vec<Vec<RidgeLine>> = vec![Vec::new(); self.parts.len()];
         for line in ridges.lines() {
-            let part = assembly
-                .part_of_point(line.points[0])
-                .filter(|&part| {
-                    let range = &assembly.points[part];
-                    line.points.iter().all(|v| range.contains(v))
-                })
-                .ok_or_else(|| {
-                    Error::InvalidInput(format!("ridge {} does not lie on one part", line.id))
-                })?;
-            let offset = assembly.points[part].start;
-            let mirrors = self.parts[part].transform.mirrors();
-            parts[part].push(RidgeLine {
-                points: line.points.iter().map(|&v| v - offset).collect(),
-                layers: if mirrors {
-                    line.layers.swapped()
-                } else {
-                    line.layers
-                },
-                ..line.clone()
-            });
+            let off =
+                || Error::InvalidInput(format!("ridge {} does not lie on the parts", line.id));
+            let whole = assembly.part_of_line(&line.points);
+            let pieces = match whole {
+                Some(part) => vec![(part, line.clone())],
+                None => {
+                    let runs = runs_by_part(assembly, &line.points).ok_or_else(off)?;
+                    runs.into_iter()
+                        .enumerate()
+                        .map(|(i, (part, run))| (part, line.piece(i == 0, &run, &mut next_id)))
+                        .collect()
+                }
+            };
+            for (part, piece) in pieces {
+                let own: Option<Vec<u32>> = piece
+                    .points
+                    .iter()
+                    .map(|&v| assembly.own_point(part, v))
+                    .collect();
+                let mirrors = self.parts[part].transform.mirrors();
+                parts[part].push(RidgeLine {
+                    points: own.ok_or_else(off)?,
+                    layers: if mirrors {
+                        piece.layers.swapped()
+                    } else {
+                        piece.layers
+                    },
+                    ..piece
+                });
+            }
         }
         for (part, lines) in self.parts.iter_mut().zip(parts) {
             part.ridges = RidgeSet::from_lines(lines);
@@ -1146,6 +1628,129 @@ impl Project {
     }
 }
 
+/// Where a point lies, to tell whether two points lie at the same place:
+/// its coordinates, a zero without its sign.
+type Place = [u64; 3];
+
+/// A border edge of a part: the part, and the two ends as its own points.
+type BorderEdge = (u32, [u32; 2]);
+
+fn place(p: Vec3) -> Place {
+    p.map(|x| (x + 0.0).to_bits())
+}
+
+/// For every point of every placed part, whether parts are joined at it
+/// (ADR 0018, 1): whether it is an end of a border edge of its part, an
+/// edge with one triangle of the part, whose two ends lie at the same
+/// places as those of a border edge of another part. `bounds` has the
+/// border edges of every part, marked so. No tolerance is used. Where two points of one part at one place are ends of such
+/// edges, joining would make them one point and so change the part:
+/// nothing is joined at that place.
+fn points_to_join(placed: &[TriMesh], bounds: &[Vec<(Edge, bool)>]) -> Vec<Vec<bool>> {
+    let mut join: Vec<Vec<bool>> = placed
+        .iter()
+        .map(|mesh| vec![false; mesh.points.len()])
+        .collect();
+    if placed.len() < 2 {
+        return join;
+    }
+    // The border edges at every pair of places, with their parts.
+    let mut borders: BTreeMap<(Place, Place), Vec<BorderEdge>> = BTreeMap::new();
+    for (part, mesh) in placed.iter().enumerate() {
+        for &((a, b), border) in &bounds[part] {
+            if !border {
+                continue;
+            }
+            let ends = [a, b].map(|v| (place(mesh.points[v as usize]), v));
+            let [low, high] = if ends[0].0 <= ends[1].0 {
+                ends
+            } else {
+                [ends[1], ends[0]]
+            };
+            if low.0 != high.0 {
+                borders
+                    .entry((low.0, high.0))
+                    .or_default()
+                    .push((part as u32, [low.1, high.1]));
+            }
+        }
+    }
+    let of_two_parts = |edges: &[BorderEdge]| edges.iter().any(|edge| edge.0 != edges[0].0);
+    borders.retain(|_, edges| of_two_parts(edges));
+    // The places at which a part has two points on such edges.
+    let mut at_place: BTreeMap<Place, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for (places, edges) in &borders {
+        for &(part, ends) in edges {
+            at_place
+                .entry(places.0)
+                .or_default()
+                .insert((part, ends[0]));
+            at_place
+                .entry(places.1)
+                .or_default()
+                .insert((part, ends[1]));
+        }
+    }
+    let twice = |place: &Place| {
+        let points: Vec<&(u32, u32)> = at_place[place].iter().collect();
+        points.windows(2).any(|pair| pair[0].0 == pair[1].0)
+    };
+    for (places, edges) in &borders {
+        if twice(&places.0) || twice(&places.1) {
+            continue;
+        }
+        for &(part, ends) in edges {
+            for end in ends {
+                join[part as usize][end as usize] = true;
+            }
+        }
+    }
+    join
+}
+
+/// A line along edges of the assembled surface that no single part has,
+/// as the fewest pieces of which a part has each, from its start on: every
+/// piece with the first part that has all its edges. `None` if no part has
+/// an edge between two points that follow each other.
+fn runs_by_part(assembly: &Assembly, points: &[u32]) -> Option<Vec<(usize, Vec<u32>)>> {
+    let mut runs: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+    for w in points.windows(2) {
+        let here = assembly.parts_of_edge(w[0], w[1]);
+        if here.is_empty() {
+            return None;
+        }
+        if let Some((parts, run)) = runs.last_mut() {
+            let both: Vec<usize> = parts.iter().copied().filter(|p| here.contains(p)).collect();
+            if !both.is_empty() {
+                *parts = both;
+                run.push(w[1]);
+                continue;
+            }
+        }
+        runs.push((here, vec![w[0], w[1]]));
+    }
+    // A loop cut elsewhere still passes its start in one piece.
+    if runs.len() > 2 && points.first() == points.last() {
+        let (last, first) = (runs.len() - 1, &runs[0]);
+        let both: Vec<usize> = runs[last]
+            .0
+            .iter()
+            .copied()
+            .filter(|p| first.0.contains(p))
+            .collect();
+        if !both.is_empty() {
+            let (_, mut run) = runs.pop().unwrap();
+            run.extend_from_slice(&runs[0].1[1..]);
+            runs[0] = (both, run);
+        }
+    }
+    Some(
+        runs.into_iter()
+            .map(|(parts, run)| (parts[0], run))
+            .collect(),
+    )
+}
+
 /// The name that `name` is a numbered copy of: `fin` for `fin_3`, and
 /// `name` itself if it ends in no number.
 fn numbered_from(name: &str) -> &str {
@@ -1201,6 +1806,533 @@ mod tests {
             surfaces.push(surface);
         }
         (project, surfaces)
+    }
+
+    /// The triangles of `mesh` that `keep` chooses, as a surface of its
+    /// own with its own points.
+    fn cut_out(mesh: &TriMesh, keep: impl Fn([Vec3; 3]) -> bool) -> TriMesh {
+        let mut out = TriMesh::default();
+        let mut number: BTreeMap<u32, u32> = BTreeMap::new();
+        for (t, triangle) in mesh.triangles.iter().enumerate() {
+            if keep(mesh.corners(t)) {
+                out.triangles.push(triangle.map(|v| {
+                    *number.entry(v).or_insert_with(|| {
+                        out.points.push(mesh.points[v as usize]);
+                        out.points.len() as u32 - 1
+                    })
+                }));
+            }
+        }
+        out
+    }
+
+    /// A project of the given surfaces as parts, each with the ridges
+    /// found on it.
+    fn project_of(meshes: Vec<TriMesh>) -> (Project, Vec<PartSurface>) {
+        let mut project = Project::new();
+        let mut surfaces = Vec::new();
+        for (id, mesh) in meshes.into_iter().enumerate() {
+            let source = Source::Imported {
+                id: id as u32,
+                from: format!("part{id}.stl").into(),
+            };
+            let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
+            project.add(None, source, &mesh, ridges).unwrap();
+            surfaces.push(PartSurface::from(mesh));
+        }
+        (project, surfaces)
+    }
+
+    /// A unit cube as two parts: all but its top, and its top.
+    fn pot_and_lid() -> (Project, Vec<PartSurface>) {
+        let cube = box_surface([0.0; 3], [1.0; 3]).unwrap();
+        let on_top = |corners: [Vec3; 3]| corners.iter().all(|p| p[2] == 1.0);
+        project_of(vec![
+            cut_out(&cube, |corners| !on_top(corners)),
+            cut_out(&cube, on_top),
+        ])
+    }
+
+    // ADR 0018, 1 and 2: parts whose border edges lie on each other are
+    // joined there, and stay parts: the surface closes, the joined edges
+    // bound the patches, and every patch lies on one part.
+    #[test]
+    fn parts_are_joined_where_their_border_edges_lie_on_each_other() {
+        let (project, surfaces) = pot_and_lid();
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.mesh.points.len(), 8);
+        assert_eq!(assembly.mesh.triangles.len(), 12);
+        assert_eq!(assembly.seams.len(), 4);
+        let report = crate::report::inspect_surface(&assembly.mesh, 30.0);
+        assert!(report.topology.watertight, "{:?}", report.topology);
+        // The points of the lid are points of the pot too: the pot is the
+        // first part they belong to.
+        for (own, &point) in assembly.points[1].iter().enumerate() {
+            assert_eq!(assembly.part_of_point(point), Some(0));
+            assert_eq!(assembly.own_point(1, point), Some(own as u32));
+            let p = assembly.mesh.points[point as usize];
+            assert_eq!(p, surfaces[1].mesh.points[own]);
+            let in_pot = assembly.own_point(0, point).unwrap();
+            assert_eq!(p, surfaces[0].mesh.points[in_pot as usize]);
+        }
+        assert_eq!(assembly.part_mesh(1), surfaces[1].mesh);
+        assert_eq!(assembly.part_mesh(0), surfaces[0].mesh);
+        for &(a, b) in &assembly.seams {
+            assert_eq!(assembly.parts_of_edge(a, b), [0, 1]);
+        }
+        // Both parts have ridges along the joined edges: those of the
+        // first stay.
+        assert_eq!(project.parts[0].ridges.len(), 12);
+        assert_eq!(project.parts[1].ridges.len(), 4);
+        assembly.ridges.check(&assembly.mesh).unwrap();
+        assert_eq!(assembly.ridges.len(), 12);
+        let graph = assembly.graph(&assembly.ridges);
+        assert_eq!(graph.patches.len(), 6);
+        assert!(graph.ridges.iter().all(|ridge| ridge.patches.len() == 2));
+        let lid = assembly.patch_of_key(&graph, 1, 0).unwrap();
+        assert_eq!(assembly.patch_key(&graph, lid), Some((1, 0)));
+        assert_eq!(graph.patches[lid].triangles.len(), 2);
+    }
+
+    // ADR 0019: the border edges of a part that has ridges always have
+    // one. Where the parts have none there, as along edges that were
+    // joined in a flat face and that detection on the whole shape does not
+    // find, they are added, and removing leaves them. A part without any
+    // ridge is left as it is.
+    #[test]
+    fn the_borders_of_parts_get_the_ridges_they_lack() {
+        let (mut project, surfaces) = pot_and_lid();
+        // The pot keeps its ridges but for those along its border.
+        let lines = project.parts[0].ridges.clone().into_lines();
+        let rim = |line: &RidgeLine| {
+            let points = &surfaces[0].mesh.points;
+            line.points.iter().all(|&v| points[v as usize][2] == 1.0)
+        };
+        let kept: Vec<RidgeLine> = lines.into_iter().filter(|line| !rim(line)).collect();
+        assert_eq!(kept.len(), 8);
+        project.parts[0].ridges = RidgeSet::from_lines(kept);
+        project.parts[1].ridges = RidgeSet::default();
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.bounds, assembly.seams);
+        // The four sides of the lid, split at its corners, are added.
+        assert_eq!(assembly.ridges.len(), 12);
+        assembly.ridges.check(&assembly.mesh).unwrap();
+        let graph = assembly.graph(&assembly.ridges);
+        assert_eq!(graph.patches.len(), 6);
+        assert!(graph.ridges.iter().all(|ridge| ridge.patches.len() == 2));
+        // They are kept with the first part, and stay when removed.
+        let mut ridges = assembly.ridges.clone();
+        let all: Vec<usize> = (0..ridges.len()).collect();
+        assert_eq!(
+            ridges.remove(&assembly.mesh, &all, 0.0, &assembly.bounds),
+            4
+        );
+        assert_eq!(ridges.len(), 4);
+        project.take_ridges(&assembly, &ridges).unwrap();
+        assert_eq!(project.parts[0].ridges.len(), 4);
+        assert!(project.parts[1].ridges.is_empty());
+        let again = project.assemble(&surfaces);
+        assert_eq!(again.ridges, ridges);
+        assert_eq!(again.bounds, assembly.bounds);
+
+        // Parts without any ridge get none: ridges are not made for a
+        // surface that was only opened. The joined edges bound the patches
+        // all the same.
+        for part in &mut project.parts {
+            part.ridges = RidgeSet::default();
+        }
+        let bare = project.assemble(&surfaces);
+        assert!(bare.bounds.is_empty() && bare.ridges.is_empty());
+        assert_eq!(bare.seams.len(), 4);
+        assert_eq!(bare.graph(&bare.ridges).patches.len(), 2);
+        assert_eq!(bare.ridges.graph(&bare.mesh).patches.len(), 1);
+        // A closed part has no such edges.
+        let (project, surfaces) = two_boxes();
+        assert!(project.assemble(&surfaces).bounds.is_empty());
+    }
+
+    // ADR 0018, 3: a ridge is kept by the first part that has all its
+    // edges, and what is handed back is what is assembled again.
+    #[test]
+    fn ridges_along_joined_edges_go_to_the_first_part() {
+        let (mut project, surfaces) = pot_and_lid();
+        let assembly = project.assemble(&surfaces);
+        let ridges = assembly.ridges.clone();
+        project.take_ridges(&assembly, &ridges).unwrap();
+        assert_eq!(project.parts[0].ridges.len(), 12);
+        assert!(project.parts[1].ridges.is_empty());
+        project.check_ridges(&surfaces).unwrap();
+        let again = project.assemble(&surfaces);
+        assert_eq!(again, assembly);
+        // With the lid first in the list, it keeps them.
+        project.parts.swap(0, 1);
+        let surfaces = [surfaces[1].clone(), surfaces[0].clone()];
+        let assembly = project.assemble(&surfaces);
+        let ridges = assembly.ridges.clone();
+        project.take_ridges(&assembly, &ridges).unwrap();
+        assert_eq!(project.parts[0].ridges.len(), 4);
+        assert_eq!(project.parts[1].ridges.len(), 8);
+        project.check_ridges(&surfaces).unwrap();
+    }
+
+    // ADR 0018, 3: a ridge that runs from one part into another is cut
+    // where it leaves the part. (The joined edges have ridges, at which a
+    // line that is drawn ends; this is for ridges that come otherwise.)
+    #[test]
+    fn a_ridge_across_a_joined_edge_is_cut_there() {
+        // A strip of three squares along x, the middle one a part of its
+        // own; their diagonals make one line from end to end.
+        let square = |x: f64, turned: bool| TriMesh {
+            points: vec![
+                [x, 0.0, 0.0],
+                [x + 1.0, 0.0, 0.0],
+                [x + 1.0, 1.0, 0.0],
+                [x, 1.0, 0.0],
+            ],
+            triangles: if turned {
+                vec![[0, 1, 3], [1, 2, 3]]
+            } else {
+                vec![[0, 1, 2], [0, 2, 3]]
+            },
+        };
+        let mut ends = square(0.0, false);
+        let far = square(2.0, false);
+        ends.points.extend(&far.points);
+        ends.triangles
+            .extend(far.triangles.iter().map(|t| t.map(|v| v + 4)));
+        let (mut project, surfaces) = project_of(vec![ends, square(1.0, true)]);
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.mesh.points.len(), 8);
+        assert_eq!(assembly.seams.len(), 2);
+        // The outline of the strip, cut where the joined edges meet it, and
+        // the two joined edges.
+        assert_eq!(assembly.ridges.len(), 10);
+        let at = |x: f64, y: f64| {
+            let point = assembly.mesh.points.iter().position(|&p| p == [x, y, 0.0]);
+            point.unwrap() as u32
+        };
+        let mut lines = assembly.ridges.clone().into_lines();
+        let id = lines.iter().map(|line| line.id).max().unwrap() + 1;
+        let across = RidgeLine {
+            id,
+            points: vec![at(0.0, 0.0), at(1.0, 1.0), at(2.0, 0.0), at(3.0, 1.0)],
+            ..lines[0].clone()
+        };
+        lines.push(across);
+        project
+            .take_ridges(&assembly, &RidgeSet::from_lines(lines))
+            .unwrap();
+        project.check_ridges(&surfaces).unwrap();
+        // Three ridges: two on the first part, one on the middle one. The
+        // first piece keeps the number.
+        let on = |part: usize, id: u32| -> usize {
+            let lines = project.parts[part].ridges.lines();
+            lines
+                .iter()
+                .find(|line| line.id == id)
+                .unwrap()
+                .points
+                .len()
+        };
+        assert_eq!((on(0, id), on(1, id + 1), on(0, id + 2)), (2, 2, 2));
+        let again = project.assemble(&surfaces);
+        again.ridges.check(&again.mesh).unwrap();
+        assert_eq!(again.ridges.len(), 13);
+        let mut handed = project.clone();
+        handed.take_ridges(&again, &again.ridges).unwrap();
+        assert_eq!(handed, project);
+    }
+
+    // ADR 0018, 1: a part mirrored onto itself is joined along the plane,
+    // where the coordinate is a zero of either sign.
+    #[test]
+    fn a_part_and_its_mirror_image_are_joined() {
+        let cube = box_surface([0.0; 3], [1.0; 3]).unwrap();
+        let (mut project, mut surfaces) =
+            project_of(vec![cut_out(&cube, |c| !c.iter().all(|p| p[0] == 0.0))]);
+        let copy = project.duplicate(0, None).unwrap();
+        surfaces.push(surfaces[0].clone());
+        project
+            .set_transform(
+                copy,
+                Transform {
+                    scale: [-1.0, 1.0, 1.0],
+                    ..Transform::IDENTITY
+                },
+            )
+            .unwrap();
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.seams.len(), 4);
+        assert_eq!(assembly.mesh.points.len(), 12);
+        let report = crate::report::inspect_surface(&assembly.mesh, 30.0);
+        assert!(report.topology.watertight, "{:?}", report.topology);
+        assert_eq!(report.topology.misoriented_edges, 0);
+        assembly.ridges.check(&assembly.mesh).unwrap();
+    }
+
+    // ADR 0018, 1 and 4: parts that touch in points only, or whose border
+    // edges do not lie on each other exactly, stay apart.
+    #[test]
+    fn parts_that_only_touch_stay_apart() {
+        let (mut project, surfaces) = pot_and_lid();
+        let lift = |z: f64| Transform {
+            translate: [0.0, 0.0, z],
+            ..Transform::IDENTITY
+        };
+        project.set_transform(1, lift(1e-9)).unwrap();
+        let assembly = project.assemble(&surfaces);
+        assert!(assembly.seams.is_empty());
+        assert_eq!(assembly.mesh.points.len(), 12);
+        assert_eq!(assembly.ridges.len(), 16);
+        // Turned by a right angle about a corner, the lid touches the pot
+        // along one edge only.
+        project
+            .set_transform(
+                1,
+                Transform {
+                    rotate: [0.0, 0.0, 90.0],
+                    ..Transform::IDENTITY
+                },
+            )
+            .unwrap();
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.seams.len(), 1);
+        assert_eq!(assembly.mesh.points.len(), 10);
+    }
+
+    // ADR 0018, 1: where a part has two points at one place on such
+    // edges, joining would make them one point of the part: nothing is
+    // joined there.
+    #[test]
+    fn nothing_is_joined_where_a_part_has_two_points_at_one_place() {
+        let square = |x: f64| TriMesh {
+            points: vec![
+                [x, 0.0, 0.0],
+                [x + 1.0, 0.0, 0.0],
+                [x + 1.0, 1.0, 0.0],
+                [x, 1.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        };
+        // Two sheets on each other, with points of their own.
+        let mut twice = square(0.0);
+        twice.points.extend(square(0.0).points);
+        twice.triangles.extend([[4, 6, 5], [4, 7, 6]]);
+        let (project, surfaces) = project_of(vec![twice, square(1.0)]);
+        let assembly = project.assemble(&surfaces);
+        assert!(assembly.seams.is_empty());
+        assert_eq!(assembly.mesh.points.len(), 12);
+        // One sheet alone is joined.
+        let (project, surfaces) = project_of(vec![square(0.0), square(1.0)]);
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.seams.len(), 1);
+        assert_eq!(assembly.mesh.points.len(), 6);
+    }
+
+    // A part cut at a plane and closed there: the ridges are left as far
+    // as their edges are, with their numbers, the border the cut leaves
+    // gets ridges, and the face that closes it is a part joined to it.
+    #[test]
+    fn a_part_is_cut_at_a_plane_and_closed() {
+        let whole = box_surface([-1.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let (mut project, mut surfaces) = project_of(vec![whole]);
+        assert_eq!(project.parts[0].ridges.len(), 12);
+        // A setting on a face that stays (x = 1) and on one that goes.
+        let face = |x: f64| {
+            let mesh = &surfaces[0].mesh;
+            let on = |t: usize| mesh.corners(t).iter().all(|p| p[0] == x);
+            (0..mesh.triangles.len()).find(|&t| on(t)).unwrap() as u32
+        };
+        project.parts[0].patch_methods = [face(1.0), face(-1.0)]
+            .map(|triangle| PatchSetting {
+                triangle,
+                method: PatchMethod::Keep,
+            })
+            .to_vec();
+        let plane = Cut {
+            axis: 0,
+            at: 0.0,
+            keep_above: true,
+        };
+        let CutPart::Cut(left) = project.cut_part(0, &surfaces[0], &plane).unwrap() else {
+            panic!("the box is cut");
+        };
+        surfaces[0] = left;
+        project.check_ridges(&surfaces).unwrap();
+        // The four edges at x = 1, and the four along x, now shorter.
+        let lines = project.parts[0].ridges.lines();
+        assert_eq!(lines.len(), 8);
+        assert!(lines.iter().all(|line| line.id < 12));
+        let mesh = &surfaces[0].mesh;
+        assert!(mesh.points.iter().all(|p| p[0] >= 0.0));
+        assert_eq!(project.parts[0].patch_methods.len(), 1);
+        let kept = project.parts[0].patch_methods[0].triangle as usize;
+        assert!(mesh.corners(kept).iter().all(|p| p[0] == 1.0));
+
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.ridges.len(), 12);
+        let found = crate::cap::borders(&assembly.mesh);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].plane, Some((0, 0.0)));
+        let closed = project
+            .close_borders(&surfaces, &assembly, &[&found[0]], Some("symmetry"))
+            .unwrap();
+        assert!(closed.turned.is_empty());
+        assert_eq!(project.parts[closed.cap].name, "symmetry");
+        surfaces.push(closed.surface);
+        let assembly = project.assemble(&surfaces);
+        assert_eq!(assembly.seams.len(), 8);
+        let report = crate::report::inspect_surface(&assembly.mesh, 30.0);
+        assert!(report.topology.watertight, "{:?}", report.topology);
+        assert_eq!(report.topology.misoriented_edges, 0);
+        let graph = assembly.graph(&assembly.ridges);
+        assert_eq!(graph.patches.len(), 6);
+        assert_eq!(assembly.ridges.len(), 12);
+        assert!(graph.ridges.iter().all(|ridge| ridge.patches.len() == 2));
+
+        // A plane beside the part leaves all of it, or nothing.
+        let beside = |at: f64| Cut { at, ..plane };
+        let all = project.cut_part(0, &surfaces[0], &beside(-3.0)).unwrap();
+        assert_eq!(all, CutPart::Untouched);
+        let none = project.cut_part(0, &surfaces[0], &beside(3.0)).unwrap();
+        assert_eq!(none, CutPart::Gone);
+    }
+
+    // Cut and closed at a plane, and then at another across it: the faces
+    // that closed the first border are cut with the parts they are joined
+    // to, and stay joined to them; the second border runs over the parts
+    // and those faces, and is closed like the first.
+    #[test]
+    fn parts_are_cut_and_closed_at_two_planes() {
+        let mut project = Project::new();
+        let mut surfaces: Vec<PartSurface> = Vec::new();
+        for source in [
+            Source::Box {
+                min: [-3.0; 3],
+                max: [3.0; 3],
+            },
+            Source::Sphere {
+                center: [0.1, 0.2, 0.0],
+                radius: 1.0,
+                subdivisions: 2,
+            },
+        ] {
+            let surface = source.surface().unwrap();
+            project
+                .add(None, source, &surface.mesh, RidgeSet::default())
+                .unwrap();
+            surfaces.push(surface);
+        }
+        for (axis, at) in [(0, 0.25), (1, 0.125)] {
+            let plane = Cut {
+                axis,
+                at,
+                keep_above: true,
+            };
+            for part in (0..project.parts.len()).rev() {
+                match project.cut_part(part, &surfaces[part], &plane).unwrap() {
+                    CutPart::Cut(left) => surfaces[part] = left,
+                    other => panic!("every part is cut: {other:?}"),
+                }
+            }
+            let assembly = project.assemble(&surfaces);
+            let found = crate::cap::borders(&assembly.mesh);
+            assert!(found.iter().all(|b| b.plane == Some((axis, at))));
+            let found: Vec<&Border> = found.iter().collect();
+            let closed = project
+                .close_borders(&surfaces, &assembly, &found, None)
+                .unwrap();
+            for (part, surface) in closed.turned {
+                surfaces[part] = surface;
+            }
+            surfaces.push(closed.surface);
+            let assembly = project.assemble(&surfaces);
+            let report = crate::report::inspect_surface(&assembly.mesh, 30.0);
+            assert!(report.topology.watertight, "{:?}", report.topology);
+            assert_eq!(report.topology.misoriented_edges, 0);
+        }
+        assert_eq!(project.parts.len(), 4);
+        // A quarter of the box, less a quarter of the sphere about.
+        let assembly = project.assemble(&surfaces);
+        let volume: f64 = (0..assembly.mesh.triangles.len())
+            .map(|t| {
+                let [a, b, c] = assembly.mesh.corners(t);
+                crate::math::dot(a, crate::math::cross(b, c)) / 6.0
+            })
+            .sum();
+        let quarter = 2.75 * 2.875 * 6.0;
+        assert!(
+            volume.abs() < quarter && volume.abs() > quarter - 2.0,
+            "{volume}"
+        );
+    }
+
+    // A body inside an outer boundary, both turned to their own outside,
+    // and the body moved by its transform: cut and closed, the body is
+    // kept where it is placed and turned over, so that all faces one way.
+    #[test]
+    fn a_body_inside_a_boundary_is_turned_over_when_closed() {
+        let outer = Source::Box {
+            min: [-2.0; 3],
+            max: [2.0; 3],
+        };
+        let body = box_surface([9.0, -0.5, -0.5], [11.0, 0.5, 0.5]).unwrap();
+        let mut project = Project::new();
+        let mut surfaces = vec![outer.surface().unwrap()];
+        let ridges = RidgeSet::detect(&surfaces[0].mesh, &RidgeOptions::default());
+        project.add(None, outer, &surfaces[0].mesh, ridges).unwrap();
+        let source = Source::Imported {
+            id: 0,
+            from: "body.stl".into(),
+        };
+        let ridges = RidgeSet::detect(&body, &RidgeOptions::default());
+        let at = project.add(Some("body"), source, &body, ridges).unwrap();
+        surfaces.push(PartSurface::from(body));
+        let back = Transform {
+            translate: [-10.0, 0.0, 0.0],
+            ..Transform::IDENTITY
+        };
+        project.set_transform(at, back).unwrap();
+        let plane = Cut {
+            axis: 0,
+            at: 0.0,
+            keep_above: false,
+        };
+        for (part, surface) in surfaces.iter_mut().enumerate() {
+            let CutPart::Cut(left) = project.cut_part(part, surface, &plane).unwrap() else {
+                panic!("both parts are cut");
+            };
+            *surface = left;
+        }
+        // The box is a surface now, and the body lies where it was placed.
+        assert!(matches!(project.parts[0].source, Source::Imported { .. }));
+        assert!(project.parts[1].transform.is_identity());
+        assert!(
+            surfaces[1]
+                .mesh
+                .points
+                .iter()
+                .all(|p| (-1.0..=0.0).contains(&p[0]))
+        );
+        let assembly = project.assemble(&surfaces);
+        let found = crate::cap::borders(&assembly.mesh);
+        let all: Vec<&Border> = found.iter().collect();
+        assert_eq!(all.len(), 2);
+        let closed = project
+            .close_borders(&surfaces, &assembly, &all, None)
+            .unwrap();
+        assert_eq!(project.parts[closed.cap].name, "cap");
+        let turned: Vec<usize> = closed.turned.iter().map(|(part, _)| *part).collect();
+        assert_eq!(turned, [1]);
+        for (part, surface) in closed.turned {
+            surfaces[part] = surface;
+        }
+        surfaces.push(closed.surface);
+        project.check_ridges(&surfaces).unwrap();
+        let assembly = project.assemble(&surfaces);
+        let report = crate::report::inspect_surface(&assembly.mesh, 30.0);
+        assert!(report.topology.watertight, "{:?}", report.topology);
+        assert_eq!(report.topology.misoriented_edges, 0);
     }
 
     #[test]
@@ -1276,7 +2408,7 @@ mod tests {
             triangles: vec![[0, 1]],
         };
         let assembly = project.assemble(&surfaces);
-        let (points, triangles) = (assembly.points[1].start, assembly.triangles[1].start as u32);
+        let (points, triangles) = (assembly.points[1][0], assembly.triangles[1].start as u32);
         assert_eq!(assembly.quads.corners, [[a, b, c, d].map(|v| v + points)]);
         assert_eq!(assembly.quads.triangles, [[triangles, triangles + 1]]);
         project
@@ -1357,7 +2489,7 @@ mod tests {
         // triangle. Without ridges the second box is one patch.
         let mut ridges = assembly.ridges.clone();
         let theirs: Vec<usize> = (12..24).collect();
-        ridges.remove(&assembly.mesh, &theirs, 0.0);
+        ridges.remove(&assembly.mesh, &theirs, 0.0, &assembly.bounds);
         let graph = ridges.graph(&assembly.mesh);
         assert_eq!(graph.patches.len(), 7);
         assert_eq!(
@@ -1394,11 +2526,12 @@ mod tests {
             let p = before.mesh.points[v as usize];
             assert_eq!(after.mesh.points[v as usize], transform.point(p));
         }
-        let rest = after.points[1].clone();
-        assert_eq!(
-            after.mesh.points[rest.start as usize..],
-            before.mesh.points[rest.start as usize..]
-        );
+        for v in after.points[1].clone() {
+            assert_eq!(
+                after.mesh.points[v as usize],
+                before.mesh.points[v as usize]
+            );
+        }
         // It mirrors, so its triangles turn over and still face out.
         let t = after.triangles[0].start;
         let [a, b, c] = before.mesh.triangles[t];

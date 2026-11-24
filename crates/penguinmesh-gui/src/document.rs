@@ -9,11 +9,13 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::cap::{Border, borders};
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_volume;
 use penguinmesh_core::io::{write_surface, write_surface_mesh};
+use penguinmesh_core::knife::Cut;
 use penguinmesh_core::project::{
-    Assembly, PartSurface, Project, SavedView, Source, is_project_path,
+    Assembly, CutPart, PartSurface, Project, SavedView, Source, is_project_path,
 };
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
@@ -204,6 +206,15 @@ fn same_for_surface(a: &State, b: &State) -> bool {
     same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
 }
 
+/// What [`Document::close_borders`] did: how many borders it closed, the
+/// name of the part it added, and the names of the parts whose faces it
+/// turned over, in quotes.
+struct ClosedBorders {
+    borders: usize,
+    cap: String,
+    turned: Vec<String>,
+}
+
 fn same_surfaces(a: &[Arc<PartSurface>], b: &[Arc<PartSurface>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
@@ -223,6 +234,9 @@ pub struct Document {
     built: Vec<Arc<PartSurface>>,
     built_transforms: Vec<Transform>,
     pub report: SurfaceReport,
+    /// The borders of the surface of all parts (see
+    /// [`penguinmesh_core::cap::borders`]).
+    borders: Vec<Border>,
     /// Angle used by the next automatic detection.
     pub feature_angle: f64,
     /// Detection splits ridges where they turn by more than this angle, and
@@ -269,6 +283,8 @@ pub struct Document {
     hidden_patches: BTreeSet<(usize, u32)>,
     /// The part of each patch.
     patch_part: Vec<usize>,
+    /// How many ridges lie on each part, as the outliner lists them.
+    pub ridges_of_part: Vec<usize>,
     /// The segment length every ridge follows unless it has a rule of its
     /// own: the size of the project, or the mesh size of its part.
     ridge_targets: Vec<f64>,
@@ -370,13 +386,28 @@ impl Document {
             let surface = PartSurface::read(&file).map_err(|e| context(&e))?;
             // The file is read once: the project keeps the surface.
             let source = Source::Imported { id: 0, from: file };
-            let ridges = RidgeSet::detect(&surface.mesh, &RidgeOptions::default());
+            // No ridges are made for a surface that is opened: a large
+            // surface in a poor state would get a great many of no use.
+            // Detect makes them.
             let mut project = Project::new();
             project
-                .add(None, source, &surface.mesh, ridges)
+                .add(None, source, &surface.mesh, RidgeSet::default())
                 .map_err(|e| context(&e))?;
             Self::from_project(project, vec![surface], None)
         }
+    }
+
+    /// A surface file opened, with the ridges that Detect finds on it, as
+    /// a document that nothing was done in yet.
+    #[cfg(test)]
+    pub(crate) fn open_detected(path: &Path) -> Self {
+        let mut opened = Self::open(path).unwrap();
+        // A surface that is opened has no ridges.
+        assert!(opened.graph.ridges.is_empty());
+        opened.detect();
+        let surfaces = opened.state.surfaces.iter();
+        let surfaces = surfaces.map(|surface| (**surface).clone()).collect();
+        Self::from_project(opened.state.project.clone(), surfaces, None).unwrap()
     }
 
     fn from_project(
@@ -408,6 +439,7 @@ impl Document {
         let mut document = Document {
             path,
             report: inspect_surface(&assembly.mesh, options.feature_angle_deg),
+            borders: borders(&assembly.mesh),
             feature_angle: options.feature_angle_deg,
             corner_angle: options.corner_angle_deg,
             graph: RidgeGraph::default(),
@@ -428,6 +460,7 @@ impl Document {
             patch_opacity: Vec::new(),
             hidden_patches: BTreeSet::new(),
             patch_part: Vec::new(),
+            ridges_of_part: Vec::new(),
             ridge_targets: Vec::new(),
             built: surfaces.clone(),
             built_transforms: project.parts.iter().map(|part| part.transform).collect(),
@@ -500,6 +533,7 @@ impl Document {
             self.net = EdgeNet::new(mesh);
             self.search = None;
             self.report = inspect_surface(mesh, self.feature_angle);
+            self.borders = borders(mesh);
             self.built = self.state.surfaces.clone();
             self.built_transforms = transforms;
         }
@@ -508,7 +542,7 @@ impl Document {
             &self.assembly.ridges,
             self.segment_size(),
         );
-        self.graph = ridges.graph(mesh);
+        self.graph = self.assembly.graph(ridges);
         self.info = describe_ridges(mesh, &self.graph);
         self.assembly.describe_patches(&self.graph, &mut self.info);
         // The part of every patch, from one of its triangles.
@@ -520,6 +554,13 @@ impl Document {
             }
         }
         self.patch_part = patch_part;
+        let mut ridges_of_part = vec![0; self.state.project.parts.len()];
+        for ridge in &self.graph.ridges {
+            if let Some(part) = self.assembly.part_of_line(&ridge.points) {
+                ridges_of_part[part] += 1;
+            }
+        }
+        self.ridges_of_part = ridges_of_part;
         let sizes = self.assembly.ridge_sizes(ridges, size);
         self.ridge_targets = sizes.clone();
         self.ridge_kept = self.assembly.ridges_kept(&self.graph);
@@ -555,19 +596,38 @@ impl Document {
     fn rebuild_scene(&mut self) {
         let mesh = &self.assembly.mesh;
         let mut opacity = vec![1.0f32; mesh.points.len()];
-        for (part, range) in self.state.project.parts.iter().zip(&self.assembly.points) {
+        let mut patch_opacity = vec![1.0f32; self.graph.patches.len()];
+        let parts = self.state.project.parts.iter();
+        // A point at which parts are joined is drawn with the part that is
+        // seen best.
+        let mut done = vec![false; mesh.points.len()];
+        let mut face_opacity = vec![1.0f32; mesh.triangles.len()];
+        for ((part, points), triangles) in parts
+            .zip(&self.assembly.points)
+            .zip(&self.assembly.triangles)
+        {
             let a = if part.visible {
                 part.opacity as f32
             } else {
                 0.0
             };
-            opacity[range.start as usize..range.end as usize].fill(a);
+            for &point in points {
+                let (point, done) = (&mut opacity[point as usize], &mut done[point as usize]);
+                *point = if *done { point.max(a) } else { a };
+                *done = true;
+            }
+            for t in triangles.clone() {
+                patch_opacity[self.graph.triangle_patch[t] as usize] = a;
+            }
+            face_opacity[triangles.clone()].fill(a);
         }
-        let mut patch_opacity = vec![1.0f32; self.graph.patches.len()];
-        for (t, &patch) in self.graph.triangle_patch.iter().enumerate() {
-            patch_opacity[patch as usize] = opacity[mesh.triangles[t][0] as usize];
-        }
-        self.scene = Scene::with_quads(mesh, &self.assembly.quads, &self.graph, opacity);
+        self.scene = Scene::with_quads(
+            mesh,
+            &self.assembly.quads,
+            &self.graph,
+            opacity,
+            face_opacity,
+        );
         // The grid points are drawn where the mesh will have them: those of
         // curved ridges on their curves, off the lines of the ridges.
         let places = grid_points_on_curves(
@@ -1746,6 +1806,20 @@ impl Document {
             RemoveConnectedFaces(triangles) => {
                 self.remove_connected_faces(triangles)?;
             }
+            Cut {
+                axis,
+                at,
+                keep_above,
+            } => {
+                self.cut(penguinmesh_core::knife::Cut {
+                    axis: *axis,
+                    at: *at,
+                    keep_above: *keep_above,
+                })?;
+            }
+            FillBorders(borders) => {
+                self.fill_borders(borders)?;
+            }
             SegmentSize(size) => self.set_segment_size(*size),
             RidgeSegments(ids, count) => self.set_ridge_segments(&self.ridges_at(ids)?, *count),
             RidgeSize(ids, size) => self.set_ridge_size(&self.ridges_at(ids)?, *size),
@@ -2069,10 +2143,29 @@ impl Document {
         self.change_ridges(None, |all| *all = detected)
     }
 
-    /// Remove every ridge.
+    /// Remove every ridge. Those along the borders of parts stay
+    /// (ADR 0019).
     pub fn clear_ridges(&mut self) -> bool {
         self.journal.action(&Action::ClearRidges);
-        self.change_ridges(None, |all| *all = RidgeSet::default())
+        let mut left = self.ridges().clone();
+        let all: Vec<usize> = (0..left.len()).collect();
+        left.remove(self.mesh(), &all, self.corner_angle, &self.assembly.bounds);
+        self.change_ridges(None, |all| *all = left)
+    }
+
+    /// How many of the given ridges run along the border of a part
+    /// somewhere, where they stay when they are removed (ADR 0019).
+    pub fn ridges_on_borders(&self, ridges: &[usize]) -> usize {
+        let bounds = &self.assembly.bounds;
+        let on_border = |pair: &[u32]| {
+            let edge = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+            bounds.binary_search(&edge).is_ok()
+        };
+        ridges
+            .iter()
+            .filter_map(|&ridge| self.graph.ridges.get(ridge))
+            .filter(|ridge| ridge.points.windows(2).any(on_border))
+            .count()
     }
 
     /// Remove ridges by index.
@@ -2082,7 +2175,12 @@ impl Document {
             join_angle: self.corner_angle,
         });
         let mut left = self.ridges().clone();
-        left.remove(self.mesh(), ridges, self.corner_angle);
+        left.remove(
+            self.mesh(),
+            ridges,
+            self.corner_angle,
+            &self.assembly.bounds,
+        );
         self.change_ridges(None, |all| *all = left)
     }
 
@@ -2266,10 +2364,6 @@ impl Document {
             corner_angle: self.corner_angle,
             files: paths.to_vec(),
         });
-        let options = RidgeOptions {
-            feature_angle_deg: self.feature_angle,
-            corner_angle_deg: self.corner_angle,
-        };
         let mut state = self.state.clone();
         let mut names = Vec::new();
         for path in paths {
@@ -2281,10 +2375,9 @@ impl Document {
                 id: state.project.next_import_id(),
                 from: file,
             };
-            let ridges = RidgeSet::detect(&surface.mesh, &options);
             let part = state
                 .project
-                .add(None, source, &surface.mesh, ridges)
+                .add(None, source, &surface.mesh, RidgeSet::default())
                 .map_err(|e| context(&e))?;
             names.push(state.project.parts[part].name.clone());
             state.surfaces.push(Arc::new(surface));
@@ -2373,6 +2466,193 @@ impl Document {
         Ok(removed)
     }
 
+    /// Cut all parts at a plane across an axis and leave what lies on one
+    /// side of it (see [`Project::cut_part`]); a part with nothing there is
+    /// removed. This can be undone. Returns what was done, in words.
+    pub fn cut(&mut self, plane: Cut) -> Result<String, String> {
+        self.journal.action(&Action::Cut {
+            axis: plane.axis,
+            at: plane.at,
+            keep_above: plane.keep_above,
+        });
+        let at = format!("{} = {}", ["x", "y", "z"][plane.axis % 3], plane.at);
+        let mut state = self.state.clone();
+        let (mut cut, mut removed) = (0, 0);
+        // From the last part on, so that removing one leaves the numbers
+        // of those still to cut.
+        for part in (0..state.project.parts.len()).rev() {
+            let surface = Arc::clone(&state.surfaces[part]);
+            match state
+                .project
+                .cut_part(part, &surface, &plane)
+                .map_err(|e| e.to_string())?
+            {
+                CutPart::Untouched => {}
+                CutPart::Cut(left) => {
+                    state.surfaces[part] = Arc::new(left);
+                    cut += 1;
+                }
+                CutPart::Gone => {
+                    state.project.remove(part);
+                    state.surfaces.remove(part);
+                    removed += 1;
+                }
+            }
+        }
+        if cut == 0 && removed == 0 {
+            return Err(format!(
+                "Nothing is cut at {at}: the parts lie on the side that stays"
+            ));
+        }
+        if state.project.parts.is_empty() {
+            return Err(format!(
+                "Nothing would be left at {at}: the parts lie on the side that goes"
+            ));
+        }
+        self.change(None, |current| *current = state);
+        let parts = |count: usize| match count {
+            1 => "1 part".to_string(),
+            _ => format!("{count} parts"),
+        };
+        Ok(match removed {
+            0 => format!("Cut {} at {at}", parts(cut)),
+            _ => format!(
+                "Cut {} at {at}; removed {}, of which nothing is left",
+                parts(cut),
+                parts(removed)
+            ),
+        })
+    }
+
+    /// Cut all parts at planes across axes, one after the other, and close
+    /// the borders in each plane with faces, added as a part (see
+    /// [`Document::cut`] and [`Document::fill_borders`]). All of it is one
+    /// step to undo. If a plane cuts nothing, nothing is done; if a border
+    /// cannot be closed, what was done until then stays, and the reason is
+    /// told. Returns what was done, in words.
+    pub fn cut_and_close(&mut self, planes: &[Cut]) -> Result<String, String> {
+        let (before, undone) = (self.state.clone(), self.undo.len());
+        let at = |plane: &Cut| format!("{} = {}", ["x", "y", "z"][plane.axis % 3], plane.at);
+        let (mut caps, mut turned): (Vec<String>, Vec<String>) = Default::default();
+        let mut failed = None;
+        for plane in planes {
+            if let Err(message) = self.cut(*plane) {
+                // Back to where it began.
+                if self.undo.len() > undone {
+                    self.undo.truncate(undone);
+                    self.change(None, |state| *state = before);
+                    self.undo.truncate(undone);
+                }
+                return Err(message);
+            }
+            let numbers: Vec<usize> = (0..self.borders.len())
+                .filter(|&number| self.borders[number].plane == Some((plane.axis, plane.at)))
+                .collect();
+            if numbers.is_empty() {
+                continue;
+            }
+            match self.close_borders(&numbers) {
+                Ok(closed) => {
+                    caps.push(format!("'{}'", closed.cap));
+                    turned.extend(closed.turned);
+                }
+                Err(message) => {
+                    failed = Some(format!(
+                        "the border at {} could not be closed: {message}",
+                        at(plane)
+                    ));
+                    break;
+                }
+            }
+        }
+        // One step to undo.
+        self.undo.truncate(undone + 1);
+        let planes: Vec<String> = planes.iter().map(at).collect();
+        let mut done = format!("Cut at {}", planes.join(" and "));
+        match caps.len() {
+            0 => {}
+            1 => done.push_str(&format!(", closed with part {}", caps[0])),
+            _ => done.push_str(&format!(", closed with parts {}", caps.join(" and "))),
+        }
+        if let Some(failed) = failed {
+            done.push_str(&format!("; {failed}"));
+        }
+        if !turned.is_empty() {
+            turned.dedup();
+            done.push_str(&format!("; turned over {}", turned.join(", ")));
+        }
+        Ok(done)
+    }
+
+    /// The borders of the surface of all parts: the edges with one
+    /// triangle that hang together, as round a hole.
+    pub fn borders(&self) -> &[Border] {
+        &self.borders
+    }
+
+    /// Close borders with faces, added as a part (see
+    /// [`Project::close_borders`]): those with the numbers given, or
+    /// without numbers all that lie in a plane across an axis. This can be
+    /// undone. Returns what was done, in words.
+    pub fn fill_borders(&mut self, numbers: &[usize]) -> Result<String, String> {
+        let closed = self.close_borders(numbers)?;
+        let mut done = format!(
+            "Closed {} with part '{}'",
+            match closed.borders {
+                1 => "1 border".to_string(),
+                count => format!("{count} borders"),
+            },
+            closed.cap
+        );
+        if !closed.turned.is_empty() {
+            done.push_str(&format!(
+                "; turned over the faces of {} that faced the other way",
+                closed.turned.join(", ")
+            ));
+        }
+        Ok(done)
+    }
+
+    /// Close borders as [`Document::fill_borders`] does.
+    fn close_borders(&mut self, numbers: &[usize]) -> Result<ClosedBorders, String> {
+        self.journal.action(&Action::FillBorders(numbers.to_vec()));
+        let chosen: Vec<&Border> = if numbers.is_empty() {
+            self.borders.iter().filter(|b| b.plane.is_some()).collect()
+        } else {
+            numbers
+                .iter()
+                .map(|&number| {
+                    self.borders
+                        .get(number)
+                        .ok_or(format!("There is no border {number}"))
+                })
+                .collect::<Result<_, _>>()?
+        };
+        if chosen.is_empty() {
+            return Err("No border lies in a plane across an axis".into());
+        }
+        let mut state = self.state.clone();
+        let closed = state
+            .project
+            .close_borders(&state.surfaces, &self.assembly, &chosen, None)
+            .map_err(|e| e.to_string())?;
+        let done = ClosedBorders {
+            borders: chosen.len(),
+            cap: state.project.parts[closed.cap].name.clone(),
+            turned: closed
+                .turned
+                .iter()
+                .map(|(part, _)| format!("'{}'", state.project.parts[*part].name))
+                .collect(),
+        };
+        for (part, surface) in closed.turned {
+            state.surfaces[part] = Arc::new(surface);
+        }
+        state.surfaces.push(Arc::new(closed.surface));
+        self.change(None, |current| *current = state);
+        Ok(done)
+    }
+
     /// Remove a part with its ridges. This can be undone.
     pub fn remove_part(&mut self, part: usize) -> bool {
         self.journal.action(&Action::RemovePart(part));
@@ -2435,10 +2715,11 @@ impl Document {
     /// The middle of a part and the radius of a sphere around it that
     /// holds it, in the coordinates of the parts.
     pub fn part_sphere(&self, part: usize) -> Option<([f64; 3], f64)> {
-        let range = self.assembly.points.get(part)?.clone();
-        let points = &self.assembly.mesh.points[range.start as usize..range.end as usize];
-        let first = *points.first()?;
-        let (min, max) = points.iter().fold((first, first), |(min, max), p| {
+        let mesh = &self.assembly.mesh;
+        let mut points = self.assembly.points.get(part)?.iter();
+        let first = mesh.points[*points.next()? as usize];
+        let points = points.map(|&point| &mesh.points[point as usize]);
+        let (min, max) = points.fold((first, first), |(min, max), p| {
             (
                 std::array::from_fn(|k| min[k].min(p[k])),
                 std::array::from_fn(|k| max[k].max(p[k])),
@@ -2453,11 +2734,17 @@ impl Document {
         Some((middle, radius))
     }
 
+    /// Along how many edges parts are joined: the border edges of
+    /// different parts that lie on each other (ADR 0018).
+    pub fn joined_edges(&self) -> usize {
+        self.assembly.seams.len()
+    }
+
     /// The part a ridge lies on; `ridge` counts the ridges as `graph` has
     /// them.
     pub fn part_of_ridge(&self, ridge: usize) -> Option<usize> {
-        let first = *self.graph.ridges.get(ridge)?.points.first()?;
-        self.assembly.part_of_point(first)
+        self.assembly
+            .part_of_line(&self.graph.ridges.get(ridge)?.points)
     }
 
     /// The part a patch belongs to.
@@ -2776,12 +3063,13 @@ mod tests {
     use super::*;
     use penguinmesh_core::spacing::RidgeRule;
 
+    /// The sample, with the ridges that Detect finds on it.
     fn sample() -> Document {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../samples/box_cylinder.stl"
         );
-        Document::open(Path::new(path)).unwrap()
+        Document::open_detected(Path::new(path))
     }
 
     #[test]
@@ -3131,7 +3419,7 @@ mod tests {
     #[test]
     fn meeting_layers_are_aligned_with_undo() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/cases/cube.stl");
-        let mut doc = Document::open(Path::new(path)).unwrap();
+        let mut doc = Document::open_detected(Path::new(path));
         doc.set_segment_size(0.05);
         let mesh = doc.mesh().clone();
         let ridge = |on: &dyn Fn([f64; 3]) -> bool| {
@@ -3288,7 +3576,7 @@ mod tests {
         }
         let path = folder.join("two.obj");
         std::fs::write(&path, obj).unwrap();
-        let mut doc = Document::open(&path).unwrap();
+        let mut doc = Document::open_detected(&path);
         assert_eq!(doc.graph.ridges.len(), 12);
         assert_eq!(doc.remove_connected_faces(&[(0, 5)]), Ok(4));
         assert_eq!(doc.mesh().triangles.len(), 4);
@@ -3362,7 +3650,9 @@ mod tests {
             "/../../tests/cases/cube.stl"
         ));
         assert_eq!(doc.import(&[path.to_path_buf()]).unwrap(), ["cube"]);
-        assert_eq!(doc.graph.ridges.len(), 14 + 12);
+        // No ridges are made for a surface that is imported.
+        assert_eq!(doc.graph.ridges.len(), 14);
+        assert!(doc.project().parts[1].ridges.is_empty());
         assert!(doc.import(&[PathBuf::from("missing.stl")]).is_err());
         // A part is written as it was read.
         let file = std::env::temp_dir().join(format!("pmesh-gui-part-{}.obj", std::process::id()));
@@ -3455,7 +3745,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/cases/naca_wing.stl"
         );
-        let doc = Document::open(Path::new(wing)).unwrap();
+        let doc = Document::open_detected(Path::new(wing));
         let mut project = doc.project().clone();
         let mut lines = project.parts[0].ridges.clone().into_lines();
         // The loops start at the leading edge, as they were left.
@@ -3691,6 +3981,91 @@ mod tests {
         assert!(!doc.is_generating());
         assert!(doc.generated.is_none());
         assert!(doc.poll_surface().is_none());
+    }
+
+    // The parts are cut at a plane and the border that leaves is closed,
+    // each as one step that Undo takes back.
+    #[test]
+    fn parts_are_cut_and_their_borders_closed_with_undo() {
+        let mut doc = sample();
+        let before = doc.mesh().clone();
+        assert!(doc.borders().is_empty());
+        assert!(doc.fill_borders(&[]).is_err());
+        let plane = Cut {
+            axis: 0,
+            at: 0.5,
+            keep_above: true,
+        };
+        assert_eq!(doc.cut(plane).unwrap(), "Cut 1 part at x = 0.5");
+        assert!(doc.mesh().points.iter().all(|p| p[0] >= 0.5));
+        assert!(!doc.report.topology.watertight);
+        assert!(!doc.borders().is_empty());
+        assert!(doc.borders().iter().all(|b| b.plane == Some((0, 0.5))));
+        let closed = doc.fill_borders(&[]).unwrap();
+        assert!(closed.ends_with("with part 'cap'"), "{closed}");
+        assert_eq!(doc.project().parts.len(), 2);
+        assert!(doc.report.topology.watertight);
+        assert_eq!(doc.report.topology.misoriented_edges, 0);
+        assert!(doc.borders().is_empty());
+        // Nothing lies beyond the part.
+        assert!(doc.cut(Cut { at: -50.0, ..plane }).is_err());
+        doc.undo();
+        assert_eq!(doc.project().parts.len(), 1);
+        doc.undo();
+        assert_eq!(doc.mesh(), &before);
+    }
+
+    // Cut and close at two planes in one go: the faces that closed the
+    // first border are cut at the second plane with the part, the surface
+    // is closed again, and all of it is one step to undo. A plane that
+    // cuts nothing leaves everything as it was.
+    #[test]
+    fn parts_are_cut_and_closed_at_planes_as_one_step() {
+        let mut doc = sample();
+        let before = doc.mesh().clone();
+        let plane = |axis: usize, at: f64| Cut {
+            axis,
+            at,
+            keep_above: true,
+        };
+        let beside = doc.cut_and_close(&[plane(0, 0.5), plane(1, -50.0)]);
+        assert!(beside.unwrap_err().starts_with("Nothing is cut at y = -50"));
+        assert_eq!(doc.mesh(), &before);
+        assert!(!doc.can_undo());
+
+        let done = doc.cut_and_close(&[plane(0, 0.5), plane(1, 0.5)]).unwrap();
+        assert_eq!(
+            done,
+            "Cut at x = 0.5 and y = 0.5, closed with parts 'cap' and 'cap_2'"
+        );
+        assert_eq!(doc.project().parts.len(), 3);
+        assert!(doc.mesh().points.iter().all(|p| p[0] >= 0.5 && p[1] >= 0.5));
+        assert!(doc.report.topology.watertight);
+        assert_eq!(doc.report.topology.misoriented_edges, 0);
+        assert!(doc.borders().is_empty());
+        doc.undo();
+        assert_eq!(doc.mesh(), &before);
+        assert!(!doc.can_undo());
+    }
+
+    // ADR 0019: the border of a part always has a ridge. Delete and Clear
+    // leave the ridges along it.
+    #[test]
+    fn ridges_along_the_border_of_a_part_stay() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cases/flat_square.stl"
+        );
+        let mut doc = Document::open_detected(Path::new(path));
+        assert_eq!(doc.graph.ridges.len(), 4);
+        assert_eq!(doc.ridges_on_borders(&[0, 1]), 2);
+        let before = doc.graph.ridges.clone();
+        doc.delete_ridges(&[0, 1]);
+        assert_eq!(doc.graph.ridges, before);
+        doc.clear_ridges();
+        assert_eq!(doc.graph.ridges, before);
+        // A closed part has none.
+        assert_eq!(sample().ridges_on_borders(&[0, 1, 2]), 0);
     }
 
     #[test]

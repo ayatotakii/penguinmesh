@@ -126,6 +126,8 @@ mod tests {
         journal.action(&Action::Open(sample()));
         let mut doc = Document::open(&sample()).unwrap();
         doc.journal = journal.clone();
+        // A surface that is opened has no ridges.
+        doc.detect();
         // Dragged: one step to undo, and one line.
         doc.set_segment_size(0.2);
         doc.set_segment_size(0.15);

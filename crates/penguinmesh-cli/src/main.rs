@@ -9,9 +9,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::cap;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
+use penguinmesh_core::knife::Cut;
 use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
-use penguinmesh_core::project::{Assembly, PartSurface, Project, Source, is_project_path};
+use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
@@ -246,8 +248,8 @@ enum ProjectAction {
         /// Project file to write (.pmesh.json); it must not exist yet.
         project: PathBuf,
     },
-    /// Add surface files as parts, with the ridges found by automatic
-    /// detection. The project is created if it does not exist.
+    /// Add surface files as parts, without ridges: `pmesh project detect`
+    /// finds them. The project is created if it does not exist.
     Import {
         /// Project file to change (.pmesh.json).
         project: PathBuf,
@@ -260,16 +262,9 @@ enum ProjectAction {
         #[arg(long)]
         name: Option<String>,
         /// Take the ridges from this recipe, as saved for the surface by
-        /// earlier versions, instead of detecting them. One file only.
+        /// earlier versions. One file only.
         #[arg(long, value_name = "FILE")]
         recipe: Option<PathBuf>,
-        /// An edge is a feature edge when the normals of its two triangles
-        /// differ by more than this many degrees.
-        #[arg(long, default_value_t = RidgeOptions::default().feature_angle_deg, value_name = "DEGREES")]
-        feature_angle: f64,
-        /// A ridge is split where its direction turns by more than this many degrees.
-        #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
-        corner_angle: f64,
     },
     /// Add a box between two opposite corners, for example as the outer
     /// boundary of the flow around a body. Its edges become ridges.
@@ -449,6 +444,61 @@ enum ProjectAction {
             required = true
         )]
         connected: Vec<String>,
+    },
+    /// Cut parts at a plane across an axis and leave what lies on one side
+    /// of it, for example to mesh half of a shape that is the same on both
+    /// sides. The border the cut leaves lies in the plane exactly;
+    /// `pmesh project fill` closes it. A part that is cut is kept as it is
+    /// placed, without its transform, and a box or sphere as a surface;
+    /// ridges are left as far as their edges are. A part with nothing on
+    /// the side that stays is removed.
+    Cut {
+        /// Project file to change.
+        project: PathBuf,
+        /// The axis the plane lies across: x, y or z.
+        #[arg(long, value_parser = parse_axis)]
+        axis: usize,
+        /// The coordinate of the plane along the axis.
+        #[arg(
+            long,
+            value_name = "COORDINATE",
+            default_value_t = 0.0,
+            allow_negative_numbers = true
+        )]
+        at: f64,
+        /// The side that stays: `above` the plane, where the coordinate is
+        /// larger, or `below` it.
+        #[arg(long, value_enum)]
+        keep: Side,
+        /// Parts to cut, by name or number. Default: all.
+        #[arg(long, value_name = "PARTS", value_delimiter = ',')]
+        part: Vec<String>,
+    },
+    /// List the borders of the surface of all parts: the edges with one
+    /// triangle that hang together, as round a hole. Parts whose borders
+    /// lie on each other are joined there, which leaves no border.
+    Borders {
+        /// Project file to read.
+        project: PathBuf,
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close borders with faces, added as a part that is joined to the
+    /// parts it closes. Only borders that lie in a plane across an axis can
+    /// be closed, as `pmesh project cut` leaves them. The borders in one
+    /// plane are closed together: a border inside another stays a hole in
+    /// the face. No points are added.
+    Fill {
+        /// Project file to change.
+        project: PathBuf,
+        /// Borders to close, by their numbers as `pmesh project borders`
+        /// lists them. Default: all that lie in a plane across an axis.
+        #[arg(long, value_name = "BORDERS", value_delimiter = ',')]
+        border: Vec<usize>,
+        /// Name of the new part. Default: cap.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Write a part to a file: .vtk (with triangle quality as cell data),
     /// .obj or .stl. (A generated mesh is written with `-o` when it is made.)
@@ -770,16 +820,24 @@ fn run(cli: Cli) -> Result<()> {
             feature_angle,
             json,
         } => {
-            let mesh = if is_project_path(&file) {
-                open_project(&file)?.1.mesh
+            // The parts of a project are joined where their borders lie on
+            // each other (ADR 0018): the report tells along how many edges.
+            let (mesh, joined) = if is_project_path(&file) {
+                let assembly = open_project(&file)?.1;
+                let joined = assembly.seams.len();
+                (assembly.mesh, Some(joined))
             } else {
-                read_surface(&file)?
+                (read_surface(&file)?, None)
             };
             let report = inspect_surface(&mesh, feature_angle);
             if json {
+                let mut report = serde_json::to_value(&report)?;
+                if let Some(joined) = joined {
+                    report["joined_edges"] = joined.into();
+                }
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print_report(&file, &report);
+                print_report(&file, &report, joined);
             }
         }
         Command::Ridges {
@@ -794,7 +852,7 @@ fn run(cli: Cli) -> Result<()> {
                 corner_angle_deg: corner_angle,
             };
             let input = read_input(&file, &options)?;
-            let graph = input.ridges.graph(&input.mesh);
+            let graph = input.graph();
             if let Some(path) = &vtk {
                 write_ridge_lines(path, &input.mesh, &graph)?;
             }
@@ -1410,6 +1468,15 @@ struct Input {
 }
 
 impl Input {
+    /// The ridge graph: of a project, with its patches bounded where its
+    /// parts are joined too.
+    fn graph(&self) -> RidgeGraph {
+        match &self.parts {
+            Some(parts) => parts.graph(&self.ridges),
+            None => self.ridges.graph(&self.mesh),
+        }
+    }
+
     /// Grid points on the ridges: `size` apart, or as far as the mesh size
     /// of their part.
     fn grid(&self, size: f64) -> Result<Vec<RidgePoints>> {
@@ -1418,7 +1485,7 @@ impl Input {
             None => vec![size; self.ridges.len()],
         };
         let kept = match &self.parts {
-            Some(parts) => parts.ridges_kept(&self.ridges.graph(&self.mesh)),
+            Some(parts) => parts.ridges_kept(&self.graph()),
             None => Vec::new(),
         };
         Ok(distribute_points_keeping(
@@ -1535,7 +1602,7 @@ fn surface_inputs(
         .or(input.size)
         .ok_or("give the target segment length with --size")?;
     let grid = input.grid(size)?;
-    let graph = input.ridges.graph(&input.mesh);
+    let graph = input.graph();
     let max_size = settings.max_size.or(input.max_size).unwrap_or(size);
     let options = SurfaceOptions {
         max_size,
@@ -1605,6 +1672,31 @@ fn read_or_new_project(path: &Path) -> Result<Project> {
 }
 
 /// Positions of the parts given by name or number.
+fn parse_axis(text: &str) -> std::result::Result<usize, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "x" => Ok(0),
+        "y" => Ok(1),
+        "z" => Ok(2),
+        _ => Err("expected x, y or z".into()),
+    }
+}
+
+/// A side of a plane across an axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Side {
+    /// Where the coordinate is larger.
+    Above,
+    /// Where the coordinate is smaller.
+    Below,
+}
+
+const AXES: [&str; 3] = ["x", "y", "z"];
+
+/// How a plane across an axis is written: `x = 0.5`.
+fn plane_text(axis: usize, at: f64) -> String {
+    format!("{} = {at}", AXES[axis])
+}
+
 fn find_parts(keys: &[String], project: &Project) -> Result<Vec<usize>> {
     let mut parts: Vec<usize> = keys
         .iter()
@@ -1708,17 +1800,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             files,
             name,
             recipe,
-            feature_angle,
-            corner_angle,
         } => {
             if files.len() > 1 && (name.is_some() || recipe.is_some()) {
                 return Err("--name and --recipe go with one file only".into());
             }
             let mut project = read_or_new_project(&path)?;
-            let options = RidgeOptions {
-                feature_angle_deg: feature_angle,
-                corner_angle_deg: corner_angle,
-            };
             // The project keeps the surfaces of the files it imports.
             let mut surfaces = project
                 .surfaces(&path)
@@ -1734,7 +1820,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         }
                         recipe.ridges
                     }
-                    None => RidgeSet::detect(&mesh, &options),
+                    // No ridges are made for a surface that is imported:
+                    // a large surface in a poor state would get a great
+                    // many of no use.
+                    None => RidgeSet::default(),
                 };
                 let source = Source::Imported {
                     id: project.next_import_id(),
@@ -1969,6 +2058,193 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project.write_geometry(&path, &surfaces).map_err(context)?;
             (path, project, format!("removed {}", removed.join(", ")))
         }
+        ProjectAction::Cut {
+            project: path,
+            axis,
+            at,
+            keep,
+            part,
+        } => {
+            let mut project = read_project(&path)?;
+            let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+            let mut surfaces = project.surfaces(&path).map_err(context)?;
+            let parts = if part.is_empty() {
+                (0..project.parts.len()).collect()
+            } else {
+                find_parts(&part, &project)?
+            };
+            let plane = Cut {
+                axis,
+                at,
+                keep_above: keep == Side::Above,
+            };
+            let (mut cut, mut removed) = (Vec::new(), Vec::new());
+            // From the last part on, so that removing one leaves the
+            // numbers of those still to cut.
+            for &part in parts.iter().rev() {
+                let name = project.parts[part].name.clone();
+                match project
+                    .cut_part(part, &surfaces[part], &plane)
+                    .map_err(context)?
+                {
+                    CutPart::Untouched => {}
+                    CutPart::Cut(left) => {
+                        cut.push(format!(
+                            "'{name}' ({} triangles left)",
+                            left.mesh.triangles.len()
+                        ));
+                        surfaces[part] = left;
+                    }
+                    CutPart::Gone => {
+                        project.remove(part);
+                        surfaces.remove(part);
+                        removed.push(format!("'{name}'"));
+                    }
+                }
+            }
+            if cut.is_empty() && removed.is_empty() {
+                return Err(format!(
+                    "nothing is cut at {}: the parts lie on the side that stays",
+                    plane_text(axis, at)
+                )
+                .into());
+            }
+            if project.parts.is_empty() {
+                return Err(format!(
+                    "nothing would be left at {}: the parts lie on the side that goes",
+                    plane_text(axis, at)
+                )
+                .into());
+            }
+            cut.reverse();
+            removed.reverse();
+            let mut done = format!("cut at {}", plane_text(axis, at));
+            if !cut.is_empty() {
+                done.push_str(&format!(": {}", cut.join(", ")));
+            }
+            if !removed.is_empty() {
+                done.push_str(&format!(
+                    "; removed {}, of which nothing is left",
+                    removed.join(", ")
+                ));
+            }
+            project.write_geometry(&path, &surfaces).map_err(context)?;
+            (path, project, done)
+        }
+        ProjectAction::Borders {
+            project: path,
+            json,
+        } => {
+            let (project, assembly) = open_project(&path)?;
+            let borders = cap::borders(&assembly.mesh);
+            let parts = |border: &cap::Border| -> Vec<String> {
+                let mut parts: Vec<usize> = border
+                    .edges
+                    .iter()
+                    .flat_map(|&(a, b)| assembly.parts_of_edge(a, b))
+                    .collect();
+                parts.sort_unstable();
+                parts.dedup();
+                let names = parts.iter().map(|&part| project.parts[part].name.clone());
+                names.collect()
+            };
+            if json {
+                let list: Vec<_> = borders
+                    .iter()
+                    .enumerate()
+                    .map(|(number, border)| {
+                        let (min, max) = border.bounds(&assembly.mesh);
+                        serde_json::json!({
+                            "border": number,
+                            "edges": border.edges.len(),
+                            "plane": border.plane.map(|(axis, at)| serde_json::json!({
+                                "axis": AXES[axis],
+                                "at": at,
+                            })),
+                            "bounds": { "min": min, "max": max },
+                            "parts": parts(border),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                println!("file     {}", path.display());
+                println!("borders  {}", borders.len());
+                if !borders.is_empty() {
+                    println!();
+                    println!("border   edges  plane            parts");
+                }
+                for (number, border) in borders.iter().enumerate() {
+                    let plane = border
+                        .plane
+                        .map_or("-".to_string(), |(axis, at)| plane_text(axis, at));
+                    println!(
+                        "{number:>6}  {:>6}  {plane:<15}  {}",
+                        border.edges.len(),
+                        parts(border).join(", ")
+                    );
+                }
+            }
+            return Ok(());
+        }
+        ProjectAction::Fill {
+            project: path,
+            border,
+            name,
+        } => {
+            let mut project = read_project(&path)?;
+            let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+            let mut surfaces = project.surfaces(&path).map_err(context)?;
+            let assembly = project.assemble(&surfaces);
+            let borders = cap::borders(&assembly.mesh);
+            let chosen: Vec<&cap::Border> = if border.is_empty() {
+                borders.iter().filter(|b| b.plane.is_some()).collect()
+            } else {
+                border
+                    .iter()
+                    .map(|&number| {
+                        borders.get(number).ok_or_else(|| {
+                            format!(
+                                "there is no border {number}; `pmesh project borders` lists them"
+                            )
+                        })
+                    })
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            if chosen.is_empty() {
+                return Err(
+                    "no border lies in a plane across an axis; `pmesh project borders` lists them"
+                        .into(),
+                );
+            }
+            let closed = project
+                .close_borders(&surfaces, &assembly, &chosen, name.as_deref())
+                .map_err(context)?;
+            let mut done = format!(
+                "closed {} borders with part '{}' ({} triangles)",
+                chosen.len(),
+                project.parts[closed.cap].name,
+                closed.surface.mesh.triangles.len()
+            );
+            if !closed.turned.is_empty() {
+                let names: Vec<String> = closed
+                    .turned
+                    .iter()
+                    .map(|(part, _)| format!("'{}'", project.parts[*part].name))
+                    .collect();
+                done.push_str(&format!(
+                    "; turned over the faces of {} that faced the other way than the \
+                     outermost border asks",
+                    names.join(", ")
+                ));
+            }
+            for (part, surface) in closed.turned {
+                surfaces[part] = surface;
+            }
+            surfaces.push(closed.surface);
+            project.write_geometry(&path, &surfaces).map_err(context)?;
+            (path, project, done)
+        }
         ProjectAction::Export {
             project: path,
             output,
@@ -1977,15 +2253,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         } => {
             let (project, assembly) = open_project(&path)?;
             let at = find_parts(std::slice::from_ref(&part), &project)?[0];
-            let range = assembly.triangles[at].clone();
-            let points = assembly.points[at].clone();
-            let mesh = TriMesh {
-                points: assembly.mesh.points[points.start as usize..points.end as usize].to_vec(),
-                triangles: assembly.mesh.triangles[range]
-                    .iter()
-                    .map(|t| t.map(|v| v - points.start))
-                    .collect(),
-            };
+            let mesh = assembly.part_mesh(at);
             write_surface_with(&output, &mesh, None, encoding(ascii))?;
             let written = format!(
                 "part '{}' ({} triangles)",
@@ -2036,15 +2304,16 @@ fn edit_project(action: ProjectAction) -> Result<()> {
         } => {
             let (mut project, assembly) = open_project(&path)?;
             let part = find_parts(std::slice::from_ref(&part), &project)?[0];
-            let range = assembly.points[part].clone();
+            let own = &assembly.points[part];
             let given = if along.is_empty() { &through } else { &along };
             if given.len() < 2 || (!along.is_empty() && along.len() != 2) {
                 return Err("a line needs at least two points, an edge two".into());
             }
-            if let Some(p) = given.iter().find(|&&p| p >= range.end - range.start) {
+            if let Some(p) = given.iter().find(|&&p| p as usize >= own.len()) {
                 return Err(format!("part '{}' has no point {p}", project.parts[part].name).into());
             }
-            let given: Vec<u32> = given.iter().map(|&p| p + range.start).collect();
+            let asked = given;
+            let given: Vec<u32> = asked.iter().map(|&p| own[p as usize]).collect();
             let mesh = &assembly.mesh;
             let net = EdgeNet::new(mesh);
             let line = if along.is_empty() {
@@ -2054,12 +2323,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     PathCost::Magnet
                 };
                 let mut line = vec![given[0]];
-                for pair in given.windows(2) {
+                for (pair, asked) in given.windows(2).zip(asked.windows(2)) {
                     let piece = net.path(mesh, pair[0], pair[1], cost).ok_or_else(|| {
                         format!(
                             "points {} and {} are not connected by mesh edges",
-                            pair[0] - range.start,
-                            pair[1] - range.start
+                            asked[0], asked[1]
                         )
                     })?;
                     line.extend_from_slice(&piece[1..]);
@@ -2106,9 +2374,16 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let mut ridges = assembly.ridges.clone();
             let ridge = find_ridges(&ridge, &ridges)?;
             let before = ridges.len();
-            ridges.remove(&assembly.mesh, &ridge, join_angle);
+            let stay = ridges.remove(&assembly.mesh, &ridge, join_angle, &assembly.bounds);
             project.take_ridges(&assembly, &ridges)?;
-            let done = format!("{} ridges, was {before}", ridges.len());
+            let mut done = format!("{} ridges, was {before}", ridges.len());
+            if stay > 0 {
+                // ADR 0019.
+                done.push_str(&format!(
+                    "; {stay} of those to remove stay where they run along the border of a \
+                     part, which always has a ridge"
+                ));
+            }
             (path, project, done)
         }
         ProjectAction::NameRidge {
@@ -2157,7 +2432,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 }
                 _ => None,
             };
-            let graph = ridges.graph(&assembly.mesh);
+            let graph = assembly.graph(&ridges);
             let sides = ridge_sides(&assembly.mesh, &graph);
             let mut done = Vec::new();
             for &r in &at {
@@ -2234,7 +2509,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             remove,
         } => {
             let (mut project, assembly) = open_project(&path)?;
-            let graph = assembly.ridges.graph(&assembly.mesh);
+            let graph = assembly.graph(&assembly.ridges);
             let setting = match (first_height, layers) {
                 (Some(first_height), Some(layers)) if !remove => Some(LayerSetting {
                     first_height,
@@ -2397,7 +2672,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             // The patches, after the ridges: whether a patch can be a
             // structured grid depends on their division as it is now
             // (quad-surface-meshing 6.1).
-            let graph = ridges.graph(mesh);
+            let graph = assembly.graph(&ridges);
             let mut patches_set = Vec::new();
             let to_set = match patch_method {
                 Some(_) => find_patches(&patch, &project, &assembly, &graph)?,
@@ -2769,7 +3044,7 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
     }
 }
 
-fn print_report(file: &Path, r: &SurfaceReport) {
+fn print_report(file: &Path, r: &SurfaceReport, joined: Option<usize>) {
     println!("file       {}", file.display());
     println!("points     {}", r.points);
     println!("triangles  {}", r.triangles);
@@ -2784,6 +3059,9 @@ fn print_report(file: &Path, r: &SurfaceReport) {
     println!();
     println!("topology");
     println!("  edges               {}", t.edges);
+    if let Some(joined) = joined {
+        println!("  joined edges        {joined}  (of different parts, made one)");
+    }
     println!("  boundary edges      {}", t.boundary_edges);
     println!("  non-manifold edges  {}", t.nonmanifold_edges);
     println!("  misoriented edges   {}", t.misoriented_edges);

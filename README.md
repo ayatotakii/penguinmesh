@@ -38,11 +38,13 @@ pmesh ridges samples/box_cylinder.stl --feature-angle 20 --json
 pmesh-gui samples/box_cylinder.stl
 ```
 
+A surface that is opened in the window, or imported into a project, comes without ridges: on a large surface in a poor state, detection makes a great many ridges of no use, which are slow to work with. **Detect** in the Ridges step, or `pmesh project detect`, makes them when asked.
+
 The window follows the steps of the work, chosen in the bar at the top: **Geometry** › **Ridges** › **Surface** › **Volume**. The outliner on the left lists the parts and the meshes made from them: the eye of a row shows it in the 3D view, the icon tells what it is, and the dot of a mesh tells whether it is there, being generated, or out of date (made from ridges or sizes that have changed since; it stays to look at, but nothing is made from it or exported). The panel on the right holds the settings of the step. Ridges are selected and drawn in the Ridges step only.
 
 In the Ridges step, the tools are **Select** and **Draw**:
 
-- **Detect** finds ridges from the feature angle; **Clear** removes them all.
+- **Detect** finds ridges from the feature angle; **Clear** removes them all, but for the ridges along the border of a part: once a part has ridges, its border edges (those with one triangle of it, also where parts are joined) and its edges with more than two triangles always have a ridge, which sets the spacing of the points along them. Removing a ridge leaves it where it runs along such edges (also with `pmesh project remove-ridge`), and a part that has ridges but lacks them there gets them.
 - **Select** tool: click a ridge to select it, or drag a rectangle to select every ridge it touches (also hidden ones). Hold Shift to add to the selection; Shift-click removes a selected ridge; Ctrl+A selects all. Delete removes the selected ridges.
 - **Draw** tool: click mesh points or mesh edges one after another to lay a line along mesh edges; what a click would add is shown as you move. A clicked edge becomes part of the line: the line goes to the end of the edge it reaches first, then along the edge. Between clicks the line keeps to the creases of the surface (edges where it folds, and its borders, count as shorter, up to half their length for a right angle or more); hold Alt for the plain shortest path. Double-click, Enter or right-click makes the line a ridge. Backspace takes back the last click, Esc drops the line. The view can be turned while adding.
 - **Extend** tool: point at a mesh edge to see a line run on from it both ways, along the edge that turns least, until it meets a ridge or itself, or would turn by more than the corner angle; it keeps to the creases it meets (hold Alt to go straight on). A click makes the line a ridge.
@@ -59,10 +61,25 @@ In the window, the **Outliner** lists the parts and the generated meshes. Parts 
 
 A part can be placed with **Scale**, **Mirror**, **Rotate** and **Move** under its settings: it is scaled, then rotated about the x, y and z axes, then moved, all about the origin. The surface is not changed; the project keeps the transform, and the ridges and patch settings stay with the part. Mesh sizes are not scaled with it: they are meant for the part as placed. **Duplicate** adds a copy of the part with its ridges and settings, at the same place, to be moved from there (`pmesh project transform` and `pmesh project duplicate`).
 
+Parts whose borders lie on each other are joined there, and stay parts: where border edges of different parts (edges with one triangle of their part) have both ends at exactly the same places, the ends are one point of the surface that is meshed, so that a part and a face that closes it, or a part and its mirror image, enclose one region. No tolerance is used; parts that only touch in points, or nearly, stay apart, and the open edges are reported. The joined edges bound the patches, so that every patch lies on one part and keeps its settings, and have a ridge, as every border of a part that has ridges. A ridge along joined edges is kept by the first of the parts in the list; where both parts have one, that of the first stays. `pmesh info case.pmesh.json` tells along how many edges parts are joined (*Joined edges* under *Surface of all parts* in the window).
+
+Parts can be cut at planes, for example to mesh half or a quarter of a shape that is the same on both sides, so that settings need to be made once. Under **Cut** in the Geometry step, switch on a plane across X, Y or Z, or several, and give each its coordinate and the side that stays. The view is cut there at once, and follows as the coordinate is dragged, while the parts stay whole: they can still be moved, resized and added to, as boxes and spheres can. The planes are drawn in the view, each with a stem that points to the side that goes. The view is cut in the Geometry step only; the other steps show the parts as they are.
+
+**Cut and close** then cuts the parts: at every plane that is on, one after the other, every part is left with what lies on the side that stays, and the borders in the plane are closed with faces, added as a part (*cap*). Triangles that a plane passes through are cut along it, and the border this leaves has exactly the coordinate of the plane. A part that is cut is kept as it is placed, without its transform, and a box or sphere becomes a surface; ridges are left as far as their edges are, and a part with nothing on the side that stays is removed. At a second plane the faces that closed the first are cut with the parts. All of it is one step to undo.
+
+**Borders** lists the borders of the surface of all parts: the edges with one triangle that hang together, as round a hole. They are drawn in the view, those chosen in the list brighter. **Close chosen** and **Close all … in planes** close borders with faces, which are added as a part of their own (*cap*), joined to the parts it closes; its name is the name of that boundary. Only borders that lie in a plane across an axis can be closed, as a cut leaves them. The borders in one plane are closed together: what lies inside an odd number of them is filled, so that the border of a body inside the border of an outer boundary stays a hole in the face. The faces go round the outermost borders as the surface there asks; a body inside that is turned to its own outside faces the other way, and its faces are turned over, so that the parts and the face that closes them face one way all round the region. No points are added.
+
+```
+pmesh project cut     case.pmesh.json --axis y --at 0 --keep above
+pmesh project borders case.pmesh.json
+pmesh project fill    case.pmesh.json --name symmetry
+```
+
 The same can be done from the command line, one step at a time. A ridge keeps its number while other ridges are added or removed, and can be given a name to refer to it by:
 
 ```
 pmesh project import  case.pmesh.json samples/box_cylinder.stl
+pmesh project detect  case.pmesh.json
 pmesh project add-box case.pmesh.json --min -2,-2,-1 --max 4,3,3 --name farfield
 pmesh project list    case.pmesh.json
 pmesh project hide    case.pmesh.json farfield

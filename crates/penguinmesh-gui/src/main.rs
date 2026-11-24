@@ -77,6 +77,34 @@ struct Args {
         requires = "capture_window"
     )]
     drag: Vec<String>,
+    /// Cut the view of the parts at a plane from the start, as Cut in the
+    /// Geometry step does: AXIS,AT,SIDE with x, y or z, a coordinate, and
+    /// above or below for the side that stays.
+    #[arg(long, value_name = "AXIS,AT,SIDE", hide = true, value_parser = parse_cut)]
+    view_cut: Vec<penguinmesh_core::knife::Cut>,
+}
+
+fn parse_cut(text: &str) -> Result<penguinmesh_core::knife::Cut, String> {
+    let fields: Vec<&str> = text.split(',').collect();
+    let parsed = match fields[..] {
+        [axis, at, side] => ["x", "y", "z"]
+            .iter()
+            .position(|&name| name == axis)
+            .zip(at.parse().ok())
+            .zip(match side {
+                "above" => Some(true),
+                "below" => Some(false),
+                _ => None,
+            }),
+        _ => None,
+    };
+    parsed
+        .map(|((axis, at), keep_above)| penguinmesh_core::knife::Cut {
+            axis,
+            at,
+            keep_above,
+        })
+        .ok_or("expected AXIS,AT,SIDE, like x,0,above".into())
 }
 
 fn parse_step(text: &str) -> Result<Mode, String> {
@@ -121,6 +149,11 @@ fn load(args: &Args, journal: &Journal) -> Result<Option<(PathBuf, Document)>, S
             journal.note(&format!("open failed: {e}"));
         })?;
         document.journal = journal.clone();
+        // A surface that is opened has no ridges; one that is to be
+        // meshed right away gets those that Detect finds.
+        if (args.surface || args.volume) && !penguinmesh_core::project::is_project_path(file) {
+            document.detect();
+        }
         Ok(Some((file.clone(), document)))
     } else {
         Ok(None)
@@ -206,7 +239,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     args.capture_window,
                     args.select,
                 )
-                .with_drags(&drags),
+                .with_drags(&drags)
+                .with_view_cuts(&args.view_cut),
             ))
         }),
     )?;
