@@ -1223,23 +1223,13 @@ impl App {
                         .selectable_label(self.part == Some(i), &part.name)
                         .on_hover_text(
                             "Select the part; its settings are in the Geometry step. \
-                         Right-click for more.",
+                         Right-click to remove it.",
                         );
                     if row.clicked() {
                         self.part = (self.part != Some(i)).then_some(i);
                         self.part_name = None;
                     }
                     row.context_menu(|ui| {
-                        if ui
-                            .button("Settings")
-                            .on_hover_text("Go to the Geometry step, to this part.")
-                            .clicked()
-                        {
-                            ui.close();
-                            self.part = Some(i);
-                            self.part_name = None;
-                            go_to = Some(Mode::Geometry);
-                        }
                         if ui
                             .button("Remove")
                             .on_hover_text("Remove the part with its ridges. Undo brings it back.")
@@ -3282,7 +3272,10 @@ impl App {
                     ui.checkbox(&mut self.style.corners, "Corners");
                     ui.checkbox(&mut self.style.grid_points, "Grid points");
                 }
-                if picture == Picture::Parts && !document.layer_preview.faces.is_empty() {
+                if picture == Picture::Parts
+                    && mode != Mode::Geometry
+                    && !document.layer_preview.faces.is_empty()
+                {
                     ui.checkbox(&mut self.style.layers, "Layers").on_hover_text(
                         "The layers as the surface mesh will make them. Where layers \
                          meet other layers, it makes fewer.",
@@ -4006,6 +3999,9 @@ impl App {
             ridges: self.style.ridges && ridges_drawn(self.mode),
             corners: self.style.corners && ridges_drawn(self.mode),
             grid_points: self.style.grid_points && ridges_drawn(self.mode),
+            // The lines of the layers along ridges belong to the ridges:
+            // the Geometry step shows the parts alone.
+            layers: self.style.layers && self.mode != Mode::Geometry,
             ..self.style
         };
         let (Some(target), Some(texture)) = (&view.target, view.texture) else {
@@ -4717,9 +4713,10 @@ fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> 
 }
 
 /// Whether the 3D view draws ridges, corners and grid points in a step:
-/// they are what the steps before the meshes work on.
+/// in the Ridges step, which works on them. The Geometry step shows the
+/// parts alone, and the steps after it the meshes.
 fn ridges_drawn(mode: Mode) -> bool {
-    matches!(mode, Mode::Geometry | Mode::Ridges)
+    mode == Mode::Ridges
 }
 
 /// The selected connected faces, given as in [`App::faces`], as triangles
