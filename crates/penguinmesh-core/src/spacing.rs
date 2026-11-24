@@ -55,6 +55,116 @@ impl Default for RidgeRule {
     }
 }
 
+impl RidgeRule {
+    /// The rule of a piece of a ridge with this rule, a ridge of the length
+    /// `whole`, of which the piece is the stretch from `from` to `to`
+    /// along it: the piece is divided as that stretch of the ridge was. A
+    /// number of segments is shared out by length, and a segment length
+    /// stays. Where the segments grow along the ridge, each by the same
+    /// factor on the one before, their length is taken to grow evenly with
+    /// the way along the ridge: the piece gets the segments that fall on
+    /// it, which grow by that factor.
+    pub fn of_piece(&self, whole: f64, from: f64, to: f64) -> RidgeRule {
+        let share = |way: f64| {
+            if whole > 0.0 {
+                (way / whole).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let (from, to) = (share(from), share(to));
+        let graded = self.ratio.is_finite() && self.ratio > 0.0 && self.ratio != 1.0;
+        // The share of the ridge's segments on the piece, and how much
+        // longer they are at its end than at its start.
+        let (weight, over) = if graded {
+            let at = |s: f64| 1.0 + (self.ratio - 1.0) * s;
+            let over = at(to) / at(from);
+            (over.ln() / self.ratio.ln(), over)
+        } else {
+            (to - from, 1.0)
+        };
+        // The segments of the ridge, where its rule tells them, and those
+        // of the piece.
+        let all = match (self.segments, self.size) {
+            (Some(segments), _) => Some(f64::from(segments)),
+            (None, Some(size)) => Some((whole / size).round().max(1.0)),
+            (None, None) => None,
+        };
+        let segments = self
+            .segments
+            .map(|n| (f64::from(n) * weight).round().clamp(1.0, 1e9));
+        let ratio = match (graded, all) {
+            (false, _) => self.ratio,
+            // By the factor from one segment to the next.
+            (true, Some(all)) if all > 1.0 => {
+                let on_piece = segments.unwrap_or(all * weight);
+                self.ratio.powf((on_piece - 1.0).max(0.0) / (all - 1.0))
+            }
+            (true, _) => over,
+        };
+        RidgeRule {
+            segments: segments.map(|n| n as u32),
+            size: self.size.map(|size| match graded && weight > 0.0 {
+                true => size * (to - from) / weight,
+                false => size,
+            }),
+            ratio,
+            locked: self.locked,
+        }
+    }
+
+    /// The lengths of the first and the last segment of a ridge of the
+    /// given length with this rule, if the rule sets a number of segments
+    /// or a segment length; `None` for a ridge that follows the size of
+    /// the model or of its part. A segment length that is set for the whole
+    /// ridge is given as it is set, not as it comes out when the ridge is
+    /// divided into a whole number of segments.
+    pub fn end_sizes(&self, length: f64, closed: bool) -> Option<(f64, f64)> {
+        if let (None, Some(size), true) = (self.segments, self.size, self.ratio == 1.0) {
+            return Some((size, size));
+        }
+        let segments = match (self.segments, self.size) {
+            (Some(segments), _) => segments,
+            (None, Some(size)) => (length / size).round().clamp(1.0, 1e9) as u32,
+            (None, None) => return None,
+        };
+        let least = if closed { MIN_CLOSED_SEGMENTS } else { 1 };
+        let ends = fractions(segments.max(least), self.ratio);
+        let last = ends.len() - 1;
+        Some((
+            length * (ends[1] - ends[0]),
+            length * (ends[last] - ends[last - 1]),
+        ))
+    }
+
+    /// The rule of a new ridge that meets ridges with segments of the
+    /// lengths `start` and `end` at its two ends, where it meets any that
+    /// set their division themselves: its segments are as long there. With
+    /// one length, all its segments are that long; with two, they grow
+    /// from the one to the other; with none, it follows the size of the
+    /// model.
+    pub fn between(start: Option<f64>, end: Option<f64>) -> RidgeRule {
+        let sized = |size: f64, ratio: f64| RidgeRule {
+            size: Some(size),
+            ratio,
+            ..RidgeRule::default()
+        };
+        match (start, end) {
+            (None, None) => RidgeRule::default(),
+            (Some(size), None) | (None, Some(size)) => sized(size, 1.0),
+            (Some(start), Some(end)) if start == end => sized(start, 1.0),
+            // Lengths that grow evenly from `start` to `end` have the mean
+            // (end - start) / ln(end / start): the ridge then has as many
+            // segments as fit. Written so that lengths that are nearly
+            // the same lose no digits.
+            (Some(start), Some(end)) => {
+                let more = (end - start) / start;
+                sized(start * more / more.ln_1p(), end / start)
+            }
+        }
+    }
+}
+
 /// The grid points of one ridge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RidgePoints {
@@ -94,7 +204,7 @@ impl Division {
 /// Fewest segments that keep a closed ridge from collapsing to a line.
 const MIN_CLOSED_SEGMENTS: u32 = 3;
 
-fn length(mesh: &TriMesh, line: &RidgeLine) -> f64 {
+pub(crate) fn length(mesh: &TriMesh, line: &RidgeLine) -> f64 {
     line.points
         .windows(2)
         .map(|w| norm(sub(mesh.points[w[1] as usize], mesh.points[w[0] as usize])))
@@ -500,6 +610,19 @@ mod tests {
         assert!((own.max_spacing / own.min_spacing - 2.0).abs() < 1e-9);
     }
 
+    // The rule of a new ridge between two segment lengths: their mean,
+    // also where they differ in the last digit only.
+    #[test]
+    fn a_rule_between_two_lengths_has_their_mean() {
+        let rule = RidgeRule::between(Some(0.125), Some(0.5));
+        assert!((rule.size.unwrap() - 0.375 / 4f64.ln()).abs() < 1e-15);
+        assert_eq!(rule.ratio, 4.0);
+        let (a, b) = (0.00125, 0.0012499999999999998);
+        let rule = RidgeRule::between(Some(a), Some(b));
+        let size = rule.size.unwrap();
+        assert!(b <= size && size <= a, "{size}");
+    }
+
     #[test]
     fn a_ridge_can_have_a_size_of_its_own() {
         let mesh = cube();
@@ -522,7 +645,7 @@ mod tests {
     fn a_loop_counts_each_point_once() {
         let mesh = cube();
         let mut ridges = RidgeSet::default();
-        ridges.add(&[0, 1, 3, 2, 0]);
+        ridges.add(&mesh, &[0, 1, 3, 2, 0]);
         let points = distribute_points(&mesh, &ridges, 0.5).unwrap();
         let report = describe_points(&mesh, &ridges, 0.5, &points);
         assert_eq!((report.segments, report.points), (8, 8));
@@ -563,7 +686,7 @@ mod tests {
             triangles: vec![[0, 1, 2]],
         };
         let mut ridges = RidgeSet::default();
-        ridges.add(&[0, 1, 2]);
+        ridges.add(&mesh, &[0, 1, 2]);
         let grid = [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
         assert!((deviation(&mesh, &ridges.lines()[0], &grid) - 0.5f64.sqrt()).abs() < 1e-12);
     }

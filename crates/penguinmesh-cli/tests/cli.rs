@@ -1732,3 +1732,126 @@ fn parts_are_cut_at_a_plane_and_closed() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// A part that was cut is read again from the file it came from; without
+// the file, that is refused, and so it is for a part made from its
+// dimensions.
+#[test]
+fn a_part_is_read_again_from_its_file() {
+    let dir = workdir("restore");
+    let run = |args: &[&str]| ok(args, &dir);
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    let copy = dir.join("body.stl");
+    std::fs::copy(sample(), &copy).unwrap();
+    run(&["project", "import", "p.pmesh.json", "body.stl"]);
+    run(&[
+        "project",
+        "add-box",
+        "p.pmesh.json",
+        "--min=-9,-9,-9",
+        "--max=9,9,9",
+    ]);
+    let whole = json(&["info", "p.pmesh.json", "--json"]);
+    let middle = 0.5
+        * (whole["bounding_box"]["min"][0].as_f64().unwrap()
+            + whole["bounding_box"]["max"][0].as_f64().unwrap());
+    let at = format!("--at={middle}");
+    let cut = [
+        "project",
+        "cut",
+        "p.pmesh.json",
+        "--axis",
+        "x",
+        &at,
+        "--keep",
+        "above",
+    ];
+    run(&cut);
+    assert_ne!(json(&["info", "p.pmesh.json", "--json"]), whole);
+    // The box, cut, is a surface that was read from no file.
+    let refused = fails(&["project", "restore", "p.pmesh.json", "box"], &dir);
+    assert!(refused.contains("there is no file box"), "{refused}");
+    let text = run(&["project", "restore", "p.pmesh.json", "body"]);
+    assert!(
+        text.contains("read again from their files: 'body'"),
+        "{text}"
+    );
+    let list = run(&["project", "list", "p.pmesh.json"]);
+    assert!(list.contains("body.stl"), "{list}");
+    run(&["project", "remove", "p.pmesh.json", "box"]);
+    run(&[
+        "project",
+        "add-box",
+        "p.pmesh.json",
+        "--min=-9,-9,-9",
+        "--max=9,9,9",
+    ]);
+    assert_eq!(json(&["info", "p.pmesh.json", "--json"]), whole);
+    // A box as it is made has no file either.
+    let refused = fails(&["project", "restore", "p.pmesh.json", "box"], &dir);
+    assert!(refused.contains("made from its dimensions"), "{refused}");
+    std::fs::remove_file(&copy).unwrap();
+    let refused = fails(&["project", "restore", "p.pmesh.json", "body"], &dir);
+    assert!(
+        refused.contains("body.stl to read it from again"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Whether the points of the surface mesh go onto the curved surface is set
+// for patches, or for all patches of a part, and listed with the patches.
+#[test]
+fn patches_are_curved_one_by_one_or_by_part() {
+    let dir = workdir("patch-curved");
+    let run = |args: &[&str]| ok(args, &dir);
+    let json = |args: &[&str]| -> serde_json::Value { serde_json::from_str(&run(args)).unwrap() };
+    run(&["project", "import", "p.pmesh.json", &sample()]);
+    run(&["project", "detect", "p.pmesh.json"]);
+    let curved = |report: &serde_json::Value| -> Vec<bool> {
+        let patches = report["patches"].as_array().unwrap();
+        patches
+            .iter()
+            .map(|p| p["curved"].as_bool().unwrap())
+            .collect()
+    };
+    let before = curved(&json(&["ridges", "p.pmesh.json", "--json"]));
+    assert!(before.len() > 2 && before.iter().all(|&c| !c));
+    let set = [
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--patch",
+        "1",
+        "--curved",
+        "true",
+    ];
+    let text = run(&set);
+    assert!(text.contains("patch 1 (box_cylinder:"), "{text}");
+    assert!(text.contains("curved"), "{text}");
+    let after = curved(&json(&["ridges", "p.pmesh.json", "--json"]));
+    assert_eq!(after.iter().filter(|&&c| c).count(), 1);
+    assert!(after[1]);
+    assert!(run(&["ridges", "p.pmesh.json"]).contains("curved"));
+    // The part: all its patches.
+    let part = [
+        "project",
+        "set",
+        "p.pmesh.json",
+        "--part",
+        "0",
+        "--curved",
+        "true",
+    ];
+    run(&part);
+    assert!(
+        curved(&json(&["ridges", "p.pmesh.json", "--json"]))
+            .iter()
+            .all(|&c| c)
+    );
+    let alone = ["project", "set", "p.pmesh.json", "--curved", "true"];
+    assert!(fails(&alone, &dir).contains("--part"));
+    let nothing = ["project", "set", "p.pmesh.json", "--patch", "1"];
+    assert!(fails(&nothing, &dir).contains("--patch-method or --curved"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

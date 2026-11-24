@@ -259,16 +259,35 @@ impl RidgeLine {
     /// A piece of this ridge, which is cut. The first piece keeps the
     /// number and the name of the ridge, the others take `next_id` and
     /// count it on. Every piece is curved or not as the ridge was, and has
-    /// its fan; its division is the default.
-    pub(crate) fn piece(&self, first: bool, points: &[u32], next_id: &mut u32) -> RidgeLine {
+    /// its fan and the layers on its sides: it runs the way the ridge
+    /// does. It is divided as that stretch of the ridge was (see
+    /// [`RidgeRule::of_piece`]), which `span` tells: the length of the
+    /// ridge, and from where to where along it the piece runs. Without `span`,
+    /// a segment length set for the ridge stays, and a division that
+    /// depends on where the piece lies (a number of segments, segments
+    /// that grow) goes back to the default.
+    pub(crate) fn piece(
+        &self,
+        first: bool,
+        points: &[u32],
+        next_id: &mut u32,
+        span: Option<(f64, f64, f64)>,
+    ) -> RidgeLine {
         let (id, name) = if first {
             (self.id, self.name.clone())
         } else {
             *next_id += 1;
             (*next_id - 1, None)
         };
+        let rule = match span {
+            Some((whole, from, to)) => self.rule.of_piece(whole, from, to),
+            None if self.rule.segments.is_none() && self.rule.ratio == 1.0 => self.rule,
+            None => RidgeRule::default(),
+        };
         RidgeLine {
             name,
+            rule,
+            layers: self.layers,
             curved: self.curved,
             fan: self.fan,
             ..RidgeLine::new(id, points.to_vec())
@@ -361,8 +380,9 @@ impl RidgeSet {
     /// later ridge loses the edges that an earlier one has. A ridge is
     /// split where another one touches its middle. A ridge that is not cut
     /// stays as it is; the pieces of one that is cut are as
-    /// [`RidgeLine::piece`] makes them.
-    pub(crate) fn settled(lines: Vec<RidgeLine>) -> Self {
+    /// [`RidgeLine::piece`] makes them. `mesh` is the surface the ridges
+    /// lie on.
+    pub(crate) fn settled(lines: Vec<RidgeLine>, mesh: &TriMesh) -> Self {
         let mut next_id = lines.iter().map(|line| line.id + 1).max().unwrap_or(0);
         let mut used: BTreeSet<Edge> = BTreeSet::new();
         let mut kept: Vec<RidgeLine> = Vec::with_capacity(lines.len());
@@ -377,7 +397,7 @@ impl RidgeSet {
                 continue;
             }
             for (i, run) in stretches(&line.points, &fresh).iter().enumerate() {
-                kept.push(line.piece(i == 0, run, &mut next_id));
+                kept.push(line.piece(i == 0, run, &mut next_id, None));
             }
         }
         // The points that more than one ridge passes: every ridge ends
@@ -394,7 +414,7 @@ impl RidgeSet {
             .filter_map(|(p, n)| (n > 1).then_some(p))
             .collect();
         let mut set = RidgeSet(kept);
-        set.split_at(&shared);
+        set.split_at(&shared, mesh);
         set
     }
 
@@ -433,7 +453,7 @@ impl RidgeSet {
             id: first + line.id,
             ..line
         }));
-        *self = RidgeSet::settled(lines);
+        *self = RidgeSet::settled(lines, mesh);
         bare.len()
     }
 
@@ -531,10 +551,14 @@ impl RidgeSet {
     /// ridge or itself, and where it runs along an edge that already is a
     /// ridge (that part is left out). Existing ridges are split where the
     /// new line touches them, and where another ridge ends in their middle
-    /// (as a fault left them in saved projects); their pieces get the
-    /// default division.
+    /// (as a fault left them in saved projects); their pieces are divided
+    /// as those stretches of them were (see [`RidgeRule::of_piece`]). A
+    /// new ridge that meets ridges at its ends which set their division
+    /// themselves has segments as long as theirs there, the shortest where
+    /// several meet (see [`RidgeRule::between`]). `mesh` is the surface
+    /// the ridges lie on.
     /// Returns whether anything was added.
-    pub fn add(&mut self, path: &[u32]) -> bool {
+    pub fn add(&mut self, mesh: &TriMesh, path: &[u32]) -> bool {
         let mut used: BTreeSet<Edge> = self.0.iter().flat_map(RidgeLine::edges).collect();
         let on_ridge: BTreeSet<u32> = self
             .0
@@ -589,14 +613,38 @@ impl RidgeSet {
         }
 
         let touched: BTreeSet<u32> = pieces.iter().flatten().copied().collect();
-        self.split_at(&touched);
+        self.split_at(&touched, mesh);
+        // How long the segments are at the ends of the ridges that set
+        // their division themselves: the shortest at every point.
+        let mut sizes: BTreeMap<u32, f64> = BTreeMap::new();
+        for line in &self.0 {
+            let length = crate::spacing::length(mesh, line);
+            if let Some((first, last)) = line.rule.end_sizes(length, line.is_closed()) {
+                let ends = [
+                    (line.points[0], first),
+                    (line.points[line.points.len() - 1], last),
+                ];
+                for (point, size) in ends {
+                    let least = sizes.entry(point).or_insert(size);
+                    *least = least.min(size);
+                }
+            }
+        }
         let first = self.next_id();
-        self.0.extend(
-            pieces
-                .into_iter()
-                .zip(first..)
-                .map(|(piece, id)| RidgeLine::new(id, piece)),
-        );
+        self.0
+            .extend(pieces.into_iter().zip(first..).map(|(piece, id)| {
+                let ends = (piece[0], piece[piece.len() - 1]);
+                let rule = match ends.0 == ends.1 {
+                    true => RidgeRule::default(),
+                    false => {
+                        RidgeRule::between(sizes.get(&ends.0).copied(), sizes.get(&ends.1).copied())
+                    }
+                };
+                RidgeLine {
+                    rule,
+                    ..RidgeLine::new(id, piece)
+                }
+            }));
         true
     }
 
@@ -675,8 +723,9 @@ impl RidgeSet {
     }
 
     /// Split ridges where one of the given points, or the end of another
-    /// ridge, lies in their middle.
-    fn split_at(&mut self, points: &BTreeSet<u32>) {
+    /// ridge, lies in their middle. The pieces are divided as those
+    /// stretches of the ridge were, by their lengths on `mesh`.
+    fn split_at(&mut self, points: &BTreeSet<u32>, mesh: &TriMesh) {
         // How many ridges end at every point; a loop ends at its start once.
         let mut ends: BTreeMap<u32, usize> = BTreeMap::new();
         for line in &self.0 {
@@ -691,8 +740,21 @@ impl RidgeSet {
             points.contains(&p) || ends.get(&p).is_some_and(|&n| n > usize::from(start))
         };
         let mut next_id = self.next_id();
-        let mut piece =
-            |line: &RidgeLine, first: bool, points: &[u32]| line.piece(first, points, &mut next_id);
+        // The way along a line to each of its points.
+        let ways = |points: &[u32]| -> Vec<f64> {
+            let mut along = vec![0.0];
+            for w in points.windows(2) {
+                let step = norm(sub(mesh.points[w[1] as usize], mesh.points[w[0] as usize]));
+                along.push(along[along.len() - 1] + step);
+            }
+            along
+        };
+        // The piece of `line` between two of `points`, which are its
+        // points from its start on.
+        let mut piece = |line: &RidgeLine, points: &[u32], ways: &[f64], from: usize, to: usize| {
+            let span = Some((ways[ways.len() - 1], ways[from], ways[to]));
+            line.piece(from == 0, &points[from..=to], &mut next_id, span)
+        };
         let mut lines = Vec::with_capacity(self.0.len());
         for line in std::mem::take(&mut self.0) {
             let last = line.points.len() - 1;
@@ -713,9 +775,10 @@ impl RidgeSet {
                     });
                     continue;
                 }
+                let along = ways(&turned);
                 let mut start = 0;
                 for cut in cuts[1..].iter().map(|c| c - first).chain([last]) {
-                    lines.push(piece(&line, start == 0, &turned[start..=cut]));
+                    lines.push(piece(&line, &turned, &along, start, cut));
                     start = cut;
                 }
             } else {
@@ -724,9 +787,10 @@ impl RidgeSet {
                     lines.push(line);
                     continue;
                 }
+                let along = ways(&line.points);
                 let mut start = 0;
                 for cut in cuts.into_iter().chain([last]) {
-                    lines.push(piece(&line, start == 0, &line.points[start..=cut]));
+                    lines.push(piece(&line, &line.points, &along, start, cut));
                     start = cut;
                 }
             }
@@ -775,7 +839,7 @@ impl RidgeSet {
             stay += usize::from(!runs.is_empty());
             for (i, run) in runs.iter().enumerate() {
                 ends.extend([run[0], *run.last().unwrap()]);
-                left.push(line.piece(i == 0, run, &mut next_id));
+                left.push(line.piece(i == 0, run, &mut next_id, None));
             }
         }
         self.0 = left;
@@ -1463,6 +1527,10 @@ pub struct PatchInfo {
     /// The layers of the volume mesh on the patch (theory: layers 7.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<LayerSetting>,
+    /// For the surface of a project: whether the points of the surface
+    /// mesh go onto the curved surface on the patch (guide 6.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curved: Option<bool>,
     /// Whether the patch can be a structured grid of quadrilaterals with
     /// the ridges and their division as they are (quad-surface-meshing
     /// 6.1), where the division is known, and why not.
@@ -1548,6 +1616,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         first_triangle: p.triangles.first().copied().unwrap_or(0),
         method: PatchMethod::default(),
         layers: None,
+        curved: None,
         can_be_grid: None,
         grid_obstacle: None,
         part: None,
@@ -1714,11 +1783,11 @@ mod tests {
         assert_eq!(set.graph(&mesh).patches.len(), 5);
         set.check(&mesh).unwrap();
 
-        assert!(set.add(&[1, 0]));
+        assert!(set.add(&mesh, &[1, 0]));
         assert_eq!(set.len(), 12);
         assert_eq!(set.graph(&mesh).patches.len(), 6);
         // Drawing along existing ridges adds nothing.
-        assert!(!set.add(&[0, 1, 3]));
+        assert!(!set.add(&mesh, &[0, 1, 3]));
     }
 
     #[test]
@@ -1729,7 +1798,7 @@ mod tests {
         assert_eq!(set.len(), 4); // the four sides of the border
         assert_eq!(set.graph(&mesh).patches.len(), 1);
 
-        assert!(set.add(&[1, 4, 7]));
+        assert!(set.add(&mesh, &[1, 4, 7]));
         set.check(&mesh).unwrap();
         // The two sides it ends on are split in two.
         assert_eq!(set.len(), 7);
@@ -1759,7 +1828,7 @@ mod tests {
         use crate::surface::{LayerSetting, RidgeSide, ridge_sides};
         let mesh = grid();
         let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
-        assert!(set.add(&[1, 4, 7]));
+        assert!(set.add(&mesh, &[1, 4, 7]));
         let setting = LayerSetting {
             first_height: 0.01,
             growth: 1.2,
@@ -1800,7 +1869,7 @@ mod tests {
     fn a_drawn_line_is_one_ridge_whatever_its_bends() {
         let mesh = grid();
         let mut set = RidgeSet::default();
-        assert!(set.add(&[3, 4, 1])); // a right angle at point 4
+        assert!(set.add(&mesh, &[3, 4, 1])); // a right angle at point 4
         assert_eq!(set.len(), 1);
         let graph = set.graph(&mesh);
         assert_eq!(graph.corners.len(), 2);
@@ -1813,7 +1882,7 @@ mod tests {
     fn a_drawn_loop_is_one_closed_ridge() {
         let mesh = cube();
         let mut set = RidgeSet::default();
-        assert!(set.add(&[0, 1, 3, 2, 0])); // around the bottom face
+        assert!(set.add(&mesh, &[0, 1, 3, 2, 0])); // around the bottom face
         assert_eq!(set.len(), 1);
         let graph = set.graph(&mesh);
         assert_eq!(graph.patches.len(), 2);
@@ -1822,7 +1891,7 @@ mod tests {
         assert_eq!(graph.ridges[0].corners, None);
 
         // A ridge that ends on the loop gives the loop a corner there.
-        assert!(set.add(&[3, 7]));
+        assert!(set.add(&mesh, &[3, 7]));
         set.check(&mesh).unwrap();
         assert_eq!(set.len(), 2);
         assert_eq!(set.lines()[0].points, [3, 2, 0, 1, 3]);
@@ -1840,9 +1909,9 @@ mod tests {
     fn a_loop_another_ridge_ends_on_is_split_where_a_new_one_touches_it() {
         let mesh = cube();
         let mut set = RidgeSet::default();
-        assert!(set.add(&[0, 1, 3, 2, 0])); // around the bottom face
-        assert!(set.add(&[3, 7]));
-        assert!(set.add(&[1, 5]));
+        assert!(set.add(&mesh, &[0, 1, 3, 2, 0])); // around the bottom face
+        assert!(set.add(&mesh, &[3, 7]));
+        assert!(set.add(&mesh, &[1, 5]));
         set.check(&mesh).unwrap();
         assert_eq!(set.len(), 4);
         ridge_with(&set, &[3, 2, 0, 1]);
@@ -1857,7 +1926,7 @@ mod tests {
             RidgeLine::new(2, vec![1, 5]),
         ]);
         assert!(left.check(&mesh).is_err());
-        assert!(left.add(&[4, 6]));
+        assert!(left.add(&mesh, &[4, 6]));
         left.check(&mesh).unwrap();
         ridge_with(&left, &[3, 2, 0, 1]);
         ridge_with(&left, &[1, 3]);
@@ -1928,8 +1997,8 @@ mod tests {
     fn a_line_crossing_a_ridge_is_cut_there() {
         let mesh = grid();
         let mut set = RidgeSet::default();
-        set.add(&[3, 4, 5]);
-        assert!(set.add(&[1, 4, 7]));
+        set.add(&mesh, &[3, 4, 5]);
+        assert!(set.add(&mesh, &[1, 4, 7]));
         set.check(&mesh).unwrap();
         assert_eq!(set.len(), 4);
         assert_eq!(set.graph(&mesh).corners.len(), 5);
@@ -1940,6 +2009,12 @@ mod tests {
     // another one touches their middle.
     #[test]
     fn ridges_of_joined_parts_are_settled_into_one_set() {
+        // Points in a row: none of these ridges sets its division, so
+        // that where they lie does not matter.
+        let mesh = TriMesh {
+            points: (0..8).map(|i| [f64::from(i), 0.0, 0.0]).collect(),
+            triangles: Vec::new(),
+        };
         let line = |id: u32, points: &[u32]| RidgeLine {
             fan: Some(3),
             ..RidgeLine::new(id, points.to_vec())
@@ -1950,7 +2025,7 @@ mod tests {
             line(2, &[2, 3, 4]),
             line(7, &[3, 2]),
         ];
-        let set = RidgeSet::settled(lines);
+        let set = RidgeSet::settled(lines, &mesh);
         let got: Vec<(u32, &[u32])> = set
             .lines()
             .iter()
@@ -1967,13 +2042,13 @@ mod tests {
         assert!(set.lines().iter().all(|line| line.fan == Some(3)));
         // Settled again, the set stays as it is; so does a set that needs
         // nothing.
-        assert_eq!(RidgeSet::settled(set.clone().into_lines()), set);
+        assert_eq!(RidgeSet::settled(set.clone().into_lines(), &mesh), set);
         let apart = vec![
             line(0, &[0, 1, 2]),
             line(1, &[2, 3]),
             line(2, &[4, 5, 6, 4]),
         ];
-        assert_eq!(RidgeSet::settled(apart.clone()).into_lines(), apart);
+        assert_eq!(RidgeSet::settled(apart.clone(), &mesh).into_lines(), apart);
     }
 
     // ADR 0019: the border of the surface always has a ridge. Removing
@@ -2046,8 +2121,8 @@ mod tests {
     fn ridges_keep_their_numbers_and_names() {
         let mesh = grid();
         let mut set = RidgeSet::default();
-        set.add(&[3, 4, 5]);
-        set.add(&[0, 1]);
+        set.add(&mesh, &[3, 4, 5]);
+        set.add(&mesh, &[0, 1]);
         set.set_name(0, Some("middle")).unwrap();
         assert_eq!(set.find("middle"), Some(0));
         assert_eq!(set.find("1"), Some(1));
@@ -2056,7 +2131,7 @@ mod tests {
         assert!(set.set_name(1, Some("")).is_err());
 
         // A crossing line splits ridge 0: its first piece keeps number and name.
-        set.add(&[1, 4, 7]);
+        set.add(&mesh, &[1, 4, 7]);
         set.check(&mesh).unwrap();
         let ids: Vec<u32> = set.lines().iter().map(|l| l.id).collect();
         assert_eq!(ids, [0, 2, 1, 3, 4]);
@@ -2073,11 +2148,226 @@ mod tests {
         assert_eq!(set.find("middle"), None);
     }
 
+    /// Points for ridges that are told apart by their lengths: 0, 1 and 2
+    /// in a row, 1 and 3 apart, and 3 and 4 on either side of point 1.
+    fn row() -> TriMesh {
+        TriMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [1.0, -2.0, 0.0],
+            ],
+            triangles: Vec::new(),
+        }
+    }
+
+    /// The lengths of the grid segments of every ridge.
+    fn segment_lengths(mesh: &TriMesh, set: &RidgeSet) -> Vec<Vec<f64>> {
+        crate::spacing::distribute_points(mesh, set, 1.0)
+            .unwrap()
+            .iter()
+            .map(|grid| {
+                let steps = grid.points.windows(2);
+                steps.map(|w| norm(sub(w[1], w[0]))).collect()
+            })
+            .collect()
+    }
+
+    // A ridge that another one splits keeps its segments: the pieces are
+    // divided as those stretches of it were, whether it had a segment
+    // length, a number of segments, or segments that grow.
+    #[test]
+    fn a_ridge_that_is_split_keeps_its_division() {
+        let mesh = row();
+        let split = |rule: RidgeRule| {
+            let mut set = RidgeSet::default();
+            set.add(&mesh, &[0, 1, 2]);
+            set.set_rule(0, rule);
+            let before = segment_lengths(&mesh, &set);
+            assert!(set.add(&mesh, &[3, 1]));
+            assert_eq!(set.lines()[0].points, [0, 1]);
+            assert_eq!(set.lines()[1].points, [1, 2]);
+            (before, set)
+        };
+        let close = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12)
+        };
+        // A segment length stays.
+        let sized = RidgeRule {
+            size: Some(0.5),
+            locked: true,
+            ..RidgeRule::default()
+        };
+        let (before, set) = split(sized);
+        assert_eq!(set.lines()[0].rule, sized);
+        assert_eq!(set.lines()[1].rule, sized);
+        let after = segment_lengths(&mesh, &set);
+        assert!(close(&[&after[0][..], &after[1][..]].concat(), &before[0]));
+        // A number of segments is shared out by length.
+        let counted = RidgeRule {
+            segments: Some(8),
+            ..RidgeRule::default()
+        };
+        let (before, set) = split(counted);
+        assert_eq!(set.lines()[0].rule.segments, Some(2));
+        assert_eq!(set.lines()[1].rule.segments, Some(6));
+        let after = segment_lengths(&mesh, &set);
+        assert!(close(&[&after[0][..], &after[1][..]].concat(), &before[0]));
+        // Segments that grow keep growing over both pieces: as many
+        // segments, each piece from shorter to longer, and the second
+        // piece going on about where the first ends.
+        let graded = RidgeRule {
+            segments: Some(8),
+            ratio: 4.0,
+            ..RidgeRule::default()
+        };
+        let (before, set) = split(graded);
+        let pieces = [set.lines()[0].rule, set.lines()[1].rule];
+        assert_eq!(pieces.map(|rule| rule.segments), [Some(3), Some(5)]);
+        // Every segment is longer than the one before by the same factor
+        // as on the whole ridge: twice on the first piece, four times on
+        // the second.
+        let factor = 4f64.powf(1.0 / 7.0);
+        assert!((pieces[0].ratio - factor.powi(2)).abs() < 1e-12);
+        assert!((pieces[1].ratio - factor.powi(4)).abs() < 1e-12);
+        let after = segment_lengths(&mesh, &set);
+        let joined = [&after[0][..], &after[1][..]].concat();
+        assert_eq!(joined.len(), before[0].len());
+        for (was, is) in before[0].iter().zip(&joined) {
+            assert!((is / was - 1.0).abs() < 0.2, "{before:?} {joined:?}");
+        }
+        // A ridge that follows the size of the model goes on following it.
+        let (_, set) = split(RidgeRule::default());
+        assert!(
+            set.lines()
+                .iter()
+                .all(|line| line.rule == RidgeRule::default())
+        );
+    }
+
+    // The pieces of a ridge that another one splits have its layers, on
+    // the side they were on.
+    #[test]
+    fn a_ridge_that_is_split_keeps_its_layers() {
+        use crate::surface::{LayerSetting, RidgeSide, ridge_sides};
+        let mesh = grid();
+        let mut set = RidgeSet::detect(&mesh, &RidgeOptions::default());
+        assert_eq!(set.len(), 4);
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        // Layers on the side with the patch, of every ridge of the border.
+        let sides = ridge_sides(&mesh, &set.graph(&mesh));
+        for (r, patches) in sides.iter().enumerate() {
+            let mut layers = RidgeLayers::default();
+            for side in RidgeSide::BOTH {
+                if patches[side.index()].is_some() {
+                    layers.set(side, Some(setting));
+                }
+            }
+            assert!(!layers.is_empty());
+            set.set_layers(r, layers);
+        }
+        // The new ridge splits two of them.
+        assert!(set.add(&mesh, &[1, 4, 7]));
+        assert_eq!(set.len(), 7);
+        let middle = ridge_with(&set, &[1, 4, 7]);
+        let sides = ridge_sides(&mesh, &set.graph(&mesh));
+        for (r, line) in set.lines().iter().enumerate() {
+            for side in RidgeSide::BOTH {
+                let layers = line.layers.side(side);
+                if r == middle {
+                    assert_eq!(layers, None);
+                } else {
+                    let expected = sides[r][side.index()].map(|_| setting);
+                    assert_eq!(layers, expected, "ridge {r}, its {side} side");
+                }
+            }
+        }
+    }
+
+    // A new ridge has segments as long as those of the ridges it meets at
+    // its ends, where these set their division themselves: as long as
+    // theirs at one end, or growing from the one to the other.
+    #[test]
+    fn a_new_ridge_takes_the_segment_length_of_the_ridges_it_meets() {
+        let mesh = row();
+        let sized = |size: f64| RidgeRule {
+            size: Some(size),
+            ..RidgeRule::default()
+        };
+        let mut set = RidgeSet::default();
+        set.add(&mesh, &[0, 1, 2]);
+        // Nothing to take from a ridge that follows the size of the model.
+        set.add(&mesh, &[3, 1]);
+        assert_eq!(set.lines()[2].rule, RidgeRule::default());
+        // The two pieces: fine from 0 to 1, coarser from 1 to 2. A ridge
+        // to point 1 takes the finer of the two.
+        set.set_rule(0, sized(0.125));
+        set.set_rule(1, sized(0.5));
+        set.add(&mesh, &[1, 4]);
+        assert_eq!(set.lines()[3].points, [1, 4]);
+        assert_eq!(set.lines()[3].rule, sized(0.125));
+        // From the end of the coarser piece to the end of a finer ridge:
+        // the segments grow from the one length to the other.
+        let mut set = RidgeSet::default();
+        set.add(&mesh, &[0, 1]);
+        set.add(&mesh, &[2, 4]);
+        set.set_rule(0, sized(0.125));
+        set.set_rule(1, sized(0.5));
+        set.add(&mesh, &[1, 2]);
+        let rule = set.lines()[2].rule;
+        // The lengths are taken as they are set: 0.5 does not go into the
+        // length of its ridge, whose segments are a little longer.
+        assert_eq!((rule.segments, rule.ratio), (None, 4.0));
+        let all = segment_lengths(&mesh, &set);
+        assert!(all[1][0] > 0.5, "{all:?}");
+        let lengths = &all[2];
+        let (first, last) = (lengths[0], lengths[lengths.len() - 1]);
+        assert!((first / 0.125 - 1.0).abs() < 0.1, "{lengths:?}");
+        assert!((last / 0.5 - 1.0).abs() < 0.1, "{lengths:?}");
+        // Between two ridges with the same length set, it has that length
+        // too, though their segments come out a little different.
+        set.set_rule(0, sized(0.3));
+        set.set_rule(1, sized(0.3));
+        set.remove(&mesh, &[2], 45.0, &[]);
+        set.add(&mesh, &[1, 2]);
+        let all = segment_lengths(&mesh, &set);
+        assert!(all[0][0] != all[1][0], "{all:?}");
+        assert_eq!(set.lines()[2].rule, sized(0.3));
+        // From a ridge with a number of segments, the length of its
+        // segment there.
+        let mut set = RidgeSet::default();
+        set.add(&mesh, &[0, 1]);
+        set.set_rule(
+            0,
+            RidgeRule {
+                segments: Some(4),
+                ..RidgeRule::default()
+            },
+        );
+        set.add(&mesh, &[1, 2]);
+        assert_eq!(set.lines()[1].rule, sized(0.25));
+        // A ridge that is split and one that is new, in one go: the new
+        // one takes the length of the pieces.
+        let mut set = RidgeSet::default();
+        set.add(&mesh, &[0, 1, 2]);
+        set.set_rule(0, sized(0.25));
+        set.add(&mesh, &[3, 1, 4]);
+        assert_eq!(set.len(), 4);
+        assert!(set.lines().iter().all(|line| line.rule == sized(0.25)));
+    }
+
     #[test]
     fn following_the_size_spares_locked_ridges() {
+        let mesh = grid();
         let mut set = RidgeSet::default();
-        set.add(&[0, 1]);
-        set.add(&[3, 4]);
+        set.add(&mesh, &[0, 1]);
+        set.add(&mesh, &[3, 4]);
         let by_hand = |locked| RidgeRule {
             segments: Some(9),
             size: None,

@@ -114,8 +114,9 @@ pub struct Part {
     pub transform: Transform,
     /// Whether the points of the surface mesh go onto the curved surface
     /// made from the part's triangles, rather than onto its flat triangles
-    /// (guide 6.4). A new part starts without; a file that does not say
-    /// is of the time when parts started with it.
+    /// (guide 6.4), on the patches that do not say themselves (see
+    /// `patch_curved`). A new part starts without; a file that does not
+    /// say is of the time when parts started with it.
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub curved: bool,
     /// Size of the surface when the part was made: ridges refer to its
@@ -132,6 +133,20 @@ pub struct Part {
     /// kept as the ways of meshing are. Sorted by triangle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch_layers: Vec<PatchLayers>,
+    /// The patches whose points go onto the curved surface, or not, other
+    /// than `curved` says for the part. Sorted by triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_curved: Vec<PatchCurved>,
+}
+
+/// Whether the points of the surface mesh go onto the curved surface on a
+/// patch (guide 6.4). Kept by a triangle of the part's own surface, as
+/// [`PatchSetting`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchCurved {
+    /// A triangle of the part's surface, numbered as in its file.
+    pub triangle: u32,
+    pub curved: bool,
 }
 
 /// The layers of the volume mesh on a patch: prisms and hexahedra that
@@ -331,6 +346,8 @@ pub struct Assembly {
     pub mesh_sizes: Vec<Option<f64>>,
     /// For every part, whether its points go onto the curved surface.
     pub curved: Vec<bool>,
+    /// For every part, the patches that say themselves whether theirs do.
+    pub patch_curved_settings: Vec<Vec<PatchCurved>>,
     /// For every part, how the faces of its patches are made.
     pub patch_settings: Vec<Vec<PatchSetting>>,
     /// For every part, the layers of the volume mesh on its patches.
@@ -457,8 +474,10 @@ impl Assembly {
     }
 
     /// For every patch of `graph`, the ridge graph of the assembled surface,
-    /// whether its points go onto the curved surface: whether its part's
-    /// do (guide 6.4).
+    /// whether its points go onto the curved surface (guide 6.4): as set
+    /// for the patch, or else for its part. When the triangles of several
+    /// settings fall in one patch, the setting of the first triangle
+    /// counts.
     pub fn patch_curved(&self, graph: &RidgeGraph) -> Vec<bool> {
         let mut curved = vec![true; graph.patches.len()];
         for (range, _) in self
@@ -472,6 +491,20 @@ impl Assembly {
                     curved[patch as usize] = false;
                 }
             }
+        }
+        let mut set: Vec<Option<bool>> = vec![None; graph.patches.len()];
+        for (part, settings) in self.patch_curved_settings.iter().enumerate() {
+            for setting in settings {
+                let t = self.triangles[part].start + setting.triangle as usize;
+                if let Some(&patch) = graph.triangle_patch.get(t)
+                    && self.triangles[part].contains(&t)
+                {
+                    set[patch as usize].get_or_insert(setting.curved);
+                }
+            }
+        }
+        for (curved, set) in curved.iter_mut().zip(set) {
+            *curved = set.unwrap_or(*curved);
         }
         curved
     }
@@ -550,14 +583,16 @@ impl Assembly {
         graph.triangle_patch.get(t).map(|&patch| patch as usize)
     }
 
-    /// Add to a description of `graph` the part, the key and the way of
-    /// meshing of every patch.
+    /// Add to a description of `graph` the part, the key, the way of
+    /// meshing and whether it is curved of every patch.
     pub fn describe_patches(&self, graph: &RidgeGraph, report: &mut RidgeReport) {
         let methods = self.patch_methods(graph);
         let layers = self.patch_layers(graph);
+        let curved = self.patch_curved(graph);
         for info in &mut report.patches {
             info.method = methods[info.id];
             info.layers = layers[info.id];
+            info.curved = Some(curved[info.id]);
             if let Some((part, triangle)) = self.patch_key(graph, info.id) {
                 info.part = Some(part);
                 info.part_triangle = Some(triangle);
@@ -670,6 +705,7 @@ impl Project {
             geometry: GeometrySize::of(mesh),
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),
+            patch_curved: Vec::new(),
             patch_layers: Vec::new(),
         });
         let part = self.parts.len() - 1;
@@ -699,9 +735,77 @@ impl Project {
     }
 
     /// Put the points of a part's surface mesh onto the curved surface made
-    /// from its triangles, or leave them on the flat triangles (guide 6.4).
+    /// from its triangles, or leave them on the flat triangles (guide 6.4),
+    /// on all its patches: what was set for single patches is given up.
     pub fn set_curved(&mut self, part: usize, curved: bool) {
         self.parts[part].curved = curved;
+        self.parts[part].patch_curved.clear();
+    }
+
+    /// Put the points of the surface mesh of a patch onto the curved
+    /// surface made from the triangles of its part, or leave them on the
+    /// flat triangles (guide 6.4). `assembly` and `graph` are the assembled
+    /// surface of this project and its ridge graph. The settings of the
+    /// triangles in the patch are replaced by one of its first triangle; a
+    /// patch that is as its part says needs none.
+    pub fn set_patch_curved(
+        &mut self,
+        assembly: &Assembly,
+        graph: &RidgeGraph,
+        patch: usize,
+        curved: bool,
+    ) -> Result<(), Error> {
+        let (part, triangle) = assembly
+            .patch_key(graph, patch)
+            .ok_or_else(|| Error::InvalidInput(format!("there is no patch {patch}")))?;
+        let start = assembly.triangles[part].start;
+        let entry = &mut self.parts[part];
+        entry.patch_curved.retain(|s| {
+            graph.triangle_patch.get(start + s.triangle as usize) != Some(&(patch as u32))
+        });
+        if curved != entry.curved {
+            let at = entry
+                .patch_curved
+                .partition_point(|s| s.triangle < triangle);
+            entry
+                .patch_curved
+                .insert(at, PatchCurved { triangle, curved });
+        }
+        Ok(())
+    }
+
+    /// Read the surface of an imported part again from the file it came
+    /// from, as it is there now, in place of the surface the project keeps:
+    /// what was cut off, removed or turned over is back. The part is as
+    /// when it was imported, without ridges and without settings of
+    /// patches; its name, sizes and transform stay. Fails if the part was
+    /// not read from a file, or if the file is not there. Returns the
+    /// surface; the part gets a surface of its own in the geometry file
+    /// (ADR 0014).
+    pub fn restore_part(&mut self, part: usize) -> Result<PartSurface, Error> {
+        let name = &self.parts[part].name;
+        let Source::Imported { from, .. } = &self.parts[part].source else {
+            return Err(Error::InvalidInput(format!(
+                "part '{name}' is made from its dimensions, not read from a file"
+            )));
+        };
+        if !from.is_file() {
+            return Err(Error::InvalidInput(format!(
+                "part '{name}': there is no file {} to read it from again",
+                from.display()
+            )));
+        }
+        let from = from.clone();
+        let surface = PartSurface::read(&from)?;
+        let id = self.next_import_id();
+        let entry = &mut self.parts[part];
+        entry.source = Source::Imported { id, from };
+        entry.geometry = GeometrySize::of(&surface.mesh);
+        entry.ridges = RidgeSet::default();
+        entry.patch_methods.clear();
+        entry.patch_layers.clear();
+        entry.patch_curved.clear();
+        Ok(surface)
     }
 
     /// Give a part a mesh size of its own, or take it away with `None`.
@@ -960,6 +1064,15 @@ impl Project {
                 None => false,
             }
         });
+        entry.patch_curved.retain_mut(|setting| {
+            match triangle.get(setting.triangle as usize).copied().flatten() {
+                Some(t) => {
+                    setting.triangle = t;
+                    true
+                }
+                None => false,
+            }
+        });
         Ok(left)
     }
 
@@ -1027,16 +1140,14 @@ impl Project {
                 let mut piece = if i == 0 {
                     RidgeLine {
                         points: run.clone(),
-                        layers: if mirrors {
-                            line.layers.swapped()
-                        } else {
-                            line.layers
-                        },
                         ..line.clone()
                     }
                 } else {
-                    line.piece(false, run, &mut next_id)
+                    line.piece(false, run, &mut next_id, None)
                 };
+                if mirrors {
+                    piece.layers = piece.layers.swapped();
+                }
                 // No layers on a side that has no face (ADR 0013).
                 if !sides.contains(&(run[0], run[1])) {
                     piece.layers.left = None;
@@ -1069,6 +1180,9 @@ impl Project {
             .retain_mut(|setting| follow(&mut setting.triangle));
         entry
             .patch_layers
+            .retain_mut(|setting| follow(&mut setting.triangle));
+        entry
+            .patch_curved
             .retain_mut(|setting| follow(&mut setting.triangle));
         Ok(CutPart::Cut(PartSurface {
             mesh: left.mesh,
@@ -1470,7 +1584,7 @@ impl Project {
         let mut ridges = if seams.is_empty() {
             RidgeSet::from_lines(lines)
         } else {
-            RidgeSet::settled(lines)
+            RidgeSet::settled(lines, &mesh)
         };
         // The angle is that of detection as it is unless set otherwise: it
         // is not kept with the project (ADR 0004).
@@ -1489,6 +1603,11 @@ impl Project {
             names: self.parts.iter().map(|part| part.name.clone()).collect(),
             mesh_sizes: self.parts.iter().map(|part| part.mesh_size).collect(),
             curved: self.parts.iter().map(|part| part.curved).collect(),
+            patch_curved_settings: self
+                .parts
+                .iter()
+                .map(|part| part.patch_curved.clone())
+                .collect(),
             patch_settings: self
                 .parts
                 .iter()
@@ -1538,7 +1657,9 @@ impl Project {
                     let runs = runs_by_part(assembly, &line.points).ok_or_else(off)?;
                     runs.into_iter()
                         .enumerate()
-                        .map(|(i, (part, run))| (part, line.piece(i == 0, &run, &mut next_id)))
+                        .map(|(i, (part, run))| {
+                            (part, line.piece(i == 0, &run, &mut next_id, None))
+                        })
                         .collect()
                 }
             };
@@ -2644,6 +2765,111 @@ mod tests {
         assert!(project.rename(0, "7").is_err());
         project.rename(0, "body").unwrap();
         assert_eq!(project.find("body"), Some(0));
+    }
+
+    // Guide 6.4 is set by patch: a patch says itself whether its points go
+    // onto the curved surface, or is as its part says. Setting it for the
+    // part sets all its patches.
+    #[test]
+    fn patches_say_themselves_whether_they_are_curved() {
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.graph(&assembly.ridges);
+        assert!(assembly.patch_curved(&graph).iter().all(|&c| !c));
+        project
+            .set_patch_curved(&assembly, &graph, 2, true)
+            .unwrap();
+        let (part, triangle) = assembly.patch_key(&graph, 2).unwrap();
+        let setting = |curved| PatchCurved { triangle, curved };
+        assert_eq!(project.parts[part].patch_curved, [setting(true)]);
+        let curved = project.assemble(&surfaces).patch_curved(&graph);
+        assert_eq!(curved.iter().filter(|&&c| c).count(), 1);
+        assert!(curved[2]);
+        let text = project.to_json();
+        assert!(text.contains("patch_curved"), "{text}");
+        assert_eq!(Project::from_json(&text).unwrap(), project);
+        // As the part says: nothing is kept for the patch.
+        project
+            .set_patch_curved(&assembly, &graph, 2, false)
+            .unwrap();
+        assert!(project.parts[part].patch_curved.is_empty());
+        assert!(!project.to_json().contains("patch_curved"));
+        // For the part: all its patches, whatever they said.
+        project
+            .set_patch_curved(&assembly, &graph, 2, true)
+            .unwrap();
+        project.set_curved(part, true);
+        assert!(project.parts[part].patch_curved.is_empty());
+        project
+            .set_patch_curved(&assembly, &graph, 2, false)
+            .unwrap();
+        assert_eq!(project.parts[part].patch_curved, [setting(false)]);
+        let curved = project.assemble(&surfaces).patch_curved(&graph);
+        let of_part = |patch: usize| assembly.patch_key(&graph, patch).unwrap().0 == part;
+        for (patch, &curved) in curved.iter().enumerate() {
+            assert_eq!(curved, of_part(patch) && patch != 2, "patch {patch}");
+        }
+        assert!(
+            project
+                .set_patch_curved(&assembly, &graph, 99, true)
+                .is_err()
+        );
+    }
+
+    // A part that was cut is read again from the file it came from: it is
+    // whole again, as when it was imported, and keeps its name and sizes.
+    // Without the file, and for a part made from its dimensions, that is
+    // refused.
+    #[test]
+    fn a_part_is_read_again_from_its_file() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/cases/cube.stl"
+        ));
+        let whole = PartSurface::read(path).unwrap();
+        let mut project = Project::new();
+        let source = Source::Imported {
+            id: 0,
+            from: path.into(),
+        };
+        let ridges = RidgeSet::detect(&whole.mesh, &RidgeOptions::default());
+        project.add(None, source, &whole.mesh, ridges).unwrap();
+        project.set_mesh_size(0, Some(0.3)).unwrap();
+        let plane = Cut {
+            axis: 0,
+            at: 0.5,
+            keep_above: true,
+        };
+        let CutPart::Cut(left) = project.cut_part(0, &whole, &plane).unwrap() else {
+            panic!("the cube is cut");
+        };
+        assert_ne!(left, whole);
+        assert!(!project.parts[0].ridges.is_empty());
+        let before = project.parts[0].source.clone();
+        let back = project.restore_part(0).unwrap();
+        assert_eq!(back, whole);
+        let part = &project.parts[0];
+        assert_ne!(part.source, before);
+        assert!(matches!(&part.source, Source::Imported { from, .. } if from == path));
+        assert_eq!(part.geometry, GeometrySize::of(&whole.mesh));
+        assert!(part.ridges.is_empty());
+        assert_eq!((part.name.as_str(), part.mesh_size), ("cube", Some(0.3)));
+        project.check_ridges(&[back]).unwrap();
+
+        project.parts[0].source = Source::Imported {
+            id: 9,
+            from: "nowhere/cube.stl".into(),
+        };
+        let before = project.clone();
+        let error = project.restore_part(0).unwrap_err().to_string();
+        assert!(
+            error.contains("there is no file nowhere/cube.stl"),
+            "{error}"
+        );
+        assert_eq!(project, before);
+        let (mut boxes, _) = two_boxes();
+        let error = boxes.restore_part(0).unwrap_err().to_string();
+        assert!(error.contains("made from its dimensions"), "{error}");
     }
 
     // An imported surface is kept in the geometry file of the project, and

@@ -791,21 +791,39 @@ pub fn meeting_layers(
     options: &SurfaceOptions,
     side: (usize, RidgeSide),
 ) -> Result<Vec<(usize, RidgeSide)>, Error> {
+    meeting_layers_of(mesh, graph, options, &[side])
+}
+
+/// As [`meeting_layers`], for the layers of several sides: the sides
+/// that are not among `sides` whose layers end on the same end of a ridge
+/// as the layers of one of `sides` do. Those that meet the first of
+/// `sides` come first, each lot by ridge and side.
+pub fn meeting_layers_of(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    options: &SurfaceOptions,
+    sides: &[(usize, RidgeSide)],
+) -> Result<Vec<(usize, RidgeSide)>, Error> {
     let layered = layered_patches(mesh, graph, options)?;
     let ends = layer_ends(mesh, graph, options, layered.keys().copied())?;
-    let places: Vec<(usize, usize)> = ends
-        .iter()
-        .filter(|e| (e.ridge, e.side) == side)
-        .map(|e| (e.on, e.end))
-        .collect();
-    let mut sides: Vec<(usize, RidgeSide)> = ends
-        .iter()
-        .filter(|e| places.contains(&(e.on, e.end)) && (e.ridge, e.side) != side)
-        .map(|e| (e.ridge, e.side))
-        .collect();
-    sides.sort_by_key(|&(ridge, side)| (ridge, side.index()));
-    sides.dedup();
-    Ok(sides)
+    let mut found: Vec<(usize, RidgeSide)> = Vec::new();
+    for &side in sides {
+        let places: Vec<(usize, usize)> = ends
+            .iter()
+            .filter(|e| (e.ridge, e.side) == side)
+            .map(|e| (e.on, e.end))
+            .collect();
+        let mut met: Vec<(usize, RidgeSide)> = ends
+            .iter()
+            .filter(|e| places.contains(&(e.on, e.end)))
+            .map(|e| (e.ridge, e.side))
+            .filter(|other| !sides.contains(other) && !found.contains(other))
+            .collect();
+        met.sort_by_key(|&(ridge, side)| (ridge, side.index()));
+        met.dedup();
+        found.extend(met);
+    }
+    Ok(found)
 }
 
 /// The grid points of the ridges of `graph` with the heights of the
@@ -3393,7 +3411,7 @@ mod more_tests {
             vec![point(0.0, 1.0), point(0.0, 0.5), point(0.0, 0.0)],
         ];
         for path in &paths {
-            case.ridges.add(path);
+            case.ridges.add(&case.mesh, path);
         }
         let left = case.ridge(|p| p[1] == 0.0 && p[0] <= 1.0);
         let layers = setting(0.01, 1.2, 4);
@@ -3449,7 +3467,7 @@ mod more_tests {
                     .unwrap() as u32
             })
             .collect();
-        case.ridges.add(&middle);
+        case.ridges.add(&case.mesh, &middle);
         let r = case.ridge(|p| p[0] == 0.5);
         let graph = case.ridges.graph(&case.mesh);
         let sides = ridge_sides(&case.mesh, &graph);

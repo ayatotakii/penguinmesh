@@ -197,7 +197,10 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                     .iter()
                     .map(|p| p.as_u64().unwrap() as u32)
                     .collect();
-                assert!(ridges.add(&path), "{name}: nothing added for {path:?}");
+                assert!(
+                    ridges.add(&mesh, &path),
+                    "{name}: nothing added for {path:?}"
+                );
             }
             ridges
                 .check(&mesh)

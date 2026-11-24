@@ -1696,6 +1696,7 @@ impl App {
         let mut changed = false;
         let mut remove = None;
         let mut duplicate = None;
+        let mut restore = None;
         let mut import = false;
         ui.menu_button("Add", |ui| {
             if ui
@@ -1772,7 +1773,6 @@ impl App {
                         let mut size = document.segment_size();
                         ui.add(egui::DragValue::new(&mut size).max_decimals(6));
                     });
-                    ui.checkbox(&mut off, "Curved surface");
                     ui.horizontal(|ui| {
                         ui.label("Opacity");
                         let mut opacity = 1.0;
@@ -1835,20 +1835,6 @@ impl App {
                         }
                     });
                 }
-                let mut curved = part.curved;
-                if ui
-                    .checkbox(&mut curved, "Curved surface")
-                    .on_hover_text(
-                        "Put the points of the surface mesh on a curved surface through the \
-                         part's points, made from the normals of its triangles (PN triangles), \
-                         instead of on its flat triangles. Flat faces and ridges stay as they \
-                         are; creases that are not ridges come out rounded.",
-                    )
-                    .changed()
-                {
-                    document.set_part_curved(i, curved);
-                    changed = true;
-                }
                 ui.horizontal(|ui| {
                     ui.label("Opacity");
                     let mut opacity = part.opacity;
@@ -1864,11 +1850,37 @@ impl App {
                     }
                 });
                 if let Source::Imported { from, .. } = &part.source {
-                    ui.label(format!("Imported from: {}", from.display()))
+                    ui.horizontal(|ui| {
+                        // Boxes and spheres that were cut, and faces that
+                        // close a border, were read from no file.
+                        if ui
+                            .add_enabled(from.is_file(), egui::Button::new("Restore"))
+                            .on_hover_text(format!(
+                                "Read the part again from {}, in place of the surface the \
+                                 project keeps: what was cut off, removed or turned over is \
+                                 back. The part comes without ridges and settings of \
+                                 patches, as when it was imported; its name, sizes and \
+                                 transform stay. Undo brings back what it was.",
+                                from.display()
+                            ))
+                            .on_disabled_hover_text(format!(
+                                "There is no file {} to read the part from again.",
+                                from.display()
+                            ))
+                            .clicked()
+                        {
+                            restore = Some(i);
+                        }
+                        ui.add(
+                            egui::Label::new(format!("Imported from: {}", from.display()))
+                                .truncate(),
+                        )
                         .on_hover_text(format!(
-                            "{}\nThe project keeps the surface; the file is not read again.",
+                            "{}\nThe project keeps the surface; the file is read again only \
+                             by Restore.",
                             from.display()
                         ));
+                    });
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!(
@@ -2022,6 +2034,24 @@ impl App {
             };
             self.clear_interaction();
             return true;
+        }
+
+        if let Some(part) = restore {
+            let Some(document) = &mut self.document else {
+                return false;
+            };
+            return match document.restore_part(part) {
+                Ok(done) => {
+                    self.message = done;
+                    self.faces.clear();
+                    self.clear_interaction();
+                    true
+                }
+                Err(e) => {
+                    self.message = self.messages.fail("Could not restore the part", e);
+                    false
+                }
+            };
         }
 
         if let Some(part) = remove {
@@ -2504,14 +2534,9 @@ impl App {
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
                 .into_iter()
                 .collect();
-            let (method, clear) = patch_selection_ui(ui, document, &patches);
-            if let Some(method) = method {
-                self.message = match set_methods(document, &patches, method) {
-                    Ok(done) => done,
-                    Err(e) => self.messages.fail("Could not set the patches", e),
-                };
-            }
-            if clear {
+            let choice = patch_selection_ui(ui, document, &patches);
+            let (message, messages) = (&mut self.message, &mut self.messages);
+            if apply_patch_choice(document, &patches, choice, message, messages) {
                 self.patch_triangles.clear();
                 self.patch_anchor = None;
             }
@@ -2909,14 +2934,9 @@ impl App {
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
                 .into_iter()
                 .collect();
-            let (method, clear) = patch_selection_ui(ui, document, &patches);
-            if let Some(method) = method {
-                self.message = match set_methods(document, &patches, method) {
-                    Ok(done) => done,
-                    Err(e) => self.messages.fail("Could not set the patches", e),
-                };
-            }
-            if clear {
+            let choice = patch_selection_ui(ui, document, &patches);
+            let (message, messages) = (&mut self.message, &mut self.messages);
+            if apply_patch_choice(document, &patches, choice, message, messages) {
                 self.patch_triangles.clear();
                 self.patch_anchor = None;
             }
@@ -4698,14 +4718,21 @@ fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f6
     });
 }
 
+/// What was asked for in the panel of the selected patches.
+#[derive(Default)]
+struct PatchChoice {
+    /// How the faces of the patches are to be made.
+    method: Option<PatchMethod>,
+    /// Whether their points are to go onto the curved surface.
+    curved: Option<bool>,
+    /// Whether the selection is to be taken away.
+    clear: bool,
+}
+
 /// The selected patches in the panel on the right, under "Selected": which
-/// they are, and how their faces are made, set for all of them at once.
-/// Returns the way chosen, and whether the selection is to be taken away.
-fn patch_selection_ui(
-    ui: &mut egui::Ui,
-    document: &Document,
-    patches: &[usize],
-) -> (Option<PatchMethod>, bool) {
+/// they are, how their faces are made and whether they are curved, set for
+/// all of them at once.
+fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize]) -> PatchChoice {
     if patches.is_empty() {
         // The same lines as with a selection, greyed, as for ridges, so
         // that the panel does not jump.
@@ -4718,8 +4745,9 @@ fn patch_selection_ui(
                     .selected_text("")
                     .show_ui(ui, |_| {});
             });
+            ui.checkbox(&mut false, "Curved surface");
         });
-        return (None, false);
+        return PatchChoice::default();
     }
     let mut clear = false;
     let mut chosen = None;
@@ -4793,7 +4821,52 @@ fn patch_selection_ui(
                  own points as grid points.",
             );
     });
-    (chosen, clear)
+    let some = patches.iter().any(|&p| document.patch_curved(p));
+    let all = patches.iter().all(|&p| document.patch_curved(p));
+    let mut curved = all;
+    let changed = ui
+        .add(egui::Checkbox::new(&mut curved, "Curved surface").indeterminate(some && !all))
+        .on_hover_text(
+            "Put the points of the surface mesh of the selected patches on a curved \
+             surface through the points of their part, made from the normals of its \
+             triangles (PN triangles), instead of on its flat triangles. Flat faces and \
+             ridges stay as they are; creases that are not ridges come out rounded.",
+        )
+        .changed();
+    PatchChoice {
+        method: chosen,
+        curved: changed.then_some(curved),
+        clear,
+    }
+}
+
+/// Do what was asked for in the panel of the selected patches, and say so.
+/// Returns whether the selection is to be taken away.
+fn apply_patch_choice(
+    document: &mut Document,
+    patches: &[usize],
+    choice: PatchChoice,
+    message: &mut String,
+    messages: &mut crate::messages::Messages,
+) -> bool {
+    if let Some(method) = choice.method {
+        *message = match set_methods(document, patches, method) {
+            Ok(done) => done,
+            Err(e) => messages.fail("Could not set the patches", e),
+        };
+    }
+    if let Some(curved) = choice.curved {
+        let count = match patches.len() {
+            1 => "1 patch".to_string(),
+            n => format!("{n} patches"),
+        };
+        *message = match document.set_patches_curved(patches, curved) {
+            Ok(()) if curved => format!("The surface mesh of {count} goes onto the curved surface"),
+            Ok(()) => format!("The surface mesh of {count} stays on the flat triangles"),
+            Err(e) => messages.fail("Could not set the patches", e),
+        };
+    }
+    choice.clear
 }
 
 /// Set how the faces of the patches are made, and say so.
@@ -5507,15 +5580,21 @@ fn layers_ui(
         .map(|&r| document.grid_info.ridges[r].min_spacing)
         .reduce(f64::min)
         .unwrap_or(document.segment_size());
-    let fresh = layer_setting.unwrap_or(LayerSetting {
-        first_height: two_digits(spacing / 20.0),
-        growth: 1.2,
-        layers: 5,
-    });
+    // New layers start with the values of the layers they would meet at
+    // the ends of ridges, which they must agree with (layers 6.2).
     let before = layered
         .first()
         .and_then(|&key| has(document, key))
-        .unwrap_or(fresh);
+        .or(*layer_setting)
+        .or_else(|| {
+            let sides: Vec<(usize, RidgeSide)> = by_patch.values().flatten().copied().collect();
+            document.layers_to_meet(&sides)
+        })
+        .unwrap_or(LayerSetting {
+            first_height: two_digits(spacing / 20.0),
+            growth: 1.2,
+            layers: 5,
+        });
     if chosen.is_empty() {
         ui.weak("Select ridges to set layers along them.");
     }

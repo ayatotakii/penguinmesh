@@ -33,7 +33,8 @@ use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
 pub use layers::{
-    LayerEnd, LayerPreview, SideLayers, layer_grid, layer_preview, meeting_layers, ridge_sides,
+    LayerEnd, LayerPreview, SideLayers, layer_grid, layer_preview, meeting_layers,
+    meeting_layers_of, ridge_sides,
 };
 use ridge_curve::RidgeCurves;
 

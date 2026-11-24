@@ -33,7 +33,7 @@ use penguinmesh_core::transform::Transform;
 use penguinmesh_core::surface::{
     LayerPreview, LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck,
     SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, grid_points_on_curves,
-    layer_preview, meeting_layers, ridge_sides, structured_grid_obstacles,
+    layer_preview, meeting_layers, meeting_layers_of, ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -162,6 +162,9 @@ impl Drop for VolumeJob {
 
 type VolumeResult = Result<(VolumeMesh, VolumeCheck), String>;
 
+/// Sides of ridges, and the layers that new layers on them would meet.
+type MetLayers = (Vec<(usize, RidgeSide)>, Option<LayerSetting>);
+
 /// The error is told in words when it arrives, with the patches named by
 /// the parts as they are then.
 type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), penguinmesh_core::Error>;
@@ -267,6 +270,9 @@ pub struct Document {
     /// For every patch, why it cannot be a structured grid with the
     /// ridges and grid points as they are; found when first asked for.
     grid_obstacles: std::cell::OnceCell<Vec<Option<String>>>,
+    /// The answer of [`Document::layers_to_meet`] for the sides it was
+    /// last asked for, as long as nothing changes.
+    met_layers: std::cell::RefCell<Option<MetLayers>>,
     pub scene: Scene,
     /// Increases whenever `scene` changes, so the view knows when to upload it.
     pub scene_version: u64,
@@ -453,6 +459,7 @@ impl Document {
             ridge_sides: Vec::new(),
             grid_info: PointsReport::default(),
             grid_obstacles: std::cell::OnceCell::new(),
+            met_layers: std::cell::RefCell::new(None),
             scene: Scene::new(&TriMesh::default(), &RidgeGraph::default(), Vec::new()),
             scene_version: 0,
             net: EdgeNet::new(&assembly.mesh),
@@ -568,6 +575,7 @@ impl Document {
             .expect("the sizes are checked wherever they are set");
         self.grid_info = describe_points(mesh, ridges, size, &self.grid);
         self.grid_obstacles = std::cell::OnceCell::new();
+        self.met_layers = std::cell::RefCell::new(None);
         self.ridge_sides = ridge_sides(mesh, &self.graph);
         let layered = layer_preview(mesh, &self.graph, &self.grid, &self.surface_options());
         (self.layered_grid, self.layer_preview, self.layer_problem) = match layered {
@@ -1759,9 +1767,23 @@ impl Document {
             RemovePart(part) => {
                 self.remove_part(self.has_part(*part)?);
             }
+            RestorePart(part) => {
+                self.restore_part(self.has_part(*part)?)?;
+            }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
             PartCurved(part, curved) => self.set_part_curved(self.has_part(*part)?, *curved),
+            PatchesCurved(patches, curved) => {
+                let patches = patches
+                    .iter()
+                    .map(|&(part, triangle)| {
+                        self.assembly
+                            .patch_of_key(&self.graph, self.has_part(part)?, triangle)
+                            .ok_or_else(|| format!("part {part} has no triangle {triangle}"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.set_patches_curved(&patches, *curved)?;
+            }
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
             PartTransform(part, transform) => {
@@ -2039,6 +2061,41 @@ impl Document {
         Ok(())
     }
 
+    /// The layers that new layers on `sides` would have to agree with:
+    /// those that would end on the same end of a ridge as theirs, whose
+    /// first height and growth they must have (layers 6.2). The first that
+    /// is found, in the order of `sides`; `None` if they would meet none.
+    pub fn layers_to_meet(&self, sides: &[(usize, RidgeSide)]) -> Option<LayerSetting> {
+        if let Some((asked, met)) = &*self.met_layers.borrow()
+            && asked == sides
+        {
+            return *met;
+        }
+        let met = self.find_layers_to_meet(sides);
+        *self.met_layers.borrow_mut() = Some((sides.to_vec(), met));
+        met
+    }
+
+    fn find_layers_to_meet(&self, sides: &[(usize, RidgeSide)]) -> Option<LayerSetting> {
+        // Where layers end depends on which sides have layers, not on
+        // their values: the sides are tried with layers of any values.
+        let mut options = self.surface_options();
+        let tried = LayerSetting {
+            first_height: 1.0,
+            growth: 1.0,
+            layers: 1,
+        };
+        for &(ridge, side) in sides {
+            let layers = options.layers.get_mut(ridge)?;
+            if layers.side(side).is_none() {
+                layers.set(side, Some(tried));
+            }
+        }
+        let met = meeting_layers_of(&self.assembly.mesh, &self.graph, &options, sides).ok()?;
+        met.into_iter()
+            .find_map(|(other, side)| self.ridge_layers(other).side(side))
+    }
+
     /// Give the layers that end on the same end of a ridge as the layers of
     /// `ridges` do, from its other side (layers 6.2), the same first height
     /// and growth as theirs, each keeping its number of layers. This can
@@ -2220,9 +2277,9 @@ impl Document {
     /// Make a path of mesh points a ridge.
     pub fn add_ridge(&mut self, points: &[u32]) -> bool {
         self.journal.action(&Action::AddRidge(points.to_vec()));
-        self.change_ridges(None, |all| {
-            all.add(points);
-        })
+        let mut ridges = self.ridges().clone();
+        ridges.add(&self.assembly.mesh, points);
+        self.change_ridges(None, |all| *all = ridges)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -2912,9 +2969,63 @@ impl Document {
         }
     }
 
+    /// Whether the points of the surface mesh go onto the curved surface on
+    /// a patch (guide 6.4).
+    pub fn patch_curved(&self, patch: usize) -> bool {
+        self.info
+            .patches
+            .get(patch)
+            .and_then(|info| info.curved)
+            .unwrap_or(false)
+    }
+
+    /// Put the points of the surface mesh of patches onto the curved
+    /// surface made from the triangles of their parts, or leave them on the
+    /// flat triangles (guide 6.4), as one step to undo.
+    pub fn set_patches_curved(&mut self, patches: &[usize], curved: bool) -> Result<(), String> {
+        let keys = patches
+            .iter()
+            .map(|&patch| {
+                self.assembly
+                    .patch_key(&self.graph, patch)
+                    .ok_or_else(|| format!("there is no patch {patch}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.journal.action(&Action::PatchesCurved(keys, curved));
+        let mut project = self.state.project.clone();
+        for &patch in patches {
+            project
+                .set_patch_curved(&self.assembly, &self.graph, patch, curved)
+                .map_err(|e| e.to_string())?;
+        }
+        self.change(None, |state| state.project = project);
+        Ok(())
+    }
+
+    /// Read an imported part again from the file it came from, in place of
+    /// the surface the project keeps (see [`Project::restore_part`]): it
+    /// comes without ridges and settings of patches, as when it was
+    /// imported. This can be undone. Returns what was done, in words.
+    pub fn restore_part(&mut self, part: usize) -> Result<String, String> {
+        self.journal.action(&Action::RestorePart(part));
+        let mut state = self.state.clone();
+        let surface = state
+            .project
+            .restore_part(part)
+            .map_err(|e| e.to_string())?;
+        let done = format!(
+            "Read '{}' again from its file: {} triangles",
+            state.project.parts[part].name,
+            surface.mesh.triangles.len()
+        );
+        state.surfaces[part] = Arc::new(surface);
+        self.change(None, |current| *current = state);
+        Ok(done)
+    }
+
     /// Put the points of a part's surface mesh onto the curved surface made
-    /// from its triangles, or leave them on the flat triangles (guide 6.4).
-    /// This can be undone.
+    /// from its triangles, or leave them on the flat triangles (guide 6.4),
+    /// on all its patches. This can be undone.
     pub fn set_part_curved(&mut self, part: usize, curved: bool) {
         self.journal.action(&Action::PartCurved(part, curved));
         self.change(None, |state| state.project.set_curved(part, curved));
@@ -3464,6 +3575,50 @@ mod tests {
         assert!(doc.layer_problem.is_some());
     }
 
+    // New layers on a ridge are told the layers they would meet at an end
+    // of a ridge, which they must agree with (layers 6.2).
+    #[test]
+    fn new_layers_are_told_the_layers_they_would_meet() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/cases/cube.stl");
+        let mut doc = Document::open_detected(Path::new(path));
+        doc.set_segment_size(0.05);
+        let mesh = doc.mesh().clone();
+        let ridge = |on: &dyn Fn([f64; 3]) -> bool| {
+            doc.graph
+                .ridges
+                .iter()
+                .position(|r| r.points.iter().all(|&v| on(mesh.points[v as usize])))
+                .unwrap()
+        };
+        let along_x = ridge(&|p| p[1] == 0.0 && p[2] == 0.0);
+        let along_y = ridge(&|p| p[0] == 0.0 && p[2] == 0.0);
+        let far = ridge(&|p| p[1] == 1.0 && p[2] == 1.0);
+        let sides = |r: usize| -> Vec<(usize, RidgeSide)> {
+            RidgeSide::BOTH.into_iter().map(|side| (r, side)).collect()
+        };
+        // Without layers anywhere, there are none to meet.
+        assert_eq!(doc.layers_to_meet(&sides(along_y)), None);
+        let five = LayerSetting {
+            first_height: 0.01,
+            growth: 1.3,
+            layers: 5,
+        };
+        doc.set_layers(&sides(along_x), Some(five)).unwrap();
+        // Layers along the edge beside would end where those of the first
+        // edge end; along the edge across the cube they would not.
+        assert_eq!(doc.layers_to_meet(&sides(along_y)), Some(five));
+        assert_eq!(doc.layers_to_meet(&sides(far)), None);
+        // Nothing was changed by asking, and layers set with these values
+        // fit the others.
+        assert!(doc.ridge_layers(along_y).is_empty());
+        doc.set_layers(&sides(along_y), Some(five)).unwrap();
+        assert!(doc.layer_problem.is_none(), "{:?}", doc.layer_problem);
+        // The answer follows the layers as they change.
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.layers_to_meet(&sides(along_y)), None);
+    }
+
     // A part can leave its surface mesh on its flat triangles, with undo.
     #[test]
     fn a_part_can_be_curved_with_undo() {
@@ -3476,6 +3631,51 @@ mod tests {
         assert!(doc.surface_options().patch_curved.iter().all(|&c| c));
         doc.undo();
         assert!(!doc.project().parts[0].curved);
+    }
+
+    // Guide 6.4 by patch: the selected patches are set at once, as one
+    // step to undo, and a patch that is not set is as its part says.
+    #[test]
+    fn patches_can_be_curved_with_undo() {
+        let mut doc = sample();
+        assert!(!doc.patch_curved(1));
+        doc.set_patches_curved(&[1, 3], true).unwrap();
+        let curved = doc.surface_options().patch_curved;
+        let on: Vec<usize> = (0..curved.len()).filter(|&p| curved[p]).collect();
+        assert_eq!(on, [1, 3]);
+        assert!(doc.patch_curved(1) && doc.patch_curved(3) && !doc.patch_curved(0));
+        assert_eq!(doc.project().parts[0].patch_curved.len(), 2);
+        assert!(doc.set_patches_curved(&[1, 99], false).is_err());
+        assert!(doc.patch_curved(1));
+        doc.undo();
+        assert!(doc.surface_options().patch_curved.iter().all(|&c| !c));
+        assert!(!doc.can_undo());
+    }
+
+    // A part that was cut is read again from its file, without its ridges,
+    // and Undo brings back what it was. A part that was read from no file
+    // is refused.
+    #[test]
+    fn a_part_is_restored_from_its_file_with_undo() {
+        let mut doc = sample();
+        let whole = doc.mesh().clone();
+        let plane = Cut {
+            axis: 0,
+            at: 0.5,
+            keep_above: true,
+        };
+        doc.cut_and_close(&[plane]).unwrap();
+        let cut = doc.mesh().clone();
+        assert_ne!(cut, whole);
+        let refused = doc.restore_part(1).unwrap_err();
+        assert!(refused.contains("there is no file cap"), "{refused}");
+        let done = doc.restore_part(0).unwrap();
+        assert!(done.starts_with("Read 'box_cylinder' again"), "{done}");
+        assert_eq!(doc.project().parts.len(), 2);
+        assert!(doc.project().parts[0].ridges.is_empty());
+        assert_eq!(doc.assembly.part_mesh(0), whole);
+        doc.undo();
+        assert_eq!(doc.mesh(), &cut);
     }
 
     // Guide 6.4: a ridge is curved unless set otherwise; the grid points

@@ -244,7 +244,7 @@ mod tests {
         let mut rim: Vec<u32> = (1..=n as u32).collect();
         rim.push(1);
         let mut ridges = RidgeSet::default();
-        ridges.add(&rim);
+        ridges.add(&mesh, &rim);
         let graph = ridges.graph(&mesh);
         (mesh, graph, ridges)
     }

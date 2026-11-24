@@ -428,6 +428,19 @@ enum ProjectAction {
         #[arg(required = true)]
         parts: Vec<String>,
     },
+    /// Read imported parts again from the files they came from, in place
+    /// of the surfaces the project keeps: what was cut off, removed or
+    /// turned over is back. The parts are as when they were imported,
+    /// without ridges and without settings of patches; names, sizes and
+    /// transforms stay. A part whose file is not there any more, or that
+    /// was not read from a file, is refused, and nothing is changed.
+    Restore {
+        /// Project file to change.
+        project: PathBuf,
+        /// Names or numbers of the parts.
+        #[arg(required = true)]
+        parts: Vec<String>,
+    },
     /// Remove faces from imported parts. The points and triangles left are
     /// numbered again; ridges whose edges are all left stay, with their
     /// settings, and the others go.
@@ -531,7 +544,10 @@ enum ProjectAction {
     },
     /// Add a ridge through points of a part. Points that are not neighbours
     /// are joined by a path along mesh edges that keeps to the creases of
-    /// the surface, as the draw tool of the window does.
+    /// the surface, as the draw tool of the window does. A ridge that the
+    /// new one splits keeps its segments: its pieces are divided as those
+    /// stretches of it were. Where the new ridge ends at ridges with a
+    /// division of their own, it gets segments as long as theirs there.
     AddRidge {
         /// Project file to change.
         project: PathBuf,
@@ -686,7 +702,7 @@ enum ProjectAction {
         #[arg(long, value_name = "LENGTH")]
         size: Option<f64>,
         /// Names or numbers of the parts that --mesh-size, --no-mesh-size
-        /// and --curved apply to.
+        /// and --curved apply to. --curved sets all patches of the parts.
         #[arg(long, value_name = "PARTS", value_delimiter = ',')]
         part: Vec<String>,
         /// Target edge length on the parts: the segment length of their
@@ -699,16 +715,11 @@ enum ProjectAction {
             conflicts_with = "no_mesh_size"
         )]
         mesh_size: Option<f64>,
-        /// Patches that --patch-method applies to: their numbers as
-        /// `pmesh ridges` lists them, or PART:TRIANGLE for the patch that
-        /// holds a triangle of a part's own surface, which stays the same
-        /// when the ridges change.
-        #[arg(
-            long,
-            value_name = "PATCHES",
-            value_delimiter = ',',
-            requires = "patch_method"
-        )]
+        /// Patches that --patch-method and --curved apply to: their numbers
+        /// as `pmesh ridges` lists them, or PART:TRIANGLE for the patch
+        /// that holds a triangle of a part's own surface, which stays the
+        /// same when the ridges change.
+        #[arg(long, value_name = "PATCHES", value_delimiter = ',')]
         patch: Vec<String>,
         /// How the faces of the patches are made: triangles,
         /// structured-quads for a structured grid of quadrilaterals,
@@ -727,11 +738,13 @@ enum ProjectAction {
         /// Let the parts follow the sizes of the project again.
         #[arg(long, requires = "part")]
         no_mesh_size: bool,
-        /// Whether the points of the parts' surface mesh go onto the curved
-        /// surface made from their triangles (true), or stay on the flat
-        /// triangles (false, as parts start). Flat faces stay as they are
-        /// either way; whether ridges are curved is set by --ridge-curved.
-        #[arg(long, value_name = "true|false", requires = "part")]
+        /// Whether the points of the surface mesh go onto the curved
+        /// surface made from the triangles of the part (true), or stay on
+        /// its flat triangles (false, as parts start): on the patches of
+        /// --patch, or on all patches of the parts of --part. Flat faces
+        /// stay as they are either way; whether ridges are curved is set
+        /// by --ridge-curved. `pmesh ridges` lists it for every patch.
+        #[arg(long, value_name = "true|false")]
         curved: Option<bool>,
         /// Largest edge length in the patches of parts without a mesh size
         /// of their own, for `pmesh surface` and the GUI.
@@ -2031,6 +2044,29 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 .collect();
             (path, project, format!("removed {}", names.join(", ")))
         }
+        ProjectAction::Restore {
+            project: path,
+            parts,
+        } => {
+            let mut project = read_project(&path)?;
+            let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+            let mut surfaces = project.surfaces(&path).map_err(context)?;
+            let mut restored = Vec::new();
+            for part in find_parts(&parts, &project)? {
+                surfaces[part] = project.restore_part(part)?;
+                restored.push(format!(
+                    "'{}' ({} triangles)",
+                    project.parts[part].name,
+                    surfaces[part].mesh.triangles.len()
+                ));
+            }
+            project.write_geometry(&path, &surfaces).map_err(context)?;
+            (
+                path,
+                project,
+                format!("read again from their files: {}", restored.join(", ")),
+            )
+        }
         ProjectAction::RemoveFaces {
             project: path,
             connected,
@@ -2354,7 +2390,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             };
             let mut ridges = assembly.ridges.clone();
             let before = ridges.len();
-            if !ridges.add(&line) {
+            if !ridges.add(mesh, &line) {
                 return Err("the line follows existing ridges; nothing to add".into());
             }
             project.take_ridges(&assembly, &ridges)?;
@@ -2564,6 +2600,12 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             if !part.is_empty() && !sized && curved.is_none() {
                 return Err("give --mesh-size, --no-mesh-size or --curved for the parts".into());
             }
+            if !patch.is_empty() && patch_method.is_none() && curved.is_none() {
+                return Err("give --patch-method or --curved for the patches".into());
+            }
+            if curved.is_some() && part.is_empty() && patch.is_empty() {
+                return Err("give the parts (--part) or the patches (--patch) for --curved".into());
+            }
             for part in find_parts(&part, &project)? {
                 if sized {
                     project.set_mesh_size(part, mesh_size)?;
@@ -2674,10 +2716,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             // (quad-surface-meshing 6.1).
             let graph = assembly.graph(&ridges);
             let mut patches_set = Vec::new();
-            let to_set = match patch_method {
-                Some(_) => find_patches(&patch, &project, &assembly, &graph)?,
-                None => Vec::new(),
-            };
+            let to_set = find_patches(&patch, &project, &assembly, &graph)?;
             let grids_before = assembly.patch_methods(&graph);
             let any_grid = patch_method == Some(PatchMethod::StructuredQuads)
                 || grids_before.contains(&PatchMethod::StructuredQuads);
@@ -2723,6 +2762,19 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     ));
                 }
             }
+            if let Some(curved) = curved {
+                for &at in &to_set {
+                    project.set_patch_curved(&assembly, &graph, at, curved)?;
+                    let (part, triangle) = assembly
+                        .patch_key(&graph, at)
+                        .expect("a patch found has a key");
+                    patches_set.push(format!(
+                        "patch {at} ({}:{triangle}) {}",
+                        project.parts[part].name,
+                        if curved { "curved" } else { "not curved" }
+                    ));
+                }
+            }
             // Patches set before that this change leaves unable to be
             // grids stay set: generating will fail with the same reason.
             let mut broken = Vec::new();
@@ -2743,7 +2795,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             project.take_ridges(&assembly, &ridges)?;
             let mut done = format!("set the sizes; {} ridges changed", ridge.len());
-            match curved {
+            match curved.filter(|_| !part.is_empty()) {
                 Some(true) => done += "; the parts' surface mesh goes onto their curved surface",
                 Some(false) => done += "; the parts' surface mesh stays on their flat triangles",
                 None => {}
@@ -2989,7 +3041,9 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
     let grids = r.patches.iter().any(|patch| patch.can_be_grid.is_some());
     let grid_title = if grids { "grid  " } else { "" };
     if keyed {
-        println!("patch  triangles        area  method            {grid_title}key        ridges");
+        println!(
+            "patch  triangles        area  method            {grid_title}key        curved  ridges"
+        );
     } else {
         println!("patch  triangles        area  method            {grid_title}ridges");
     }
@@ -3006,12 +3060,17 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
         };
         if keyed {
             println!(
-                "{:>5}  {:>9}  {:>10.4}  {:<16}  {:<9}  {}",
+                "{:>5}  {:>9}  {:>10.4}  {:<16}  {:<9}  {:<6}  {}",
                 patch.id,
                 patch.triangles,
                 patch.area,
                 method,
                 key,
+                match patch.curved {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "-",
+                },
                 join(&patch.ridges)
             );
         } else {

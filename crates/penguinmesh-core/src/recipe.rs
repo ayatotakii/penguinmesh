@@ -184,7 +184,7 @@ mod tests {
         let mesh = cube();
         let mut ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         ridges.remove(&mesh, &[0], 45.0, &bounding_edges(&mesh));
-        ridges.add(&[0, 3]); // a face diagonal
+        ridges.add(&mesh, &[0, 3]); // a face diagonal
         ridges.set_rule(
             1,
             RidgeRule {
@@ -217,7 +217,7 @@ mod tests {
     fn point_lists_take_one_line() {
         let mesh = cube();
         let mut ridges = RidgeSet::default();
-        ridges.add(&[0, 1, 3, 2, 0]);
+        ridges.add(&mesh, &[0, 1, 3, 2, 0]);
         let text = Recipe::new(&mesh, ridges).to_json();
         assert!(
             text.contains("      \"points\": [0, 1, 3, 2, 0]\n"),

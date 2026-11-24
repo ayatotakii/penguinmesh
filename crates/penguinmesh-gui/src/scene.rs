@@ -924,8 +924,8 @@ mod tests {
             triangles: vec![[0, 1, 2], [1, 3, 2]],
         };
         let mut ridges = RidgeSet::default();
-        assert!(ridges.add(&[1, 2]));
-        assert!(ridges.add(&[2, 3]));
+        assert!(ridges.add(&mesh, &[1, 2]));
+        assert!(ridges.add(&mesh, &[2, 3]));
         let graph = ridges.graph_bounded(&mesh, &[(1, 2)]);
         // The points 1 and 2 are points of both parts.
         let (opacity, faces) = (vec![1.0, 1.0, 1.0, 0.0], vec![1.0, 0.0]);
