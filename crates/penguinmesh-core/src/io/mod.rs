@@ -14,12 +14,13 @@ pub mod cells;
 pub mod obj;
 pub mod stl;
 pub mod vtk;
+pub mod vtp;
 
 /// Extensions of the surface files that can be read, lower case.
-pub const SURFACE_EXTENSIONS: [&str; 3] = ["stl", "obj", "vtk"];
+pub const SURFACE_EXTENSIONS: [&str; 4] = ["stl", "obj", "vtk", "vtp"];
 
 /// Extensions of the volume mesh files whose surface can be read, lower
-/// case (see [`read_surface_with_quads`]). A VTK file is either.
+/// case (see [`read_surface_with_quads`]). A .vtk file is either.
 pub const VOLUME_EXTENSIONS: [&str; 1] = ["vtk"];
 
 /// Extensions of the surface files that can be written, lower case.
@@ -189,9 +190,9 @@ fn output_extension(path: &Path) -> Result<String, Error> {
     Ok(extension)
 }
 
-/// Read a surface file; the format follows the extension (.stl, .obj or
-/// .vtk). A quadrilateral of a .vtk file is two of the triangles (see
-/// [`read_surface_with_quads`]).
+/// Read a surface file; the format follows the extension (.stl, .obj,
+/// .vtk or .vtp). A quadrilateral of a .vtk or .vtp file is two of the
+/// triangles (see [`read_surface_with_quads`]).
 pub fn read_surface(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
     Ok(read_surface_with_quads(path)?.0)
 }
@@ -215,6 +216,7 @@ pub fn read_surface_with_quads(path: impl AsRef<Path>) -> Result<(TriMesh, Quads
             let read = vtk::read_vtk(&std::fs::read(path)?)?;
             Ok((read.mesh, read.quads))
         }
+        "vtp" => vtp::read_vtp(&std::fs::read(path)?),
         other => {
             let mut known: Vec<&str> = SURFACE_EXTENSIONS.to_vec();
             for extension in VOLUME_EXTENSIONS {

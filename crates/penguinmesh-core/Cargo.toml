@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Expands the zlib blocks of compressed VTK XML files.
+miniz_oxide = "0.9.1"
 robust = "1.2.0"
 serde.workspace = true
 serde_json.workspace = true

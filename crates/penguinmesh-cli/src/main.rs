@@ -45,8 +45,8 @@ struct Cli {
 enum Command {
     /// Inspect a surface: size, connectivity defects and triangle quality.
     Info {
-        /// Surface file, or project file (.pmesh.json) for all its parts
-        /// together.
+        /// Surface file (.stl, .obj, .vtk or .vtp), or project file
+        /// (.pmesh.json) for all its parts together.
         file: PathBuf,
         /// Edges whose neighbouring normals differ by more than this many
         /// degrees are counted as feature edges.
@@ -231,7 +231,7 @@ enum Command {
     /// Convert a surface. The output format follows the extension:
     /// .vtk (with triangle quality as cell data), .obj or .stl (binary).
     Convert {
-        /// Surface file.
+        /// Surface file (.stl, .obj, .vtk or .vtp).
         input: PathBuf,
         /// Output file (.vtk, .obj or .stl).
         output: PathBuf,
@@ -253,9 +253,10 @@ enum ProjectAction {
     Import {
         /// Project file to change (.pmesh.json).
         project: PathBuf,
-        /// Files to import; a volume mesh gives its surface. They are read
-        /// once: the project keeps the surfaces in its geometry file
-        /// (.pmesh.geom next to it).
+        /// Files to import (.stl, .obj, .vtk or .vtp); a volume mesh
+        /// (.vtk) gives its surface. They are read once: the project
+        /// keeps the surfaces in its geometry file (.pmesh.geom next to
+        /// it).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Name of the part, when one file is given. Default: the file name.

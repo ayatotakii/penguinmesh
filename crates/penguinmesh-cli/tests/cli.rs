@@ -88,6 +88,60 @@ fn info_text_is_readable() {
 }
 
 #[test]
+fn info_reads_a_vtk_xml_surface() {
+    let dir = workdir("info-vtp");
+    // The tetrahedron as VTK XML PolyData, its numbers as text.
+    let vtp = r#"<?xml version="1.0"?>
+<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian">
+  <PolyData>
+    <Piece NumberOfPoints="4" NumberOfVerts="0" NumberOfLines="0" NumberOfStrips="0" NumberOfPolys="4">
+      <Points>
+        <DataArray type="Float32" Name="Points" NumberOfComponents="3" format="ascii">
+          0 0 0 1 0 0 0 1 0 0 0 1
+        </DataArray>
+      </Points>
+      <Polys>
+        <DataArray type="Int64" Name="connectivity" format="ascii">
+          0 2 1 0 1 3 0 3 2 1 2 3
+        </DataArray>
+        <DataArray type="Int64" Name="offsets" format="ascii">
+          3 6 9 12
+        </DataArray>
+      </Polys>
+    </Piece>
+  </PolyData>
+</VTKFile>
+"#;
+    std::fs::write(dir.join("tetra.vtp"), vtp).unwrap();
+    let out = pmesh(&["info", "tetra.vtp", "--json"], &dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["points"], 4);
+    assert_eq!(report["triangles"], 4);
+    assert_eq!(report["topology"]["watertight"], true);
+    assert_eq!(report["topology"]["misoriented_edges"], 0);
+    // The same report as for the same surface from an .stl file.
+    let stl = pmesh(&["info", "tetra.stl", "--json"], &dir);
+    let from_stl: serde_json::Value = serde_json::from_slice(&stl.stdout).unwrap();
+    assert_eq!(report["quality"], from_stl["quality"]);
+    assert_eq!(report["bounding_box"], from_stl["bounding_box"]);
+
+    // What is wrong with a file is told with its name.
+    std::fs::write(dir.join("cut.vtp"), &vtp[..vtp.len() / 2]).unwrap();
+    let cut = pmesh(&["info", "cut.vtp"], &dir);
+    assert!(!cut.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cut.stderr).trim(),
+        "error: cut.vtp: VTP: the file ends early"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn convert_writes_vtk_and_stl_that_reads_back() {
     let dir = workdir("convert");
     assert!(

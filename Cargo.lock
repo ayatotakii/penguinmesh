@@ -1886,6 +1886,7 @@ dependencies = [
 name = "penguinmesh-core"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.9.1",
  "robust",
  "serde",
  "serde_json",
