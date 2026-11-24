@@ -684,6 +684,20 @@ impl Document {
             .collect()
     }
 
+    /// For every triangle of the parts, whether it lies in a patch that is
+    /// hidden in the surface mesh. Empty if no patch is hidden.
+    pub fn hidden_surface_triangles(&self) -> Vec<bool> {
+        let hidden = self.hidden_patch_numbers();
+        if hidden.is_empty() {
+            return Vec::new();
+        }
+        self.graph
+            .triangle_patch
+            .iter()
+            .map(|&patch| hidden.contains(&(patch as usize)))
+            .collect()
+    }
+
     /// Whether the faces of a patch are drawn in the surface mesh.
     pub fn surface_patch_shown(&self, patch: usize) -> bool {
         !self.hidden_patch_numbers().contains(&patch)
@@ -707,6 +721,28 @@ impl Document {
             self.hidden_patches.extend(keys);
         }
         self.rebuild_scene();
+    }
+
+    /// Draw the faces of patches of a part in the surface mesh, or not, as
+    /// the eyes of the surface mesh in the outliner set it. Showing patches
+    /// of a hidden part shows the part: with these patches alone, as none
+    /// of it was drawn before.
+    pub fn show_surface_patches_of(&mut self, part: usize, patches: &[usize], shown: bool) {
+        let hidden = self
+            .state
+            .project
+            .parts
+            .get(part)
+            .is_some_and(|part| !part.visible);
+        if shown && hidden {
+            let others: Vec<usize> = (0..self.graph.patches.len())
+                .filter(|patch| self.part_of_patch(*patch) == Some(part))
+                .filter(|patch| !patches.contains(patch))
+                .collect();
+            self.show_surface_patches(&others, false);
+            self.set_part_visible(part, true);
+        }
+        self.show_surface_patches(patches, shown);
     }
 
     /// Change the state. Returns whether anything changed; a change can be
@@ -3783,14 +3819,49 @@ mod tests {
         assert!(doc.ridge_curved(rim));
     }
 
+    // The eyes of the surface mesh show what is drawn. Under a hidden part
+    // nothing is: opening the eye of one patch shows the part with that
+    // patch alone, opening that of the part shows all of it.
+    #[test]
+    fn showing_patches_of_a_hidden_part_shows_the_part() {
+        let mut doc = sample();
+        let drawn = |doc: &Document| -> Vec<usize> {
+            let opacity = doc.surface_patch_opacity();
+            (0..opacity.len()).filter(|&p| opacity[p] > 0.0).collect()
+        };
+        let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        doc.set_part_visible(0, false);
+        assert!(drawn(&doc).is_empty());
+        doc.show_surface_patches_of(0, &[2], true);
+        assert!(doc.project().parts[0].visible);
+        assert_eq!(drawn(&doc), [2]);
+        // Hiding does not touch the part.
+        doc.show_surface_patches_of(0, &[2], false);
+        assert!(doc.project().parts[0].visible);
+        assert!(drawn(&doc).is_empty());
+        doc.set_part_visible(0, false);
+        doc.show_surface_patches_of(0, &all, true);
+        assert!(doc.project().parts[0].visible);
+        assert_eq!(drawn(&doc), all);
+        // Of a part that is shown, the other patches stay as they are.
+        doc.show_surface_patches_of(0, &[1, 3], false);
+        doc.show_surface_patches_of(0, &[3], true);
+        assert!(!drawn(&doc).contains(&1) && drawn(&doc).contains(&3));
+    }
+
     // A patch hidden in the surface mesh stays hidden while the ridges
     // change elsewhere, and is shown again on asking.
     #[test]
     fn patches_of_the_surface_mesh_are_shown_or_hidden() {
         let mut doc = sample();
         assert!(doc.surface_patch_shown(2));
+        assert!(doc.hidden_surface_triangles().is_empty());
         doc.show_surface_patches(&[2], false);
         assert!(!doc.surface_patch_shown(2));
+        // Its triangles, and no others, are not there to be picked.
+        let hidden = doc.hidden_surface_triangles();
+        let patch_of = &doc.graph.triangle_patch;
+        assert!((0..patch_of.len()).all(|t| hidden[t] == (patch_of[t] == 2)));
         assert_eq!(doc.surface_patch_opacity()[2], 0.0);
         assert_eq!(doc.surface_patch_opacity()[1], 1.0);
         // Not something to undo.

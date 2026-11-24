@@ -181,6 +181,7 @@ impl KnifeTool {
                 position,
                 view_size,
                 cuts,
+                hidden: &[],
             };
             let direction = camera.ray(position, view_size).as_dvec3();
             match pick_place(document.mesh(), &pointer, snap) {

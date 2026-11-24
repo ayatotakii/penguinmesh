@@ -1452,7 +1452,10 @@ impl App {
         });
         // The parts of the surface mesh and their patches, each of which
         // can be shown or hidden in it.
-        let mut patches_shown: Option<(Vec<usize>, bool)> = None;
+        // The part, the patches whose eye was set, and to what. An eye is
+        // open only for what is drawn: under a part that is hidden, the
+        // eyes are closed, and opening one shows the part too.
+        let mut patches_shown: Option<(usize, Vec<usize>, bool)> = None;
         if document.generated.is_some() {
             ui.indent("surface mesh", |ui| {
                 for (i, part) in parts.iter().enumerate() {
@@ -1469,28 +1472,32 @@ impl App {
                     )
                     .show_header(ui, |ui| {
                         // Open while any of its patches is shown.
-                        let mut shown = patches.iter().any(|&p| document.surface_patch_shown(p));
+                        let mut shown = part.visible
+                            && patches.iter().any(|&p| document.surface_patch_shown(p));
                         if eye(ui, &mut shown)
                             .on_hover_text(
-                                "Show the faces of all patches of the part in the surface mesh.",
+                                "Show the faces of all patches of the part in the surface \
+                                 mesh. Opening it shows the part too, if it is hidden.",
                             )
                             .changed()
                         {
-                            patches_shown = Some((patches.clone(), shown));
+                            patches_shown = Some((i, patches.clone(), shown));
                         }
                         ui.label(&part.name);
                     })
                     .body(|ui| {
                         for &patch in &patches {
                             ui.horizontal(|ui| {
-                                let mut shown = document.surface_patch_shown(patch);
+                                let mut shown = part.visible && document.surface_patch_shown(patch);
                                 if eye(ui, &mut shown)
                                     .on_hover_text(
-                                        "Show the faces of the patch in the surface mesh.",
+                                        "Show the faces of the patch in the surface mesh. \
+                                         Opening it shows the part too, if it is hidden: \
+                                         with this patch alone.",
                                     )
                                     .changed()
                                 {
-                                    patches_shown = Some((vec![patch], shown));
+                                    patches_shown = Some((i, vec![patch], shown));
                                 }
                                 ui.label(format!("patch {patch}"));
                             });
@@ -1651,8 +1658,8 @@ impl App {
                 .collect();
             self.patch_anchor = anchor.and_then(|p| triangle_of(&document.graph, p));
         }
-        if let Some((patches, shown)) = patches_shown {
-            document.show_surface_patches(&patches, shown);
+        if let Some((part, patches, shown)) = patches_shown {
+            document.show_surface_patches_of(part, &patches, shown);
         }
         if let Some(part) = layers_part {
             self.layers_part = Some(part);
@@ -3539,6 +3546,13 @@ impl App {
             self.knife.cancel();
         }
         if let Some(document) = &mut self.document {
+            // Where the surface mesh is drawn, the patches hidden in it are
+            // not there to be picked.
+            let hidden = if parts_shown {
+                Vec::new()
+            } else {
+                document.hidden_surface_triangles()
+            };
             let pointer = response
                 .hover_pos()
                 .filter(|_| !response.dragged())
@@ -3548,6 +3562,7 @@ impl App {
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
                     view_size,
                     cuts: &view_cuts,
+                    hidden: &hidden,
                 });
             let tool = (self.mode == Mode::Ridges).then_some(self.tool);
             match tool {
@@ -3636,6 +3651,7 @@ impl App {
                                     position: local(end),
                                     view_size,
                                     cuts: &[],
+                                    hidden: &hidden,
                                 };
                                 let seen = pick_patches_in_rect(
                                     document.mesh(),
@@ -3734,6 +3750,7 @@ impl App {
                                 position: local(end),
                                 view_size,
                                 cuts: &[],
+                                hidden: &hidden,
                             };
                             if patches {
                                 let seen = if pickable {

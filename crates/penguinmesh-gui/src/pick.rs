@@ -27,6 +27,10 @@ pub struct Pointer<'a> {
     /// Planes that the view is cut at: what lies on the side of one that
     /// goes is not drawn, and is not under the pointer.
     pub cuts: &'a [Cut],
+    /// The triangles of the mesh that are not drawn although their part is
+    /// shown, as the faces of a patch hidden in the surface mesh: they are
+    /// not under the pointer, and hide nothing. Empty if there are none.
+    pub hidden: &'a [bool],
 }
 
 impl Pointer<'_> {
@@ -36,6 +40,16 @@ impl Pointer<'_> {
             .map(|(pixel, _)| pixel)
     }
 
+    /// How far a triangle of the mesh is drawn: 0 if it is not, 1 if
+    /// nothing shows through it.
+    fn opacity(&self, mesh: &TriMesh, triangle: usize) -> f32 {
+        if self.hidden.get(triangle) == Some(&true) {
+            0.0
+        } else {
+            self.scene.face_opacity(mesh, triangle)
+        }
+    }
+
     /// Whether nothing of the surface lies between the camera and `point`.
     fn sees(&self, mesh: &TriMesh, point: DVec3) -> bool {
         let eye = self.scene.origin + self.camera.eye().as_dvec3();
@@ -43,7 +57,7 @@ impl Pointer<'_> {
         let direction = (point - eye) / distance;
         // The point lies on the surface, so the ray reaches the surface there
         // at the latest; anything clearly nearer hides it.
-        nearest_hit(mesh, self.scene, eye, direction)
+        nearest_hit(mesh, self.scene, self.hidden, eye, direction)
             .is_none_or(|hit| hit > distance * (1.0 - 2e-3))
     }
 }
@@ -199,7 +213,7 @@ pub fn pick_patches_in_rect(
     let mut depth = vec![f32::INFINITY; columns * rows];
     let mut front = vec![u32::MAX; columns * rows];
     for (t, triangle) in mesh.triangles.iter().enumerate() {
-        if pointer.scene.face_opacity(mesh, t) <= 0.0 {
+        if pointer.opacity(mesh, t) <= 0.0 {
             continue;
         }
         let projected: Option<Vec<(Vec2, f32)>> = triangle
@@ -300,9 +314,15 @@ fn first_visible(
 
 /// Distance along a ray to the nearest triangle of an opaque part that it
 /// hits: hidden and see-through parts hide nothing.
-fn nearest_hit(mesh: &TriMesh, scene: &Scene, origin: DVec3, direction: DVec3) -> Option<f64> {
+fn nearest_hit(
+    mesh: &TriMesh,
+    scene: &Scene,
+    hidden: &[bool],
+    origin: DVec3,
+    direction: DVec3,
+) -> Option<f64> {
     first_hit(mesh, origin, direction, &[], |t| {
-        scene.face_opacity(mesh, t) >= 1.0
+        hidden.get(t) != Some(&true) && scene.face_opacity(mesh, t) >= 1.0
     })
     .map(|(distance, _)| distance)
 }
@@ -315,7 +335,7 @@ pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
     first_hit(mesh, eye, direction, pointer.cuts, |t| {
-        pointer.scene.face_opacity(mesh, t) > 0.0
+        pointer.opacity(mesh, t) > 0.0
     })
     .map(|(_, t)| t)
 }
@@ -336,7 +356,7 @@ pub fn pick_place(
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
     let (distance, t) = first_hit(mesh, eye, direction, pointer.cuts, |t| {
-        pointer.scene.face_opacity(mesh, t) > 0.0
+        pointer.opacity(mesh, t) > 0.0
     })?;
     let at = eye + distance * direction;
     if !snap {
@@ -386,7 +406,7 @@ pub fn pick_distance(mesh: &TriMesh, pointer: &Pointer) -> Option<f64> {
         .ray(pointer.position, pointer.view_size)
         .as_dvec3();
     first_hit(mesh, eye, direction, pointer.cuts, |t| {
-        pointer.scene.face_opacity(mesh, t) > 0.0
+        pointer.opacity(mesh, t) > 0.0
     })
     .map(|(distance, _)| distance)
 }
@@ -493,6 +513,7 @@ mod tests {
                 position,
                 view_size: SIZE,
                 cuts: &[],
+                hidden: &[],
             }
         }
     }
@@ -502,25 +523,62 @@ mod tests {
         let mesh = cube();
         let graph = extract_ridges(&mesh, &RidgeOptions::default());
         let everything = Scene::new(&mesh, &graph, Vec::new());
-        let hit = nearest_hit(&mesh, &everything, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z);
+        let hit = nearest_hit(
+            &mesh,
+            &everything,
+            &[],
+            DVec3::new(0.3, 0.4, 5.0),
+            -DVec3::Z,
+        );
         assert_eq!(hit, Some(4.0));
         assert_eq!(
-            nearest_hit(&mesh, &everything, DVec3::new(3.0, 0.4, 5.0), -DVec3::Z),
+            nearest_hit(
+                &mesh,
+                &everything,
+                &[],
+                DVec3::new(3.0, 0.4, 5.0),
+                -DVec3::Z
+            ),
             None
         );
         // A hidden part hides nothing, nor does a see-through one.
         let hidden = Scene::new(&mesh, &graph, vec![0.0; 8]);
         assert_eq!(
-            nearest_hit(&mesh, &hidden, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
+            nearest_hit(&mesh, &hidden, &[], DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
             None
         );
         let glass = Scene::new(&mesh, &graph, vec![0.3; 8]);
         assert_eq!(
-            nearest_hit(&mesh, &glass, DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
+            nearest_hit(&mesh, &glass, &[], DVec3::new(0.3, 0.4, 5.0), -DVec3::Z),
             None
         );
         assert_eq!(glass.transparent.len(), 12 * 3);
         assert!(glass.surface.is_empty());
+    }
+
+    // The faces of a patch that is hidden in the surface mesh are not
+    // under the pointer: a click there goes to what is seen through them,
+    // and a rectangle does not take the patch.
+    #[test]
+    fn a_patch_that_is_not_drawn_is_not_picked() {
+        let f = Fixture::new();
+        // The face x = 1 is seen from the default view.
+        let middle = [1.0, 0.5, 0.5];
+        let seen = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
+        let patch = f.graph.triangle_patch[seen];
+        assert!(f.mesh.corners(seen).iter().all(|c| c[0] == 1.0));
+        let hidden: Vec<bool> = f.graph.triangle_patch.iter().map(|&p| p == patch).collect();
+        let pointer = Pointer {
+            hidden: &hidden,
+            ..f.pointer_at(middle)
+        };
+        let behind = pick_triangle(&f.mesh, &pointer).expect("the face behind");
+        assert_ne!(f.graph.triangle_patch[behind], patch);
+        assert!(pick_distance(&f.mesh, &pointer) > pick_distance(&f.mesh, &f.pointer_at(middle)));
+        let all = pick_patches_in_rect(&f.mesh, &f.graph, &pointer, Vec2::ZERO, SIZE);
+        assert!(!all.contains(&(patch as usize)), "{all:?}");
+        // The face behind it is seen now.
+        assert!(all.contains(&(f.graph.triangle_patch[behind] as usize)));
     }
 
     #[test]
