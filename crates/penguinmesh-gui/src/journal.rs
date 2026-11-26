@@ -30,6 +30,8 @@ struct Inner {
     /// A setting that is still being changed: only its last value is
     /// written, once something else is done.
     pending: Option<(String, String)>,
+    /// What is noted while someone listens (see [`Journal::listen`]).
+    heard: Option<Vec<String>>,
 }
 
 impl Journal {
@@ -128,13 +130,41 @@ impl Journal {
             inner.flush_pending();
             for line in text.lines() {
                 inner.line(&format!("{}  # {line}", clock(now())));
+                if let Some(heard) = &mut inner.heard {
+                    heard.push(line.to_string());
+                }
             }
         });
     }
 
+    /// Begin to keep what is noted from now on, the results and the
+    /// errors, for [`Journal::heard`] to give: so that who asked for
+    /// something can be told what came of it, in the words of the log. A
+    /// log that writes nothing can be listened to all the same.
+    pub fn listen(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.heard = Some(Vec::new());
+        }
+    }
+
+    /// What was noted since [`Journal::listen`], which goes on.
+    pub fn heard(&self) -> Vec<String> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        inner.heard.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Keep what is noted no longer.
+    pub fn listen_no_more(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.heard = None;
+        }
+    }
+
     fn write(&self, what: impl FnOnce(&mut Inner)) {
         if let Ok(mut inner) = self.inner.lock()
-            && inner.file.is_some()
+            && (inner.file.is_some() || inner.heard.is_some())
         {
             what(&mut inner);
         }
@@ -241,6 +271,12 @@ fn remove_old_logs(folder: &Path) {
     for old in &logs[..excess] {
         let _ = std::fs::remove_file(old);
     }
+}
+
+/// The time now as a date and a time of day (UTC), as the log begins
+/// with.
+pub fn stamp_now() -> String {
+    stamp(now())
 }
 
 fn now() -> u64 {

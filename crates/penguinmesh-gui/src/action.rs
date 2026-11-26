@@ -23,7 +23,8 @@ use crate::journal::{quoted, quoted_path};
 pub enum Action {
     /// Open a project or a surface file.
     Open(PathBuf),
-    /// Add surface files as parts, their ridges detected with these angles.
+    /// Add surface files as parts, without ridges; the angles are those of
+    /// the next detection.
     Import {
         feature_angle: f64,
         corner_angle: f64,
@@ -332,6 +333,348 @@ impl fmt::Display for Action {
             ExportPart(part, path) => write!(f, "export-part {part} {}", quoted_path(path)),
         }
     }
+}
+
+/// A kind of action as it is told to who writes lines by hand, or to an
+/// AI client (`docs/mcp-interface.md`, 4.6).
+pub struct Told {
+    /// The word a line begins with.
+    pub name: &'static str,
+    /// What follows the word.
+    pub takes: &'static str,
+    pub does: &'static str,
+    /// A line that is read.
+    pub example: &'static str,
+}
+
+/// The kinds of action, in the order of the steps of the work. Those that
+/// read or write a project or export a mesh are left out: they are not
+/// taken over the connection for AI clients (`docs/mcp-interface.md`,
+/// 4.7).
+///
+/// In what follows a word: RIDGES is the numbers of ridges with commas
+/// between them (`3,4`); PART the position of a part in the list of
+/// parts, from 0; PATCHES is patches as PART:TRIANGLE with commas between
+/// them (`0:4,1:74`), each a part and a triangle of its own surface that
+/// lies in the patch; X,Y,Z three numbers with commas.
+pub fn told() -> Vec<Told> {
+    let told = |name, takes, does, example| Told {
+        name,
+        takes,
+        does,
+        example,
+    };
+    vec![
+        told(
+            "import",
+            "FEATURE_ANGLE CORNER_ANGLE FILE...",
+            "Add surface files (.stl, .obj, .vtk, .vtp) as parts, without ridges. The angles, \
+             in degrees, are those the window offers for the next `detect`, which finds the \
+             ridges of all parts anew.",
+            "import 30 45 /work/wing.stl",
+        ),
+        told(
+            "add-box",
+            "X,Y,Z X,Y,Z",
+            "Add a box as a part, by its corners with the smallest and the largest coordinates.",
+            "add-box -1,-1,-1 2,1,1",
+        ),
+        told(
+            "add-sphere",
+            "X,Y,Z RADIUS [SUBDIVISIONS]",
+            "Add a sphere as a part, by its centre and radius; SUBDIVISIONS tells how finely \
+             its surface is divided.",
+            "add-sphere 0,0,0 5 3",
+        ),
+        told(
+            "set-box",
+            "PART X,Y,Z X,Y,Z",
+            "Give a box other corners.",
+            "set-box 1 -2,-1,-1 4,1,1",
+        ),
+        told(
+            "set-sphere",
+            "PART X,Y,Z RADIUS [SUBDIVISIONS]",
+            "Give a sphere another centre, radius or division.",
+            "set-sphere 1 0,0,0 8 3",
+        ),
+        told(
+            "set-file",
+            "PART FILE",
+            "Read the surface of an imported part from another file.",
+            "set-file 0 /work/wing-v2.stl",
+        ),
+        told(
+            "remove-part",
+            "PART",
+            "Remove a part with its ridges.",
+            "remove-part 2",
+        ),
+        told(
+            "restore-part",
+            "PART",
+            "Read an imported part again from the file it came from: what was cut off or \
+             removed is back, its ridges and the settings of its patches are gone.",
+            "restore-part 0",
+        ),
+        told(
+            "duplicate-part",
+            "PART",
+            "Add a copy of a part at the same place.",
+            "duplicate-part 0",
+        ),
+        told(
+            "rename-part",
+            "PART NAME",
+            "Name a part.",
+            "rename-part 1 'far field'",
+        ),
+        told(
+            "part-transform",
+            "PART X,Y,Z X,Y,Z X,Y,Z",
+            "Place a part: scale factors along x, y and z (a negative one mirrors), then \
+             rotations about x, y and z in degrees, then a translation.",
+            "part-transform 0 1,1,1 0,0,90 0.5,0,0",
+        ),
+        told(
+            "part-mesh-size",
+            "PART SIZE|none",
+            "The target edge length on the ridges and in the faces of a part; none for the \
+             size of the project (segment-size).",
+            "part-mesh-size 1 0.5",
+        ),
+        told(
+            "part-curved",
+            "PART true|false",
+            "Whether the surface mesh goes onto the curved surface through the points of the \
+             part, on all its patches, or stays on its triangles.",
+            "part-curved 0 true",
+        ),
+        told(
+            "patches-curved",
+            "true|false PATCHES",
+            "The same for single patches.",
+            "patches-curved true 0:4,0:77",
+        ),
+        told(
+            "part-visible",
+            "PART true|false",
+            "Show or hide a part. A hidden part is meshed all the same. Not a step to undo.",
+            "part-visible 1 false",
+        ),
+        told(
+            "part-opacity",
+            "PART OPACITY",
+            "Let what is behind a part show through it: 1 hides it, less lets it show. Not a \
+             step to undo.",
+            "part-opacity 1 0.3",
+        ),
+        told(
+            "remove-connected-faces",
+            "PATCHES",
+            "Remove from parts the faces connected across shared edges to the triangles given \
+             (as PART:TRIANGLE).",
+            "remove-connected-faces 0:12",
+        ),
+        told(
+            "cut",
+            "x|y|z AT above|below",
+            "Cut all parts at the plane across an axis at a coordinate, and keep the side \
+             above it or below.",
+            "cut x 0 above",
+        ),
+        told(
+            "fill-borders",
+            "all|BORDERS",
+            "Close borders of the surface with faces, as a new part: those of the numbers given \
+             (`query` borders lists them), or all that lie in a plane across an axis.",
+            "fill-borders all",
+        ),
+        told(
+            "knife",
+            "PART X,Y,Z / dX,Y,Z dX,Y,Z ...",
+            "Cut a line into the faces of a part that are seen under it from the position \
+             X,Y,Z, without taking anything away: the part gets points along the line, joined \
+             by edges, for ridges to run through. After every `/` comes a straight piece of \
+             the line, as directions of sight from that position, each `d` followed by three \
+             numbers; two or more a piece. The window writes more after a direction: the place \
+             it was taken to.",
+            "knife 0 0.5,0.5,9 / d-0.4,-0.2,-8 d0.4,0.1,-8",
+        ),
+        told(
+            "knife-through",
+            "PART X,Y,Z / dX,Y,Z dX,Y,Z ...",
+            "The same, cut into all of the part under the line, behind what is seen as well: a \
+             line across a body goes all round it. One piece, which holds the corners of the \
+             line.",
+            "knife-through 0 0.5,0.5,9 / d-2,-0.2,-8 d2,0.1,-8",
+        ),
+        told(
+            "detect",
+            "FEATURE_ANGLE CORNER_ANGLE",
+            "Find the ridges of all parts anew, in place of those there are: edges where the \
+             surface folds by more than FEATURE_ANGLE degrees, split where they turn by more \
+             than CORNER_ANGLE.",
+            "detect 30 45",
+        ),
+        told("clear-ridges", "", "Remove all ridges.", "clear-ridges"),
+        told(
+            "add-ridge",
+            "POINTS",
+            "Make a path of points of the surface a ridge: the indices of the points, with \
+             commas, each joined to the next by an edge.",
+            "add-ridge 12,40,41,97",
+        ),
+        told(
+            "delete-ridges",
+            "RIDGES JOIN_ANGLE",
+            "Remove ridges. Ridges left end to end are joined if they turn by less than \
+             JOIN_ANGLE degrees.",
+            "delete-ridges 5 45",
+        ),
+        told(
+            "name-ridge",
+            "RIDGE NAME",
+            "Name a ridge; '' takes the name away.",
+            "name-ridge 2 'inlet rim'",
+        ),
+        told(
+            "segment-size",
+            "SIZE",
+            "The target length of the segments of ridges, for all that have no rule of their own.",
+            "segment-size 0.04",
+        ),
+        told(
+            "ridge-segments",
+            "RIDGES COUNT",
+            "Divide ridges into this many segments.",
+            "ridge-segments 3,4 12",
+        ),
+        told(
+            "ridge-size",
+            "RIDGES SIZE",
+            "Divide ridges into segments of this length.",
+            "ridge-size 3,4 0.01",
+        ),
+        told(
+            "ridge-growth",
+            "RIDGES RATIO",
+            "Let the segments of ridges grow along them: the length of the last divided by \
+             that of the first, in the direction of the ridge.",
+            "ridge-growth 3 2",
+        ),
+        told(
+            "reset-ridges",
+            "RIDGES",
+            "Take the rules of ridges away: they follow the size of the project or of their \
+             part again.",
+            "reset-ridges 3,4",
+        ),
+        told(
+            "lock-ridges",
+            "RIDGES",
+            "Keep the division of ridges as it is when sizes change.",
+            "lock-ridges 3",
+        ),
+        told(
+            "unlock-ridges",
+            "RIDGES",
+            "Let it follow again.",
+            "unlock-ridges 3",
+        ),
+        told(
+            "curve-ridges",
+            "RIDGES",
+            "Make ridges curves through their points, on which their grid points are put.",
+            "curve-ridges 3,4",
+        ),
+        told(
+            "straighten-ridges",
+            "RIDGES",
+            "Leave ridges the lines of edges they are.",
+            "straighten-ridges 3,4",
+        ),
+        told(
+            "ridge-layers",
+            "RIDGE:SIDE,... FIRST_HEIGHT GROWTH LAYERS | RIDGE:SIDE,... none",
+            "Set layers on the surface along ridges: rows of thin quadrilaterals on the patch \
+             on the left or right of a ridge (`query` ridges tells which patch that is), the \
+             first of this height, each higher than the one below by the factor GROWTH. `none` \
+             takes them away.",
+            "ridge-layers 13:left,13:right 0.0001 1.2 8",
+        ),
+        told(
+            "align-layers",
+            "RIDGES",
+            "Give the layers that end on the same end of a ridge as the layers of these ridges \
+             the same first height and growth as theirs.",
+            "align-layers 18",
+        ),
+        told(
+            "ridge-fans",
+            "RIDGES PARTS|none",
+            "Give ridges that fold outwards between two patches with layers of the volume mesh \
+             a fan of so many parts, or take their fans away.",
+            "ridge-fans 13,16 3",
+        ),
+        told(
+            "patch-method",
+            "PART TRIANGLE triangles|structured-quads|quad-dominant",
+            "How the faces of the patch that holds a triangle of a part are made.",
+            "patch-method 0 3804 structured-quads",
+        ),
+        told(
+            "patch-methods",
+            "triangles|structured-quads|quad-dominant PATCHES",
+            "The same for several patches, as one step.",
+            "patch-methods quad-dominant 0:4,1:74",
+        ),
+        told(
+            "patch-layers",
+            "PATCHES FIRST_HEIGHT GROWTH LAYERS | PATCHES none",
+            "Set layers of the volume mesh on patches: prisms and hexahedra that grow in \
+             height away from them. Where they end at a ridge, the patch across it needs \
+             layers along the ridge with the same first height and growth and as many layers \
+             or more (ridge-layers). `none` takes them away. The layers are made at once: what \
+             is noted tells whether they can be made as set.",
+            "patch-layers 0:0,0:77 0.0001 1.2 5",
+        ),
+        told(
+            "generate-surface",
+            "MAX_SIZE GROWTH [QUAD_QUALITY]",
+            "Generate the surface mesh: MAX_SIZE is the largest edge length inside the patches, \
+             GROWTH how fast the edge length may grow away from the ridges (the increase in \
+             length per unit of distance), QUAD_QUALITY the least angle quality of a \
+             quadrilateral in quad-dominant patches. It is waited for, and so are the \
+             layers of the volume mesh, which are made again on the new surface mesh. Not a \
+             step to undo: `undo` after it takes back the step before it.",
+            "generate-surface 0.2 0.25 0.5",
+        ),
+        told(
+            "cancel-surface",
+            "",
+            "Stop generating the surface mesh.",
+            "cancel-surface",
+        ),
+        told(
+            "generate-volume",
+            "MAX_SIZE|none GROWTH",
+            "Generate the volume mesh in the region enclosed by the surface mesh, which must be \
+             there: MAX_SIZE is the largest edge length inside (none: as coarse as the \
+             coarsest part of the surface mesh), GROWTH how fast the edge length may grow away \
+             from the surface. It is waited for. Not a step to undo: `undo` after it takes back the \
+             step before it.",
+            "generate-volume none 0.25",
+        ),
+        told(
+            "cancel-volume",
+            "",
+            "Stop generating the volume mesh.",
+            "cancel-volume",
+        ),
+        told("undo", "", "Take back the last step.", "undo"),
+        told("redo", "", "Do again the step that was taken back.", "redo"),
+    ]
 }
 
 /// The words of a line; a word in single quotes may hold blanks, and
@@ -703,6 +1046,27 @@ impl std::str::FromStr for Action {
 mod tests {
     use super::*;
 
+    // `docs/mcp-interface.md`, 4.6: every example that is told is read,
+    // and begins with the word it is told under.
+    #[test]
+    fn every_example_that_is_told_is_read() {
+        let told = told();
+        for kind in &told {
+            let action: Action = kind
+                .example
+                .parse()
+                .unwrap_or_else(|e| panic!("{}: {e}", kind.example));
+            let word = kind.example.split_whitespace().next().unwrap();
+            assert_eq!(word, kind.name);
+            // Written again, it begins with the same word.
+            assert!(action.to_string().starts_with(kind.name), "{action}");
+        }
+        let mut names: Vec<&str> = told.iter().map(|kind| kind.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), told.len(), "a word is told twice");
+    }
+
     #[test]
     fn every_action_reads_back_as_it_was_written() {
         use Action::*;
@@ -876,8 +1240,14 @@ mod tests {
             actions.push(AddShape(shape.clone()));
             actions.push(SetShape(4, shape));
         }
+        // Every kind of action is told to who writes lines, but for those
+        // that are not taken over the connection for AI clients.
+        let told: Vec<&str> = told().iter().map(|kind| kind.name).collect();
         for action in actions {
             let line = action.to_string();
+            let word = line.split_whitespace().next().unwrap();
+            let refused = penguinmesh_mcp::tools::REFUSED.contains(&word);
+            assert!(told.contains(&word) != refused, "{word}");
             assert_eq!(line.parse::<Action>(), Ok(action), "{line}");
         }
     }

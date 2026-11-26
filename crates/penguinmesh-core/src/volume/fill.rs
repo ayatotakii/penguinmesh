@@ -16,8 +16,8 @@ use super::recover::{Surface, recover};
 use super::refine::Refiner;
 use super::work::{WorkMesh, face_key};
 use crate::math::{Vec3, norm, sub};
-use crate::surface::Quads;
 use crate::surface::size_field::SizeField;
+use crate::surface::{MOST_PLACES, Quads};
 use crate::{Error, TriMesh};
 
 /// Tetrahedra that fill a region. Every tetrahedron is positive (see
@@ -485,6 +485,18 @@ pub struct VolumeCheck {
     pub pyramids: Option<PyramidCheck>,
     /// The layers, when the mesh has them (theory: layers 7.2).
     pub layers: Option<LayerCheck>,
+    /// Where to look for what is counted above.
+    pub places: VolumePlaces,
+}
+
+/// Where in a volume mesh to look for what its check counts: positions
+/// for turning a view to, at most [`MOST_PLACES`] of a kind.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct VolumePlaces {
+    /// The middle of the tetrahedron with the smallest dihedral angle.
+    pub min_dihedral: Option<Vec3>,
+    /// The middles of the tetrahedra that are not positive (V2).
+    pub inverted: Vec<Vec3>,
 }
 
 /// What was measured on the layers of a volume mesh (theory: layers 7.2).
@@ -627,12 +639,23 @@ pub fn check_volume_with_quads(
             _ => open_faces += 1,
         }
     }
-    let inverted = (0..mesh.tets.len())
+    let centre = |t: usize| {
+        let [a, b, c, d] = mesh.corners(t);
+        [0, 1, 2].map(|k| 0.25 * (a[k] + b[k] + c[k] + d[k]))
+    };
+    let inverted: Vec<usize> = (0..mesh.tets.len())
         .filter(|&t| {
             let [a, b, c, d] = mesh.corners(t);
             orient(a, b, c, d) != Ordering::Greater
         })
-        .count();
+        .collect();
+    let mut places = VolumePlaces {
+        min_dihedral: None,
+        inverted: (inverted.iter().take(MOST_PLACES))
+            .map(|&t| centre(t))
+            .collect(),
+    };
+    let inverted = inverted.len();
     let mut depths = mesh.depth.clone();
     depths.sort_unstable();
     depths.dedup();
@@ -640,6 +663,9 @@ pub fn check_volume_with_quads(
     for t in 0..mesh.tets.len() {
         let corners = mesh.corners(t);
         for angle in tet_dihedral_angles_deg(&corners) {
+            if angle < min_angle {
+                places.min_dihedral = Some(centre(t));
+            }
             min_angle = min_angle.min(angle);
             max_angle = max_angle.max(angle);
         }
@@ -772,6 +798,7 @@ pub fn check_volume_with_quads(
         min_mean_ratio: min_ratio,
         pyramids,
         layers: None,
+        places,
     }
 }
 
@@ -860,6 +887,26 @@ mod tests {
         assert!((check.volume - 1.0).abs() < 1e-12);
         assert_eq!(check.depths, [1]);
         assert_eq!(check.added_points, 0);
+        // Where to look: the tetrahedron with the smallest dihedral angle
+        // is one of the mesh, and none is turned inside out.
+        let at = check.places.min_dihedral.unwrap();
+        let middle = |t: usize| {
+            let [a, b, c, d] = mesh.corners(t);
+            [0, 1, 2].map(|k| 0.25 * (a[k] + b[k] + c[k] + d[k]))
+        };
+        let worst = (0..mesh.tets.len()).find(|&t| middle(t) == at).unwrap();
+        let angles = tet_dihedral_angles_deg(&mesh.corners(worst));
+        let least = angles.into_iter().fold(f64::INFINITY, f64::min);
+        assert_eq!(least, check.min_dihedral_deg);
+        assert!(check.places.inverted.is_empty());
+
+        // A tetrahedron with two corners exchanged is turned inside out,
+        // and is told where it is.
+        let mut wrong = mesh.clone();
+        wrong.tets[3].swap(0, 1);
+        let check = check_volume(&surface, &wrong, &VolumeOptions::default());
+        assert_eq!(check.inverted, 1);
+        assert_eq!(check.places.inverted, [middle(3)]);
     }
 
     #[test]

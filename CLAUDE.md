@@ -8,13 +8,14 @@ PenguinMesh: AI時代の次世代メッシャーを目指す、非構造メッ�
 - `docs/ARCHITECTURE.md` — 層の構成、パイプライン、データ
 - `docs/ROADMAP.md` — 現在の段階と完了条件
 - `docs/adr/` — 設計判断とその理由
+- `docs/mcp-interface.md` — AI のクライアントがウィンドウを使うための取り決め(MCP)。`penguinmesh-mcp` と、`penguinmesh-gui` の接続の部分は、これを実装したもの(ADR 0020)
 - `docs/theory/` — 理論マニュアル。本ツールの理論と計算手法のソースで、コードはこれを実装したもの(ADR 0005)
 - `CONTRIBUTING.md` — ブランチ運用、コミットメッセージ(Conventional Commits)、バージョン(SemVer)の規約
 
 ## コマンド
 
 ```
-cargo build                 # 実行ファイルは target/debug/pmesh と pmesh-gui
+cargo build                 # 実行ファイルは target/debug/pmesh、pmesh-gui、pmesh-mcp
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt

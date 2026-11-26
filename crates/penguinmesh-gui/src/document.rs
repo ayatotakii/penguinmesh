@@ -684,6 +684,13 @@ impl Document {
             .collect()
     }
 
+    /// The patches hidden in the surface mesh, by their keys: the part and
+    /// a triangle of its own surface that lies in the patch.
+    pub fn hidden_surface_patches(&self) -> Vec<(usize, u32)> {
+        let known = |&&(part, t): &&(usize, u32)| self.patch_of_key(part, t).is_some();
+        self.hidden_patches.iter().filter(known).copied().collect()
+    }
+
     /// For every triangle of the parts, whether it lies in a patch that is
     /// hidden in the surface mesh. Empty if no patch is hidden.
     pub fn hidden_surface_triangles(&self) -> Vec<bool> {
@@ -2299,6 +2306,28 @@ impl Document {
         Some((path, search.cost_to(&self.net, mesh, to)?))
     }
 
+    /// The points of the surface that are points of a part.
+    pub fn part_points(&self, part: usize) -> &[u32] {
+        self.assembly.points.get(part).map_or(&[], Vec::as_slice)
+    }
+
+    /// The point of the surface nearest to a position; with `part`, among
+    /// the points of that part. Of points equally near, the one with the
+    /// smallest index.
+    pub fn point_near(&self, position: [f64; 3], part: Option<usize>) -> Option<u32> {
+        let points = &self.assembly.mesh.points;
+        let position = glam::DVec3::from(position);
+        let away =
+            |&point: &u32| glam::DVec3::from(points[point as usize]).distance_squared(position);
+        let nearest = |among: &mut dyn Iterator<Item = u32>| {
+            among.min_by(|a, b| away(a).total_cmp(&away(b)).then(a.cmp(b)))
+        };
+        match part {
+            Some(part) => nearest(&mut self.assembly.points.get(part)?.iter().copied()),
+            None => nearest(&mut (0..points.len() as u32)),
+        }
+    }
+
     /// The line a ridge through the mesh edge `a`-`b` would take, run on
     /// from both its ends until it meets a ridge or itself, or turns by more
     /// than the corner angle; with `magnet` it keeps to the creases it meets
@@ -2329,6 +2358,50 @@ impl Document {
 
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
+    }
+
+    /// The patch that holds a triangle of a part's own surface: the key
+    /// patches are told by in the log (ADR 0011).
+    pub fn patch_of_key(&self, part: usize, triangle: u32) -> Option<usize> {
+        self.assembly.patch_of_key(&self.graph, part, triangle)
+    }
+
+    /// How many steps can be undone, and how many done again.
+    pub fn undo_steps(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
+
+    /// The corners, ridges and patches in numbers, as `pmesh ridges
+    /// --json` prints them for the project: the ridges with their layers,
+    /// the patches with their settings and whether they can be a
+    /// structured grid.
+    pub fn ridges_report(&self) -> RidgeReport {
+        let mut report = self.info.clone();
+        report.set_layers(self.ridges());
+        let obstacles: Vec<Option<String>> = (0..self.graph.patches.len())
+            .map(|patch| self.grid_obstacle(patch).map(str::to_string))
+            .collect();
+        report.set_grid_obstacles(&obstacles);
+        report
+    }
+
+    /// The grid points on the ridges in numbers, as `pmesh points --json`
+    /// prints them for the project: with the heights of layers where
+    /// layers end against ridges.
+    pub fn points_report(&self) -> PointsReport {
+        let size = self
+            .state
+            .project
+            .segment_size
+            .unwrap_or(self.grid_info.size);
+        describe_points(self.mesh(), self.ridges(), size, &self.layered_grid)
+    }
+
+    /// The borders of the surface of all parts in numbers, as `pmesh
+    /// project borders --json` prints them.
+    pub fn borders_report(&self) -> serde_json::Value {
+        self.assembly
+            .borders_report(&self.state.project, &self.borders)
     }
 
     pub fn can_redo(&self) -> bool {
@@ -2458,8 +2531,8 @@ impl Document {
         true
     }
 
-    /// Add surface files as parts, with ridges detected by the current
-    /// angles. This can be undone. Returns the names of the new parts.
+    /// Add surface files as parts, without ridges. This can be undone.
+    /// Returns the names of the new parts.
     pub fn import(&mut self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
         self.journal.action(&Action::Import {
             feature_angle: self.feature_angle,

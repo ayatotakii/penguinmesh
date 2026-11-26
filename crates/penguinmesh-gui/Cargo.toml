@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 penguinmesh-core.workspace = true
+penguinmesh-mcp.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 clap.workspace = true
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "x11", "wayland"] }
@@ -18,3 +19,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 png = "0.18"
 pollster = "1"
 rfd = "0.18"
+serde_json.workspace = true
+# The token of the connection for AI clients comes from the random numbers
+# of the system.
+getrandom = "0.3"

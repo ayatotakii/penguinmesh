@@ -55,6 +55,28 @@ pub struct SurfaceCheck {
     /// The measures of the layers, if there are any (theory: layers 5.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<LayerCheck>,
+    /// Where to look for what is counted above.
+    pub places: SurfacePlaces,
+}
+
+/// The most places that a check tells of one kind of thing: the first so
+/// many in the order of the mesh. The counts tell how many there are.
+pub const MOST_PLACES: usize = 10;
+
+/// Where on a surface mesh to look for what its check counts: positions
+/// for turning a view to, at most [`MOST_PLACES`] of a kind.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfacePlaces {
+    /// The middle of the triangle with the smallest angle, if triangles
+    /// were measured.
+    pub min_angle: Option<Vec3>,
+    /// The middles of the edges at which the mesh is folded back (R5).
+    pub folds: Vec<Vec3>,
+    /// The middles of triangles that cut another (R5), one of each pair.
+    pub self_intersections: Vec<Vec3>,
+    /// The middles of the quadrilaterals, of patches and of layers, with a
+    /// corner whose Jacobian is not positive.
+    pub not_convex: Vec<Vec3>,
 }
 
 /// Measurements of the layers along ridges (theory: layers 5.2).
@@ -331,6 +353,7 @@ pub fn check_surface(
         }
     }
     let (mut min_angle, mut angle_sum, mut min_shape) = (f64::INFINITY, 0.0, f64::INFINITY);
+    let mut worst_triangle = None;
     let mut in_quad = vec![0usize; out.points.len()];
     let mut in_triangle = vec![false; out.points.len()];
     let (mut triangle_faces, mut measured) = (0, 0);
@@ -353,6 +376,9 @@ pub fn check_surface(
             Face::Triangle(t) => {
                 let corners = out.corners(t as usize);
                 let angle = triangle_min_angle_deg(&corners);
+                if angle < min_angle {
+                    worst_triangle = Some(centre(&corners));
+                }
                 min_angle = min_angle.min(angle);
                 angle_sum += angle;
                 min_shape = min_shape.min(triangle_shape(&corners));
@@ -399,6 +425,32 @@ pub fn check_surface(
         check
     });
 
+    // A patch that is folded in the input may be folded in the mesh: only
+    // the others are looked at (guide 5.2, R5).
+    let input_folds = folds_by_patch(mesh, &graph.triangle_patch, graph.patches.len());
+    let folds: Vec<EdgeKey> = fold_edges(out, &result.triangle_patch)
+        .into_iter()
+        .filter(|&(patch, _)| input_folds[patch as usize] == 0)
+        .map(|(_, edge)| edge)
+        .collect();
+    let cutting = cutting_pairs(out);
+    let point = |v: u32| out.points[v as usize];
+    let places = SurfacePlaces {
+        min_angle: worst_triangle,
+        folds: (folds.iter().take(MOST_PLACES))
+            .map(|&(a, b)| midpoint(point(a), point(b)))
+            .collect(),
+        self_intersections: (cutting.iter().take(MOST_PLACES))
+            .map(|pair| centre(&out.corners(pair[0] as usize)))
+            .collect(),
+        not_convex: (result.quads.corners.iter())
+            .map(|quad| quad.map(point))
+            .filter(|corners| !quad_corners_positive(corners))
+            .take(MOST_PLACES)
+            .map(|corners| centre(&corners))
+            .collect(),
+    };
+
     SurfaceCheck {
         points: out.points.len(),
         triangles: triangle_faces,
@@ -416,20 +468,11 @@ pub fn check_surface(
         max_size_ratio: if max_ratio == 0.0 { 1.0 } else { max_ratio },
         manifold,
         oriented,
-        self_intersections: self_intersections(out),
-        folds: {
-            // A patch that is folded in the input may be folded in the
-            // mesh: only the others are looked at (guide 5.2, R5).
-            let input = folds_by_patch(mesh, &graph.triangle_patch, graph.patches.len());
-            folds_by_patch(out, &result.triangle_patch, graph.patches.len())
-                .iter()
-                .zip(&input)
-                .filter(|&(_, &of_input)| of_input == 0)
-                .map(|(&of_mesh, _)| of_mesh)
-                .sum()
-        },
+        self_intersections: cutting.len(),
+        folds: folds.len(),
         quads,
         layers: check_layers(result),
+        places,
     }
 }
 
@@ -546,6 +589,16 @@ fn check_quads(
 /// between two patches, on a border, or with more than two triangles is
 /// not counted.
 pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) -> Vec<usize> {
+    let mut folds = vec![0; patches];
+    for (patch, _) in fold_edges(mesh, triangle_patch) {
+        folds[patch as usize] += 1;
+    }
+    folds
+}
+
+/// The edges at which the surface is folded back, each with its patch, in
+/// the order of their ends (see [`folds_by_patch`]).
+fn fold_edges(mesh: &TriMesh, triangle_patch: &[u32]) -> Vec<(u32, EdgeKey)> {
     // The sides of the triangles, sorted so that the two sides at an edge
     // come together; each with its triangle and its direction.
     let mut sides: Vec<(EdgeKey, bool, u32)> = Vec::with_capacity(3 * mesh.triangles.len());
@@ -560,9 +613,9 @@ pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) ->
         let [a, b, c] = mesh.corners(t as usize);
         cross(sub(b, a), sub(c, a))
     };
-    let mut folds = vec![0; patches];
+    let mut folds = Vec::new();
     for pair in sides.chunk_by(|x, y| x.0 == y.0) {
-        let [(_, forward, t), (_, other_forward, u)] = *pair else {
+        let [(edge, forward, t), (_, other_forward, u)] = *pair else {
             continue;
         };
         let patch = triangle_patch[t as usize];
@@ -574,7 +627,7 @@ pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) ->
         let same_sense = forward != other_forward;
         let along = dot(normal(t), normal(u));
         if (same_sense && along < 0.0) || (!same_sense && along > 0.0) {
-            folds[patch as usize] += 1;
+            folds.push((patch, edge));
         }
     }
     folds
@@ -582,13 +635,23 @@ pub fn folds_by_patch(mesh: &TriMesh, triangle_patch: &[u32], patches: usize) ->
 /// Number of pairs of triangles that have no point in common and cut each
 /// other.
 pub fn self_intersections(mesh: &TriMesh) -> usize {
+    cutting_pairs(mesh).len()
+}
+
+/// Those pairs, in a fixed order.
+fn cutting_pairs(mesh: &TriMesh) -> Vec<[u32; 2]> {
     near_pairs(mesh, |s, t| {
         let touching = mesh.triangles[s]
             .iter()
             .any(|v| mesh.triangles[t].contains(v));
         !touching && triangles_cut(&mesh.corners(s), &mesh.corners(t))
     })
-    .len()
+}
+
+/// The mean of the corners of a face.
+fn centre<const N: usize>(corners: &[Vec3; N]) -> Vec3 {
+    let sum = corners.iter().fold([0.0; 3], |sum, &p| add(sum, p));
+    scale(sum, 1.0 / N as f64)
 }
 
 /// The pairs of triangles that meet anywhere but in the corners and edges

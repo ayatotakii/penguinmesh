@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub use check::{
-    DominantCheck, LayerCheck, QuadCheck, SurfaceCheck, check_surface, intersecting_triangles,
-    self_intersections,
+    DominantCheck, LayerCheck, MOST_PLACES, QuadCheck, SurfaceCheck, SurfacePlaces, check_surface,
+    intersecting_triangles, self_intersections,
 };
 use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
@@ -1587,6 +1587,57 @@ mod tests {
                     .collect();
                 assert_eq!(placed, grid.points);
             }
+        }
+    }
+
+    // What a check counts, it tells the place of: the triangle with the
+    // smallest angle, and the edges at which the mesh is folded back.
+    #[test]
+    fn a_check_tells_where_to_look() {
+        use crate::quality::triangle_min_angle_deg;
+        let case = case(cube(), 0.2);
+        let (mut result, check) = case.run();
+        assert_eq!(check.folds, 0);
+        assert!(check.places.folds.is_empty());
+        assert!(check.places.self_intersections.is_empty());
+        assert!(check.places.not_convex.is_empty());
+        let near = |p: Vec3, q: Vec3| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-12);
+        let middle = |mesh: &TriMesh, t: usize| {
+            let c = mesh.corners(t);
+            [0, 1, 2].map(|k| (c[0][k] + c[1][k] + c[2][k]) / 3.0)
+        };
+        let at = check.places.min_angle.unwrap();
+        let worst = (0..result.mesh.triangles.len())
+            .find(|&t| near(middle(&result.mesh, t), at))
+            .unwrap();
+        let angle = triangle_min_angle_deg(&result.mesh.corners(worst));
+        assert_eq!(angle, check.min_angle_deg);
+
+        // A point inside the face z = 1 is pushed across its neighbours:
+        // the mesh is folded there, at edges of that face.
+        let on_ridge: Vec<u32> = result.ridge_points.concat();
+        let inside = (0..result.mesh.points.len())
+            .find(|&v| result.mesh.points[v][2] == 1.0 && !on_ridge.contains(&(v as u32)))
+            .unwrap();
+        let moved = &mut result.mesh.points[inside];
+        moved[0] += if moved[0] < 0.5 { 0.45 } else { -0.45 };
+        let check = check_surface(&case.mesh, &case.graph, &case.grid, &case.options, &result);
+        assert!(check.folds > 0);
+        let places = &check.places.folds;
+        assert_eq!(places.len(), check.folds.min(MOST_PLACES));
+        let edge_middles: Vec<Vec3> = (result.mesh.triangles.iter())
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| {
+                let (p, q) = (
+                    result.mesh.points[a as usize],
+                    result.mesh.points[b as usize],
+                );
+                [0, 1, 2].map(|k| 0.5 * (p[k] + q[k]))
+            })
+            .collect();
+        for &place in places {
+            assert_eq!(place[2], 1.0);
+            assert!(edge_middles.iter().any(|&middle| near(middle, place)));
         }
     }
 

@@ -381,6 +381,43 @@ impl Assembly {
             .map(|&(_, own)| own)
     }
 
+    /// The borders of the assembled surface in numbers, as `pmesh project
+    /// borders --json` prints them: for each its number, how many edges
+    /// it has, the plane across an axis it lies in, the box around it,
+    /// and the names of the parts it runs along.
+    pub fn borders_report(&self, project: &Project, borders: &[Border]) -> serde_json::Value {
+        let list: Vec<_> = borders
+            .iter()
+            .enumerate()
+            .map(|(number, border)| {
+                let mut parts: Vec<usize> = border
+                    .edges
+                    .iter()
+                    .flat_map(|&(a, b)| self.parts_of_edge(a, b))
+                    .collect();
+                parts.sort_unstable();
+                parts.dedup();
+                let names: Vec<&str> = parts
+                    .iter()
+                    .map(|&part| project.parts[part].name.as_str())
+                    .collect();
+                let (min, max) = border.bounds(&self.mesh);
+                const AXES: [&str; 3] = ["x", "y", "z"];
+                serde_json::json!({
+                    "border": number,
+                    "edges": border.edges.len(),
+                    "plane": border.plane.map(|(axis, at)| serde_json::json!({
+                        "axis": AXES[axis],
+                        "at": at,
+                    })),
+                    "bounds": { "min": min, "max": max },
+                    "parts": names,
+                })
+            })
+            .collect();
+        serde_json::Value::Array(list)
+    }
+
     /// The parts that have the edge between two points of the assembled
     /// surface, in ascending order: more than one along a joined edge.
     pub fn parts_of_edge(&self, a: u32, b: u32) -> Vec<usize> {
@@ -616,6 +653,32 @@ impl Default for Project {
 }
 
 impl Project {
+    /// The parts in numbers, as `pmesh project list --json` prints them:
+    /// for each its position in the list, its name, where it comes from,
+    /// whether it is shown, its mesh size, how it is placed, and how many
+    /// points, triangles and ridges it has.
+    pub fn parts_report(&self) -> serde_json::Value {
+        let parts: Vec<_> = self
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(number, part)| {
+                serde_json::json!({
+                    "number": number,
+                    "name": part.name,
+                    "source": part.source,
+                    "visible": part.visible,
+                    "mesh_size": part.mesh_size,
+                    "transform": part.transform,
+                    "points": part.geometry.points,
+                    "triangles": part.geometry.triangles,
+                    "ridges": part.ridges.len(),
+                })
+            })
+            .collect();
+        serde_json::Value::Array(parts)
+    }
+
     pub fn new() -> Self {
         Project {
             version: PROJECT_VERSION,

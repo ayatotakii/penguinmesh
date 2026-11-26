@@ -1899,11 +1899,21 @@ dependencies = [
  "bytemuck",
  "clap",
  "eframe",
+ "getrandom 0.3.4",
  "glam",
  "penguinmesh-core",
+ "penguinmesh-mcp",
  "png",
  "pollster",
  "rfd",
+ "serde_json",
+]
+
+[[package]]
+name = "penguinmesh-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

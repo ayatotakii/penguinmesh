@@ -1,5 +1,6 @@
 //! `pmesh-gui`: the PenguinMesh window.
 
+mod act;
 mod action;
 mod app;
 mod camera;
@@ -9,12 +10,14 @@ mod headless;
 mod icons;
 mod journal;
 mod knife_tool;
+mod listen;
 mod messages;
 mod pick;
 mod renderer;
 mod replay;
 mod scene;
 mod stroke;
+mod tell;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +62,11 @@ struct Args {
     /// Write no log of what is done in the window, for this run.
     #[arg(long)]
     no_log: bool,
+    /// Start with the connection for AI clients switched on, as File › AI
+    /// connection does: an AI client can then work on the window through
+    /// pmesh-mcp, the MCP server of PenguinMesh.
+    #[arg(long)]
+    mcp: bool,
     /// Open the window at this step of the work: geometry, ridges, surface
     /// or volume.
     #[arg(long, value_name = "STEP", value_parser = parse_step)]
@@ -247,7 +255,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .with_drags(&drags)
                 .with_view_cuts(&args.view_cut)
-                .with_knife(args.knife.as_deref()),
+                .with_knife(args.knife.as_deref())
+                .with_ai(args.mcp),
             ))
         }),
     )?;

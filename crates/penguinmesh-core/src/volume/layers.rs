@@ -14,7 +14,7 @@ use super::predicates::orient;
 use super::pyramids::{fill_with_quads_watched, triangle_sides};
 use super::quality::tet_volume;
 use crate::math::{Vec3, cross, dot, norm, sub};
-use crate::surface::{Face, LayerSetting, Quads, SurfaceMesh, intersecting_triangles};
+use crate::surface::{Face, LayerSetting, MOST_PLACES, Quads, SurfaceMesh, intersecting_triangles};
 use crate::{Error, TriMesh};
 
 /// `ε_t` (layers 8.9): the tilts are found when no residual of their
@@ -336,6 +336,8 @@ pub struct LayerDefects {
     /// tetrahedra and pyramids, each by its place after the numbers of
     /// those before.
     pub turned: Vec<u32>,
+    /// The middle of the first of them, for looking at it.
+    pub first_turned: Option<Vec3>,
     /// Sides of cells that neither another cell shares nor the surface
     /// has, by their corners.
     pub open_sides: Vec<Vec<u32>>,
@@ -394,9 +396,13 @@ impl LayerDefects {
             ));
         }
         if !self.turned.is_empty() {
+            let first = match self.first_turned {
+                Some(at) => format!(" (first: at {at:?})"),
+                None => String::new(),
+            };
             lines.push(format!(
                 "{} elements are turned inside out: the layers are too thick for the shape \
-                 there, or for the edges of the surface",
+                 there, or for the edges of the surface{first}",
                 self.turned.len()
             ));
         }
@@ -2803,6 +2809,16 @@ pub fn make_layers_watched(
             pair.map(|t| outer.mesh.triangles[t as usize].map(|v| outer.number[v as usize]))
         })
         .collect();
+    let first_turned = built.turned.first().map(|&cell| {
+        cell_centre(
+            &built.points,
+            &built.prisms,
+            &built.hexahedra,
+            &built.tets,
+            &built.pyramids,
+            cell,
+        )
+    });
     Ok(Layers {
         points: built.points,
         prisms: built.prisms,
@@ -2817,6 +2833,7 @@ pub fn make_layers_watched(
             no_fans: built.no_fans,
             no_curve: built.no_curve,
             turned: built.turned,
+            first_turned,
             open_sides: outer.sides.clone(),
             cuts,
             not_closed,
@@ -2825,7 +2842,122 @@ pub fn make_layers_watched(
     })
 }
 
+/// The mean of the corners of a cell of the layers, by its number: prisms
+/// first, then hexahedra, tetrahedra and pyramids.
+fn cell_centre(
+    points: &[Vec3],
+    prisms: &[[u32; 6]],
+    hexahedra: &[[u32; 8]],
+    tets: &[[u32; 4]],
+    pyramids: &[[u32; 5]],
+    cell: u32,
+) -> Vec3 {
+    let mean = |corners: &[u32]| {
+        let mut sum = [0.0; 3];
+        for &v in corners {
+            for (sum, x) in sum.iter_mut().zip(points[v as usize]) {
+                *sum += x;
+            }
+        }
+        sum.map(|x| x / corners.len() as f64)
+    };
+    let cell = cell as usize;
+    let (after_prisms, after_hexahedra) = (prisms.len(), prisms.len() + hexahedra.len());
+    if cell < after_prisms {
+        mean(&prisms[cell])
+    } else if cell < after_hexahedra {
+        mean(&hexahedra[cell - after_prisms])
+    } else if cell < after_hexahedra + tets.len() {
+        mean(&tets[cell - after_hexahedra])
+    } else {
+        mean(&pyramids[cell - after_hexahedra - tets.len()])
+    }
+}
+
 impl Layers {
+    /// The layers in numbers, as `pmesh layers --json` prints them: how
+    /// many points and cells of each kind, the least scaled Jacobian, why
+    /// they cannot be made as set with places to look at (at most
+    /// [`MOST_PLACES`] of a kind), and the ridges that could have a fan.
+    /// `patch` names a patch.
+    pub fn report(&self, patch: &dyn Fn(u32) -> String) -> serde_json::Value {
+        use serde_json::json;
+        let defects = &self.defects;
+        let at = |v: u32| self.points[v as usize];
+        let centre = |cell: u32| {
+            let (prisms, hexahedra) = (&self.prisms, &self.hexahedra);
+            cell_centre(
+                &self.points,
+                prisms,
+                hexahedra,
+                &self.tets,
+                &self.pyramids,
+                cell,
+            )
+        };
+        let first = MOST_PLACES;
+        let places = json!({
+            "points_without_curve":
+                defects.no_curve.iter().take(first).map(|&v| at(v)).collect::<Vec<_>>(),
+            "turned": defects.turned.iter().take(first).map(|&c| centre(c)).collect::<Vec<_>>(),
+            "open_sides":
+                defects.open_sides.iter().take(first).map(|side| at(side[0])).collect::<Vec<_>>(),
+            "cuts": defects.cuts.iter().take(first).map(|pair| at(pair[0][0])).collect::<Vec<_>>(),
+        });
+        let bands: Vec<_> = defects
+            .missing_bands
+            .iter()
+            .map(|band| {
+                json!({
+                    "ridge": band.ridge_id,
+                    "patch": band.patch,
+                    "for_patch": band.for_patch,
+                    "first_height": band.setting.first_height,
+                    "growth": band.setting.growth,
+                    "layers": band.setting.layers,
+                    "why": band.why,
+                })
+            })
+            .collect();
+        let no_fans: Vec<_> = defects
+            .no_fans
+            .iter()
+            .map(|fan| json!({ "ridge": fan.ridge_id, "why": fan.why }))
+            .collect();
+        let candidates: Vec<_> = self
+            .fan_candidates
+            .iter()
+            .map(|offer| {
+                json!({
+                    "ridge": offer.ridge_id,
+                    "fold_deg": offer.fold_deg,
+                    "parts": offer.parts,
+                    "needed": offer.needed,
+                })
+            })
+            .collect();
+        json!({
+            "points": self.points.len(),
+            "prisms": self.prisms.len(),
+            "hexahedra": self.hexahedra.len(),
+            "tetrahedra": self.tets.len(),
+            "pyramids": self.pyramids.len(),
+            "min_scaled_jacobian": self.min_scaled_jacobian(),
+            "defects": {
+                "missing_bands": bands,
+                "no_fans": no_fans,
+                "points_without_curve": defects.no_curve.len(),
+                "turned": defects.turned.len(),
+                "open_sides": defects.open_sides.len(),
+                "cuts": defects.cuts.len(),
+                "not_closed": defects.not_closed,
+                "places": places,
+            },
+            "fan_candidates": candidates,
+            "messages": defects.describe(&self.points, patch),
+        })
+    }
+
     /// The least scaled Jacobian of the cells (layers 7.2), if there are
     /// any.
     pub fn min_scaled_jacobian(&self) -> Option<f64> {
@@ -4001,8 +4133,24 @@ mod tests {
                 .iter()
                 .all(|&cell| (cell as usize) < made.prisms.len())
         );
+        // Where the first of them is, is told: it is the middle of that
+        // cell, and the report gives it first among the places.
+        let first = made.prisms[made.defects.turned[0] as usize];
+        let mut middle = [0.0; 3];
+        for v in first {
+            for (sum, x) in middle.iter_mut().zip(made.points[v as usize]) {
+                *sum += x / 6.0;
+            }
+        }
+        let told = made.defects.first_turned.unwrap();
+        assert!(norm(sub(told, middle)) < 1e-12, "{told:?} {middle:?}");
+        let report = made.report(&|patch| format!("patch {patch}"));
+        let places = report["defects"]["places"]["turned"].as_array().unwrap();
+        assert_eq!(places.len(), made.defects.turned.len().min(MOST_PLACES));
+        assert_eq!(places[0], serde_json::json!(told));
         let error = case.fill().map(|_| ()).unwrap_err().to_string();
         assert!(error.contains("turned inside out"), "{error}");
+        assert!(error.contains("(first: at "), "{error}");
     }
 
     // Layers 8.1: layers without defects are filled in two steps as in

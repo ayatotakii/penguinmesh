@@ -1,5 +1,7 @@
 //! The window: panels, the 3D view and the tools that act in it.
 
+mod serve;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -278,6 +280,12 @@ pub struct App {
     view: Option<View>,
     /// Where what is done in the window is written down (ADR 0010).
     journal: Journal,
+    /// The connection for AI clients, while it is switched on (ADR 0020).
+    ai: Option<serve::Ai>,
+    /// The connection is to be switched on with the next frame.
+    ai_wanted: bool,
+    /// Where the 3D view lay in the window in the last frame, in points.
+    view_rect: Option<egui::Rect>,
     /// Debug: write the window to this file once it has settled, then quit.
     capture: Option<Capture>,
     frames: u32,
@@ -348,6 +356,9 @@ impl App {
             marks_version: 0,
             view: None,
             journal,
+            ai: None,
+            ai_wanted: false,
+            view_rect: None,
             capture: capture.map(|path| Capture {
                 path,
                 done: Arc::default(),
@@ -1080,6 +1091,21 @@ impl App {
                         ui.close();
                         self.message = format!("Copied {}", log.display());
                     }
+                }
+                ui.separator();
+                let mut on = self.ai_on();
+                if ui
+                    .checkbox(&mut on, "AI connection")
+                    .on_hover_text(
+                        "Let an AI client work on this window through pmesh-mcp, the MCP \
+                         server of PenguinMesh: it can look at the window, read the numbers \
+                         of the project and change the project. What it changes can be \
+                         undone and is written to the log; it cannot open, save or export \
+                         files. Only programs of this computer that you run can connect.",
+                    )
+                    .changed()
+                {
+                    self.switch_ai(ui.ctx(), on);
                 }
                 ui.separator();
                 // The path can also be typed or pasted; Enter opens it.
@@ -2765,23 +2791,7 @@ impl App {
                             if self.show_fewer {
                                 self.show_surface = true;
                                 self.surface_hidden = false;
-                                let scene = &generated.scene;
-                                let local: Vec<glam::Vec3> =
-                                    fewer.iter().map(|&p| scene.to_local(p)).collect();
-                                let (low, high) = local.iter().fold(
-                                    (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)),
-                                    |(low, high), &p| (low.min(p), high.max(p)),
-                                );
-                                let radius = (0.5 * (high - low).length()).max(0.05 * scene.radius);
-                                let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
-                                self.camera = Camera::fit_to(
-                                    scene.radius,
-                                    scene.origin,
-                                    scene.origin + (0.5 * (low + high)).as_dvec3(),
-                                    radius,
-                                );
-                                self.camera.yaw = yaw;
-                                self.camera.pitch = pitch;
+                                self.camera = turned_to(&self.camera, &generated.scene, &fewer);
                             }
                         }
                     });
@@ -3363,6 +3373,14 @@ impl App {
                 ui.weak(format!(
                     "{hint}Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
                 ));
+                // The connection for AI clients, while it is switched on.
+                if let Some(ai) = &self.ai {
+                    ui.separator();
+                    ui.label(ai.status()).on_hover_text(
+                        "An AI client can work on this window through pmesh-mcp. \
+                         File › AI connection switches it off.",
+                    );
+                }
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(&self.message).truncate());
@@ -3381,6 +3399,7 @@ impl App {
             self.camera.origin = document.scene.origin;
         }
         let rect = ui.available_rect_before_wrap();
+        self.view_rect = Some(rect);
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if self.document.is_none() {
             ui.painter().text(
@@ -4310,6 +4329,9 @@ impl eframe::App for App {
         // A surface mesh generated in the background arrives here.
         if let Some(document) = &mut self.document {
             if let Some(outcome) = document.poll_surface() {
+                if let Some(ai) = &mut self.ai {
+                    ai.surface_came(&outcome);
+                }
                 match outcome {
                     Ok(()) => {
                         self.show_surface = true;
@@ -4335,6 +4357,9 @@ impl eframe::App for App {
                 }
             }
             if let Some(outcome) = document.poll_volume() {
+                if let Some(ai) = &mut self.ai {
+                    ai.volume_came(&outcome);
+                }
                 match outcome {
                     Ok(()) => {
                         // The surface mesh stays as it is shown: its
@@ -4370,6 +4395,9 @@ impl eframe::App for App {
                 self.show_volume = false;
             }
         }
+        // What AI clients asked for is done here, between two frames, as
+        // what the person at the window asks for is done below.
+        self.serve_ai(ui.ctx());
         self.shortcuts(ui);
         // The ridge list sets this again while the pointer is over a row.
         if self.tool == Tool::Select {
@@ -4716,6 +4744,26 @@ fn fewer_places(generated: &Generated) -> Vec<[f64; 3]> {
         .iter()
         .flat_map(|side| side.fewer.iter().copied())
         .collect()
+}
+
+/// The camera turned to places of a scene, looking the way it looks:
+/// they fill the view, but no closer than a twentieth of the scene.
+fn turned_to(camera: &Camera, scene: &crate::scene::Scene, places: &[[f64; 3]]) -> Camera {
+    let local: Vec<glam::Vec3> = places.iter().map(|&p| scene.to_local(p)).collect();
+    let (low, high) = local.iter().fold(
+        (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)),
+        |(low, high), &p| (low.min(p), high.max(p)),
+    );
+    let radius = (0.5 * (high - low).length()).max(0.05 * scene.radius);
+    let mut turned = Camera::fit_to(
+        scene.radius,
+        scene.origin,
+        scene.origin + (0.5 * (low + high)).as_dvec3(),
+        radius,
+    );
+    turned.yaw = camera.yaw;
+    turned.pitch = camera.pitch;
+    turned
 }
 
 /// The name of a way to make the faces of a patch, in the outliner.

@@ -1137,41 +1137,7 @@ fn run(cli: Cli) -> Result<()> {
             let defects = &layers.defects;
             let lines = defects.describe(&layers.points, &name);
             if json {
-                let report = serde_json::json!({
-                    "points": layers.points.len(),
-                    "prisms": layers.prisms.len(),
-                    "hexahedra": layers.hexahedra.len(),
-                    "tetrahedra": layers.tets.len(),
-                    "pyramids": layers.pyramids.len(),
-                    "min_scaled_jacobian": layers.min_scaled_jacobian(),
-                    "defects": {
-                        "missing_bands": defects.missing_bands.iter().map(|band| serde_json::json!({
-                            "ridge": band.ridge_id,
-                            "patch": band.patch,
-                            "for_patch": band.for_patch,
-                            "first_height": band.setting.first_height,
-                            "growth": band.setting.growth,
-                            "layers": band.setting.layers,
-                            "why": band.why,
-                        })).collect::<Vec<_>>(),
-                        "no_fans": defects.no_fans.iter().map(|fan| serde_json::json!({
-                            "ridge": fan.ridge_id,
-                            "why": fan.why,
-                        })).collect::<Vec<_>>(),
-                        "points_without_curve": defects.no_curve.len(),
-                        "turned": defects.turned.len(),
-                        "open_sides": defects.open_sides.len(),
-                        "cuts": defects.cuts.len(),
-                        "not_closed": defects.not_closed,
-                    },
-                    "fan_candidates": layers.fan_candidates.iter().map(|offer| serde_json::json!({
-                        "ridge": offer.ridge_id,
-                        "fold_deg": offer.fold_deg,
-                        "parts": offer.parts,
-                        "needed": offer.needed,
-                    })).collect::<Vec<_>>(),
-                    "messages": lines,
-                });
+                let report = layers.report(&name);
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{}", file.display());
@@ -1406,8 +1372,21 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
     println!("  ridge points kept   {}", yes(c.ridge_points_kept));
     println!("  manifold            {}", yes(c.manifold));
     println!("  oriented            {}", yes(c.oriented));
-    println!("  self-intersections  {}", c.self_intersections);
-    println!("  folds               {}", c.folds);
+    // With what is counted, the first place to look at.
+    let first = |places: &[[f64; 3]]| match places.first() {
+        Some([x, y, z]) => format!("  (first at {x} {y} {z})"),
+        None => String::new(),
+    };
+    println!(
+        "  self-intersections  {}{}",
+        c.self_intersections,
+        first(&c.places.self_intersections)
+    );
+    println!(
+        "  folds               {}{}",
+        c.folds,
+        first(&c.places.folds)
+    );
     println!();
     println!("quality");
     println!(
@@ -1426,9 +1405,10 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
         println!("quadrilaterals      {}", q.quads);
         println!("  required");
         println!(
-            "    all corners convex  {} ({} not)",
+            "    all corners convex  {} ({} not){}",
             yes(q.not_convex == 0),
-            q.not_convex
+            q.not_convex,
+            first(&c.places.not_convex)
         );
         println!("  quality              min      mean");
         println!(
@@ -1863,7 +1843,6 @@ struct PartListing<'a> {
     visible: bool,
     mesh_size: Option<f64>,
     transform: &'a Transform,
-    points: usize,
     triangles: usize,
     ridges: usize,
 }
@@ -1976,28 +1955,12 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     visible: part.visible,
                     mesh_size: part.mesh_size,
                     transform: &part.transform,
-                    points: part.geometry.points,
                     triangles: part.geometry.triangles,
                     ridges: part.ridges.len(),
                 })
                 .collect();
             if json {
-                let parts: Vec<serde_json::Value> = listing
-                    .iter()
-                    .map(|part| {
-                        serde_json::json!({
-                            "number": part.number,
-                            "name": part.name,
-                            "source": part.source,
-                            "visible": part.visible,
-                            "mesh_size": part.mesh_size,
-                            "transform": part.transform,
-                            "points": part.points,
-                            "triangles": part.triangles,
-                            "ridges": part.ridges,
-                        })
-                    })
-                    .collect();
+                let parts = project.parts_report();
                 println!("{}", serde_json::to_string_pretty(&parts)?);
             } else {
                 print_parts(&path, &project, &listing);
@@ -2374,23 +2337,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 names.collect()
             };
             if json {
-                let list: Vec<_> = borders
-                    .iter()
-                    .enumerate()
-                    .map(|(number, border)| {
-                        let (min, max) = border.bounds(&assembly.mesh);
-                        serde_json::json!({
-                            "border": number,
-                            "edges": border.edges.len(),
-                            "plane": border.plane.map(|(axis, at)| serde_json::json!({
-                                "axis": AXES[axis],
-                                "at": at,
-                            })),
-                            "bounds": { "min": min, "max": max },
-                            "parts": parts(border),
-                        })
-                    })
-                    .collect();
+                let list = assembly.borders_report(&project, &borders);
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
                 println!("file     {}", path.display());

@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 penguinmesh-core = { path = "crates/penguinmesh-core" }
+penguinmesh-mcp = { path = "crates/penguinmesh-mcp" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a number read back from a file is the number that was written,

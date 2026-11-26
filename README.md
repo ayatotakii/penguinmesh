@@ -14,7 +14,7 @@ Install [Rust](https://www.rust-lang.org/tools/install), then:
 cargo build --release
 ```
 
-The executables are `target/release/pmesh` (command line) and `target/release/pmesh-gui` (window).
+The executables are `target/release/pmesh` (command line), `target/release/pmesh-gui` (window) and `target/release/pmesh-mcp` (the MCP server through which an AI client works on the window).
 
 ## Usage
 
@@ -130,6 +130,8 @@ pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
 pmesh surface case.pmesh.json --max-size 0.3 --json
 ```
 
+The report of `pmesh surface` tells, with every count of folds and of faces that cut each other, the first place to look at; with `--json` it gives the first ten of each and the middle of the triangle with the smallest angle (`places`).
+
 Surfaces are written as `.vtk` (with the quality of every triangle as cell data; binary unless `--ascii` is given), `.obj` or `.stl`. A generated mesh is written only where `-o` says: it is not saved with the project, which holds the settings it is made from. A part is written out with:
 
 ```
@@ -191,7 +193,7 @@ pmesh volume surface.vtk -o volume.vtk
 pmesh volume surface.vtk --max-size 0.3 --growth 0.2 --json
 ```
 
-The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality.
+The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality. With `--json` it also gives places to look at (`places`): the middle of the tetrahedron with the smallest dihedral angle, and of the first ten that are inverted.
 
 Parts of the work run on every processor; `--threads` sets how many to use. The mesh is the same whatever the number.
 
@@ -234,6 +236,44 @@ In the window, the layers are set in the Volume step, under *Layers*: click patc
 
 In the window, **Generate** under *Volume mesh* fills the region enclosed by the generated surface mesh, in the background; the panel tells what is being done and how many tetrahedra there are so far, and **Cancel** stops it. The volume mesh is shown clipped along whole cells at a plane: under *Clip*, *X*, *Y* and *Z* set the plane straight across an axis, *Flip* keeps the other side, the slider sets the place (the coordinate, or the normal and the distance, is shown below it), and *Opacity* lets what lies behind show through. With *Plane in the view* the plane is drawn in the 3D view, with a stem along its normal: drag the plane or the stem to move it along the normal (seen along the normal, up pushes it away and down pulls it nearer), drag the knob at the end of the stem to tilt it about the foot of the stem, and double-click the knob to keep the other side. A tilted plane sets itself straight along an axis within a few degrees of one, and the stem then takes the colour of that axis. Where the plane lies under the pointer, a drag moves it instead of drawing a selection rectangle; untick *Plane in the view* to select patches there. A click on *Volume mesh* in the outliner shows the volume mesh and makes its plane the one that *Clip* sets. With the eye of the surface mesh open in the outliner, the faces of the surface mesh are drawn with it, where their faces lie on each other too; it stays as it is when the volume mesh is made. The axes of the model are drawn in a corner of the 3D view. The colour of a tetrahedron tells its smallest dihedral angle (red near 0°, yellow at 30°, green from 70°); pyramids are drawn with the tetrahedra, their bases as quadrilaterals, in the colour of the smallest angle between their faces. Prisms and hexahedra of layers are drawn with them, in the colour of the angle whose sine is their scaled Jacobian. **Export…** saves it as `.vtk`.
 
+### Working on the window with an AI client (MCP)
+
+An AI client that speaks the [Model Context Protocol](https://modelcontextprotocol.io) can work on the window you have open: it sees what you see, reads the numbers of the project, and changes the project, while you watch and take over at any time.
+
+1. Tell the client to start `pmesh-mcp` as an MCP server over standard input and output. In Claude Code:
+
+   ```
+   claude mcp add penguinmesh -- /path/to/target/release/pmesh-mcp
+   ```
+
+2. In the window, switch on **File › AI connection**, or start the window with it on:
+
+   ```
+   pmesh-gui --mcp case.pmesh.json
+   ```
+
+The status bar shows *AI connection: on* while the window listens. The tools the client gets:
+
+| Tool | What it does |
+|---|---|
+| `state` | The state of the window in brief: the project, the step shown, whether the meshes are there and up to date, what is selected, the messages shown |
+| `query` | The values of the parts, ridges, grid points on the ridges, patches, layers, meshes or borders, as `pmesh ... --json` prints them, with the places of the worst element and of what is wrong (folds, elements turned inside out) |
+| `screenshot` | A picture of the window, or of the 3D view alone |
+| `pick` | What is at a pixel of that picture, or at several pixels at once: the part, the patch, the position, the point, the mesh edge and the ridge there |
+| `show` | Changes what is looked at: the step, the selection, the camera, what is drawn, the eyes of patches and layers, the plane the volume mesh or the layers are cut open at, the opacity of the cells, and the planes the view of the parts is cut at |
+| `actions` | Lists the lines `act` takes |
+| `act` | Does actions on the project, one line each, in the words of the log of the session (`segment-size 0.04`, `ridge-segments 3,4 12`, `generate-surface 0.2 0.25 0.5`) |
+| `line` | Finds the points for a new ridge, as the **Draw** and **Extend** tools do: a path through given points or positions, or the line through a mesh edge. `act` with `add-ridge` makes them a ridge |
+| `geometry` | The surface of all parts in numbers, points and triangles, all of it or what lies in a box or belongs to a part, for finding by computation where a ridge should run. A long answer is for a program of the AI client to ask for and read |
+| `stop` | Stops the surface mesh or the volume mesh being generated, as **Cancel** in the window does |
+
+- Every line `act` does is a step you can undo, and is written to the log of the session, after a comment that it came over the AI connection. Generating a mesh is waited for; **Cancel** in the window or the tool `stop` stops it. A client that gives up waiting for an answer does not stop it: the mesh is generated to its end, and the client can look at it afterwards.
+- The client cannot open, save or export files: that stays with you.
+- The window listens on this computer only (127.0.0.1), on a port the system chooses, and takes a connection only with a token it makes anew every time the connection is switched on. The port and the token are written to a file that only you can read (`$XDG_RUNTIME_DIR/penguinmesh/`), where `pmesh-mcp` finds them. The file goes when the connection is switched off or the window is closed.
+- With more than one window listening, start the server for one of them: `pmesh-mcp --window PID`, with the number of the process of the window.
+
+`pmesh-mcp` answers the revisions 2025-11-25 and 2026-07-28 of the protocol. What is exchanged is laid down in [docs/mcp-interface.md](docs/mcp-interface.md) (in Japanese).
+
 ## Documentation
 
 The design documents are in Japanese for now.
@@ -243,6 +283,7 @@ The design documents are in Japanese for now.
 - [Theory guide: surface meshing with quadrilaterals](docs/theory/quad-surface-meshing.md): structured grids of quadrilaterals on patches
 - [Theory guide: layers](docs/theory/layers.md): layers along ridges on the surface, and layers of prisms and hexahedra in the volume mesh
 - [ARCHITECTURE](docs/ARCHITECTURE.md): design
+- [MCP interface](docs/mcp-interface.md): what `pmesh-mcp` and the window exchange, and the tools an AI client gets
 - [ROADMAP](docs/ROADMAP.md): milestones
 - [CONTRIBUTING](CONTRIBUTING.md): commit, versioning and branch rules
 

@@ -31,7 +31,31 @@ pub struct Messages {
     kept: Vec<Kept>,
 }
 
+impl Entry {
+    /// What it is about.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// What it tells, in full.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 impl Messages {
+    /// The errors and the warnings that are kept, oldest first, as an AI
+    /// client is told of them: the kind, what it is about, and the text.
+    pub fn kept(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
+        self.kept.iter().map(|kept| {
+            serde_json::json!({
+                "kind": if kept.error { "error" } else { "warning" },
+                "about": kept.entry.title,
+                "text": kept.entry.text,
+            })
+        })
+    }
+
     /// Keep a failure of something done, in place of an earlier failure of
     /// the same. Returns the line for the status bar.
     pub fn fail(&mut self, title: impl Into<String>, text: impl Into<String>) -> String {
