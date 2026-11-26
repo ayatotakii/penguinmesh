@@ -1216,6 +1216,77 @@ fn the_surface_of_a_volume_mesh_comes_in_as_a_part() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// The guide of the hierarchical grid, 5.5: a ball with cubes inside, asked
+// for at the command or set in the project; the report is that of the
+// same mesh either way, and without them there are tetrahedra only.
+#[test]
+fn a_volume_mesh_can_have_cubes_inside() {
+    let dir = workdir("cubes");
+    ok(&["project", "new", "p.pmesh.json"], &dir);
+    ok(
+        &[
+            "project",
+            "add-sphere",
+            "p.pmesh.json",
+            "--center",
+            "0,0,0",
+            "--radius",
+            "1",
+        ],
+        &dir,
+    );
+    ok(&["project", "set", "p.pmesh.json", "--size", "0.2"], &dir);
+    let report =
+        |args: &[&str]| -> serde_json::Value { serde_json::from_str(&ok(args, &dir)).unwrap() };
+    let plain = report(&["volume", "p.pmesh.json", "--json"]);
+    assert!(plain["layers"].is_null(), "{plain}");
+    let asked = report(&[
+        "volume",
+        "p.pmesh.json",
+        "--cubes",
+        "--json",
+        "-o",
+        "cubes.vtk",
+    ]);
+    // The cubes are told apart from the layers, of which there are none
+    // (G11), with what must hold of them (G2, G4, G9).
+    let cubes = &asked["cubes"];
+    assert!(cubes["cubes"].as_u64().unwrap() > 20, "{asked}");
+    assert_eq!(asked["layers"]["hexahedra"], 0);
+    assert_eq!(asked["layers"]["prisms"], 0);
+    assert_eq!(asked["layers"]["faces_wrong"], 0);
+    assert_eq!(cubes["inverted"], 0);
+    assert_eq!(cubes["not_on_lattice"], 0);
+    assert_eq!(cubes["angles_outside"], 0);
+    let share = cubes["share_of_volume"].as_f64().unwrap();
+    assert!(share > 0.0 && share < 1.0, "{share}");
+    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 45.0 - 1e-9);
+    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 120.0 + 1e-9);
+    assert!(plain["cubes"].is_null(), "{plain}");
+    assert!(asked["tetrahedra"].as_u64().unwrap() < plain["tetrahedra"].as_u64().unwrap());
+    // The file has the cubes as hexahedra.
+    let info = report(&["info", "cubes.vtk", "--json"]);
+    assert_eq!(info["triangles"], plain_surface_triangles(&dir), "{info}");
+    ok(
+        &["project", "set", "p.pmesh.json", "--volume-cubes", "true"],
+        &dir,
+    );
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), asked);
+    ok(
+        &["project", "set", "p.pmesh.json", "--volume-cubes", "false"],
+        &dir,
+    );
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The number of triangles of the surface mesh of the project `p` there.
+fn plain_surface_triangles(dir: &PathBuf) -> u64 {
+    let report: serde_json::Value =
+        serde_json::from_str(&ok(&["surface", "p.pmesh.json", "--json"], dir)).unwrap();
+    report["triangles"].as_u64().unwrap()
+}
+
 // A ridge run on from a mesh edge: across a flat grid of 3 by 3 points,
 // from border to border; an edge of a ridge adds nothing.
 #[test]

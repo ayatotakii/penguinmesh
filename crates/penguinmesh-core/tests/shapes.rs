@@ -162,6 +162,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
     let mut quads = Vec::new();
     let mut pyramids = Vec::new();
     let mut volume_layers = Vec::new();
+    let mut cubes = Vec::new();
     let mut dominant = Vec::new();
     let mut layers = Vec::new();
     let mut exact = Vec::new();
@@ -606,6 +607,41 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 }
                 Err(error) => failures.push(format!("{name}: volume mesh: {error}")),
             }
+            // The same region with cubes inside (hierarchical grid 4.2):
+            // the required properties, and the same result again (G12).
+            let with_cubes = VolumeOptions {
+                cubes: true,
+                ..VolumeOptions::default()
+            };
+            match fill_with_layers(&result, &patch_layers, &fans, &with_cubes) {
+                Ok(volume) => {
+                    let check = check_volume_with_layers(&result, &volume, &with_cubes);
+                    if !check.required_hold() {
+                        failures.push(format!(
+                            "{name}: with cubes, required properties of the volume mesh do not hold: {check:?}"
+                        ));
+                    }
+                    let of_layers = check.layers.as_ref().map_or(0, |l| l.hexahedra);
+                    cubes.push(format!(
+                        "{name:<24} {:>9} {:>9} {:>9} {:>8.2} {:>8.2}",
+                        of_layers,
+                        volume.tets.len(),
+                        volume.layer_pyramids.len() + volume.pyramids.len(),
+                        check.min_dihedral_deg,
+                        check.max_dihedral_deg,
+                    ));
+                    if fill_with_layers(&result, &patch_layers, &fans, &with_cubes)
+                        .ok()
+                        .as_ref()
+                        != Some(&volume)
+                    {
+                        failures.push(format!(
+                            "{name}: with cubes, a second run gave a different volume mesh"
+                        ));
+                    }
+                }
+                Err(error) => failures.push(format!("{name}: volume mesh with cubes: {error}")),
+            }
         }
         // R6 (required): the same result again, also with one thread.
         options.threads = 1;
@@ -661,6 +697,13 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         "vol. layers", "prisms", "hexahedra", "min q_J"
     );
     for line in &volume_layers {
+        println!("{line}");
+    }
+    println!(
+        "\n{:<24} {:>9} {:>9} {:>9} {:>8} {:>8}",
+        "with cubes", "hexahedra", "tets", "pyramids", "min dih", "max dih"
+    );
+    for line in &cubes {
         println!("{line}");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

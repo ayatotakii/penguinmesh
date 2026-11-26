@@ -224,7 +224,22 @@ fn volume_failures(check: &VolumeCheck) -> Vec<&'static str> {
             out.push("layers inverted");
         }
         if layers.faces_wrong > 0 {
-            out.push("layer faces wrong");
+            out.push(if layers.prisms + layers.hexahedra > 0 {
+                "layer faces wrong"
+            } else {
+                "cube faces wrong"
+            });
+        }
+    }
+    if let Some(cubes) = &check.cubes {
+        if cubes.inverted > 0 {
+            out.push("cubes inverted");
+        }
+        if cubes.not_on_lattice > 0 {
+            out.push("cubes off the lattice");
+        }
+        if cubes.angles_outside > 0 {
+            out.push("joining angles out");
         }
     }
     if out.is_empty() {

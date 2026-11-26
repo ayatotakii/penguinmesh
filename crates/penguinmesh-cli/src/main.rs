@@ -183,6 +183,15 @@ enum Command {
         /// or 0.25.
         #[arg(long, value_name = "RATE")]
         growth: Option<f64>,
+        /// Make the inside of cubes of several sizes, along the axes, and
+        /// fill only what is left between them and the surface with
+        /// tetrahedra. The cubes are as large as the edge length allows
+        /// where they are; where two sizes meet, the larger cubes are
+        /// divided into pyramids and tetrahedra, so that all cells fit.
+        /// A project can have this set (`pmesh project set
+        /// --volume-cubes`).
+        #[arg(long)]
+        cubes: bool,
         /// Add no points inside: join the points of the surface alone.
         #[arg(long)]
         no_points: bool,
@@ -839,6 +848,11 @@ enum ProjectAction {
         /// the surface.
         #[arg(long, value_name = "RATE")]
         volume_growth: Option<f64>,
+        /// Whether the inside of the volume mesh is made of cubes of
+        /// several sizes (see `pmesh volume --cubes`), for `pmesh volume`
+        /// and the GUI.
+        #[arg(long, value_name = "true|false")]
+        volume_cubes: Option<bool>,
         /// Numbers or names of the ridges that --segments, --auto and
         /// --growth apply to.
         #[arg(long, value_name = "RIDGES", value_delimiter = ',')]
@@ -1051,6 +1065,7 @@ fn run(cli: Cli) -> Result<()> {
             file,
             max_size,
             growth,
+            cubes,
             no_points,
             no_improve,
             threads,
@@ -1078,6 +1093,7 @@ fn run(cli: Cli) -> Result<()> {
                 add_points: !no_points,
                 improve: !no_improve,
                 threads,
+                cubes: cubes || saved.as_ref().is_some_and(|p| p.volume_cubes),
             };
             // The layers first; the rest is filled when they are made as
             // they are set.
@@ -1281,9 +1297,15 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     if let Some(p) = &c.pyramids {
         println!("  pyramids     {}", p.pyramids);
     }
-    if let Some(l) = &c.layers {
+    // The layers, if there are any: a core of cubes alone has no prisms
+    // and no hexahedra of layers.
+    let layered = c.layers.as_ref().filter(|l| l.prisms + l.hexahedra > 0);
+    if let Some(l) = layered {
         println!("  prisms       {}", l.prisms);
         println!("  hexahedra    {}", l.hexahedra);
+    }
+    if let Some(cubes) = &c.cubes {
+        println!("  cubes        {}", cubes.cubes);
     }
     println!();
     println!("Required");
@@ -1302,14 +1324,20 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         );
     }
     if let Some(l) = &c.layers {
+        let fit = match (layered.is_some(), c.cubes.is_some()) {
+            (true, true) => "layers and cubes fit",
+            (false, true) => "cubes fit",
+            _ => "layers fit",
+        };
         println!(
-            "     layers fit            {} ({} faces of their elements neither shared nor kept)",
+            "     {fit:<22}{} ({} faces of their elements neither shared nor kept)",
             mark(l.faces_wrong == 0),
             l.faces_wrong
         );
     }
-    let turned =
-        c.pyramids.as_ref().map_or(0, |p| p.inverted) + c.layers.as_ref().map_or(0, |l| l.inverted);
+    let turned = c.pyramids.as_ref().map_or(0, |p| p.inverted)
+        + c.layers.as_ref().map_or(0, |l| l.inverted)
+        + c.cubes.as_ref().map_or(0, |cubes| cubes.inverted);
     println!(
         "  V2 none inverted         {} ({})",
         mark(c.inverted + turned == 0),
@@ -1329,6 +1357,20 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         mark(c.depths.iter().all(|d| d % 2 == 1)),
         c.depths
     );
+    if let Some(cubes) = &c.cubes {
+        println!(
+            "  {:<25}{} ({} not)",
+            "G2 cubes on the lattice",
+            mark(cubes.not_on_lattice == 0),
+            cubes.not_on_lattice
+        );
+        println!(
+            "  {:<25}{} ({} with an angle outside 45 to 120 degrees)",
+            "G9 joining cells",
+            mark(cubes.angles_outside == 0),
+            cubes.angles_outside
+        );
+    }
     println!();
     println!("Quality");
     println!(
@@ -1342,10 +1384,21 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
             p.min_angle_deg, p.max_angle_deg
         );
     }
-    if let Some(l) = &c.layers {
+    if let Some(l) = layered {
         println!(
             "  layers            scaled Jacobian at least {:.4}",
             l.min_scaled_jacobian
+        );
+    }
+    if let Some(cubes) = &c.cubes {
+        println!(
+            "  cubes             {:.1} % of the cells, {:.1} % of the volume",
+            100.0 * cubes.share_of_cells,
+            100.0 * cubes.share_of_volume
+        );
+        println!(
+            "  joining cells     angles {:.2} to {:.2} degrees",
+            cubes.min_angle_deg, cubes.max_angle_deg
         );
     }
     println!(
@@ -2722,6 +2775,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             volume_max_size,
             no_volume_max_size,
             volume_growth,
+            volume_cubes,
             ridge,
             segments,
             ridge_size,
@@ -2790,6 +2844,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     return Err("the growth of the volume mesh must not be negative".into());
                 }
                 project.volume_growth = Some(growth);
+            }
+            if let Some(cubes) = volume_cubes {
+                project.volume_cubes = cubes;
             }
             let mesh = &assembly.mesh;
             let mut ridges = assembly.ridges.clone();

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 360" width="1180" height="360" role="img" aria-label="遷移の葉の面の 4 つの分け方" font-family="sans-serif" font-size="13">
+<rect width="1180" height="360" fill="#ffffff"/>
+<text x="160.0" y="30" text-anchor="middle" fill="#1f2933" font-weight="bold">型 0</text>
+<text x="160.0" y="322" text-anchor="middle" fill="#1f2933">印のついた頂点がない</text>
+<polygon points="60.0,270.0 260.0,270.0 260.0,70.0 60.0,70.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="60.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="52.0" y="288.0" text-anchor="end" fill="#1f2933">p11</text>
+<circle cx="260.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="268.0" y="288.0" text-anchor="start" fill="#1f2933">p31</text>
+<circle cx="260.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="268.0" y="60.0" text-anchor="start" fill="#1f2933">p33</text>
+<circle cx="60.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="52.0" y="60.0" text-anchor="end" fill="#1f2933">p13</text>
+<text x="445.0" y="30" text-anchor="middle" fill="#1f2933" font-weight="bold">型 1</text>
+<text x="445.0" y="322" text-anchor="middle" fill="#1f2933">印のついた頂点が 1 つ(p33)</text>
+<polygon points="445.0,170.0 545.0,170.0 545.0,70.0 445.0,70.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="345.0,270.0 445.0,170.0 345.0,70.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="345.0,270.0 545.0,270.0 445.0,170.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="445.0,170.0 445.0,70.0 345.0,70.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="545.0,270.0 545.0,170.0 445.0,170.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="345.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="337.0" y="288.0" text-anchor="end" fill="#1f2933">p11</text>
+<circle cx="545.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="553.0" y="288.0" text-anchor="start" fill="#1f2933">p31</text>
+<circle cx="545.0" cy="70.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="553.0" y="60.0" text-anchor="start" fill="#1f2933">p33</text>
+<circle cx="345.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="337.0" y="60.0" text-anchor="end" fill="#1f2933">p13</text>
+<circle cx="445.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="453.0" y="162.0" text-anchor="start" fill="#1f2933">p22</text>
+<circle cx="545.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="553.0" y="162.0" text-anchor="start" fill="#1f2933">p32</text>
+<circle cx="445.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="445.0" y="60.0" text-anchor="middle" fill="#1f2933">p23</text>
+<text x="730.0" y="30" text-anchor="middle" fill="#1f2933" font-weight="bold">型 2</text>
+<text x="730.0" y="322" text-anchor="middle" fill="#1f2933">印のついた頂点が、隣り合う 2 つ(p31、p33)</text>
+<polygon points="730.0,270.0 830.0,270.0 830.0,170.0 730.0,170.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="730.0,170.0 830.0,170.0 830.0,70.0 730.0,70.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="630.0,270.0 730.0,270.0 730.0,170.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="630.0,270.0 730.0,170.0 630.0,70.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="630.0,70.0 730.0,170.0 730.0,70.0" fill="#fdf0d5" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="630.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="622.0" y="288.0" text-anchor="end" fill="#1f2933">p11</text>
+<circle cx="830.0" cy="270.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="838.0" y="288.0" text-anchor="start" fill="#1f2933">p31</text>
+<circle cx="830.0" cy="70.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="838.0" y="60.0" text-anchor="start" fill="#1f2933">p33</text>
+<circle cx="630.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="622.0" y="60.0" text-anchor="end" fill="#1f2933">p13</text>
+<circle cx="730.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="730.0" y="288.0" text-anchor="middle" fill="#1f2933">p21</text>
+<circle cx="830.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="838.0" y="162.0" text-anchor="start" fill="#1f2933">p32</text>
+<circle cx="730.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="730.0" y="60.0" text-anchor="middle" fill="#1f2933">p23</text>
+<circle cx="730.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="738.0" y="162.0" text-anchor="start" fill="#1f2933">p22</text>
+<text x="1015.0" y="30" text-anchor="middle" fill="#1f2933" font-weight="bold">型 3</text>
+<text x="1015.0" y="322" text-anchor="middle" fill="#1f2933">印のついた頂点が、対角の 2 つ、3 つ、または 4 つ</text>
+<polygon points="915.0,270.0 1015.0,270.0 1015.0,170.0 915.0,170.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="1015.0,270.0 1115.0,270.0 1115.0,170.0 1015.0,170.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="915.0,170.0 1015.0,170.0 1015.0,70.0 915.0,70.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<polygon points="1015.0,170.0 1115.0,170.0 1115.0,70.0 1015.0,70.0" fill="#e8eef7" stroke="#1f2933" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="915.0" cy="270.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="907.0" y="288.0" text-anchor="end" fill="#1f2933">p11</text>
+<circle cx="1115.0" cy="270.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="1123.0" y="288.0" text-anchor="start" fill="#1f2933">p31</text>
+<circle cx="1115.0" cy="70.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="1123.0" y="60.0" text-anchor="start" fill="#1f2933">p33</text>
+<circle cx="915.0" cy="70.0" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="907.0" y="60.0" text-anchor="end" fill="#1f2933">p13</text>
+<circle cx="1015.0" cy="270.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="1015.0" y="288.0" text-anchor="middle" fill="#1f2933">p21</text>
+<circle cx="915.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="907.0" y="162.0" text-anchor="end" fill="#1f2933">p12</text>
+<circle cx="1115.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="1123.0" y="162.0" text-anchor="start" fill="#1f2933">p32</text>
+<circle cx="1015.0" cy="70.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="1015.0" y="60.0" text-anchor="middle" fill="#1f2933">p23</text>
+<circle cx="1015.0" cy="170.0" r="3.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="1023.0" y="162.0" text-anchor="start" fill="#1f2933">p22</text>
+<circle cx="70" cy="338" r="6" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="84" y="343" fill="#1f2933">印のついた頂点(1 レベル細かい葉の頂点でもあるもの)</text>
+<rect x="470" y="330" width="16" height="16" fill="#e8eef7" stroke="#1f2933"/><text x="494" y="343" fill="#1f2933">四角形(中心と結ぶとピラミッド)</text>
+<rect x="760" y="330" width="16" height="16" fill="#fdf0d5" stroke="#1f2933"/><text x="784" y="343" fill="#1f2933">三角形(中心と結ぶと四面体)</text>
+</svg>

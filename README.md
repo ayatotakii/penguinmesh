@@ -193,6 +193,12 @@ pmesh volume surface.vtk -o volume.vtk
 pmesh volume surface.vtk --max-size 0.3 --growth 0.2 --json
 ```
 
+With `--cubes` (or `pmesh project set --volume-cubes true` for a project, *Cubes inside* in the window), the inside is made of cubes of several sizes first, along the axes: the leaves of an octree, each as large as the edge length allows where it is. The surface mesh and the layers stay as they are, and only what is left between the cubes and them is filled with tetrahedra. Where two sizes of cubes meet, the larger cubes are divided into pyramids and tetrahedra around a point in their middle, so that all cells fit and none has a point in the middle of a face or an edge of another; the angles between the faces of these cells are between 45 and 120 degrees. The report tells the cubes apart from the layers: how many there are, their share of the cells and of the volume, and the angles of the cells that join them; in the `.vtk` file they are hexahedra. The octree starts from the cube about the box of the surface; the method is in the theory manual `docs/theory/hierarchical-grid-meshing.md`.
+
+```
+pmesh volume case.pmesh.json --cubes -o volume.vtk
+```
+
 The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality. With `--json` it also gives places to look at (`places`): the middle of the tetrahedron with the smallest dihedral angle, and of the first ten that are inverted.
 
 Parts of the work run on every processor; `--threads` sets how many to use. The mesh is the same whatever the number.
@@ -282,6 +288,7 @@ The design documents are in Japanese for now.
 - [Theory guide: surface meshing](docs/theory/surface-meshing.md): the theory and algorithms the meshing code follows
 - [Theory guide: surface meshing with quadrilaterals](docs/theory/quad-surface-meshing.md): structured grids of quadrilaterals on patches
 - [Theory guide: layers](docs/theory/layers.md): layers along ridges on the surface, and layers of prisms and hexahedra in the volume mesh
+- [Theory guide: volume meshing with a hierarchical grid](docs/theory/hierarchical-grid-meshing.md): a core of cubes of several sizes inside the surface mesh and the layers, which stay as they are
 - [ARCHITECTURE](docs/ARCHITECTURE.md): design
 - [MCP interface](docs/mcp-interface.md): what `pmesh-mcp` and the window exchange, and the tools an AI client gets
 - [ROADMAP](docs/ROADMAP.md): milestones

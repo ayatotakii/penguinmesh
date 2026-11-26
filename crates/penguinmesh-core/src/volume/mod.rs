@@ -3,6 +3,7 @@
 
 pub mod delaunay;
 pub mod fill;
+mod grid;
 mod improve;
 mod layers;
 mod near;
@@ -16,9 +17,10 @@ pub mod work;
 
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
-    LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage,
-    check_volume, check_volume_with_quads, fill, fill_watched,
+    CoreCells, CubeCheck, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh, VolumeOptions,
+    VolumeProgress, VolumeStage, check_volume, check_volume_with_quads, fill, fill_watched,
 };
+pub use grid::{GridCore, fill_with_grid_watched, grid_core};
 pub use layers::{
     FanCandidate, HEXAHEDRON_FACES, LayerDefects, Layers, MissingBand, NoFan, PRISM_FACES,
     PYRAMID_FACES, TET_FACES, check_volume_with_layers, fill_layers, fill_layers_watched,

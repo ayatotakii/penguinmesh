@@ -312,6 +312,9 @@ pub struct Document {
     /// How fast the edge length of the volume mesh may grow away from the
     /// surface.
     pub volume_growth: f64,
+    /// Whether the inside of the volume mesh is made of cubes of several
+    /// sizes.
+    pub volume_cubes: bool,
     /// The volume mesh made from the generated surface mesh, if any. It is
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
@@ -433,6 +436,7 @@ impl Document {
         // The view is not part of what undo restores.
         let view = project.view.take();
         let volume_max_size = project.volume_max_size;
+        let volume_cubes = project.volume_cubes;
         let volume_growth = project
             .volume_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
@@ -481,6 +485,7 @@ impl Document {
             job: None,
             volume_max_size,
             volume_growth,
+            volume_cubes,
             volume: None,
             volume_job: None,
             layers: None,
@@ -958,6 +963,7 @@ impl Document {
                 hexahedra: of(&all.hexahedra, kinds[0], here),
                 layer_tets: of(&all.layer_tets, kinds[0] + kinds[1], here),
                 layer_pyramids: of(&all.layer_pyramids, kinds[0] + kinds[1] + kinds[2], here),
+                core: None,
             };
             let corners = (cells.prisms.iter().flatten())
                 .chain(cells.hexahedra.iter().flatten())
@@ -1534,6 +1540,7 @@ impl Document {
         self.journal.action(&Action::GenerateVolume {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
+            cubes: self.volume_cubes,
         });
         let generated = self
             .generated
@@ -1553,6 +1560,7 @@ impl Document {
         let options = VolumeOptions {
             max_size: self.volume_max_size,
             gradation: self.volume_growth,
+            cubes: self.volume_cubes,
             ..VolumeOptions::default()
         };
         let (sender, receiver) = channel();
@@ -1951,9 +1959,14 @@ impl Document {
                 self.start_surface();
             }
             CancelSurface => self.cancel_surface(),
-            GenerateVolume { max_size, growth } => {
+            GenerateVolume {
+                max_size,
+                growth,
+                cubes,
+            } => {
                 self.volume_max_size = *max_size;
                 self.volume_growth = *growth;
+                self.volume_cubes = *cubes;
                 self.start_volume()?;
             }
             CancelVolume => self.cancel_volume(),
@@ -2484,6 +2497,7 @@ impl Document {
         project.view = self.view;
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
+        project.volume_cubes = self.volume_cubes;
         project
     }
 

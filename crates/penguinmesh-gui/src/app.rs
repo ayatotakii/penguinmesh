@@ -2866,6 +2866,14 @@ impl App {
                  the increase in length per unit of distance.",
                 );
             });
+            ui.checkbox(&mut document.volume_cubes, "Cubes inside")
+                .on_hover_text(
+                    "Make the inside of cubes of several sizes, along the axes, as large as \
+                     the edge length allows where they are. Only what is left between the \
+                     cubes and the surface (or the layers) is filled with tetrahedra. Where \
+                     two sizes of cubes meet, the larger ones are divided into pyramids and \
+                     tetrahedra, so that all cells fit.",
+                );
             ui.horizontal(|ui| {
                 let filling = document.is_filling();
                 let ready = document.generated.is_some()
@@ -2970,16 +2978,47 @@ impl App {
                 }
                 let mut layers = Vec::new();
                 if let Some(l) = &c.layers {
-                    counts.push(("prisms", l.prisms.to_string()));
-                    counts.push(("hexahedra", l.hexahedra.to_string()));
+                    // A core of cubes alone has no prisms and no
+                    // hexahedra of layers.
+                    let layered = l.prisms + l.hexahedra > 0;
+                    if layered {
+                        counts.push(("prisms", l.prisms.to_string()));
+                        counts.push(("hexahedra", l.hexahedra.to_string()));
+                        required.push(("layers inverted", l.inverted.to_string()));
+                        layers.push((
+                            "scaled Jacobian",
+                            format!("at least {:.3}", l.min_scaled_jacobian),
+                        ));
+                    }
+                    let faces = if layered {
+                        "layer faces wrong"
+                    } else {
+                        "cube faces wrong"
+                    };
+                    required.push((faces, l.faces_wrong.to_string()));
+                }
+                let mut cubes = Vec::new();
+                if let Some(k) = &c.cubes {
+                    counts.push(("cubes", k.cubes.to_string()));
                     required.extend([
-                        ("layers inverted", l.inverted.to_string()),
-                        ("layer faces wrong", l.faces_wrong.to_string()),
+                        ("cubes inverted", k.inverted.to_string()),
+                        ("cubes off the lattice", k.not_on_lattice.to_string()),
+                        ("joining angles out", k.angles_outside.to_string()),
                     ]);
-                    layers.push((
-                        "scaled Jacobian",
-                        format!("at least {:.3}", l.min_scaled_jacobian),
-                    ));
+                    cubes.extend([
+                        (
+                            "share of cells",
+                            format!("{:.1} %", 100.0 * k.share_of_cells),
+                        ),
+                        (
+                            "share of volume",
+                            format!("{:.1} %", 100.0 * k.share_of_volume),
+                        ),
+                        (
+                            "joining angles",
+                            format!("{:.2} - {:.2} deg", k.min_angle_deg, k.max_angle_deg),
+                        ),
+                    ]);
                 }
                 let size = vec![(
                     "edge/size",
@@ -2991,6 +3030,7 @@ impl App {
                     ("Tetrahedra", tetrahedra),
                     ("Pyramids", pyramids),
                     ("Layers", layers),
+                    ("Cubes", cubes),
                     ("Size", size),
                 ];
                 let problem = (!c.required_hold())

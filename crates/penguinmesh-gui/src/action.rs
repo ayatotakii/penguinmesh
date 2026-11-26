@@ -132,6 +132,8 @@ pub enum Action {
     GenerateVolume {
         max_size: Option<f64>,
         growth: f64,
+        /// With cubes of several sizes inside.
+        cubes: bool,
     },
     CancelVolume,
     Save(PathBuf),
@@ -323,8 +325,16 @@ impl fmt::Display for Action {
                 write!(f, "generate-surface {max_size} {growth} {quad_threshold}")
             }
             CancelSurface => write!(f, "cancel-surface"),
-            GenerateVolume { max_size, growth } => {
-                write!(f, "generate-volume {} {growth}", optional(max_size))
+            GenerateVolume {
+                max_size,
+                growth,
+                cubes,
+            } => {
+                write!(f, "generate-volume {} {growth}", optional(max_size))?;
+                if *cubes {
+                    write!(f, " cubes")?;
+                }
+                Ok(())
             }
             CancelVolume => write!(f, "cancel-volume"),
             Save(path) => write!(f, "save {}", quoted_path(path)),
@@ -658,11 +668,13 @@ pub fn told() -> Vec<Told> {
         ),
         told(
             "generate-volume",
-            "MAX_SIZE|none GROWTH",
+            "MAX_SIZE|none GROWTH [cubes]",
             "Generate the volume mesh in the region enclosed by the surface mesh, which must be \
              there: MAX_SIZE is the largest edge length inside (none: as coarse as the \
              coarsest part of the surface mesh), GROWTH how fast the edge length may grow away \
-             from the surface. It is waited for. Not a step to undo: `undo` after it takes back the \
+             from the surface. With `cubes`, the inside is made of cubes of several sizes \
+             first, and only what is left between them and the surface is filled with \
+             tetrahedra. It is waited for. Not a step to undo: `undo` after it takes back the \
              step before it.",
             "generate-volume none 0.25",
         ),
@@ -1027,6 +1039,11 @@ impl std::str::FromStr for Action {
             "generate-volume" => GenerateVolume {
                 max_size: a.optional()?,
                 growth: a.value()?,
+                cubes: match a.words.next().map(String::as_str) {
+                    None => false,
+                    Some("cubes") => true,
+                    Some(word) => return Err(format!("'{word}' is not understood")),
+                },
             },
             "cancel-volume" => CancelVolume,
             "save" => Save(a.path()?),
@@ -1225,10 +1242,12 @@ mod tests {
             GenerateVolume {
                 max_size: None,
                 growth: 0.3,
+                cubes: false,
             },
             GenerateVolume {
                 max_size: Some(0.5),
                 growth: 0.3,
+                cubes: true,
             },
             CancelVolume,
             Save(file()),

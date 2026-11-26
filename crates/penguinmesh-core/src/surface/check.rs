@@ -773,7 +773,7 @@ fn near_pairs(mesh: &TriMesh, cut: impl Fn(usize, usize) -> bool) -> Vec<[u32; 2
     found
 }
 /// Whether an edge of one triangle passes through the other.
-pub(super) fn triangles_cut(x: &[Vec3; 3], y: &[Vec3; 3]) -> bool {
+pub(crate) fn triangles_cut(x: &[Vec3; 3], y: &[Vec3; 3]) -> bool {
     let through = |tri: &[Vec3; 3], other: &[Vec3; 3]| {
         (0..3).any(|i| segment_cuts(tri[i], tri[(i + 1) % 3], other))
     };

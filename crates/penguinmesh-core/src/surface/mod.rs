@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+pub(crate) use check::triangles_cut;
 pub use check::{
     DominantCheck, LayerCheck, MOST_PLACES, QuadCheck, SurfaceCheck, SurfacePlaces, check_surface,
     intersecting_triangles, self_intersections,

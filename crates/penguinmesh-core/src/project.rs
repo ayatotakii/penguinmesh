@@ -71,6 +71,10 @@ pub struct Project {
     /// surface, once it has been set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_growth: Option<f64>,
+    /// Whether the inside of the volume mesh is made of cubes of several
+    /// sizes, with tetrahedra between them and the surface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volume_cubes: bool,
     /// From where the parts were last looked at in the window, so that the
     /// work goes on with the same view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -688,6 +692,7 @@ impl Project {
             quad_threshold: None,
             volume_max_size: None,
             volume_growth: None,
+            volume_cubes: false,
             view: None,
             parts: Vec::new(),
         }
@@ -1546,6 +1551,7 @@ impl Project {
         project.view = None;
         project.volume_max_size = None;
         project.volume_growth = None;
+        project.volume_cubes = false;
         for part in &mut project.parts {
             part.visible = true;
             part.opacity = 1.0;

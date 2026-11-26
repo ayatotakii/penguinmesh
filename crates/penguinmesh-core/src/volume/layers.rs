@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::fill::{
-    LayerCheck, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_input, check_options,
-    check_volume_with_quads,
+    CubeCheck, LayerCheck, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress, check_input,
+    check_options, check_volume_with_quads,
 };
+use super::grid::{fill_with_grid_watched, measure_core};
 use super::predicates::orient;
 use super::pyramids::{fill_with_quads_watched, triangle_sides};
 use super::quality::tet_volume;
@@ -2984,6 +2985,7 @@ impl Layers {
             hexahedra: self.hexahedra.clone(),
             layer_tets: self.tets.clone(),
             layer_pyramids: self.pyramids.clone(),
+            core: None,
         }
     }
 }
@@ -3016,7 +3018,13 @@ pub fn fill_layers_watched(
         )));
     }
     let outer = &layers.outer;
-    let inner = fill_with_quads_watched(&outer.mesh, &outer.quads, options, watch)?;
+    // With cubes, the rest holds a core of them, whose cells come with
+    // the result (the guide of the hierarchical grid, 5.2 step 6).
+    let inner = if options.cubes {
+        fill_with_grid_watched(&outer.mesh, &outer.quads, options, watch)?
+    } else {
+        fill_with_quads_watched(&outer.mesh, &outer.quads, options, watch)?
+    };
     // All the points: those of the surface and of the layers, then what
     // the rest added.
     let first_new = layers.points.len() as u32;
@@ -3032,9 +3040,18 @@ pub fn fill_layers_watched(
         depth: inner.depth,
         pyramids: inner.pyramids.iter().map(|p| p.map(global)).collect(),
         prisms: layers.prisms.clone(),
-        hexahedra: layers.hexahedra.clone(),
-        layer_tets: layers.tets.clone(),
-        layer_pyramids: layers.pyramids.clone(),
+        hexahedra: (layers.hexahedra.iter().copied())
+            .chain(inner.hexahedra.iter().map(|c| c.map(global)))
+            .collect(),
+        layer_tets: (layers.tets.iter().copied())
+            .chain(inner.layer_tets.iter().map(|c| c.map(global)))
+            .collect(),
+        layer_pyramids: (layers.pyramids.iter().copied())
+            .chain(inner.layer_pyramids.iter().map(|c| c.map(global)))
+            .collect(),
+        // The cells of a core follow those of the layers, and keep their
+        // places.
+        core: inner.core,
     })
 }
 
@@ -3062,7 +3079,11 @@ pub fn fill_with_layers_watched(
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
     if patch_layers.iter().all(Option::is_none) {
-        return fill_with_quads_watched(&surface.mesh, &surface.quads, options, watch);
+        return if options.cubes {
+            fill_with_grid_watched(&surface.mesh, &surface.quads, options, watch)
+        } else {
+            fill_with_quads_watched(&surface.mesh, &surface.quads, options, watch)
+        };
     }
     check_options(options)?;
     let layers = make_layers_watched(surface, patch_layers, fans, watch)?;
@@ -3070,14 +3091,19 @@ pub fn fill_with_layers_watched(
 }
 
 /// Measure a volume mesh with layers against the surface and the options
-/// it was made from (theory: layers 7.2). Without layers this is
+/// it was made from (theory: layers 7.2), and against a core of cubes
+/// (theory: hierarchical grid 4.2). Without layers and a core this is
 /// [`check_volume_with_quads`].
 pub fn check_volume_with_layers(
     surface: &SurfaceMesh,
     mesh: &VolumeMesh,
     options: &VolumeOptions,
 ) -> VolumeCheck {
-    if mesh.prisms.is_empty() && mesh.hexahedra.is_empty() {
+    let made_before = !(mesh.prisms.is_empty()
+        && mesh.hexahedra.is_empty()
+        && mesh.layer_tets.is_empty()
+        && mesh.layer_pyramids.is_empty());
+    if !made_before {
         return check_volume_with_quads(&surface.mesh, &surface.quads, mesh, options);
     }
     // The rest of the region is measured as a mesh of its own, bounded by
@@ -3122,35 +3148,40 @@ pub fn check_volume_with_layers(
         hexahedra: Vec::new(),
         layer_tets: Vec::new(),
         layer_pyramids: Vec::new(),
+        core: None,
     };
     let mut check = check_volume_with_quads(&outer.mesh, &outer.quads, &rest, options);
-    // The cells of the layers.
-    let inverted = mesh
-        .prisms
-        .iter()
-        .filter(|p| !prism_positive(&mesh.points, p))
-        .count()
-        + mesh
-            .hexahedra
-            .iter()
+    // The cells of the layers come first; those of a core of cubes follow
+    // them.
+    let (cubes, core_tets, core_pyramids) = mesh
+        .core
+        .map_or((0, 0, 0), |core| (core.cubes, core.tets, core.pyramids));
+    let (hexahedra, cubes) = mesh.hexahedra.split_at(mesh.hexahedra.len() - cubes);
+    let (tets, core_tets) = mesh.layer_tets.split_at(mesh.layer_tets.len() - core_tets);
+    let (pyramids, core_pyramids) =
+        (mesh.layer_pyramids).split_at(mesh.layer_pyramids.len() - core_pyramids);
+    let inverted = |hexahedra: &[[u32; 8]], tets: &[[u32; 4]], pyramids: &[[u32; 5]]| {
+        (hexahedra.iter())
             .filter(|h| !hexahedron_positive(&mesh.points, h))
             .count()
-        + mesh
-            .layer_tets
-            .iter()
-            .filter(|t| !tet_positive(&mesh.points, t))
-            .count()
-        + mesh
-            .layer_pyramids
-            .iter()
-            .filter(|p| !pyramid_positive(&mesh.points, p))
-            .count();
+            + tets
+                .iter()
+                .filter(|t| !tet_positive(&mesh.points, t))
+                .count()
+            + (pyramids.iter())
+                .filter(|p| !pyramid_positive(&mesh.points, p))
+                .count()
+    };
+    let layers_inverted = (mesh.prisms.iter())
+        .filter(|p| !prism_positive(&mesh.points, p))
+        .count()
+        + inverted(hexahedra, tets, pyramids);
     let min_scaled_jacobian = mesh
         .prisms
         .iter()
         .map(|p| prism_scaled_jacobian(&mesh.points, p))
         .chain(
-            mesh.hexahedra
+            hexahedra
                 .iter()
                 .map(|h| hexahedron_scaled_jacobian(&mesh.points, h)),
         )
@@ -3178,11 +3209,29 @@ pub fn check_volume_with_layers(
     check.boundary_volume += layer_volume;
     check.layers = Some(LayerCheck {
         prisms: mesh.prisms.len(),
-        hexahedra: mesh.hexahedra.len(),
-        inverted,
+        hexahedra: hexahedra.len(),
+        inverted: layers_inverted,
         faces_wrong: outer.wrong + stray,
         min_scaled_jacobian,
     });
+    if let Some(measured) = measure_core(mesh) {
+        let cells = mesh.tets.len()
+            + mesh.pyramids.len()
+            + mesh.prisms.len()
+            + mesh.hexahedra.len()
+            + mesh.layer_tets.len()
+            + mesh.layer_pyramids.len();
+        check.cubes = Some(CubeCheck {
+            cubes: measured.cubes,
+            share_of_cells: measured.cubes as f64 / cells as f64,
+            share_of_volume: measured.cube_volume / check.volume,
+            inverted: inverted(cubes, core_tets, core_pyramids),
+            not_on_lattice: measured.not_on_lattice.len(),
+            angles_outside: measured.angles_outside.len(),
+            min_angle_deg: measured.min_angle_deg,
+            max_angle_deg: measured.max_angle_deg,
+        });
+    }
     check
 }
 

@@ -55,6 +55,24 @@ pub struct VolumeMesh {
     /// added at points where fans meet, with the point as their apex.
     /// They are not among `pyramids`, and positive as those are.
     pub layer_pyramids: Vec<[u32; 5]>,
+    /// Which cells are those of a core of cubes, when the inside was made
+    /// with one (theory: hierarchical grid, chapter 5).
+    pub core: Option<CoreCells>,
+}
+
+/// Where the cells of a core of cubes are in a [`VolumeMesh`]: the last of
+/// its `hexahedra` (the cubes), of its `layer_tets` and of its
+/// `layer_pyramids` (those of the leaves between two levels, then those on
+/// the outer squares), after the cells of the layers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoreCells {
+    pub cubes: usize,
+    pub tets: usize,
+    pub pyramids: usize,
+    /// The lattice of the octree: its points are at `origin + unit * (i,
+    /// j, k)` for whole numbers `i`, `j`, `k`, reckoned so.
+    pub origin: Vec3,
+    pub unit: f64,
 }
 
 impl VolumeMesh {
@@ -81,6 +99,10 @@ pub struct VolumeOptions {
     /// Threads to use; 0 for one on every processor. The result is the
     /// same whatever the number.
     pub threads: usize,
+    /// Whether the inside is made of cubes of several sizes first, and
+    /// only what is left between them and the surface is filled with
+    /// tetrahedra (theory guide "階層直交格子による体積メッシュ生成").
+    pub cubes: bool,
 }
 
 impl Default for VolumeOptions {
@@ -91,6 +113,7 @@ impl Default for VolumeOptions {
             add_points: true,
             improve: true,
             threads: 0,
+            cubes: false,
         }
     }
 }
@@ -123,7 +146,7 @@ fn spacing(surface: &TriMesh) -> Vec<f64> {
 
 /// The target size everywhere (section 6.2 step 5): the size field of the
 /// surface, and the spacing at each of its points.
-fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeField, Vec<f64>) {
+pub(super) fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeField, Vec<f64>) {
     let given = spacing(surface);
     let max_size = options
         .max_size
@@ -279,6 +302,7 @@ pub(super) fn fill_moving(
         hexahedra: Vec::new(),
         layer_tets: Vec::new(),
         layer_pyramids: Vec::new(),
+        core: None,
     };
     for tet in mesh.live() {
         result
@@ -483,8 +507,12 @@ pub struct VolumeCheck {
     pub min_mean_ratio: f64,
     /// The pyramids, when the surface has quadrilaterals (section 7.2).
     pub pyramids: Option<PyramidCheck>,
-    /// The layers, when the mesh has them (theory: layers 7.2).
+    /// The layers, when the mesh has them (theory: layers 7.2), or a core
+    /// of cubes: the cells made before the rest is filled.
     pub layers: Option<LayerCheck>,
+    /// The core of cubes, when the mesh has one (theory: hierarchical grid
+    /// 4.2).
+    pub cubes: Option<CubeCheck>,
     /// Where to look for what is counted above.
     pub places: VolumePlaces,
 }
@@ -499,23 +527,48 @@ pub struct VolumePlaces {
     pub inverted: Vec<Vec3>,
 }
 
-/// What was measured on the layers of a volume mesh (theory: layers 7.2).
-/// With layers, the other numbers of a [`VolumeCheck`] are those of the
-/// rest of the mesh against the outer faces of the layers, but for the
-/// points and the volumes, which are of all of it.
+/// What was measured on the layers of a volume mesh (theory: layers 7.2),
+/// and on the cells of a core of cubes, which are made before the rest as
+/// the layers are. With these cells, the other numbers of a
+/// [`VolumeCheck`] are those of the rest of the mesh against their outer
+/// faces, but for the points and the volumes, which are of all of it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LayerCheck {
+    /// The prisms and the hexahedra of the layers; the cubes of a core are
+    /// told in [`CubeCheck`].
     pub prisms: usize,
     pub hexahedra: usize,
     /// V2: cells of the layers with a corner at which they are not
     /// positive.
     pub inverted: usize,
-    /// V1 and V3: faces of the cells of the layers that are neither shared
-    /// by two cells, nor a face of the surface, nor an outer face of the
-    /// layers that the rest of the mesh meets.
+    /// V1 and V3: faces of the cells of the layers and of the core that
+    /// are neither shared by two cells, nor a face of the surface, nor an
+    /// outer face of those cells that the rest of the mesh meets.
     pub faces_wrong: usize,
-    /// V5: the least scaled Jacobian of a cell of the layers.
+    /// V5: the least scaled Jacobian of a prism or a hexahedron of the
+    /// layers; infinite without them.
     pub min_scaled_jacobian: f64,
+}
+
+/// What was measured on a core of cubes (theory: hierarchical grid 4.2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CubeCheck {
+    /// G11: how many cubes, and their share of the cells and of the volume
+    /// of the mesh.
+    pub cubes: usize,
+    pub share_of_cells: f64,
+    pub share_of_volume: f64,
+    /// G4: cells of the core, cubes or not, that are not positive.
+    pub inverted: usize,
+    /// G2: cubes whose corners are not those of a cell of the lattice.
+    pub not_on_lattice: usize,
+    /// G9: pyramids and tetrahedra of the core (those of the leaves between
+    /// two levels and those on the outer squares) with an angle between
+    /// two faces below 45 or above 120 degrees, decided exactly.
+    pub angles_outside: usize,
+    /// G9: the least and the greatest of those angles.
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
 }
 
 /// What was measured on the pyramids of a volume mesh (section 7.2).
@@ -552,6 +605,10 @@ impl VolumeCheck {
                 .layers
                 .as_ref()
                 .is_none_or(|l| l.inverted == 0 && l.faces_wrong == 0)
+            && self
+                .cubes
+                .as_ref()
+                .is_none_or(|c| c.inverted == 0 && c.not_on_lattice == 0 && c.angles_outside == 0)
     }
 }
 
@@ -798,6 +855,7 @@ pub fn check_volume_with_quads(
         min_mean_ratio: min_ratio,
         pyramids,
         layers: None,
+        cubes: None,
         places,
     }
 }

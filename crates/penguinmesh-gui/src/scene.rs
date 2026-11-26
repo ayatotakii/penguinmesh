@@ -1005,6 +1005,7 @@ mod tests {
             hexahedra: Vec::new(),
             layer_tets: Vec::new(),
             layer_pyramids: Vec::new(),
+            core: None,
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -1060,6 +1061,7 @@ mod tests {
             hexahedra: Vec::new(),
             layer_tets: Vec::new(),
             layer_pyramids: Vec::new(),
+            core: None,
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
@@ -1144,6 +1146,7 @@ mod tests {
             hexahedra: vec![[7, 8, 1, 0, 9, 10, 4, 3]],
             layer_tets: Vec::new(),
             layer_pyramids: Vec::new(),
+            core: None,
         };
         let surface = tetrahedron();
         let graph = extract_ridges(&surface, &RidgeOptions::default());
