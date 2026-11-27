@@ -293,8 +293,8 @@ impl Scene {
     }
 
     /// The scene of a generated surface mesh: its faces, and the grid points
-    /// of the ridges where a face that is drawn has them. The lines of the
-    /// ridges and the corners belong to the steps before it. It is in the
+    /// and corners of the ridges where a face that is drawn has them. The
+    /// lines of the ridges belong to the steps before it. It is in the
     /// frame of the scene of the surface it was made from, so
     /// that the view does not jump. `patch_opacity` gives the opacity of
     /// every patch, 0 for one not drawn.
@@ -356,6 +356,24 @@ impl Scene {
                 taken[last as usize] = true;
             }
         }
+        // The corners, each once, where a face that is drawn has them.
+        let mut corners = Vec::new();
+        let mut corner_taken = vec![false; mesh.points.len()];
+        for points in &surface.ridge_points {
+            if let (Some(&first), Some(&last)) = (points.first(), points.last())
+                && first != last
+            {
+                for v in [first, last] {
+                    if drawn[v as usize] && !std::mem::replace(&mut corner_taken[v as usize], true)
+                    {
+                        corners.push(PointInstance {
+                            position: local(v).to_array(),
+                            kind: PointInstance::CORNER,
+                        });
+                    }
+                }
+            }
+        }
         let mut grid_points = Vec::new();
         for &v in surface.ridge_points.iter().flatten() {
             if drawn[v as usize] && !taken[v as usize] {
@@ -372,7 +390,7 @@ impl Scene {
             surface: triangles,
             transparent,
             lines: Vec::new(),
-            corners: Vec::new(),
+            corners,
             mesh_points: Vec::new(),
             grid_points,
             layer_lines: Vec::new(),

@@ -3507,7 +3507,7 @@ impl App {
         let Some(rect) = self.view_rect.filter(|_| self.document.is_some()) else {
             return;
         };
-        egui::Area::new(egui::Id::unique("view bar"))
+        let bar = egui::Area::new(egui::Id::unique("view bar"))
             .order(egui::Order::Middle)
             .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
             .show(ctx, |ui| {
@@ -3552,9 +3552,9 @@ impl App {
                             }
                             if ridges_drawn(mode) {
                                 ui.checkbox(&mut self.style.ridges, "Ridges");
-                                ui.checkbox(&mut self.style.corners, "Corners");
                             }
                             if grid_points_drawn(mode) {
+                                ui.checkbox(&mut self.style.corners, "Corners");
                                 ui.checkbox(&mut self.style.grid_points, "Grid points");
                             }
                             if picture == Picture::Parts
@@ -3574,6 +3574,18 @@ impl App {
                         }
                     });
             });
+        // Show and Clip fold again when the pointer is pressed anywhere
+        // else, as a menu does.
+        let elsewhere = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .press_origin()
+                    .is_some_and(|at| !bar.response.rect.contains(at))
+        });
+        if elsewhere && !egui::Popup::is_any_open(ctx) {
+            self.view_show = false;
+            self.view_clip = false;
+        }
     }
 
     /// The strip of the tools of the step, down the left side of the 3D
@@ -4322,7 +4334,7 @@ impl App {
             // not the colors of faces, which can be switched off.
             patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
             ridges: self.style.ridges && ridges_drawn(self.mode),
-            corners: self.style.corners && ridges_drawn(self.mode),
+            corners: self.style.corners && grid_points_drawn(self.mode),
             grid_points: self.style.grid_points && grid_points_drawn(self.mode),
             // The lines of the layers along ridges belong to the ridges:
             // the Geometry step shows the parts alone.
@@ -5247,16 +5259,16 @@ fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> 
         .collect()
 }
 
-/// Whether the 3D view draws ridges and corners in a step: in the Ridges
-/// step, which works on them. The Geometry step shows the parts alone, and
-/// the steps after it the meshes.
+/// Whether the 3D view draws the lines of the ridges in a step: in the
+/// Ridges step, which works on them. The Geometry step shows the parts
+/// alone, and the steps after it the meshes.
 fn ridges_drawn(mode: Mode) -> bool {
     mode == Mode::Ridges
 }
 
-/// Whether the 3D view draws the grid points of the ridges in a step: in
-/// the Ridges step, and in the Surface step, where the surface mesh has
-/// them as its points.
+/// Whether the 3D view draws the corners and the grid points of the
+/// ridges in a step: in the Ridges step, and in the Surface step, where
+/// the surface mesh has them as its points.
 fn grid_points_drawn(mode: Mode) -> bool {
     matches!(mode, Mode::Ridges | Mode::Surface)
 }
