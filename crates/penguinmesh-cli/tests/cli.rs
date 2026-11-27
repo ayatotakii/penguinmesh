@@ -1314,6 +1314,16 @@ fn a_volume_mesh_can_have_cubes_inside() {
         count(&asked["cells"]) > count(&asked["tetrahedra"]) + count(&cubes["cubes"]),
         "{asked}"
     );
+    // Every cell has its kind, the cubes among the hexahedra.
+    for report in [&plain, &asked] {
+        let kinds = &report["kinds"];
+        let all: u64 = ["tetrahedra", "pyramids", "prisms", "hexahedra"]
+            .iter()
+            .map(|kind| count(&kinds[kind]))
+            .sum();
+        assert_eq!(all, count(&report["cells"]), "{report}");
+    }
+    assert_eq!(asked["kinds"]["hexahedra"], cubes["cubes"]);
     assert_eq!(asked["layers"]["hexahedra"], 0);
     assert_eq!(asked["layers"]["prisms"], 0);
     assert_eq!(asked["layers"]["faces_wrong"], 0);

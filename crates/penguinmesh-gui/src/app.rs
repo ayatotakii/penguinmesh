@@ -1621,13 +1621,7 @@ impl App {
         let note = match (&document.generated, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(generated), _) => match &generated.check.quads {
-                Some(quads) => format!(
-                    "{} triangles, {} quads",
-                    generated.check.triangles, quads.quads
-                ),
-                None => format!("{} triangles", generated.check.triangles),
-            },
+            (Some(generated), _) => format!("{} faces", generated.check.faces().total()),
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -1828,15 +1822,7 @@ impl App {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
             (Some(volume), _) => {
-                let c = &volume.check;
-                let mut note = format!("{} tetrahedra", c.tetrahedra);
-                if let Some(p) = &c.pyramids {
-                    note += &format!(", {} pyramids", p.pyramids);
-                }
-                if let Some(l) = &c.layers {
-                    note += &format!(", {} prisms, {} hexahedra", l.prisms, l.hexahedra);
-                }
-                note
+                format!("{} cells", volume.check.cells)
             }
             (None, _) => "none yet".to_string(),
         };
@@ -2879,10 +2865,17 @@ impl App {
                 let yes = |ok: bool| if ok { "yes" } else { "NO" }.to_string();
                 // What the mesh is made of, then what must hold, then the
                 // quality of each kind of face, then size and shape.
+                // The faces, then how many of them are triangles and how
+                // many quadrilaterals, those of the layers among them.
+                let faces = c.faces();
                 let mut counts = vec![
                     ("points", c.points.to_string()),
-                    ("triangles", c.triangles.to_string()),
+                    ("faces", faces.total().to_string()),
+                    ("  triangles", faces.triangles.to_string()),
                 ];
+                if faces.quads > 0 {
+                    counts.push(("  quads", faces.quads.to_string()));
+                }
                 let mut required = vec![
                     ("ridges kept", yes(c.ridge_points_kept)),
                     ("manifold", yes(c.manifold)),
@@ -2898,10 +2891,6 @@ impl App {
                 ];
                 let mut quads = Vec::new();
                 if let Some(q) = &c.quads {
-                    counts.push(("quads", q.quads.to_string()));
-                    if let Some(d) = &q.dominant {
-                        counts.push(("quad share", format!("{:.1} %", 100.0 * d.quad_share)));
-                    }
                     required.push(("quads convex", yes(q.not_convex == 0)));
                     quads = vec![
                         ("min scaled J", format!("{:.3}", q.min_scaled_jacobian)),
@@ -2910,6 +2899,14 @@ impl App {
                         ("max warp", format!("{:.2} deg", q.max_warp_deg)),
                         ("four-quad", format!("{:.1} %", 100.0 * q.regular_points)),
                     ];
+                    // Their share where they are wanted (P11): of the faces
+                    // of the patches made quad dominant.
+                    if let Some(d) = &q.dominant {
+                        quads.push((
+                            "in quad dominant",
+                            format!("{:.1} % of the faces", 100.0 * d.quad_share),
+                        ));
+                    }
                 }
                 let size = vec![
                     (
@@ -3104,12 +3101,23 @@ impl App {
                 );
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
+                // The cells, then how many of them are of each kind, those
+                // of the layers and of the cubes among them.
+                let k = &c.kinds;
                 let mut counts = vec![
                     ("points", c.points.to_string()),
-                    ("added", c.added_points.to_string()),
                     ("cells", c.cells.to_string()),
-                    ("tetrahedra", c.tetrahedra.to_string()),
                 ];
+                for (name, count) in [
+                    ("  tetrahedra", k.tetrahedra),
+                    ("  pyramids", k.pyramids),
+                    ("  prisms", k.prisms),
+                    ("  hexahedra", k.hexahedra),
+                ] {
+                    if count > 0 {
+                        counts.push((name, count.to_string()));
+                    }
+                }
                 let mut required = vec![
                     ("lost triangles", c.surface_triangles_missing.to_string()),
                     ("inverted", c.inverted.to_string()),
@@ -3123,7 +3131,6 @@ impl App {
                 ];
                 let mut pyramids = Vec::new();
                 if let Some(p) = &c.pyramids {
-                    counts.push(("pyramids", p.pyramids.to_string()));
                     required.extend([
                         ("quads lost", p.quads_without.to_string()),
                         ("sides lost", p.sides_missing.to_string()),
@@ -3140,8 +3147,6 @@ impl App {
                     // hexahedra of layers.
                     let layered = l.prisms + l.hexahedra > 0;
                     if layered {
-                        counts.push(("prisms", l.prisms.to_string()));
-                        counts.push(("hexahedra", l.hexahedra.to_string()));
                         required.push(("layers inverted", l.inverted.to_string()));
                         layers.push((
                             "scaled Jacobian",
@@ -3157,7 +3162,6 @@ impl App {
                 }
                 let mut cubes = Vec::new();
                 if let Some(k) = &c.cubes {
-                    counts.push(("cubes", k.cubes.to_string()));
                     required.extend([
                         ("cubes inverted", k.inverted.to_string()),
                         ("cubes off the lattice", k.not_on_lattice.to_string()),
@@ -3541,6 +3545,8 @@ impl App {
                             if ridges_drawn(mode) {
                                 ui.checkbox(&mut self.style.ridges, "Ridges");
                                 ui.checkbox(&mut self.style.corners, "Corners");
+                            }
+                            if grid_points_drawn(mode) {
                                 ui.checkbox(&mut self.style.grid_points, "Grid points");
                             }
                             if picture == Picture::Parts
@@ -4309,7 +4315,7 @@ impl App {
             patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
             ridges: self.style.ridges && ridges_drawn(self.mode),
             corners: self.style.corners && ridges_drawn(self.mode),
-            grid_points: self.style.grid_points && ridges_drawn(self.mode),
+            grid_points: self.style.grid_points && grid_points_drawn(self.mode),
             // The lines of the layers along ridges belong to the ridges:
             // the Geometry step shows the parts alone.
             layers: self.style.layers && self.mode != Mode::Geometry,
@@ -4611,14 +4617,19 @@ impl eframe::App for App {
                     Ok(()) => {
                         self.show_surface = true;
                         self.surface_hidden = false;
-                        let check = document.generated.as_ref().map(|g| &g.check);
-                        let triangles = check.map_or(0, |c| c.triangles);
-                        self.message = match check.and_then(|c| c.quads.as_ref()) {
-                            Some(q) => format!(
-                                "Generated a surface mesh of {triangles} triangles and {} quadrilaterals",
-                                q.quads
+                        let faces = (document.generated.as_ref()).map(|g| g.check.faces());
+                        self.message = match faces {
+                            Some(f) if f.quads > 0 => format!(
+                                "Generated a surface mesh of {} faces: {} triangles and {} \
+                                 quadrilaterals",
+                                f.total(),
+                                f.triangles,
+                                f.quads
                             ),
-                            None => format!("Generated a surface mesh of {triangles} triangles"),
+                            Some(f) => {
+                                format!("Generated a surface mesh of {} triangles", f.triangles)
+                            }
+                            None => "Generated a surface mesh".to_string(),
                         };
                         self.messages.settle("Surface mesh failed");
                     }
@@ -4640,15 +4651,8 @@ impl eframe::App for App {
                         // The surface mesh stays as it is shown: its
                         // patches are picked with the volume mesh too.
                         self.show_volume = true;
-                        let check = document.volume.as_ref().map(|v| &v.check);
-                        let tetrahedra = check.map_or(0, |c| c.tetrahedra);
-                        self.message = match check.and_then(|c| c.pyramids.as_ref()) {
-                            Some(p) => format!(
-                                "Generated a volume mesh of {tetrahedra} tetrahedra and {} pyramids",
-                                p.pyramids
-                            ),
-                            None => format!("Generated a volume mesh of {tetrahedra} tetrahedra"),
-                        };
+                        let cells = document.volume.as_ref().map_or(0, |v| v.check.cells);
+                        self.message = format!("Generated a volume mesh of {cells} cells");
                         self.messages.settle("Volume mesh failed");
                     }
                     Err(e) => self.message = self.messages.fail("Volume mesh failed", e),
@@ -4991,8 +4995,8 @@ fn result_box(
 }
 
 /// A checkbox of a setting that matters much, its name in strong letters.
-/// With nothing to set it for (`enabled` false) only the box is greyed:
-/// the name stays as easy to read.
+/// With nothing to set it for (`enabled` false) it is grayed, the name with
+/// the box, as other controls that cannot be used are.
 fn key_checkbox(
     ui: &mut egui::Ui,
     on: &mut bool,
@@ -5001,17 +5005,7 @@ fn key_checkbox(
     enabled: bool,
 ) -> egui::Response {
     let name = egui::RichText::new(name).strong();
-    if enabled {
-        return ui.add(egui::Checkbox::new(on, name).indeterminate(mixed));
-    }
-    ui.horizontal(|ui| {
-        let spacing = ui.spacing().icon_spacing;
-        ui.spacing_mut().item_spacing.x = spacing;
-        let response = ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
-        ui.label(name);
-        response
-    })
-    .inner
+    ui.add_enabled(enabled, egui::Checkbox::new(on, name).indeterminate(mixed))
 }
 
 /// The selected ridges that exist among `count` ridges, ascending.
@@ -5245,11 +5239,18 @@ fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> 
         .collect()
 }
 
-/// Whether the 3D view draws ridges, corners and grid points in a step:
-/// in the Ridges step, which works on them. The Geometry step shows the
-/// parts alone, and the steps after it the meshes.
+/// Whether the 3D view draws ridges and corners in a step: in the Ridges
+/// step, which works on them. The Geometry step shows the parts alone, and
+/// the steps after it the meshes.
 fn ridges_drawn(mode: Mode) -> bool {
     mode == Mode::Ridges
+}
+
+/// Whether the 3D view draws the grid points of the ridges in a step: in
+/// the Ridges step, and in the Surface step, where the surface mesh has
+/// them as its points.
+fn grid_points_drawn(mode: Mode) -> bool {
+    matches!(mode, Mode::Ridges | Mode::Surface)
 }
 
 /// The selected connected faces, given as in [`App::faces`], as triangles

@@ -75,15 +75,38 @@ pub struct CoreCells {
     pub unit: f64,
 }
 
+/// How many cells of each kind a volume mesh has, those of the layers and
+/// of a core of cubes among them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct CellKinds {
+    pub tetrahedra: usize,
+    pub pyramids: usize,
+    pub prisms: usize,
+    /// The hexahedra of the layers and the cubes of a core.
+    pub hexahedra: usize,
+}
+
+impl CellKinds {
+    /// All of them.
+    pub fn total(&self) -> usize {
+        self.tetrahedra + self.pyramids + self.prisms + self.hexahedra
+    }
+}
+
 impl VolumeMesh {
     /// How many cells there are, of every kind.
     pub fn cells(&self) -> usize {
-        self.tets.len()
-            + self.pyramids.len()
-            + self.prisms.len()
-            + self.hexahedra.len()
-            + self.layer_tets.len()
-            + self.layer_pyramids.len()
+        self.kinds().total()
+    }
+
+    /// How many cells there are of each kind.
+    pub fn kinds(&self) -> CellKinds {
+        CellKinds {
+            tetrahedra: self.tets.len() + self.layer_tets.len(),
+            pyramids: self.pyramids.len() + self.layer_pyramids.len(),
+            prisms: self.prisms.len(),
+            hexahedra: self.hexahedra.len(),
+        }
     }
 
     pub fn corners(&self, tet: usize) -> [Vec3; 4] {
@@ -493,6 +516,10 @@ pub struct VolumeCheck {
     pub points: usize,
     /// Every cell of the mesh, of whatever kind.
     pub cells: usize,
+    /// Every cell of the mesh, by kind: these add up to `cells`.
+    pub kinds: CellKinds,
+    /// The tetrahedra of the rest of the mesh, which are measured below:
+    /// without those of the layers and of a core of cubes.
     pub tetrahedra: usize,
     /// V1: triangles of the surface that are not a face of the mesh, or
     /// not of the right number of tetrahedra.
@@ -852,6 +879,7 @@ pub fn check_volume_with_quads(
         max_size_ratio: max_ratio_size,
         points: mesh.points.len(),
         cells: mesh.cells(),
+        kinds: mesh.kinds(),
         tetrahedra: mesh.tets.len(),
         surface_triangles_missing,
         added_points: mesh

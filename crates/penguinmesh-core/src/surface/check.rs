@@ -119,6 +119,29 @@ impl SurfaceCheck {
                 .as_ref()
                 .is_none_or(|l| l.not_convex == 0 && l.max_step <= 1)
     }
+
+    /// Every face of the mesh, by kind: the triangles, those of the layers
+    /// and of kept patches among them, and the quadrilaterals.
+    pub fn faces(&self) -> FaceKinds {
+        FaceKinds {
+            triangles: self.triangles + self.layers.as_ref().map_or(0, |l| l.triangles),
+            quads: self.quads.as_ref().map_or(0, |q| q.quads),
+        }
+    }
+}
+
+/// How many faces of each kind a surface mesh has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceKinds {
+    pub triangles: usize,
+    pub quads: usize,
+}
+
+impl FaceKinds {
+    /// All of them.
+    pub fn total(&self) -> usize {
+        self.triangles + self.quads
+    }
 }
 
 /// Measurements of the quadrilaterals of a surface mesh (quad-surface-meshing 5.2

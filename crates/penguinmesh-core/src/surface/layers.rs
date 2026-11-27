@@ -4874,6 +4874,25 @@ mod tilt_tests {
         assert!(!near(&result.mesh, [0.0, s[1], 0.0]));
     }
 
+    // The faces of a surface mesh, counted by kind, are all of its faces:
+    // the triangles, those of the layers among them, and the
+    // quadrilaterals.
+    #[test]
+    fn the_faces_of_each_kind_are_all_the_faces() {
+        let mut case = Case::new(square(4), 0.1);
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 4));
+        case.corners.insert((case.point([0.0, 0.0, 0.0]), 0), false);
+        let (result, check, _) = case.run();
+        let faces = check.faces();
+        let quads = result.quads.corners.len();
+        assert_eq!(faces.quads, quads);
+        assert_eq!(faces.total(), result.mesh.triangles.len() - quads);
+        let layers = check.layers.expect("layers");
+        assert!(layers.triangles > 0, "{layers:#?}");
+        assert!(check.triangles > 0 && quads > 0);
+    }
+
     // Layers 6.9 (required): two sides with layers at a right angle, set
     // not to end along each other, go round the corner along the line
     // that halves it, without a block.

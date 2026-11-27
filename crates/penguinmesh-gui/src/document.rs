@@ -4150,7 +4150,8 @@ mod tests {
         assert!(doc.surface_patch_shown(2));
         assert_eq!(doc.surface_patch_opacity()[2], 1.0);
         // All patches of a part at once: the surface mesh then draws
-        // nothing. It never draws the ridges and their grid points.
+        // nothing. It never draws the lines of the ridges; it draws their
+        // grid points, where the parts have them.
         doc.start_surface();
         let outcome = loop {
             if let Some(outcome) = doc.poll_surface() {
@@ -4168,8 +4169,17 @@ mod tests {
             )
         };
         let (faces, lines, points) = drawn(&doc);
-        assert!(faces > 0);
-        assert_eq!((lines, points), (0, 0));
+        assert!(faces > 0 && points > 0);
+        assert_eq!(lines, 0);
+        let places = |scene: &Scene| {
+            let mut places: Vec<[f32; 3]> = scene.grid_points.iter().map(|p| p.position).collect();
+            places.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+            places
+        };
+        assert_eq!(
+            places(&doc.generated.as_ref().unwrap().scene),
+            places(&doc.scene)
+        );
         let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
         doc.show_surface_patches(&all, false);
         assert!(doc.surface_patch_opacity().iter().all(|&a| a == 0.0));

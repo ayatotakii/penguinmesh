@@ -1316,22 +1316,24 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
 fn print_volume_check(file: &Path, c: &VolumeCheck) {
     let mark = |ok: bool| if ok { "ok" } else { "FAILED" };
     println!("{}", file.display());
-    println!("  points       {}", c.points);
-    println!("  cells        {}", c.cells);
-    println!("  tetrahedra   {}", c.tetrahedra);
-    if let Some(p) = &c.pyramids {
-        println!("  pyramids     {}", p.pyramids);
+    println!("  points         {}", c.points);
+    // The cells, then how many of them are of each kind, those of the
+    // layers and of the cubes among them.
+    println!("  cells          {}", c.cells);
+    let k = &c.kinds;
+    for (name, count) in [
+        ("tetrahedra", k.tetrahedra),
+        ("pyramids", k.pyramids),
+        ("prisms", k.prisms),
+        ("hexahedra", k.hexahedra),
+    ] {
+        if count > 0 {
+            println!("    {name:<11}  {count}");
+        }
     }
     // The layers, if there are any: a core of cubes alone has no prisms
     // and no hexahedra of layers.
     let layered = c.layers.as_ref().filter(|l| l.prisms + l.hexahedra > 0);
-    if let Some(l) = layered {
-        println!("  prisms       {}", l.prisms);
-        println!("  hexahedra    {}", l.hexahedra);
-    }
-    if let Some(cubes) = &c.cubes {
-        println!("  cubes        {}", cubes.cubes);
-    }
     println!();
     println!("Required");
     println!(
@@ -1444,7 +1446,14 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
     let yes = |ok: bool| if ok { "yes" } else { "NO" };
     println!("file                {}", file.display());
     println!("points              {}", c.points);
-    println!("triangles           {}", c.triangles);
+    // The faces, then how many of them are of each kind, those of the
+    // layers among them.
+    let faces = c.faces();
+    println!("faces               {}", faces.total());
+    println!("  triangles         {}", faces.triangles);
+    if faces.quads > 0 {
+        println!("  quadrilaterals    {}", faces.quads);
+    }
     println!();
     println!("required");
     println!("  ridge points kept   {}", yes(c.ridge_points_kept));
@@ -1480,7 +1489,7 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
     println!("  deviation           {:.3e}", c.deviation);
     if let Some(q) = &c.quads {
         println!();
-        println!("quadrilaterals      {}", q.quads);
+        println!("quadrilaterals");
         println!("  required");
         println!(
             "    all corners convex  {} ({} not){}",

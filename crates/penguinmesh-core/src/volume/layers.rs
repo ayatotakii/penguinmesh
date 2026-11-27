@@ -3206,6 +3206,7 @@ pub fn check_volume_with_layers(
         .sum();
     check.points = mesh.points.len();
     check.cells = mesh.cells();
+    check.kinds = mesh.kinds();
     check.volume += layer_volume;
     check.boundary_volume += layer_volume;
     check.layers = Some(LayerCheck {

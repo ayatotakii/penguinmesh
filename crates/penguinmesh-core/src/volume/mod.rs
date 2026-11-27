@@ -17,8 +17,9 @@ pub mod work;
 
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
-    CoreCells, CubeCheck, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh, VolumeOptions,
-    VolumeProgress, VolumeStage, check_volume, check_volume_with_quads, fill, fill_watched,
+    CellKinds, CoreCells, CubeCheck, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh,
+    VolumeOptions, VolumeProgress, VolumeStage, check_volume, check_volume_with_quads, fill,
+    fill_watched,
 };
 pub use grid::{GridCore, fill_with_grid_watched, grid_core};
 pub use layers::{

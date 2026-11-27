@@ -292,9 +292,10 @@ impl Scene {
         own.unwrap_or_else(|| self.is_shown(graph.ridges[ridge].points[0]))
     }
 
-    /// The scene of a generated surface mesh: its faces, without the
-    /// ridges and their grid points, which belong to the steps before it.
-    /// It is in the frame of the scene of the surface it was made from, so
+    /// The scene of a generated surface mesh: its faces, and the grid points
+    /// of the ridges where a face that is drawn has them. The lines of the
+    /// ridges and the corners belong to the steps before it. It is in the
+    /// frame of the scene of the surface it was made from, so
     /// that the view does not jump. `patch_opacity` gives the opacity of
     /// every patch, 0 for one not drawn.
     pub fn of_surface(&self, surface: &SurfaceMesh, patch_opacity: &[f32]) -> Scene {
@@ -304,6 +305,7 @@ impl Scene {
         let mut triangles = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut transparent = Vec::new();
         let hidden = diagonal_corners(mesh, &surface.quads);
+        let mut drawn = vec![false; mesh.points.len()];
         for (t, (tri, &patch)) in mesh
             .triangles
             .iter()
@@ -313,6 +315,9 @@ impl Scene {
             let a = patch_opacity.get(patch as usize).copied().unwrap_or(1.0);
             if a <= 0.0 {
                 continue;
+            }
+            for &v in tri {
+                drawn[v as usize] = true;
             }
             let corners = tri.map(local);
             let normal = (corners[1] - corners[0])
@@ -339,6 +344,28 @@ impl Scene {
                 });
             }
         }
+        // The grid points, each once, without the ends of a ridge that is
+        // not closed: those are corners. The grid points of a closed ridge
+        // begin and end at the same point.
+        let mut taken = vec![false; mesh.points.len()];
+        for points in &surface.ridge_points {
+            if let (Some(&first), Some(&last)) = (points.first(), points.last())
+                && first != last
+            {
+                taken[first as usize] = true;
+                taken[last as usize] = true;
+            }
+        }
+        let mut grid_points = Vec::new();
+        for &v in surface.ridge_points.iter().flatten() {
+            if drawn[v as usize] && !taken[v as usize] {
+                taken[v as usize] = true;
+                grid_points.push(PointInstance {
+                    position: local(v).to_array(),
+                    kind: PointInstance::GRID_POINT,
+                });
+            }
+        }
         Scene {
             origin: self.origin,
             radius: self.radius,
@@ -347,7 +374,7 @@ impl Scene {
             lines: Vec::new(),
             corners: Vec::new(),
             mesh_points: Vec::new(),
-            grid_points: Vec::new(),
+            grid_points,
             layer_lines: Vec::new(),
             opacity: Vec::new(),
             face_opacity: Vec::new(),

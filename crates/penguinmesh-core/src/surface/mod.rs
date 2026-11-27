@@ -27,8 +27,8 @@ use std::time::Duration;
 
 pub(crate) use check::triangles_cut;
 pub use check::{
-    DominantCheck, LayerCheck, MOST_PLACES, QuadCheck, SurfaceCheck, SurfacePlaces, check_surface,
-    intersecting_triangles, self_intersections,
+    DominantCheck, FaceKinds, LayerCheck, MOST_PLACES, QuadCheck, SurfaceCheck, SurfacePlaces,
+    check_surface, intersecting_triangles, self_intersections,
 };
 use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
