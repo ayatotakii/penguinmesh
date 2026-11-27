@@ -167,12 +167,9 @@ pub(super) fn smooth(work: &mut Work, size: &SizeField, project: &impl Fn(Vec3) 
         let step = sub(scale(center, 1.0 / weight), here);
         let in_plane = sub(step, scale(normal, dot(normal, step)));
         let target = project(add(here, in_plane));
-        let keeps = work.around[v as usize].iter().all(|&t| {
-            same_side(
-                area_normal(work.corners(t)),
-                area_normal(work.with_point(t, v, target)),
-            )
-        });
+        let keeps = work.around[v as usize]
+            .iter()
+            .all(|&t| same_side(work.corners(t), work.with_point(t, v, target)));
         if keeps {
             work.points[v as usize] = target;
         }

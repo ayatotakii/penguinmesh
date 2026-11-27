@@ -8,11 +8,14 @@ use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
 use super::{Face, PatchMethod, SideLayers, SurfaceMesh, SurfaceOptions};
 use crate::TriMesh;
 use crate::bvh::Bvh;
-use crate::math::{Vec3, cross, dot, norm, sub};
-use crate::quality::{quad_corners_positive, quad_quality, triangle_min_angle_deg, triangle_shape};
+use crate::math::{Vec3, cross, norm, sub};
+use crate::quality::{
+    normals_sign, quad_corners_positive, quad_quality, triangle_min_angle_deg, triangle_shape,
+};
 use crate::ridge::RidgeGraph;
 use crate::spacing::RidgePoints;
 use crate::volume::predicates::orient;
+use std::cmp::Ordering;
 
 /// Measurements of a generated surface mesh against the properties it must
 /// have (guide 5.2).
@@ -632,10 +635,6 @@ fn fold_edges(mesh: &TriMesh, triangle_patch: &[u32]) -> Vec<(u32, EdgeKey)> {
         }
     }
     sides.sort_unstable();
-    let normal = |t: u32| {
-        let [a, b, c] = mesh.corners(t as usize);
-        cross(sub(b, a), sub(c, a))
-    };
     let mut folds = Vec::new();
     for pair in sides.chunk_by(|x, y| x.0 == y.0) {
         let [(edge, forward, t), (_, other_forward, u)] = *pair else {
@@ -648,8 +647,9 @@ fn fold_edges(mesh: &TriMesh, triangle_patch: &[u32]) -> Vec<(u32, EdgeKey)> {
         // Triangles that go round the same way pass their edge in
         // opposite directions; if these do not, one is taken reversed.
         let same_sense = forward != other_forward;
-        let along = dot(normal(t), normal(u));
-        if (same_sense && along < 0.0) || (!same_sense && along > 0.0) {
+        // The sign is decided exactly (guide 6.2, "geometric decisions").
+        let along = normals_sign(mesh.corners(t as usize), mesh.corners(u as usize));
+        if (same_sense && along == Ordering::Less) || (!same_sense && along == Ordering::Greater) {
             folds.push((patch, edge));
         }
     }

@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 
 use crate::TriMesh;
 use crate::math::{Vec3, cross, dot, norm, sub};
+use crate::quality::normals_sign;
+use std::cmp::Ordering;
 
 /// An edge flip must keep the new triangles within this angle of the old
 /// ones: cosine of 60 degrees (guide 6.2, "the two triangles turn a lot").
@@ -29,10 +31,16 @@ pub(super) fn distance(a: Vec3, b: Vec3) -> f64 {
 pub(super) fn area_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
     cross(sub(b, a), sub(c, a))
 }
-/// Whether a triangle that had normal `before` still faces the same way
-/// with normal `after`, and has area (guide 6.2: "turns over").
-pub(super) fn same_side(before: Vec3, after: Vec3) -> bool {
-    norm(after) > 0.0 && (norm(before) == 0.0 || dot(before, after) > 0.0)
+/// Whether a triangle has no area, its corners on one line, decided
+/// exactly (guide 6.2, "geometric decisions").
+pub(super) fn flat(corners: [Vec3; 3]) -> bool {
+    normals_sign(corners, corners) == Ordering::Equal
+}
+/// Whether a triangle with corners `before` that comes to have corners
+/// `after` still faces the same way and has area, decided exactly (guide
+/// 6.2: "turns over", and "geometric decisions").
+pub(super) fn same_side(before: [Vec3; 3], after: [Vec3; 3]) -> bool {
+    !flat(after) && (flat(before) || normals_sign(before, after) == Ordering::Greater)
 }
 /// The mesh being changed: triangles with the list of triangles at every
 /// point, so that the neighborhood of an edge or a point is found quickly.
@@ -208,10 +216,9 @@ impl Work {
             .iter()
             .filter(|t| !shared.contains(t))
             .all(|&t| {
-                let before = area_normal(self.corners(t));
-                let after = area_normal(self.with_point(t, gone, target));
-                same_side(before, after)
-                    && dot(before, after) > FLIP_MIN_COS * norm(before) * norm(after)
+                let (before, after) = (self.corners(t), self.with_point(t, gone, target));
+                let (n, m) = (area_normal(before), area_normal(after));
+                same_side(before, after) && dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m)
             })
     }
 
@@ -267,12 +274,10 @@ impl Work {
         }
         let p = |v: u32| self.points[v as usize];
         let old = [area_normal(self.corners(t0)), area_normal(self.corners(t1))];
-        let new = [
-            area_normal([p(a), p(d), p(c)]),
-            area_normal([p(d), p(b), p(c)]),
-        ];
+        let new_corners = [[p(a), p(d), p(c)], [p(d), p(b), p(c)]];
+        let new = new_corners.map(area_normal);
         let faces = |n: Vec3, m: Vec3| dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m);
-        if new.iter().any(|&n| norm(n) == 0.0)
+        if new_corners.into_iter().any(flat)
             || !new.iter().all(|&n| old.iter().all(|&m| faces(n, m)))
         {
             return false;
@@ -307,5 +312,41 @@ impl Work {
             }
         }
         edges
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Guide 6.2, "geometric decisions": whether a triangle turns over or
+    // loses its area is decided exactly. The triangles of p, (12, 12) and
+    // (24, 24), with p a few units of the last place from (0.5, 0.5), are
+    // nearly on one line: rounding gives the wrong sign for some of them
+    // (Kettner et al., "Classroom examples of robustness problems in
+    // geometric computations", 2008).
+    #[test]
+    fn turning_over_is_decided_exactly() {
+        let before = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let unit = 2f64.powi(-53);
+        let coord = |p: Vec3| robust::Coord { x: p[0], y: p[1] };
+        let mut wrong_in_floating_point = 0;
+        for i in 0..64 {
+            for j in 0..64 {
+                let p = [0.5 + f64::from(i) * unit, 0.5 + f64::from(j) * unit, 0.0];
+                let after = [p, [12.0, 12.0, 0.0], [24.0, 24.0, 0.0]];
+                let exact = robust::orient2d(coord(after[0]), coord(after[1]), coord(after[2]));
+                // Positive when the corners go round anticlockwise, as
+                // those of `before` do.
+                let same = exact > 0.0;
+                assert_eq!(same_side(before, after), same, "{i} {j}");
+                assert_eq!(flat(after), exact == 0.0, "{i} {j}");
+                let rounded = area_normal(after)[2];
+                if (rounded > 0.0) != same || (rounded == 0.0) != (exact == 0.0) {
+                    wrong_in_floating_point += 1;
+                }
+            }
+        }
+        assert!(wrong_in_floating_point > 0);
     }
 }
