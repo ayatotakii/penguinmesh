@@ -206,7 +206,8 @@ pub struct App {
     /// them. Selecting patches after that makes the patches so again.
     layers_with: Option<BTreeSet<u32>>,
     /// Whether the plane something is cut open at is shown in the view,
-    /// where it can be moved and tilted.
+    /// where it can be moved and tilted, while Clip is unfolded (see
+    /// [`App::plane_in_view`]).
     clip_in_view: bool,
     /// The plane being moved or tilted in the view, and by what.
     clip_drag: Option<(ClipTarget, Grip, Drag)>,
@@ -335,7 +336,7 @@ impl App {
             clip_grip: None,
             volume_wanted: false,
             view_show: false,
-            view_clip: true,
+            view_clip: false,
             layers_apart: false,
             layer_kept: None,
             exporting: None,
@@ -969,6 +970,13 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Whether the plane something is cut open at is drawn in the view, to
+    /// be moved and tilted there: while Clip is unfolded, with Plane in the
+    /// view on. Folded, the cut stays where it is.
+    fn plane_in_view(&self) -> bool {
+        self.view_clip && self.clip_in_view && self.clip_target().is_some()
     }
 
     /// The part whose layers are what is selected in the Volume step:
@@ -3668,7 +3676,7 @@ impl App {
                     (Mode::Ridges, Tool::Select) => {
                         ("Click / drag: select · Shift: add · Delete: remove", "")
                     }
-                    (Mode::Volume, _) if self.clip_in_view && self.clip_target().is_some() => (
+                    (Mode::Volume, _) if self.plane_in_view() => (
                         "Click / drag: select patches · Drag the plane: move it",
                         "Shift: add to the selection\nDrag the knob of the plane: tilt it\n",
                     ),
@@ -3768,7 +3776,7 @@ impl App {
         // The plane something is cut open at is moved and tilted by its
         // handle; a drag that starts on it is no selection rectangle.
         let in_view = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
-        let clip_of = self.clip_target().filter(|_| self.clip_in_view);
+        let clip_of = self.clip_target().filter(|_| self.plane_in_view());
         let handle = match (&clip_of, &self.document) {
             (Some(target), Some(document)) => {
                 clip_handle(document, target, &self.camera, view_size, None)
