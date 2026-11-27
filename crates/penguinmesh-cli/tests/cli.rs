@@ -1170,6 +1170,56 @@ fn layers_are_set_on_sides_of_ridges_and_made() {
         .max()
         .unwrap();
     assert!(most > 5, "{points}");
+    // The corners where the layers end are listed, by the angle at first.
+    let listing = run(&["ridges", "p.pmesh.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    let end = report["layer_ends"][0].clone();
+    assert_eq!(end["angle"].as_f64().map(f64::round), Some(90.0), "{end}");
+    assert_eq!(
+        (&end["set"], &end["along"]),
+        (&serde_json::Value::Null, &true.into())
+    );
+    // Set there not to end along the ridge beside, the layers go down to
+    // none at that corner; auto lets the angle decide again.
+    let (corner, patch) = (end["corner"].to_string(), end["patch"].to_string());
+    let text = run(&[
+        "project",
+        "layer-end",
+        "p.pmesh.json",
+        &corner,
+        &patch,
+        "not-along",
+    ]);
+    assert!(text.contains("not along"), "{text}");
+    let listing = run(&["ridges", "p.pmesh.json", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    let end = &report["layer_ends"][0];
+    assert_eq!((&end["set"], &end["along"]), (&false.into(), &false.into()));
+    let check: serde_json::Value =
+        serde_json::from_str(&run(&["surface", "p.pmesh.json", "--json"])).unwrap();
+    // One layer at the grid point next to the corner, none at the corner.
+    assert_eq!(check["layers"]["sides"][0]["least"], 1, "{check}");
+    run(&[
+        "project",
+        "layer-end",
+        "p.pmesh.json",
+        &corner,
+        &patch,
+        "auto",
+    ]);
+    let text = std::fs::read_to_string(dir.join("p.pmesh.json")).unwrap();
+    assert!(!text.contains("corner_ends"), "{text}");
+    fails(
+        &[
+            "project",
+            "layer-end",
+            "p.pmesh.json",
+            &corner,
+            &patch,
+            "maybe",
+        ],
+        &dir,
+    );
     run(&["project", "layers", "p.pmesh.json", "0", "--remove"]);
     let report = run(&["surface", "p.pmesh.json", "--json"]);
     assert!(!report.contains("\"layers\""));

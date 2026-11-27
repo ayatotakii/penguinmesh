@@ -6287,6 +6287,25 @@ fn layers_ui(
                 "Layers in this patch, along every selected ridge it lies beside. The \
                  patches are coloured so in the view with Colour by patch.",
             );
+        // How the layers end at the corners of the patch at the ends of
+        // the selected ridges (layers 6.2; 5.1, input 7).
+        if !with.is_empty()
+            && let Some(change) = corner_ends_ui(ui, document, patch, chosen)
+        {
+            let (point, along) = change;
+            message = Some(
+                document
+                    .set_corner_end(point, patch as usize, along)
+                    .map(|()| match along {
+                        Some(true) => "The layers end along the ridge beside them there".into(),
+                        Some(false) => {
+                            "The layers do not end along the ridge beside them there".into()
+                        }
+                        None => "The angle decides how the layers end there".into(),
+                    }),
+            );
+            *settled = true;
+        }
         let of_patch = with.first().and_then(|&key| has(document, key));
         if response.changed() {
             // New layers start with the values of the layers of the patch,
@@ -6442,6 +6461,68 @@ fn layers_ui(
         });
     }
     message
+}
+
+/// The corners of `patch` at the ends of the `chosen` ridges where layers
+/// end, one row each: the corner, the angle of the patch there, and a box
+/// that tells whether the layers end along the ridge beside them, which a
+/// click sets for the corner (layers 5.1, input 7); where it is set, Auto
+/// lets the angle decide again. Returns the corner, a point of the mesh,
+/// and what is to be set there.
+fn corner_ends_ui(
+    ui: &mut egui::Ui,
+    document: &Document,
+    patch: u32,
+    chosen: &[usize],
+) -> Option<(u32, Option<bool>)> {
+    let mut change = None;
+    let corners = document
+        .patch_corners
+        .iter()
+        .filter(|corner| corner.patch == patch && corner.ridges.iter().any(|r| chosen.contains(r)));
+    for corner in corners {
+        let number = document
+            .graph
+            .corners
+            .iter()
+            .position(|c| c.point == corner.point)
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            let mut along = corner.along;
+            let label = format!(
+                "Corner {number} ({:.1}°): end along the ridge beside",
+                corner.angle
+            );
+            let response = ui.checkbox(&mut along, label).on_hover_text(
+                "Ticked, the layers end along the ridge beside them at this corner: \
+                     their side lies on it, and with layers on it too they meet in a \
+                     block. Not ticked, they go down to none at the corner, or round it \
+                     if the ridge beside has layers too. Unless it is set here, the angle \
+                     of the patch at the corner decides: up to 135 degrees along the \
+                     ridge beside.",
+            );
+            if response.changed() {
+                change = Some((corner.point, Some(along)));
+            }
+            match corner.set {
+                Some(_) => {
+                    if ui
+                        .small_button("Auto")
+                        .on_hover_text("Let the angle at the corner decide again.")
+                        .clicked()
+                    {
+                        change = Some((corner.point, None));
+                    }
+                }
+                None => {
+                    ui.weak("auto")
+                        .on_hover_text("Decided by the angle at the corner, as nothing is set.");
+                }
+            }
+        });
+    }
+    change
 }
 
 /// Whether layers differ in their first height, their growth and their

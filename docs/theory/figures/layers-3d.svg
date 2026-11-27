@@ -40,7 +40,7 @@
 <text x="84.0" y="100.0" text-anchor="start" font-size="12" fill="#1f2933">P′ の 2 次元の層(帯)の点が、</text>
 <text x="84.0" y="116.0" text-anchor="start" font-size="12" fill="#1f2933">R の点の成長曲線になる</text>
 <line x1="82.0" y1="122.0" x2="73.0" y2="183.6" stroke="#c0392b" stroke-width="0.8"/>
-<text x="70.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">(a) 帯のある稜線。P′ に層がない</text>
+<text x="70.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">左: 帯のある稜線。P′ に層がない</text>
 <polygon points="440.0,60.0 684.4,60.0 684.4,250.0 440.0,250.0" fill="#f3f5f8" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="440.0,250.0 449.0,250.0 449.0,241.0 440.0,241.0" fill="#d8ecd0" stroke="#1f2933" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="440.0,241.0 449.0,241.0 449.0,227.9 440.0,227.9" fill="#d8ecd0" stroke="#1f2933" stroke-width="1.0" stroke-linejoin="round"/>
@@ -99,7 +99,7 @@
 <text x="522.4" y="135.6" text-anchor="start" font-size="12" fill="#1f2933">ブロック: P の帯の点を、</text>
 <text x="522.4" y="151.6" text-anchor="start" font-size="12" fill="#1f2933">P′ の帯の点の間隔だけ進める</text>
 <line x1="520.4" y1="157.6" x2="489.0" y2="201.0" stroke="#3d7a35" stroke-width="0.8"/>
-<text x="440.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">(b) 帯のある稜線。P と P′ の両方に層がある</text>
+<text x="440.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">中: 帯のある稜線。P と P′ の両方に層がある</text>
 <polygon points="740.0,40.0 1070.0,40.0 1070.0,270.0 740.0,270.0" fill="#f3f5f8" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="900.0,150.0 777.1,64.0 777.1,236.0" fill="#ffffff" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="900.0,150.0 867.2,127.1 872.4,119.7 915.7,150.0" fill="#cfe0f3" stroke="#1f2933" stroke-width="1.0" stroke-linejoin="round"/>
@@ -137,5 +137,5 @@
 <text x="778.0" y="50.0" text-anchor="middle" font-size="13" fill="#1f2933">P</text>
 <text x="778.0" y="260.0" text-anchor="middle" font-size="13" fill="#1f2933">P′</text>
 <text x="740.0" y="292.0" text-anchor="start" font-size="12" fill="#1f2933">R の点の成長曲線は 1 本で、k 段目の点は両方の面から同じ高さにある</text>
-<text x="740.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">(c) 帯のない稜線。P と P′ の両方に層がある</text>
+<text x="740.0" y="28.0" text-anchor="start" font-size="14" fill="#1f2933">右: 帯のない稜線。P と P′ の両方に層がある</text>
 </svg>

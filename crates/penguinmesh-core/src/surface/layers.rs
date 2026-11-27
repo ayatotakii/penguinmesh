@@ -380,6 +380,12 @@ impl Walk {
     fn finish_end(self) -> usize {
         1 - self.start_end()
     }
+
+    /// The point of the mesh it starts at: a corner of the patch.
+    fn start_point(self, graph: &RidgeGraph) -> u32 {
+        let points = &graph.ridges[self.ridge].points;
+        points[self.start_end() * (points.len() - 1)]
+    }
 }
 
 /// One loop of the border of a patch: sides of ridges one after another,
@@ -514,18 +520,40 @@ enum Ending {
 
 impl Ending {
     /// Layers 6.2 and 6.3: how the layers end at a corner of angle
-    /// `angle`, with the settings of the arriving and the leaving side.
-    /// In a structured grid (`grid`) the layers end against the other
-    /// ridge at every corner, whatever its angle (layers 6.6).
+    /// `angle`, with the settings and the numbers of the arriving and the
+    /// leaving side. They end along the other side as `set` says (layers
+    /// 5.1, input 7), else up to `end_angle` (`θ_c`). In a structured grid
+    /// (`grid`) they end along it at every corner, whatever its angle
+    /// (layers 6.6). Tells why where it is set so that it cannot be.
     fn at(
         angle: f64,
-        corner_angle: f64,
+        end_angle: f64,
         grid: bool,
+        set: Option<bool>,
         arriving: (Option<LayerSetting>, u32),
         leaving: (Option<LayerSetting>, u32),
-    ) -> Ending {
-        let inward = grid || angle <= 180.0 - corner_angle;
-        match (arriving.0.is_some(), leaving.0.is_some(), inward) {
+    ) -> Result<Ending, String> {
+        let layered = arriving.0.is_some() || leaving.0.is_some();
+        let (a, b) = (arriving.1, leaving.1);
+        match set {
+            Some(true) if layered && angle >= 180.0 => {
+                return Err(format!(
+                    "cannot have the layers end along the ridge beside them at the corner of \
+                     ridges {a} and {b}, as it is set: the patch has an angle of {angle:.1} \
+                     degrees there, and at 180 or more it does not turn towards the layers"
+                ));
+            }
+            Some(false) if layered && grid => {
+                return Err(format!(
+                    "cannot have the layers not end along the ridge beside them at the corner \
+                     of ridges {a} and {b}, as it is set: a structured grid cannot have fewer \
+                     layers there"
+                ));
+            }
+            _ => {}
+        }
+        let inward = ends_along(angle, end_angle, grid, set);
+        Ok(match (arriving.0.is_some(), leaving.0.is_some(), inward) {
             (false, false, _) => Ending::Nothing,
             (true, false, false) => Ending::Taper { arriving: true },
             (false, true, false) => Ending::Taper { arriving: false },
@@ -541,8 +569,84 @@ impl Ending {
             (true, true, true) => Ending::Block {
                 owner_arriving: arriving.1 <= leaving.1,
             },
+        })
+    }
+}
+
+/// Layers 6.2: whether the layers end along the ridge beside them at a
+/// corner of angle `angle` (degrees): as `set` says, else in a structured
+/// grid (`grid`) always, else up to `end_angle` (`θ_c`).
+fn ends_along(angle: f64, end_angle: f64, grid: bool, set: Option<bool>) -> bool {
+    set.unwrap_or(grid || angle <= end_angle)
+}
+
+/// A corner of a patch where layers along ridges end (layers 6.2), as
+/// the window and `pmesh ridges` tell of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatchCorner {
+    /// The corner, a point of the mesh.
+    pub point: u32,
+    pub patch: u32,
+    /// The angle of the patch at the corner, `θ`, in degrees.
+    pub angle: f64,
+    /// The ridges that meet there along the border of the patch, by their
+    /// place in the graph: the one that arrives and the one that leaves.
+    pub ridges: [usize; 2],
+    /// Whether each of them has layers on the side of the patch.
+    pub layered: [bool; 2],
+    /// How the layers end there as it is set (layers 5.1, input 7):
+    /// along the ridge beside them, or not; `None` where the angle decides.
+    pub set: Option<bool>,
+    /// Whether the layers end along the ridge beside them.
+    pub along: bool,
+}
+
+/// The corners of patches where layers along ridges end, in the order of
+/// the patches and of their borders. A patch that cannot have its layers
+/// is left out: making the layers tells why.
+pub fn patch_corners(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    options: &SurfaceOptions,
+) -> Vec<PatchCorner> {
+    let Ok(layered) = layered_patches(mesh, graph, options) else {
+        return Vec::new();
+    };
+    let sides = ridge_sides(mesh, graph);
+    let mut found = Vec::new();
+    for &patch in layered.keys() {
+        let shape = Shape::new(mesh, graph, patch);
+        let Ok(loops) = border_loops(&shape, graph, &sides, patch) else {
+            continue;
+        };
+        let grid = options.method_of(patch as usize) == PatchMethod::StructuredQuads;
+        for border in &loops {
+            let n = border.walks.len();
+            for (s, angle) in border.angles.iter().enumerate() {
+                let Some(angle) = *angle else { continue };
+                let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
+                let layered = [
+                    setting_of(options, a.ridge, a.side()).is_some(),
+                    setting_of(options, b.ridge, b.side()).is_some(),
+                ];
+                if layered == [false, false] {
+                    continue;
+                }
+                let point = b.start_point(graph);
+                let set = options.corner_ends.get(&(point, patch)).copied();
+                found.push(PatchCorner {
+                    point,
+                    patch,
+                    angle,
+                    ridges: [a.ridge, b.ridge],
+                    layered,
+                    set,
+                    along: ends_along(angle, options.layer_end_angle_deg, grid, set),
+                });
+            }
         }
     }
+    found
 }
 
 /// Layers 6.3: the tilt of every layer of the layers on a side of a ridge
@@ -957,13 +1061,16 @@ fn layer_ends(
                     setting_of(options, a.ridge, a.side()),
                     setting_of(options, b.ridge, b.side()),
                 );
+                let set = options.corner_ends.get(&(b.start_point(graph), patch));
                 let ending = Ending::at(
                     angle,
-                    options.corner_angle_deg,
+                    options.layer_end_angle_deg,
                     grid.is_some(),
+                    set.copied(),
                     (la, graph.ridges[a.ridge].id),
                     (lb, graph.ridges[b.ridge].id),
-                );
+                )
+                .map_err(|why| Error::Patches(vec![(patch, why)]))?;
                 let sine = angle.to_radians().sin();
                 if let Ending::Against { owner_arriving } | Ending::Block { owner_arriving } =
                     ending
@@ -3128,15 +3235,20 @@ fn prepare<'a>(
         let mut reach = Vec::with_capacity(n);
         for s in 0..n {
             let (a, b) = (border.walks[(s + n - 1) % n], border.walks[s]);
-            let ending = border.angles[s].map(|angle| {
-                Ending::at(
-                    angle,
-                    options.corner_angle_deg,
-                    grid_patch,
-                    (settings[(s + n - 1) % n], graph.ridges[a.ridge].id),
-                    (settings[s], graph.ridges[b.ridge].id),
-                )
-            });
+            let set = options.corner_ends.get(&(b.start_point(graph), patch));
+            let ending = border.angles[s]
+                .map(|angle| {
+                    Ending::at(
+                        angle,
+                        options.layer_end_angle_deg,
+                        grid_patch,
+                        set.copied(),
+                        (settings[(s + n - 1) % n], graph.ridges[a.ridge].id),
+                        (settings[s], graph.ridges[b.ridge].id),
+                    )
+                })
+                .transpose()
+                .map_err(|why| Error::Patches(vec![(patch, why)]))?;
             // The heights the arriving side got at its end, and the
             // leaving side at its start.
             let on_a = placed[a.ridge][a.finish_end()];
@@ -3401,6 +3513,9 @@ mod tests {
         pub curved: bool,
         /// The patches made as structured grids (quad-surface-meshing 6).
         pub grids: Vec<usize>,
+        /// How the layers end at corners of patches, where it is set
+        /// (layers 5.1, input 7).
+        pub corners: BTreeMap<(u32, u32), bool>,
     }
 
     impl Case {
@@ -3412,7 +3527,17 @@ mod tests {
                 size,
                 curved: true,
                 grids: Vec::new(),
+                corners: BTreeMap::new(),
             }
+        }
+
+        /// The point of the mesh at `p`.
+        pub fn point(&self, p: Vec3) -> u32 {
+            self.mesh
+                .points
+                .iter()
+                .position(|q| norm(sub(*q, p)) < 1e-12)
+                .expect("a point there") as u32
         }
 
         /// The ridge whose points all satisfy `on`, and the side of it with
@@ -3446,6 +3571,7 @@ mod tests {
         pub fn options(&self) -> SurfaceOptions {
             let mut options = SurfaceOptions::new(self.size);
             options.layers = self.ridges.lines().iter().map(|l| l.layers).collect();
+            options.corner_ends = self.corners.clone();
             let patches = self.ridges.graph(&self.mesh).patches.len();
             if !self.curved {
                 options.patch_curved = vec![false; patches];
@@ -3571,13 +3697,18 @@ mod more_tests {
         }
     }
 
-    fn near(mesh: &TriMesh, p: Vec3) -> bool {
+    pub(crate) fn near(mesh: &TriMesh, p: Vec3) -> bool {
         mesh.points.iter().any(|q| norm(sub(*q, p)) < 1e-9)
     }
 
     /// A flat mesh of unit squares (two triangles each) at the cells
     /// `(i, j)` that `keep` takes, scaled by `cell`.
-    fn cells(nx: usize, ny: usize, cell: f64, keep: impl Fn(usize, usize) -> bool) -> TriMesh {
+    pub(crate) fn cells(
+        nx: usize,
+        ny: usize,
+        cell: f64,
+        keep: impl Fn(usize, usize) -> bool,
+    ) -> TriMesh {
         let mut mesh = TriMesh::default();
         let mut index = BTreeMap::new();
         let mut at = |mesh: &mut TriMesh, i: usize, j: usize| {
@@ -4118,8 +4249,10 @@ mod grid_tests {
 
 #[cfg(test)]
 mod tilt_tests {
-    use super::tests::Case;
+    use super::more_tests::{cells, near};
+    use super::tests::{Case, square};
     use super::*;
+    use crate::ridge::RidgeSet;
     use crate::spacing::distribute_points;
     use crate::surface::generate_surface;
 
@@ -4369,5 +4502,167 @@ mod tilt_tests {
             "{error}"
         );
         assert!(error.contains("180 degrees or more"), "{error}");
+    }
+
+    /// A flat patch with a corner of 150 degrees at (1, 0): the bottom
+    /// side from (0, 0) and, from the corner, a side that turns towards
+    /// the patch by 30 degrees. Every side is a ridge of its own.
+    fn wide_corner() -> Case {
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0 + 0.6 * c, 0.6 * s, 0.0],
+            [1.0 + 0.6 * c, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let mut mesh = TriMesh {
+            points: corners.to_vec(),
+            triangles: Vec::new(),
+        };
+        mesh.points.push([0.7, 0.6, 0.0]);
+        for k in 0..5u32 {
+            mesh.triangles.push([k, (k + 1) % 5, 5]);
+        }
+        let mut case = Case::new(mesh, 0.1);
+        case.ridges = RidgeSet::default();
+        for k in 0..5u32 {
+            case.ridges.add(&case.mesh, &[k, (k + 1) % 5]);
+        }
+        case
+    }
+
+    /// Whether ridge `r` has a grid point at `p`.
+    fn grid_point_at(grid: &[RidgePoints], r: usize, p: Vec3) -> bool {
+        grid[r].points.iter().any(|q| norm(sub(*q, p)) < 1e-9)
+    }
+
+    // Layers 6.9 (required): at a corner of 150 degrees, between θ_c and
+    // 180 degrees, the layers go down to none, and the ridge beside keeps
+    // its grid points; set to end along it there, they end along it.
+    #[test]
+    fn layers_at_a_wide_corner_end_as_set() {
+        let mut case = wide_corner();
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let beside = case.ridge(|p| p[1] <= 0.3 && p[0] >= 1.0);
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(bottom, layers);
+        let s = layers.distances();
+        // Along the side beside, the height over the bottom grows by
+        // sin 30 = 1/2 of the distance from the corner.
+        let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let on_beside = |h: f64| [1.0 + 2.0 * h * c, 2.0 * h * sn, 0.0];
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let found = check.layers.unwrap();
+        assert!(found.max_step <= 1);
+        for &h in &s[1..] {
+            assert!(!grid_point_at(&grid, beside, on_beside(h)), "{h}");
+        }
+        assert!(!near(&result.mesh, [1.0, s[1], 0.0]));
+        let corner = case.point([1.0, 0.0, 0.0]);
+        case.corners.insert((corner, 0), true);
+        let (_, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        for &h in &s[1..] {
+            assert!(grid_point_at(&grid, beside, on_beside(h)), "{h}");
+        }
+        let side = check.layers.unwrap().sides;
+        let made = side.iter().find(|side| side.place == bottom).unwrap();
+        assert_eq!(made.least, layers.layers, "{made:#?}");
+    }
+
+    // Layers 6.9 (required): at a right angle set not to end along the
+    // ridge beside, the layers go down to none there, and the ridge beside
+    // keeps its grid points; the other end, not set, is as before.
+    #[test]
+    fn layers_at_a_right_angle_set_not_along_go_down_to_none() {
+        let mut case = Case::new(square(4), 0.1);
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let (left, right) = (case.ridge(|p| p[0] == 0.0), case.ridge(|p| p[0] == 1.0));
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(bottom, layers);
+        case.corners.insert((case.point([0.0, 0.0, 0.0]), 0), false);
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        assert!(check.layers.unwrap().max_step <= 1);
+        let s = layers.distances();
+        for &h in &s[1..] {
+            assert!(!grid_point_at(&grid, left, [0.0, h, 0.0]), "{h}");
+            assert!(grid_point_at(&grid, right, [1.0, h, 0.0]), "{h}");
+        }
+        assert!(!near(&result.mesh, [0.0, s[1], 0.0]));
+    }
+
+    // Layers 6.9 (required): two sides with layers at a right angle, set
+    // not to end along each other, go round the corner along the line
+    // that halves it, without a block.
+    #[test]
+    fn layers_at_a_right_angle_set_not_along_go_round_it() {
+        let mut case = Case::new(square(4), 0.1);
+        let (bottom, left) = (case.ridge(|p| p[1] == 0.0), case.ridge(|p| p[0] == 0.0));
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(bottom, layers);
+        case.layer(left, layers);
+        case.corners.insert((case.point([0.0, 0.0, 0.0]), 0), false);
+        let (result, check, _) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        for &h in &s[1..] {
+            assert!(near(&result.mesh, [h, h, 0.0]), "no point at {h}");
+        }
+        // No block: no point at two different heights from the two sides.
+        assert!(!near(&result.mesh, [s[1], s[3], 0.0]));
+    }
+
+    // Layers 6.9 (required): ending the layers along the ridge beside at
+    // a corner of 180 degrees or more, and not along it in a structured
+    // grid, are refused.
+    #[test]
+    fn layer_ends_that_cannot_be_are_refused() {
+        let refused = |case: &Case| {
+            let graph = case.ridges.graph(&case.mesh);
+            let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+            generate_surface(&case.mesh, &graph, &grid, &case.options())
+                .unwrap_err()
+                .to_string()
+        };
+        let mut case = Case::new(cells(2, 2, 1.0, |i, j| (i, j) != (1, 1)), 0.1);
+        let a = case.ridge(|p| p[1] == 1.0 && p[0] >= 1.0);
+        case.layer(a, setting(0.01, 1.2, 4));
+        case.corners.insert((case.point([1.0, 1.0, 0.0]), 0), true);
+        let error = refused(&case);
+        assert!(error.contains("at 180 or more"), "{error}");
+        let mut case = Case::new(square(4), 0.1);
+        case.curved = false;
+        case.grids = vec![0];
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 3));
+        case.corners.insert((case.point([0.0, 0.0, 0.0]), 0), false);
+        let error = refused(&case);
+        assert!(
+            error.contains("a structured grid cannot have fewer layers"),
+            "{error}"
+        );
+    }
+
+    // The corners where layers end are listed with their angles, how they
+    // are set and how they end.
+    #[test]
+    fn the_corners_where_layers_end_are_listed() {
+        let mut case = wide_corner();
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        case.layer(bottom, setting(0.01, 1.2, 4));
+        let corner = case.point([1.0, 0.0, 0.0]);
+        let graph = case.ridges.graph(&case.mesh);
+        let listed = patch_corners(&case.mesh, &graph, &case.options());
+        assert_eq!(listed.len(), 2, "{listed:#?}");
+        let at = listed.iter().find(|c| c.point == corner).unwrap();
+        assert!((at.angle - 150.0).abs() < 1e-9, "{at:#?}");
+        assert_eq!((at.set, at.along), (None, false));
+        case.corners.insert((corner, 0), true);
+        let listed = patch_corners(&case.mesh, &graph, &case.options());
+        let at = listed.iter().find(|c| c.point == corner).unwrap();
+        assert_eq!((at.set, at.along), (Some(true), true));
     }
 }

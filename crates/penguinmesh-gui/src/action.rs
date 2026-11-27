@@ -45,6 +45,15 @@ pub enum Action {
     /// Whether the surface mesh goes onto the curved surface on patches,
     /// each given by its part and a triangle of the part's own surface.
     PatchesCurved(Vec<(usize, u32)>, bool),
+    /// How the layers along ridges end at a corner of a patch: the corner
+    /// as a part and a point of its own surface, the patch as a part and
+    /// a triangle, and whether along the ridge beside them (`None`: as the
+    /// angle there decides).
+    LayerEnd {
+        corner: (usize, u32),
+        patch: (usize, u32),
+        along: Option<bool>,
+    },
     PartVisible(usize, bool),
     PartOpacity(usize, f64),
     /// Move, turn, scale or mirror a part (ADR 0012).
@@ -222,6 +231,21 @@ impl fmt::Display for Action {
             PatchesCurved(patches, curved) => {
                 write!(f, "patches-curved {curved} {}", part_triangles(patches))
             }
+            LayerEnd {
+                corner,
+                patch,
+                along,
+            } => write!(
+                f,
+                "layer-end {} {} {}",
+                part_triangles(&[*corner]),
+                part_triangles(&[*patch]),
+                match along {
+                    Some(true) => "along",
+                    Some(false) => "not-along",
+                    None => "auto",
+                }
+            ),
             PartVisible(part, visible) => write!(f, "part-visible {part} {visible}"),
             PartOpacity(part, opacity) => write!(f, "part-opacity {part} {opacity}"),
             PartTransform(part, t) => write!(
@@ -465,6 +489,15 @@ pub fn told() -> Vec<Told> {
             "true|false PATCHES",
             "The same for single patches.",
             "patches-curved true 0:4,0:77",
+        ),
+        told(
+            "layer-end",
+            "PART:POINT PART:TRIANGLE along|not-along|auto",
+            "How the layers along ridges end at a corner of a patch: the corner as a point \
+             of a part, the patch by a triangle of the part. Along the ridge beside them, \
+             not along it (they go down to none, or round the corner), or as the angle \
+             there decides.",
+            "layer-end 0:8 0:110 along",
         ),
         told(
             "part-visible",
@@ -848,6 +881,29 @@ impl std::str::FromStr for Action {
                 let curved = a.value()?;
                 PatchesCurved(a.part_triangles()?, curved)
             }
+            "layer-end" => {
+                let one = |keys: Vec<(usize, u32)>| match keys[..] {
+                    [key] => Ok(key),
+                    _ => Err("one PART:NUMBER is wanted".to_string()),
+                };
+                let corner = one(a.part_triangles()?)?;
+                let patch = one(a.part_triangles()?)?;
+                let along = match a.text()?.as_str() {
+                    "along" => Some(true),
+                    "not-along" => Some(false),
+                    "auto" => None,
+                    other => {
+                        return Err(format!(
+                            "'{other}' is not how layers end: along, not-along or auto"
+                        ));
+                    }
+                };
+                LayerEnd {
+                    corner,
+                    patch,
+                    along,
+                }
+            }
             "part-visible" => PartVisible(a.value()?, a.value()?),
             "part-opacity" => PartOpacity(a.value()?, a.value()?),
             "part-transform" => PartTransform(
@@ -1114,6 +1170,16 @@ mod tests {
             PartMeshSize(0, None),
             PartCurved(1, false),
             PatchesCurved(vec![(0, 4), (1, 74)], true),
+            LayerEnd {
+                corner: (0, 8),
+                patch: (0, 110),
+                along: Some(true),
+            },
+            LayerEnd {
+                corner: (1, 3),
+                patch: (1, 0),
+                along: None,
+            },
             PartVisible(0, false),
             PartOpacity(1, 0.35),
             PartTransform(

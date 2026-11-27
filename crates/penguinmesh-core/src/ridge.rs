@@ -1475,6 +1475,29 @@ pub struct RidgeReport {
     pub corners: Vec<CornerInfo>,
     pub ridges: Vec<RidgeInfo>,
     pub patches: Vec<PatchInfo>,
+    /// The corners of patches where layers along ridges end, where it is
+    /// known (theory: layers 6.2).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layer_ends: Vec<LayerEndInfo>,
+}
+
+/// How the layers along ridges end at a corner of a patch (theory: layers
+/// 6.2; 5.1, input 7).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LayerEndInfo {
+    /// The corner, by its number among the corners.
+    pub corner: usize,
+    pub patch: u32,
+    /// The angle of the patch at the corner, in degrees.
+    pub angle: f64,
+    /// The numbers of the ridges that meet there along the border of the
+    /// patch, the one that arrives first.
+    pub ridges: [u32; 2],
+    /// Whether the layers end along the ridge beside them as it is set,
+    /// or `None` where the angle decides.
+    pub set: Option<bool>,
+    /// Whether they end along the ridge beside them.
+    pub along: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1626,6 +1649,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         corners: corners.collect(),
         ridges: ridges.collect(),
         patches: patches.collect(),
+        layer_ends: Vec::new(),
     }
 }
 

@@ -346,7 +346,7 @@ mod tests {
     use super::*;
     use penguinmesh_core::cap::borders;
     use penguinmesh_core::project::{Project, Source};
-    use penguinmesh_core::ridge::{RidgeOptions, describe_ridges};
+    use penguinmesh_core::ridge::describe_ridges;
     use penguinmesh_core::spacing::{describe_points, distribute_points_keeping};
     use penguinmesh_core::surface::{
         LayerSetting, RidgeSide, SurfaceOptions, layer_grid, structured_grid_obstacles,
@@ -442,7 +442,8 @@ mod tests {
             quads: assembly.quads.clone(),
             layers: lines.iter().map(|line| line.layers).collect(),
             ridge_curved: lines.iter().map(|line| line.curved).collect(),
-            corner_angle_deg: RidgeOptions::default().corner_angle_deg,
+            layer_end_angle_deg: SurfaceOptions::DEFAULT_LAYER_END_ANGLE,
+            corner_ends: Default::default(),
             gradation: SurfaceOptions::DEFAULT_GRADATION,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,

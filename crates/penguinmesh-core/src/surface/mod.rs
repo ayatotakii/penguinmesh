@@ -20,7 +20,7 @@ pub(crate) mod size_field;
 mod structured;
 mod working_mesh;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -34,8 +34,8 @@ use curved::CurvedSurface;
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
 pub use layers::{
-    Climb, LayerEnd, LayerPreview, SideLayers, layer_grid, layer_preview, meeting_layers,
-    meeting_layers_of, ridge_sides,
+    Climb, LayerEnd, LayerPreview, PatchCorner, SideLayers, layer_grid, layer_preview,
+    meeting_layers, meeting_layers_of, patch_corners, ridge_sides,
 };
 use ridge_curve::RidgeCurves;
 
@@ -51,7 +51,7 @@ use working_mesh::{EdgeKey, Work, distance, key, midpoint};
 use crate::bvh::Bvh;
 use crate::math::{Vec3, norm, sub};
 use crate::quality::triangle_shape;
-use crate::ridge::{RidgeGraph, RidgeOptions};
+use crate::ridge::RidgeGraph;
 use crate::spacing::RidgePoints;
 use crate::{Error, TriMesh};
 
@@ -167,8 +167,14 @@ pub struct SurfaceOptions {
     /// For every ridge, in the order of the ridges, the layers on its two
     /// sides; empty for none (theory: layers 5.1, input 5).
     pub layers: Vec<RidgeLayers>,
-    /// The angle by which ridges are split at corners, `φ_c` (layers 6.2).
-    pub corner_angle_deg: f64,
+    /// The angle of a patch at a corner up to which the layers of a ridge
+    /// end along the next ridge, `θ_c` (layers 6.2, 6.8).
+    pub layer_end_angle_deg: f64,
+    /// How the layers end at corners of patches where it is set rather
+    /// than decided by `layer_end_angle_deg`: by the corner, a point of
+    /// the mesh, and the patch, whether they end along the ridge beside
+    /// them (layers 5.1, input 7; 6.2).
+    pub corner_ends: BTreeMap<(u32, u32), bool>,
     /// Upper limit of the gradient of the size field, `g` (guide 3.3, 6.3).
     pub gradation: f64,
     /// Rounds of the four operations that follow once no edge is split or
@@ -182,6 +188,10 @@ pub struct SurfaceOptions {
 impl SurfaceOptions {
     pub const DEFAULT_GRADATION: f64 = 0.25;
     pub const DEFAULT_ITERATIONS: u32 = 3;
+    /// `θ_c` unless set (layers 6.8). No source gives a value: it is 180
+    /// degrees less the angle at which detection splits ridges by
+    /// default, which was used for it before. Ito et al. (2013) use 130.
+    pub const DEFAULT_LAYER_END_ANGLE: f64 = 135.0;
     /// `η_d` unless set: all four angles between 45 and 135 degrees
     /// (quad-surface-meshing 10).
     pub const DEFAULT_QUAD_THRESHOLD: f64 = 0.5;
@@ -202,7 +212,8 @@ impl SurfaceOptions {
             patch_curved: Vec::new(),
             ridge_curved: Vec::new(),
             layers: Vec::new(),
-            corner_angle_deg: RidgeOptions::default().corner_angle_deg,
+            layer_end_angle_deg: Self::DEFAULT_LAYER_END_ANGLE,
+            corner_ends: BTreeMap::new(),
             gradation: Self::DEFAULT_GRADATION,
             iterations: Self::DEFAULT_ITERATIONS,
             threads: 0,

@@ -32,9 +32,10 @@ use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
-    LayerPreview, LayerSetting, PatchMethod, Progress, RidgeLayers, RidgeSide, SurfaceCheck,
-    SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched, grid_points_on_curves,
-    layer_preview, meeting_layers, meeting_layers_of, ridge_sides, structured_grid_obstacles,
+    LayerPreview, LayerSetting, PatchCorner, PatchMethod, Progress, RidgeLayers, RidgeSide,
+    SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched,
+    grid_points_on_curves, layer_preview, meeting_layers, meeting_layers_of, patch_corners,
+    ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -272,6 +273,9 @@ pub struct Document {
     /// ridge's as they would be without the others: drawn in red, so that
     /// it is seen where layers are set while they are put right.
     pub layer_unfit: LayerFaces,
+    /// The corners of patches where the layers along ridges end, with
+    /// how they end there (layers 6.2).
+    pub patch_corners: Vec<PatchCorner>,
     /// For every ridge, the patch on its left and on its right.
     pub ridge_sides: Vec<[Option<u32>; 2]>,
     pub grid_info: PointsReport,
@@ -469,6 +473,7 @@ impl Document {
             layer_problem: None,
             layer_preview: LayerPreview::default(),
             layer_unfit: Vec::new(),
+            patch_corners: Vec::new(),
             ridge_sides: Vec::new(),
             grid_info: PointsReport::default(),
             grid_obstacles: std::cell::OnceCell::new(),
@@ -593,6 +598,7 @@ impl Document {
         self.ridge_sides = ridge_sides(mesh, &self.graph);
         let options = self.surface_options();
         let layered = layer_preview(mesh, &self.graph, &self.grid, &options);
+        self.patch_corners = patch_corners(mesh, &self.graph, &options);
         self.layer_unfit = Vec::new();
         (self.layered_grid, self.layer_preview, self.layer_problem) = match layered {
             Ok(mut preview) => (std::mem::take(&mut preview.grid), preview, None),
@@ -1534,7 +1540,8 @@ impl Document {
                 .iter()
                 .map(|line| line.curved)
                 .collect(),
-            corner_angle_deg: self.corner_angle,
+            layer_end_angle_deg: SurfaceOptions::DEFAULT_LAYER_END_ANGLE,
+            corner_ends: self.assembly.corner_ends(&self.graph),
             gradation: self.surface_growth,
             iterations: SurfaceOptions::DEFAULT_ITERATIONS,
             threads: 0,
@@ -1926,6 +1933,24 @@ impl Document {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 self.set_patches_curved(&patches, *curved)?;
+            }
+            LayerEnd {
+                corner: (part, own),
+                patch: (patch_part, triangle),
+                along,
+            } => {
+                let point = self
+                    .assembly
+                    .points
+                    .get(self.has_part(*part)?)
+                    .and_then(|points| points.get(*own as usize))
+                    .copied()
+                    .ok_or_else(|| format!("part {part} has no point {own}"))?;
+                let patch = self
+                    .assembly
+                    .patch_of_key(&self.graph, self.has_part(*patch_part)?, *triangle)
+                    .ok_or_else(|| format!("part {patch_part} has no triangle {triangle}"))?;
+                self.set_corner_end(point, patch, *along)?;
             }
             PartVisible(part, visible) => self.set_part_visible(self.has_part(*part)?, *visible),
             PartOpacity(part, opacity) => self.set_part_opacity(self.has_part(*part)?, *opacity),
@@ -3231,6 +3256,37 @@ impl Document {
         Ok(())
     }
 
+    /// Set how the layers along ridges end at a corner of a patch (layers
+    /// 5.1, input 7): along the ridge beside them, not along it, or as
+    /// the angle there decides (`None`). `point` is the corner, a point of
+    /// the assembled surface. This can be undone.
+    pub fn set_corner_end(
+        &mut self,
+        point: u32,
+        patch: usize,
+        along: Option<bool>,
+    ) -> Result<(), String> {
+        let key = self
+            .assembly
+            .patch_key(&self.graph, patch)
+            .ok_or_else(|| format!("there is no patch {patch}"))?;
+        let own = self
+            .assembly
+            .own_point(key.0, point)
+            .ok_or_else(|| format!("point {point} is not on the part of patch {patch}"))?;
+        let mut project = self.state.project.clone();
+        project
+            .set_corner_end(&self.assembly, &self.graph, point, patch, along)
+            .map_err(|e| e.to_string())?;
+        self.journal.action(&Action::LayerEnd {
+            corner: (key.0, own),
+            patch: key,
+            along,
+        });
+        self.change(None, |state| state.project = project);
+        Ok(())
+    }
+
     /// Score a line into a part as it is drawn over the part seen from the
     /// position `eye` (see [`score_seen`] and [`Project::score_part`]):
     /// in straight `pieces`, each as looks along it, with places told by
@@ -3465,6 +3521,58 @@ mod tests {
             "/../../samples/box_cylinder.stl"
         );
         Document::open_detected(Path::new(path))
+    }
+
+    // The angle at which detection splits ridges is a setting of the
+    // detection alone: the surface mesh and its layers do not depend on
+    // it (layers 6.2, 6.8).
+    #[test]
+    fn the_angle_of_detection_does_not_change_the_surface_mesh() {
+        let mut doc = sample();
+        let before = doc.surface_options();
+        doc.corner_angle = 10.0;
+        assert_eq!(doc.surface_options(), before);
+        assert_eq!(
+            before.layer_end_angle_deg,
+            SurfaceOptions::DEFAULT_LAYER_END_ANGLE
+        );
+    }
+
+    // How layers end at a corner of a patch is set from the window, shown
+    // with the corners, and undone (layers 5.1, input 7).
+    #[test]
+    fn how_layers_end_at_a_corner_is_set_and_undone() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        let sides: Vec<(usize, RidgeSide)> = (0..doc.ridges().lines().len())
+            .flat_map(|ridge| RidgeSide::BOTH.map(|side| (ridge, side)))
+            .filter(|&(ridge, side)| doc.ridge_sides[ridge][side.index()].is_some())
+            .take(1)
+            .collect();
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        doc.set_layers(&sides, Some(setting)).unwrap();
+        doc.end_drag();
+        let corner = doc.patch_corners[0].clone();
+        assert_eq!(corner.set, None);
+        doc.set_corner_end(corner.point, corner.patch as usize, Some(!corner.along))
+            .unwrap();
+        let now = doc
+            .patch_corners
+            .iter()
+            .find(|c| (c.point, c.patch) == (corner.point, corner.patch))
+            .unwrap();
+        assert_eq!((now.set, now.along), (Some(!corner.along), !corner.along));
+        doc.undo();
+        let back = doc
+            .patch_corners
+            .iter()
+            .find(|c| (c.point, c.patch) == (corner.point, corner.patch))
+            .unwrap();
+        assert_eq!((back.set, back.along), (None, corner.along));
     }
 
     #[test]

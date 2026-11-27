@@ -18,7 +18,7 @@ PenguinMesh MCP server: relays the tool calls of an AI client to the open window
 
 An AI client starts this program and speaks MCP to it over standard input and
 output. The window (pmesh-gui) takes what is asked once its connection is
-switched on: File > AI connection, or `pmesh-gui --mcp`.
+switched on: the AI button of the window, or `pmesh-gui --mcp`.
 
 Usage: pmesh-mcp [OPTIONS]
 
@@ -31,7 +31,8 @@ Options:
 /// What a tool answers when there is no window to pass it to (3).
 const NO_WINDOW: &str = "\
 No PenguinMesh window is listening. Ask the user to start the window (pmesh-gui) and switch on \
-File > AI connection in it, or to start it as `pmesh-gui --mcp FILE`; then call the tool again.";
+its AI connection with the AI button, or to start it as `pmesh-gui --mcp FILE`; then call the \
+tool again.";
 
 fn main() -> ExitCode {
     let mut chosen = None;
@@ -175,7 +176,7 @@ fn find_window(folder: &Path, chosen: Option<u32>) -> Result<Window, String> {
         _ => Err(format!(
             "More than one PenguinMesh window is listening:\n{}\nAsk the user which one is \
              meant, and to start this server for it: `pmesh-mcp --window PROCESS` in the \
-             settings of the AI client; or to switch off File > AI connection in the others.",
+             settings of the AI client; or to switch off the AI connection in the others.",
             list(&open)
         )),
     }

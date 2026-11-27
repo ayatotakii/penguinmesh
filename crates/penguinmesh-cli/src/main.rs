@@ -19,7 +19,8 @@ use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
-    EdgeNet, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet, describe_ridges,
+    EdgeNet, LayerEndInfo, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
+    describe_ridges,
 };
 use penguinmesh_core::score::{Glance, Place, Sight, score, score_seen, score_through};
 use penguinmesh_core::spacing::{
@@ -28,7 +29,8 @@ use penguinmesh_core::spacing::{
 };
 use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceMesh, SurfaceOptions,
-    check_surface, generate_surface, layer_grid, ridge_sides, structured_grid_obstacles,
+    check_surface, generate_surface, layer_grid, patch_corners, ridge_sides,
+    structured_grid_obstacles,
 };
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
@@ -718,6 +720,27 @@ enum ProjectAction {
         #[arg(long, conflicts_with_all = ["first_height", "layers"])]
         remove: bool,
     },
+    /// Set how the layers along ridges end at a corner of a patch: along
+    /// the ridge beside them, where their side lies on it and two that
+    /// meet make a block of quadrilaterals; not along it, where they go
+    /// down to none at the corner, or round it if the ridge beside has
+    /// layers too; or as the angle of the patch at the corner decides (up
+    /// to 135 degrees along the ridge beside), which is so where nothing
+    /// is set. `pmesh ridges` lists the corners where layers end, with
+    /// their angles. Ending along the ridge beside where the patch has an
+    /// angle of 180 degrees or more, and not along it on a structured
+    /// grid, are refused when the surface mesh is made.
+    LayerEnd {
+        /// Project file to change.
+        project: PathBuf,
+        /// The corner: its number as `pmesh ridges` lists it.
+        corner: usize,
+        /// The patch: its number as `pmesh ridges` lists it, or
+        /// PART:TRIANGLE for the patch that holds a triangle of a part.
+        patch: String,
+        /// How the layers end there: along, not-along or auto.
+        end: String,
+    },
     /// Set layers of the volume mesh on patches: prisms on the triangles
     /// and hexahedra on the quadrilaterals of a patch, which grow in
     /// height away from it into the region that is filled. Every patch
@@ -963,6 +986,7 @@ fn run(cli: Cli) -> Result<()> {
                 let grid = input.grid(size)?;
                 report.set_grid_obstacles(&structured_grid_obstacles(&input.mesh, &graph, &grid)?);
             }
+            report.layer_ends = layer_ends(&input, &graph);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1576,8 +1600,6 @@ struct Input {
     max_size: Option<f64>,
     growth: Option<f64>,
     quad_threshold: Option<f64>,
-    /// The angle by which ridges are split at corners.
-    corner_angle: f64,
     /// The parts of a project, for their own mesh sizes.
     parts: Option<Assembly>,
 }
@@ -1659,7 +1681,6 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             max_size: project.surface_max_size,
             growth: project.surface_growth,
             quad_threshold: project.quad_threshold,
-            corner_angle: options.corner_angle_deg,
             parts: Some(assembly),
         })
     } else {
@@ -1672,7 +1693,6 @@ fn read_input(file: &Path, options: &RidgeOptions) -> Result<Input> {
             max_size: None,
             growth: None,
             quad_threshold: None,
-            corner_angle: options.corner_angle_deg,
             parts: None,
         })
     }
@@ -1704,6 +1724,37 @@ impl Default for SurfaceSettings {
             threads: 0,
         }
     }
+}
+
+/// The corners of patches where the layers along ridges end, and how
+/// (theory: layers 6.2; 5.1, input 7).
+fn layer_ends(input: &Input, graph: &RidgeGraph) -> Vec<LayerEndInfo> {
+    let mut options = SurfaceOptions::new(1.0);
+    options.layers = input
+        .ridges
+        .lines()
+        .iter()
+        .map(|line| line.layers)
+        .collect();
+    options.patch_method = input.patch_methods(graph);
+    if let Some(parts) = &input.parts {
+        options.corner_ends = parts.corner_ends(graph);
+    }
+    patch_corners(&input.mesh, graph, &options)
+        .into_iter()
+        .map(|end| LayerEndInfo {
+            corner: graph
+                .corners
+                .iter()
+                .position(|corner| corner.point == end.point)
+                .expect("a corner of the graph"),
+            patch: end.patch,
+            angle: end.angle,
+            ridges: end.ridges.map(|r| graph.ridges[r].id),
+            set: end.set,
+            along: end.along,
+        })
+        .collect()
 }
 
 /// What a surface mesh of `input` is made from: the ridge graph, the grid
@@ -1746,7 +1797,11 @@ fn surface_inputs(
             .iter()
             .map(|line| line.curved)
             .collect(),
-        corner_angle_deg: input.corner_angle,
+        layer_end_angle_deg: SurfaceOptions::DEFAULT_LAYER_END_ANGLE,
+        corner_ends: input
+            .parts
+            .as_ref()
+            .map_or_else(Default::default, |parts| parts.corner_ends(&graph)),
         gradation: settings
             .growth
             .or(input.growth)
@@ -2725,6 +2780,34 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             project.take_ridges(&assembly, &ridges)?;
             (path, project, done.join("\n"))
         }
+        ProjectAction::LayerEnd {
+            project: path,
+            corner,
+            patch,
+            end,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let graph = assembly.graph(&assembly.ridges);
+            let point =
+                graph.corners.get(corner).map(|c| c.point).ok_or_else(|| {
+                    format!("there is no corner {corner}; `pmesh ridges` lists them")
+                })?;
+            let at = find_patches(std::slice::from_ref(&patch), &project, &assembly, &graph)?[0];
+            let (along, how) = match end.as_str() {
+                "along" => (Some(true), "along the ridge beside them"),
+                "not-along" => (Some(false), "not along the ridge beside them"),
+                "auto" => (None, "as the angle there decides"),
+                other => {
+                    return Err(format!(
+                        "'{other}' is not how layers end: along, not-along or auto"
+                    )
+                    .into());
+                }
+            };
+            project.set_corner_end(&assembly, &graph, point, at, along)?;
+            let done = format!("corner {corner}, patch {at}: the layers end {how}");
+            (path, project, done)
+        }
         ProjectAction::PatchLayers {
             project: path,
             patches: keys,
@@ -3224,6 +3307,25 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
                         x.total()
                     );
                 }
+            }
+        }
+        if !r.layer_ends.is_empty() {
+            println!();
+            println!("corner  patch    angle  ridges     layers end");
+            for end in &r.layer_ends {
+                let how = if end.along {
+                    "along the ridge beside"
+                } else {
+                    "not along it"
+                };
+                let by = match end.set {
+                    Some(_) => "set",
+                    None => "by the angle",
+                };
+                println!(
+                    "{:>6}  {:>5}  {:>7.2}  {:>4} {:>4}  {how} ({by})",
+                    end.corner, end.patch, end.angle, end.ridges[0], end.ridges[1]
+                );
             }
         }
     }

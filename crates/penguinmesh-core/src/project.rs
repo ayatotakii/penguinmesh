@@ -142,6 +142,10 @@ pub struct Part {
     /// than `curved` says for the part. Sorted by triangle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch_curved: Vec<PatchCurved>,
+    /// How the layers along ridges end at corners of patches, where it is
+    /// set. Sorted by corner and triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corner_ends: Vec<CornerEnd>,
 }
 
 /// Whether the points of the surface mesh go onto the curved surface on a
@@ -152,6 +156,20 @@ pub struct PatchCurved {
     /// A triangle of the part's surface, numbered as in its file.
     pub triangle: u32,
     pub curved: bool,
+}
+
+/// How the layers along ridges end at a corner of a patch, where it is
+/// set rather than decided by the angle of the patch there (theory: layers
+/// 5.1, input 7; 6.2). Kept by the corner, a point of the part's own
+/// surface, and a triangle of the patch, as [`PatchSetting`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CornerEnd {
+    /// The corner, a point of the part's surface, numbered as in its file.
+    pub corner: u32,
+    /// A triangle of the patch, numbered as in the file.
+    pub triangle: u32,
+    /// Whether the layers end along the ridge beside them there, or not.
+    pub along: bool,
 }
 
 /// The layers of the volume mesh on a patch: prisms and hexahedra that
@@ -357,6 +375,9 @@ pub struct Assembly {
     pub patch_settings: Vec<Vec<PatchSetting>>,
     /// For every part, the layers of the volume mesh on its patches.
     pub patch_layer_settings: Vec<Vec<PatchLayers>>,
+    /// For every part, how the layers end at corners of its patches,
+    /// where it is set.
+    pub corner_end_settings: Vec<Vec<CornerEnd>>,
     /// The quadrilaterals of the parts' files, as pairs of triangles of
     /// `mesh`.
     pub quads: Quads,
@@ -595,6 +616,24 @@ impl Assembly {
         layers
     }
 
+    /// How the layers along ridges end at corners of the patches of
+    /// `graph`, where it is set (layers 5.1, input 7): by the corner, a
+    /// point of `mesh`, and the patch, whether they end along the ridge
+    /// beside them.
+    pub fn corner_ends(&self, graph: &RidgeGraph) -> BTreeMap<(u32, u32), bool> {
+        let mut ends = BTreeMap::new();
+        for (part, settings) in self.corner_end_settings.iter().enumerate() {
+            for setting in settings {
+                let point = self.points[part].get(setting.corner as usize);
+                let patch = self.patch_of_key(graph, part, setting.triangle);
+                if let (Some(&point), Some(patch)) = (point, patch) {
+                    ends.entry((point, patch as u32)).or_insert(setting.along);
+                }
+            }
+        }
+        ends
+    }
+
     /// The part of a patch of `graph`, and the patch's first triangle as a
     /// triangle of the part's own surface: the key of its setting.
     pub fn patch_key(&self, graph: &RidgeGraph, patch: usize) -> Option<(usize, u32)> {
@@ -775,6 +814,7 @@ impl Project {
             ridges: RidgeSet::default(),
             patch_methods: Vec::new(),
             patch_curved: Vec::new(),
+            corner_ends: Vec::new(),
             patch_layers: Vec::new(),
         });
         let part = self.parts.len() - 1;
@@ -843,6 +883,60 @@ impl Project {
         Ok(())
     }
 
+    /// Set how the layers along ridges end at a corner of a patch (layers
+    /// 5.1, input 7; 6.2): along the ridge beside them (`Some(true)`), not
+    /// along it (`Some(false)`), or as the angle there decides (`None`).
+    /// `point` is the corner, a point of the assembled surface; `assembly`
+    /// and `graph` are the assembled surface of this project and its ridge
+    /// graph. Whether the corner can have the layers end so is told when
+    /// they are made.
+    pub fn set_corner_end(
+        &mut self,
+        assembly: &Assembly,
+        graph: &RidgeGraph,
+        point: u32,
+        patch: usize,
+        along: Option<bool>,
+    ) -> Result<(), Error> {
+        let (part, triangle) = assembly
+            .patch_key(graph, patch)
+            .ok_or_else(|| Error::InvalidInput(format!("there is no patch {patch}")))?;
+        let is_corner = graph.corners.iter().any(|corner| corner.point == point)
+            && graph.patches[patch].ridges.iter().any(|&ridge| {
+                let points = &graph.ridges[ridge as usize].points;
+                points.first() == Some(&point) || points.last() == Some(&point)
+            });
+        let corner = assembly
+            .own_point(part, point)
+            .filter(|_| is_corner)
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "point {point} is not a corner of {}",
+                    assembly.patch_name(graph, patch)
+                ))
+            })?;
+        let start = assembly.triangles[part].start;
+        let entry = &mut self.parts[part];
+        entry.corner_ends.retain(|s| {
+            s.corner != corner
+                || graph.triangle_patch.get(start + s.triangle as usize) != Some(&(patch as u32))
+        });
+        if let Some(along) = along {
+            let at = entry
+                .corner_ends
+                .partition_point(|s| (s.corner, s.triangle) < (corner, triangle));
+            entry.corner_ends.insert(
+                at,
+                CornerEnd {
+                    corner,
+                    triangle,
+                    along,
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Read the surface of an imported part again from the file it came
     /// from, as it is there now, in place of the surface the project keeps:
     /// what was cut off, removed or turned over is back. The part is as
@@ -874,6 +968,7 @@ impl Project {
         entry.patch_methods.clear();
         entry.patch_layers.clear();
         entry.patch_curved.clear();
+        entry.corner_ends.clear();
         Ok(surface)
     }
 
@@ -1142,6 +1237,19 @@ impl Project {
                 None => false,
             }
         });
+        entry.corner_ends.retain_mut(|setting| {
+            let corner = point.get(setting.corner as usize).copied();
+            match (
+                corner,
+                triangle.get(setting.triangle as usize).copied().flatten(),
+            ) {
+                (Some(v), Some(t)) if v != u32::MAX => {
+                    (setting.corner, setting.triangle) = (v, t);
+                    true
+                }
+                _ => false,
+            }
+        });
         Ok(left)
     }
 
@@ -1253,6 +1361,15 @@ impl Project {
         entry
             .patch_curved
             .retain_mut(|setting| follow(&mut setting.triangle));
+        entry.corner_ends.retain_mut(|setting| {
+            match left.point.get(setting.corner as usize).copied().flatten() {
+                Some(v) if follow(&mut setting.triangle) => {
+                    setting.corner = v;
+                    true
+                }
+                _ => false,
+            }
+        });
         Ok(CutPart::Cut(PartSurface {
             mesh: left.mesh,
             quads,
@@ -1756,6 +1873,11 @@ impl Project {
                 .parts
                 .iter()
                 .map(|part| part.patch_layers.clone())
+                .collect(),
+            corner_end_settings: self
+                .parts
+                .iter()
+                .map(|part| part.corner_ends.clone())
                 .collect(),
             quads,
         };
@@ -2971,6 +3093,63 @@ mod tests {
         assert!(project.rename(0, "7").is_err());
         project.rename(0, "body").unwrap();
         assert_eq!(project.find("body"), Some(0));
+    }
+
+    // Layers 5.1, input 7: how the layers end is kept for a corner of a
+    // patch, read back for the patch and the point of the assembled
+    // surface, saved with the project, and taken away again; a point that
+    // is no corner of the patch is refused.
+    #[test]
+    fn how_layers_end_is_kept_for_a_corner_of_a_patch() {
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.graph(&assembly.ridges);
+        let patch = 2;
+        let corner = graph
+            .corners
+            .iter()
+            .map(|corner| corner.point)
+            .find(|&point| {
+                graph.patches[patch].ridges.iter().any(|&r| {
+                    let points = &graph.ridges[r as usize].points;
+                    points.first() == Some(&point)
+                })
+            })
+            .unwrap();
+        project
+            .set_corner_end(&assembly, &graph, corner, patch, Some(true))
+            .unwrap();
+        let ends = project.assemble(&surfaces).corner_ends(&graph);
+        assert_eq!(
+            ends.into_iter().collect::<Vec<_>>(),
+            [((corner, patch as u32), true)]
+        );
+        let text = project.to_json();
+        assert!(text.contains("corner_ends"), "{text}");
+        assert_eq!(Project::from_json(&text).unwrap(), project);
+        // Set again, it replaces what was set.
+        project
+            .set_corner_end(&assembly, &graph, corner, patch, Some(false))
+            .unwrap();
+        let ends = project.assemble(&surfaces).corner_ends(&graph);
+        assert_eq!(ends.get(&(corner, patch as u32)), Some(&false));
+        project
+            .set_corner_end(&assembly, &graph, corner, patch, None)
+            .unwrap();
+        assert!(project.parts.iter().all(|part| part.corner_ends.is_empty()));
+        assert!(!project.to_json().contains("corner_ends"));
+        // A point inside no corner of the patch.
+        let inside = graph.patches[patch].triangles[0] as usize;
+        let point = assembly.mesh.triangles[inside]
+            .into_iter()
+            .find(|&v| graph.corners.iter().all(|c| c.point != v));
+        if let Some(point) = point {
+            assert!(
+                project
+                    .set_corner_end(&assembly, &graph, point, patch, Some(true))
+                    .is_err()
+            );
+        }
     }
 
     // Guide 6.4 is set by patch: a patch says itself whether its points go

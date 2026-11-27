@@ -190,7 +190,7 @@ fn without_a_window_a_tool_tells_what_to_do() {
     let mut server = Server::start(&runtime, &[]);
     let answer = server.call("state", json!({}));
     assert_eq!(answer["result"]["isError"], true);
-    assert!(text(&answer).contains("File > AI connection"), "{answer}");
+    assert!(text(&answer).contains("AI button"), "{answer}");
     assert!(text(&answer).contains("pmesh-gui --mcp"), "{answer}");
     // A file left by a window that is gone is passed over.
     let stale = Info {
