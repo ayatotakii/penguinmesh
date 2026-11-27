@@ -292,7 +292,8 @@ impl Look<'_> {
         let inside = self.locate(point, tet)?;
         let size = field.at(point);
         // Too close to a point of the tetrahedron it lies in or of one
-        // next to it.
+        // next to it (section 6.2 step 5: the literature looks at the
+        // first only).
         let mut near = vec![inside];
         near.extend(
             self.mesh.neighbors[inside as usize]
@@ -448,7 +449,8 @@ impl Refiner<'_> {
         .flatten()
         .collect();
         // Among new points that are too close to each other, the one with
-        // the smaller target size stays; of equal ones, the earlier.
+        // the smaller target size stays; of equal ones, the earlier. All
+        // the candidates of the round are compared (section 6.2 step 5).
         let mut order: Vec<usize> = (0..made.len()).collect();
         order.sort_by(|&i, &j| made[i].1.total_cmp(&made[j].1).then(i.cmp(&j)));
         // Those already kept are not larger, so a new point is too close
