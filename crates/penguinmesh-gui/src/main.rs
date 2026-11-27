@@ -62,8 +62,8 @@ struct Args {
     /// Write no log of what is done in the window, for this run.
     #[arg(long)]
     no_log: bool,
-    /// Start with the connection for AI clients switched on, as File › AI
-    /// connection does: an AI client can then work on the window through
+    /// Start with the connection for AI clients switched on, as the AI
+    /// button of the window does: an AI client can then work on the window through
     /// pmesh-mcp, the MCP server of PenguinMesh.
     #[arg(long)]
     mcp: bool,

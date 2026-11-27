@@ -31,11 +31,12 @@ use crate::clip::{Clip, Drag, Grip, Handle, KNOB, Plane};
 use crate::document::{ClipTarget, Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
 use crate::headless::write_png;
 use crate::icons::{
-    Icon, MeshState, clip_switch, eye, icon, padlock, primary_button, state_dot, step, turn_button,
+    Glyph, Icon, MeshState, clip_switch, eye, glyph_button, icon, padlock, primary_button,
+    state_dot, step, turn_button,
 };
 use crate::journal::Journal;
 use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
-use crate::messages::Messages;
+use crate::messages::{Asked, Fix, Messages};
 use crate::pick::{
     Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge,
     pick_ridges_in_rect, pick_triangle,
@@ -213,8 +214,18 @@ pub struct App {
     clip_grip: Option<Grip>,
     /// Generate the volume mesh as soon as the surface mesh is there.
     volume_wanted: bool,
-    /// Export .vtk as text instead of binary.
-    ascii_vtk: bool,
+    /// Whether Show and Clip are unfolded in the bar over the 3D view.
+    view_show: bool,
+    view_clip: bool,
+    /// Ridges step: whether the layers in each patch beside the selected
+    /// ridges are set by themselves, and the values that Copy keeps for
+    /// Paste.
+    layers_apart: bool,
+    layer_kept: Option<LayerSetting>,
+    /// What File › Export is asking the format of, while it asks.
+    exporting: Option<ExportTarget>,
+    /// The format chosen for an export, kept for the next one.
+    export_format: ExportFormat,
     /// The selected ridges.
     selected: BTreeSet<usize>,
     /// The part selected in the outliner.
@@ -225,8 +236,6 @@ pub struct App {
     patch_triangles: BTreeSet<u32>,
     /// The patch a Shift-click in the outliner selects from, given so too.
     patch_anchor: Option<u32>,
-    /// Ridges step: the Select tool picks patches instead of ridges.
-    select_patches: bool,
     /// Geometry step: a click picks connected faces instead of a part.
     pick_faces: bool,
     /// The knife of the Geometry step: a line dragged over a part in the
@@ -325,12 +334,16 @@ impl App {
             clip_drag: None,
             clip_grip: None,
             volume_wanted: false,
-            ascii_vtk: false,
+            view_show: false,
+            view_clip: true,
+            layers_apart: false,
+            layer_kept: None,
+            exporting: None,
+            export_format: ExportFormat::VtkBinary,
             selected: BTreeSet::new(),
             part: None,
             patch_triangles: BTreeSet::new(),
             patch_anchor: None,
-            select_patches: false,
             pick_faces: false,
             knife: KnifeTool::default(),
             cuts: [ViewCut {
@@ -492,13 +505,90 @@ impl App {
         self.clear_interaction();
     }
 
-    /// How .vtk files are written.
-    fn encoding(&self) -> VtkEncoding {
-        if self.ascii_vtk {
-            VtkEncoding::Ascii
-        } else {
-            VtkEncoding::Binary
+    /// What File › Export writes: the mesh of the step, once it is made,
+    /// or in the Geometry and Ridges steps the part selected in the
+    /// outliner.
+    fn export_target(&self) -> Option<ExportTarget> {
+        let document = self.document.as_ref()?;
+        match self.mode {
+            Mode::Surface => document.generated.as_ref().map(|_| ExportTarget::Surface),
+            Mode::Volume => document.volume.as_ref().map(|_| ExportTarget::Volume),
+            Mode::Geometry | Mode::Ridges => {
+                let part = self.part?;
+                let name = document.project().parts.get(part)?.name.clone();
+                Some(ExportTarget::Part(part, name))
+            }
         }
+    }
+
+    /// Ask for the format of what File › Export writes, in a dialog of
+    /// the window; then for the file, and write it.
+    fn export_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = &self.exporting else {
+            return;
+        };
+        let formats = target.formats();
+        if !formats.contains(&self.export_format) {
+            self.export_format = formats[0];
+        }
+        let mut write = false;
+        let mut close = false;
+        let shown = egui::Modal::new(egui::Id::unique("export")).show(ui.ctx(), |ui| {
+            ui.set_max_width(360.0);
+            ui.label(
+                egui::RichText::new(format!("Export {}", target.name()))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(4.0);
+            ui.label("Format");
+            for &format in formats {
+                ui.radio_value(&mut self.export_format, format, format.label())
+                    .on_hover_text(format.hint());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                write = ui
+                    .button("Choose the file…")
+                    .on_hover_text("Ask where to write the file, and write it.")
+                    .clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if write {
+            let target = self.exporting.take();
+            if let Some(target) = target {
+                self.export(target);
+            }
+        } else if close || shown.should_close() {
+            self.exporting = None;
+        }
+    }
+
+    /// Ask where to write `target` in the chosen format, and write it.
+    fn export(&mut self, target: ExportTarget) {
+        let format = self.export_format;
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let (title, name) = match &target {
+            ExportTarget::Part(_, name) => (format!("Export {name}"), name.as_str()),
+            ExportTarget::Surface => ("Export the surface mesh".to_string(), "surface"),
+            ExportTarget::Volume => ("Export the volume mesh".to_string(), "volume"),
+        };
+        let Some(path) = export_dialog(&title, name, format) else {
+            return;
+        };
+        let encoding = format.encoding();
+        let done = match target {
+            ExportTarget::Part(part, _) => document.export_part(part, &path, encoding),
+            ExportTarget::Surface => document.export_surface(&path, encoding),
+            ExportTarget::Volume => document.export_volume(&path, encoding),
+        };
+        self.message = match done {
+            Ok(()) => format!("Exported {}", file_name(&path)),
+            Err(e) => self.messages.fail("Export failed", e),
+        };
     }
 
     /// Save the project, asking where if it was never saved or if `ask`.
@@ -603,11 +693,9 @@ impl App {
     }
 
     /// Whether clicks in the view and Ctrl+A pick patches: in the Surface
-    /// and Volume steps, and with the Select tool of the Ridges step set
-    /// to them.
+    /// and Volume steps. The Ridges step picks ridges.
     fn picks_patches(&self) -> bool {
         matches!(self.mode, Mode::Surface | Mode::Volume)
-            || (self.mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches)
     }
 
     /// Drop the selections that are given by triangles, for when the
@@ -916,7 +1004,8 @@ impl App {
 
     /// Turn the view to what is selected: in the step shown, the ridges,
     /// patches or connected faces; else the part selected in the outliner;
-    /// else everything that is shown. The direction of the view stays.
+    /// else what the view draws now, without what is hidden. The direction
+    /// of the view stays.
     fn fit_view(&mut self) {
         let Some(document) = &self.document else {
             return;
@@ -935,7 +1024,13 @@ impl App {
             (None, Some(points)) => {
                 bounding_sphere(points.iter().map(|&v| document.mesh().points[v as usize]))
             }
-            (None, None) => self.part.and_then(|part| document.part_sphere(part)),
+            (None, None) => self
+                .part
+                .and_then(|part| document.part_sphere(part))
+                .or_else(|| {
+                    let shown = self.shown_points(document);
+                    bounding_sphere(shown.iter().map(|&v| document.mesh().points[v as usize]))
+                }),
         };
         self.camera = match sphere {
             Some((middle, radius)) => {
@@ -951,6 +1046,26 @@ impl App {
         };
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
+    }
+
+    /// The points of the assembled surface under what the 3D view draws:
+    /// the parts whose eye is open, and of them, where the surface mesh is
+    /// drawn, the patches whose eye is open.
+    fn shown_points(&self, document: &Document) -> Vec<u32> {
+        let parts = &document.project().parts;
+        let meshed = self.picture() == Picture::SurfaceMesh;
+        let patches = document.graph.patches.iter().enumerate();
+        patches
+            .filter(|&(patch, _)| {
+                let part = document
+                    .part_of_patch(patch)
+                    .and_then(|part| parts.get(part));
+                part.is_some_and(|part| part.visible)
+                    && (!meshed || document.surface_patch_shown(patch))
+            })
+            .flat_map(|(_, patch)| patch.triangles.iter().copied())
+            .flat_map(|t| document.mesh().triangles[t as usize])
+            .collect()
     }
 
     /// The points of the assembled surface under what is selected in the
@@ -987,8 +1102,7 @@ impl App {
         let faces = || corners_of(&mut selected_faces(document, &self.faces).into_iter());
         let kinds: Vec<&dyn Fn() -> Vec<u32>> = match self.mode {
             Mode::Geometry => vec![&faces],
-            Mode::Ridges if self.select_patches => vec![&patches, &ridges],
-            Mode::Ridges => vec![&ridges, &patches],
+            Mode::Ridges => vec![&ridges],
             Mode::Surface => vec![&patches, &ridges],
             Mode::Volume => vec![&patches],
         };
@@ -1075,6 +1189,33 @@ impl App {
                     ui.close();
                     self.save(true);
                 }
+                ui.separator();
+                // What is worked on is what is written: the mesh of the
+                // step, or the part selected in the outliner.
+                let target = self.export_target();
+                let label = match &target {
+                    Some(target) => format!("Export {}…", target.name()),
+                    None => "Export…".to_string(),
+                };
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(label))
+                    .on_hover_text(
+                        "Write what is worked on to a file: the surface mesh in the Surface \
+                         step, the volume mesh in the Volume step, and the part selected in \
+                         the outliner in the Geometry and Ridges steps. The format is asked \
+                         for next.",
+                    )
+                    .on_disabled_hover_text(
+                        "There is nothing to write here. In the Surface and Volume steps \
+                         the mesh of the step is written, once it is generated; in the \
+                         Geometry and Ridges steps, the part selected in the outliner.",
+                    )
+                    .clicked()
+                    && let Some(target) = target
+                {
+                    ui.close();
+                    self.exporting = Some(target);
+                }
                 if let Some(log) = self.journal.path() {
                     ui.separator();
                     if ui
@@ -1091,21 +1232,6 @@ impl App {
                         ui.close();
                         self.message = format!("Copied {}", log.display());
                     }
-                }
-                ui.separator();
-                let mut on = self.ai_on();
-                if ui
-                    .checkbox(&mut on, "AI connection")
-                    .on_hover_text(
-                        "Let an AI client work on this window through pmesh-mcp, the MCP \
-                         server of PenguinMesh: it can look at the window, read the numbers \
-                         of the project and change the project. What it changes can be \
-                         undone and is written to the log; it cannot open, save or export \
-                         files. Only programs of this computer that you run can connect.",
-                    )
-                    .changed()
-                {
-                    self.switch_ai(ui.ctx(), on);
                 }
                 ui.separator();
                 // The path can also be typed or pasted; Enter opens it.
@@ -1177,8 +1303,7 @@ impl App {
                 }
                 ui.separator();
 
-                if ui
-                    .button("Fit view")
+                if glyph_button(ui, Glyph::Fit, "Fit view", false)
                     .on_hover_text(
                         "Show the whole of what is selected: the ridges, patches or faces \
                          selected in this step, else the part selected in the outliner, else \
@@ -1189,12 +1314,53 @@ impl App {
                     self.fit_view();
                 }
             });
-            if let Some(path) = self.document.as_ref().and_then(|d| d.path.as_ref()) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.ai_button(ui);
+                if let Some(path) = self.document.as_ref().and_then(|d| d.path.as_ref()) {
                     ui.weak(file_name(path));
-                });
-            }
+                }
+            });
         });
+    }
+
+    /// The switch of the connection for AI clients, which also tells
+    /// whether it is on: at the right end of the bar, where it is always
+    /// in sight.
+    fn ai_button(&mut self, ui: &mut egui::Ui) {
+        let on = self.ai_on();
+        let working = self.ai.as_ref().is_some_and(|ai| ai.working());
+        let text = match (on, working) {
+            (false, _) => "AI: off",
+            (true, false) => "AI: on",
+            (true, true) => "AI: working…",
+        };
+        // Room for the dot is left before the text.
+        let response = ui
+            .add(egui::Button::new(format!("      {text}")).selected(on))
+            .on_hover_text(
+                "The AI connection. Switched on, it lets an AI client work on this window \
+                 through pmesh-mcp, the MCP server of PenguinMesh: it can look at the \
+                 window, read the numbers of the project and change the project. What it \
+                 changes can be undone and is written to the log; it cannot open, save or \
+                 export files. Only programs of this computer that you run can connect. \
+                 Click to switch it on or off.",
+            );
+        let at = egui::pos2(response.rect.left() + 12.0, response.rect.center().y);
+        let painter = ui.painter();
+        if on {
+            let colour = if working {
+                egui::Color32::from_rgb(217, 151, 58)
+            } else {
+                egui::Color32::from_rgb(89, 179, 106)
+            };
+            painter.circle_filled(at, 4.0, colour);
+        } else {
+            let stroke = egui::Stroke::new(1.1, ui.visuals().weak_text_color());
+            painter.circle_stroke(at, 3.6, stroke);
+        }
+        if response.clicked() {
+            self.switch_ai(ui.ctx(), !on);
+        }
     }
 
     /// The list of what there is: the parts, and the meshes made from them.
@@ -1225,6 +1391,8 @@ impl App {
         }
         let chosen = patches_of(&document.graph, &self.patch_triangles);
         let mut clicked_patch: Option<usize> = None;
+        // All patches of a part, selected by its row under the surface mesh.
+        let mut clicked_part: Option<Vec<usize>> = None;
         for (i, part) in parts.iter().enumerate() {
             let id = ui.make_persistent_id(("part", i));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
@@ -1419,6 +1587,19 @@ impl App {
                                                  are changed or the patch is set to triangles."
                                             ));
                                         }
+                                        // What is set for the patch in the Surface and
+                                        // Volume steps, seen without selecting it.
+                                        if document.patch_layers(patch).is_some() {
+                                            ui.label(egui::RichText::new("≡").color(LAYER_COLOR))
+                                                .on_hover_text(
+                                                    "Layers of the volume mesh on this patch (set in the Volume step).",
+                                                );
+                                        }
+                                        if document.patch_curved(patch) {
+                                            crate::icons::curved(ui).on_hover_text(
+                                                "Fit to a smooth surface (set in the Surface step).",
+                                            );
+                                        }
                                         if method != before {
                                             patch_method = Some((patch, method));
                                         }
@@ -1509,7 +1690,18 @@ impl App {
                         {
                             patches_shown = Some((i, patches.clone(), shown));
                         }
-                        ui.label(&part.name);
+                        let all = !patches.is_empty()
+                            && patches.iter().all(|patch| chosen.contains(patch));
+                        if ui
+                            .selectable_label(all, &part.name)
+                            .on_hover_text(
+                                "Select all patches of the part; their settings are in the \
+                                 Surface step.",
+                            )
+                            .clicked()
+                        {
+                            clicked_part = Some(patches.clone());
+                        }
                     })
                     .body(|ui| {
                         for &patch in &patches {
@@ -1525,7 +1717,20 @@ impl App {
                                 {
                                     patches_shown = Some((i, vec![patch], shown));
                                 }
-                                ui.label(format!("patch {patch}"));
+                                if ui
+                                    .selectable_label(
+                                        chosen.contains(&patch),
+                                        format!("patch {patch}"),
+                                    )
+                                    .on_hover_text(
+                                        "Select the patch, as its row under the part does. \
+                                         Shift-click selects the patches from the one clicked \
+                                         before, Ctrl-click adds a patch or takes it away.",
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_patch = Some(patch);
+                                }
                             });
                         }
                     });
@@ -1668,9 +1873,9 @@ impl App {
             ui.weak(egui::RichText::new(note).small());
         });
         if let Some(patch) = clicked_patch {
-            if self.mode == Mode::Ridges {
-                self.tool = Tool::Select;
-                self.select_patches = true;
+            // The settings of patches are in the Surface step.
+            if matches!(self.mode, Mode::Geometry | Mode::Ridges) {
+                go_to = Some(Mode::Surface);
             }
             let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
             let anchor = self
@@ -1683,6 +1888,16 @@ impl App {
                 .filter_map(|&p| triangle_of(&document.graph, p))
                 .collect();
             self.patch_anchor = anchor.and_then(|p| triangle_of(&document.graph, p));
+        }
+        if let Some(patches) = clicked_part {
+            self.patch_triangles = patches
+                .iter()
+                .filter_map(|&p| triangle_of(&document.graph, p))
+                .collect();
+            self.patch_anchor = self.patch_triangles.first().copied();
+            if matches!(self.mode, Mode::Geometry | Mode::Ridges) {
+                go_to = Some(Mode::Surface);
+            }
         }
         if let Some((part, patches, shown)) = patches_shown {
             document.show_surface_patches_of(part, &patches, shown);
@@ -1717,7 +1932,6 @@ impl App {
         if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
             self.tool = Tool::Select;
-            self.select_patches = false;
             self.stroke.clear();
             self.preview.clear();
             if !add {
@@ -1732,7 +1946,6 @@ impl App {
     /// The selected part: its name, its sizes and, for a box or a sphere,
     /// its dimensions. Returns whether the parts changed.
     fn part_settings(&mut self, ui: &mut egui::Ui) -> bool {
-        let encoding = self.encoding();
         let Some(document) = &mut self.document else {
             return false;
         };
@@ -1822,7 +2035,6 @@ impl App {
                         ui.add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).max_decimals(2));
                     });
                     ui.horizontal(|ui| {
-                        let _ = ui.button("Export…");
                         let _ = ui.button("Duplicate");
                         let _ = ui.button("Remove");
                     });
@@ -1930,18 +2142,6 @@ impl App {
                         "{} triangles, {} points",
                         part.geometry.triangles, part.geometry.points
                     ));
-                    if ui
-                        .button("Export…")
-                        .on_hover_text("Save the surface of the part as .vtk, .obj or .stl.")
-                        .clicked()
-                        && let Some(path) =
-                            export_dialog(&format!("Export {}", part.name), &part.name)
-                    {
-                        self.message = match document.export_part(i, &path, encoding) {
-                            Ok(()) => format!("Exported {}", file_name(&path)),
-                            Err(e) => self.messages.fail("Export failed", e),
-                        };
-                    }
                     if ui
                         .button("Duplicate")
                         .on_hover_text(
@@ -2111,80 +2311,8 @@ impl App {
     /// Geometry step: what a click in the view picks, and what can be done
     /// to the selected faces.
     fn pick_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Pick");
-            if ui
-                .selectable_label(!self.pick_faces && !self.knife.on, "Parts")
-                .on_hover_text("A click in the view selects the part under the pointer.")
-                .clicked()
-            {
-                self.pick_faces = false;
-                self.knife.on = false;
-            }
-            if ui
-                .selectable_label(self.pick_faces, "Connected faces")
-                .on_hover_text(
-                    "A click in the view selects the face under the pointer and every face \
-                     connected to it across shared edges. Shift adds to the selection, or \
-                     takes faces out of it.",
-                )
-                .clicked()
-            {
-                self.pick_faces = true;
-                self.knife.on = false;
-            }
-            if ui
-                .selectable_label(self.knife.on, "Knife")
-                .on_hover_text(
-                    "Drag in the view to draw a line: it is cut into the surface of the part \
-                     under it, which gets points along the line, joined by edges, for ridges \
-                     to run through. Nothing is taken away. The line may start and end beside \
-                     the part: it is cut wherever the part is seen under it. Where it starts \
-                     or ends on the part, it does so at a point or an edge of the surface if \
-                     the pointer is close to one.",
-                )
-                .clicked()
-            {
-                self.knife.on = true;
-                self.pick_faces = false;
-            }
-        });
-        if self.knife.on {
-            ui.horizontal(|ui| {
-                ui.label("Line");
-                let free = self.knife.axis.is_none();
-                if ui
-                    .selectable_label(free, "Free")
-                    .on_hover_text(
-                        "The line follows the pointer. Hold Shift for a straight line from \
-                         where the drag began.",
-                    )
-                    .clicked()
-                {
-                    self.knife.axis = None;
-                }
-                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                    if ui
-                        .selectable_label(self.knife.axis == Some(axis), name)
-                        .on_hover_text(format!(
-                            "A straight line along the {} axis, as the view shows it, from \
-                             where the drag began. Key {name} in the view switches it on \
-                             and off.",
-                            name.to_lowercase()
-                        ))
-                        .clicked()
-                    {
-                        self.knife.axis = Some(axis);
-                    }
-                }
-                ui.checkbox(&mut self.knife.through, "Cut through")
-                    .on_hover_text(
-                        "Cut the line into all of the part under it: into the faces behind \
-                         those that are seen as well, so that a line across a body goes all \
-                         round it. Without this, only the faces that are seen are cut. Key C \
-                         in the view switches it on and off.",
-                    );
-            });
+        if !(self.pick_faces && !self.faces.is_empty()) {
+            return;
         }
         if self.pick_faces
             && !self.faces.is_empty()
@@ -2199,6 +2327,150 @@ impl App {
             self.remove_faces();
         }
         ui.separator();
+    }
+
+    /// The settings of the knife, in the bar over the 3D view while the
+    /// knife is the tool: how its line is drawn, and how deep it cuts.
+    fn knife_options(&mut self, ui: &mut egui::Ui) {
+        ui.label("Line");
+        let free = self.knife.axis.is_none();
+        if ui
+            .selectable_label(free, "Free")
+            .on_hover_text(
+                "The line follows the pointer. Hold Shift for a straight line from \
+                 where the drag began.",
+            )
+            .clicked()
+        {
+            self.knife.axis = None;
+        }
+        for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+            if ui
+                .selectable_label(self.knife.axis == Some(axis), name)
+                .on_hover_text(format!(
+                    "A straight line along the {} axis, as the view shows it, from \
+                     where the drag began. Key {name} in the view switches it on \
+                     and off.",
+                    name.to_lowercase()
+                ))
+                .clicked()
+            {
+                self.knife.axis = Some(axis);
+            }
+        }
+        ui.checkbox(&mut self.knife.through, "Cut through")
+            .on_hover_text(
+                "Cut the line into all of the part under it: into the faces behind \
+                 those that are seen as well, so that a line across a body goes all \
+                 round it. Without this, only the faces that are seen are cut. Key C \
+                 in the view switches it on and off.",
+            );
+    }
+
+    /// The tools of the step, as icons in a strip over the 3D view: what
+    /// the pointer does there. In the Geometry step it picks parts, picks
+    /// connected faces or cuts with the knife; in the Ridges step it has
+    /// the Select, Draw or Extend tool.
+    fn pick_icons(&mut self, ui: &mut egui::Ui) {
+        match self.mode {
+            Mode::Geometry => {
+                let parts = !self.pick_faces && !self.knife.on;
+                if glyph_button(ui, Glyph::Select, "", parts)
+                    .on_hover_text(
+                        "Select parts: a click in the view selects the part under the \
+                         pointer.",
+                    )
+                    .clicked()
+                {
+                    self.pick_faces = false;
+                    self.knife.on = false;
+                }
+                if glyph_button(ui, Glyph::Faces, "", self.pick_faces)
+                    .on_hover_text(
+                        "Select connected faces: a click in the view selects the face under \
+                         the pointer and every face connected to it across shared edges. \
+                         Shift adds to the selection, or takes faces out of it.",
+                    )
+                    .clicked()
+                {
+                    self.pick_faces = true;
+                    self.knife.on = false;
+                }
+                if glyph_button(ui, Glyph::Knife, "", self.knife.on)
+                    .on_hover_text(
+                        "Knife: drag in the view to draw a line. It is cut into the surface \
+                         of the part under it, which gets points along the line, joined by \
+                         edges, for ridges to run through. Nothing is taken away. The line \
+                         may start and end beside the part: it is cut wherever the part is \
+                         seen under it. Where it starts or ends on the part, it does so at \
+                         a point or an edge of the surface if the pointer is close to one. \
+                         How the line is drawn is set in the bar above.",
+                    )
+                    .clicked()
+                {
+                    self.knife.on = true;
+                    self.pick_faces = false;
+                }
+            }
+            Mode::Ridges => self.tool_ui(ui),
+            Mode::Surface | Mode::Volume => {}
+        }
+    }
+
+    /// Ridges step: the tool that the pointer has in the 3D view.
+    fn tool_ui(&mut self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
+            if ui
+                .add(|ui: &mut egui::Ui| {
+                    glyph_button(ui, Glyph::Select, "", self.tool == Tool::Select)
+                })
+                .on_hover_text(
+                    "Select: click a ridge, or drag a rectangle to select every ridge it \
+                     touches, hidden ones too. Shift or Ctrl adds to the selection; Ctrl+A \
+                     selects all, Esc nothing. Delete removes the selected ridges.",
+                )
+                .clicked()
+            {
+                self.tool = Tool::Select;
+                self.stroke.clear();
+                self.preview.clear();
+                self.marks_version += 1;
+            }
+            if ui
+                .add(|ui: &mut egui::Ui| glyph_button(ui, Glyph::Draw, "", self.tool == Tool::Add))
+                .on_hover_text(
+                    "Draw: click mesh points or mesh edges one after another to lay a line \
+                     along mesh edges; a clicked edge becomes part of the line. Between \
+                     clicks the line keeps to the creases of the surface; hold Alt for \
+                     the plain shortest path. Double-click, Enter or right-click makes \
+                     it a ridge. Backspace takes back the last click, Esc drops the line.",
+                )
+                .clicked()
+            {
+                self.tool = Tool::Add;
+                self.selected.clear();
+            }
+            if ui
+                .add(|ui: &mut egui::Ui| {
+                    glyph_button(ui, Glyph::Extend, "", self.tool == Tool::Extend)
+                })
+                .on_hover_text(
+                    "Extend: point at a mesh edge. The line runs on from it both ways, along \
+                     the edge that turns least, until it meets a ridge or itself, or \
+                     turns by more than the corner angle at a corner. It keeps to the \
+                     creases it meets; hold Alt to go straight on, whatever the \
+                     creases. A click makes the line a ridge.",
+                )
+                .clicked()
+            {
+                self.tool = Tool::Extend;
+                self.selected.clear();
+                self.stroke.clear();
+                self.hovered_target = None;
+                self.preview.clear();
+                self.marks_version += 1;
+            }
+        });
     }
 
     /// Geometry step: cutting the parts at a plane, and closing borders.
@@ -2360,11 +2632,9 @@ impl App {
             return;
         }
         let mode = self.mode;
-        let picture = self.picture();
-        let clip_of = self.clip_target();
-        ui.heading(mode.name());
-        if mode == Mode::Geometry {
-            self.pick_ui(ui);
+        match mode {
+            Mode::Geometry => self.pick_ui(ui),
+            Mode::Ridges | Mode::Surface | Mode::Volume => {}
         }
         if mode == Mode::Geometry && self.part_settings(ui) {
             return; // the parts changed: everything below is out of date
@@ -2372,7 +2642,6 @@ impl App {
         if mode == Mode::Geometry && self.shape_ui(ui) {
             return;
         }
-        let encoding = self.encoding();
         let Some(document) = &mut self.document else {
             return;
         };
@@ -2418,81 +2687,6 @@ impl App {
             });
         }
         if mode == Mode::Ridges {
-            ui.horizontal(|ui| {
-                ui.label("Tool");
-                if ui
-                    .selectable_label(self.tool == Tool::Select, "Select")
-                    .on_hover_text(
-                        "Select ridges or patches, as Pick says. Click one, or drag a rectangle \
-                         to select every ridge it touches, hidden ones too, or every patch seen \
-                         in it. Shift or Ctrl adds to the selection; Ctrl+A selects all, Esc \
-                         nothing. Delete removes the selected ridges.",
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Select;
-                    self.stroke.clear();
-                    self.preview.clear();
-                    self.marks_version += 1;
-                }
-                if ui
-                    .selectable_label(self.tool == Tool::Add, "Draw")
-                    .on_hover_text(
-                        "Click mesh points or mesh edges one after another to lay a line \
-                         along mesh edges; a clicked edge becomes part of the line. Between \
-                         clicks the line keeps to the creases of the surface; hold Alt for \
-                         the plain shortest path. Double-click, Enter or right-click makes \
-                         it a ridge. Backspace takes back the last click, Esc drops the line.",
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Add;
-                    self.selected.clear();
-                }
-                if ui
-                    .selectable_label(self.tool == Tool::Extend, "Extend")
-                    .on_hover_text(
-                        "Point at a mesh edge: the line runs on from it both ways, along \
-                         the edge that turns least, until it meets a ridge or itself, or \
-                         turns by more than the corner angle at a corner. It keeps to the \
-                         creases it meets; hold Alt to go straight on, whatever the \
-                         creases. A click makes the line a ridge.",
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Extend;
-                    self.selected.clear();
-                    self.stroke.clear();
-                    self.hovered_target = None;
-                    self.preview.clear();
-                    self.marks_version += 1;
-                }
-            });
-            if self.tool == Tool::Select {
-                ui.horizontal(|ui| {
-                    ui.label("Pick");
-                    if ui
-                        .selectable_label(!self.select_patches, "Ridges")
-                        .on_hover_text(
-                            "Select ridges, to set how they are divided or to delete them.",
-                        )
-                        .clicked()
-                    {
-                        self.select_patches = false;
-                        self.marks_version += 1;
-                    }
-                    if ui
-                        .selectable_label(self.select_patches, "Patches")
-                        .on_hover_text("Select patches, to set how their faces are made.")
-                        .clicked()
-                    {
-                        self.select_patches = true;
-                        self.hovered = None;
-                        self.marks_version += 1;
-                    }
-                });
-            }
-            ui.separator();
             ui.strong("Detect ridges");
             ui.add(
                 egui::Slider::new(&mut document.feature_angle, 1.0..=120.0)
@@ -2583,6 +2777,49 @@ impl App {
         }
         if mode == Mode::Surface {
             let smallest = f64::from(document.scene.radius) * 1e-4;
+            // Generate keeps its place at the top, whatever is set below.
+            ui.horizontal(|ui| {
+                let generating = document.is_generating();
+                let stale = document.surface_is_stale();
+                if primary_button(ui, "Generate", !generating, stale)
+                    .on_hover_text(
+                        "Fill the patches with triangles that keep the grid points on the ridges.",
+                    )
+                    .clicked()
+                {
+                    document.start_surface();
+                    self.message = "Generating the surface mesh…".into();
+                }
+                if generating {
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Stop generating. Nothing is kept.")
+                        .clicked()
+                    {
+                        document.cancel_surface();
+                        self.message = "Cancelled the surface mesh generation".into();
+                    }
+                    ui.spinner();
+                } else if stale {
+                    ui.weak("out of date").on_hover_text(
+                        "The ridges or the sizes have changed since the surface mesh was \
+                         generated.",
+                    );
+                }
+            });
+            if let Some(progress) = document.surface_progress() {
+                let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
+                ui.add(egui::ProgressBar::new(done).text(format!(
+                    "{} of {} patches done",
+                    progress.patches_done, progress.patches
+                )));
+                ui.label(format!("{} triangles so far", progress.triangles));
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Sizes");
+                ui.weak("of the whole surface mesh");
+            });
             ui.horizontal(|ui| {
                 ui.label("Max size");
                 let speed = document.surface_max_size * 0.01;
@@ -2627,7 +2864,7 @@ impl App {
                 });
             }
             ui.separator();
-            ui.strong("Selected");
+            ui.strong("Selected patches");
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
                 .into_iter()
                 .collect();
@@ -2636,56 +2873,6 @@ impl App {
             if apply_patch_choice(document, &patches, choice, message, messages) {
                 self.patch_triangles.clear();
                 self.patch_anchor = None;
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let generating = document.is_generating();
-                if primary_button(ui, "Generate", !generating)
-                    .on_hover_text(
-                        "Fill the patches with triangles that keep the grid points on the ridges.",
-                    )
-                    .clicked()
-                {
-                    document.start_surface();
-                    self.message = "Generating the surface mesh…".into();
-                }
-                if generating {
-                    if ui
-                        .button("Cancel")
-                        .on_hover_text("Stop generating. Nothing is kept.")
-                        .clicked()
-                    {
-                        document.cancel_surface();
-                        self.message = "Cancelled the surface mesh generation".into();
-                    }
-                    ui.spinner();
-                } else if document.generated.is_some()
-                    && ui
-                        .button("Export…")
-                        .on_hover_text("Save the surface mesh as .vtk, .obj or .stl.")
-                        .clicked()
-                    && let Some(path) = export_dialog("Export the surface mesh", "surface")
-                {
-                    self.message = match document.export_surface(&path, encoding) {
-                        Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => self.messages.fail("Export failed", e),
-                    };
-                }
-            });
-            if document.generated.is_some() && !document.is_generating() {
-                ui.checkbox(&mut self.ascii_vtk, "Export .vtk as text")
-                    .on_hover_text(
-                        "Write the numbers of a .vtk file as text, which is easy to read \
-                     but large, instead of binary.",
-                    );
-            }
-            if let Some(progress) = document.surface_progress() {
-                let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
-                ui.add(egui::ProgressBar::new(done).text(format!(
-                    "{} of {} patches done",
-                    progress.patches_done, progress.patches
-                )));
-                ui.label(format!("{} triangles so far", progress.triangles));
             }
             if let Some(generated) = &document.generated {
                 let c = &generated.check;
@@ -2766,41 +2953,82 @@ impl App {
                     ("Layers", layers),
                     ("Size and shape", size),
                 ];
-                let problem = (!c.required_hold())
-                    .then_some("The mesh does not have the required properties.");
-                let stale = document
-                    .surface_is_stale()
-                    .then_some("Out of date: the ridges or sizes have changed since.");
-                result_box(ui, "surface result", &rows, problem.or(stale));
-                // Where fewer layers were made than set (layers 5.2, L5).
-                let fewer = fewer_places(generated);
-                if !fewer.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            format!("Fewer layers than set at {} places", fewer.len()),
-                        );
-                        let label = if self.show_fewer { "Hide" } else { "Show" };
-                        let button = ui.button(label).on_hover_text(
-                            "Mark the grid points where fewer layers were made than set, \
-                             and turn the view to them.",
-                        );
-                        if button.clicked() {
-                            self.show_fewer = !self.show_fewer;
-                            self.marks_version += 1;
-                            if self.show_fewer {
-                                self.show_surface = true;
-                                self.surface_hidden = false;
-                                self.camera = turned_to(&self.camera, &generated.scene, &fewer);
-                            }
-                        }
-                    });
-                }
+                let summary = format!("min angle {:.1}°", c.min_angle_deg);
+                let state = result_state(c.required_hold(), document.surface_is_stale());
+                result_box(ui, "surface result", &rows, &summary, state);
             } else if !document.is_generating() {
                 ui.weak("Not generated yet.");
             }
         }
         if mode == Mode::Volume {
+            // Generate keeps its place at the top, whatever is set below.
+            ui.horizontal(|ui| {
+                let filling = document.is_filling();
+                let ready = document.generated.is_some()
+                    && !document.is_generating()
+                    && !document.surface_is_stale();
+                // Layers that cannot be made as they are set are put right
+                // first.
+                let layers_fit = document.layers_problem.is_none()
+                    && document
+                        .layers
+                        .as_ref()
+                        .is_none_or(|layers| layers.defects.is_empty());
+                let why_not = if !ready {
+                    "Generate the surface mesh first."
+                } else {
+                    "The layers cannot be made as they are set: see Messages."
+                };
+                let stale = document.volume_is_stale();
+                if primary_button(ui, "Generate", ready && layers_fit && !filling, stale)
+                    .on_hover_text(
+                        "Fill the region enclosed by the surface mesh, outside the layers, \
+                         with tetrahedra, and with a pyramid on every quadrilateral.",
+                    )
+                    .on_disabled_hover_text(why_not)
+                    .clicked()
+                {
+                    self.message = match document.start_volume() {
+                        Ok(()) => "Generating the volume mesh…".into(),
+                        Err(e) => self.messages.fail("Volume mesh failed", e),
+                    };
+                }
+                if filling {
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Stop generating. Nothing is kept.")
+                        .clicked()
+                    {
+                        document.cancel_volume();
+                        self.message = "Cancelled the volume mesh generation".into();
+                    }
+                    ui.spinner();
+                } else if stale {
+                    ui.weak("out of date").on_hover_text(
+                        "The surface mesh or the settings have changed since the volume mesh \
+                         was generated.",
+                    );
+                }
+            });
+            if let Some(progress) = document.volume_progress() {
+                use penguinmesh_core::volume::VolumeStage;
+                let stage = match progress.stage {
+                    VolumeStage::Triangulating => "Joining the points of the surface",
+                    VolumeStage::Recovering => "Recovering the surface",
+                    VolumeStage::AddingPoints => "Adding points inside",
+                    VolumeStage::Improving => "Improving the worst tetrahedra",
+                };
+                ui.add(egui::ProgressBar::new(progress.fraction).text(format!("{stage}…")))
+                    .on_hover_text(
+                        "About how much is done. It is an estimate: how many points \
+                         will be needed is not known beforehand.",
+                    );
+                ui.label(format!(
+                    "{} tetrahedra, {} points so far",
+                    progress.tetrahedra, progress.points
+                ));
+            }
+            ui.separator();
             // The layers first, as they are made first.
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
                 .into_iter()
@@ -2874,77 +3102,6 @@ impl App {
                      two sizes of cubes meet, the larger ones are divided into pyramids and \
                      tetrahedra, so that all cells fit.",
                 );
-            ui.horizontal(|ui| {
-                let filling = document.is_filling();
-                let ready = document.generated.is_some()
-                    && !document.is_generating()
-                    && !document.surface_is_stale();
-                // Layers that cannot be made as they are set are put right
-                // first.
-                let layers_fit = document.layers_problem.is_none()
-                    && document
-                        .layers
-                        .as_ref()
-                        .is_none_or(|layers| layers.defects.is_empty());
-                let why_not = if !ready {
-                    "Generate the surface mesh first."
-                } else {
-                    "The layers cannot be made as they are set: see Layers above."
-                };
-                if primary_button(ui, "Generate", ready && layers_fit && !filling)
-                    .on_hover_text(
-                        "Fill the region enclosed by the surface mesh, outside the layers, \
-                         with tetrahedra, and with a pyramid on every quadrilateral.",
-                    )
-                    .on_disabled_hover_text(why_not)
-                    .clicked()
-                {
-                    self.message = match document.start_volume() {
-                        Ok(()) => "Generating the volume mesh…".into(),
-                        Err(e) => self.messages.fail("Volume mesh failed", e),
-                    };
-                }
-                if filling {
-                    if ui
-                        .button("Cancel")
-                        .on_hover_text("Stop generating. Nothing is kept.")
-                        .clicked()
-                    {
-                        document.cancel_volume();
-                        self.message = "Cancelled the volume mesh generation".into();
-                    }
-                    ui.spinner();
-                } else if document.volume.is_some()
-                    && ui
-                        .button("Export…")
-                        .on_hover_text("Save the volume mesh as .vtk.")
-                        .clicked()
-                    && let Some(path) = export_dialog("Export the volume mesh", "volume")
-                {
-                    self.message = match document.export_volume(&path, encoding) {
-                        Ok(()) => format!("Exported {}", file_name(&path)),
-                        Err(e) => self.messages.fail("Export failed", e),
-                    };
-                }
-            });
-            if let Some(progress) = document.volume_progress() {
-                use penguinmesh_core::volume::VolumeStage;
-                let stage = match progress.stage {
-                    VolumeStage::Triangulating => "Joining the points of the surface",
-                    VolumeStage::Recovering => "Recovering the surface",
-                    VolumeStage::AddingPoints => "Adding points inside",
-                    VolumeStage::Improving => "Improving the worst tetrahedra",
-                };
-                ui.add(egui::ProgressBar::new(progress.fraction).text(format!("{stage}…")))
-                    .on_hover_text(
-                        "About how much is done. It is an estimate: how many points \
-                         will be needed is not known beforehand.",
-                    );
-                ui.label(format!(
-                    "{} tetrahedra, {} points so far",
-                    progress.tetrahedra, progress.points
-                ));
-            }
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
                 let mut counts = vec![
@@ -3033,36 +3190,14 @@ impl App {
                     ("Cubes", cubes),
                     ("Size", size),
                 ];
-                let problem = (!c.required_hold())
-                    .then_some("The mesh does not have the required properties.");
-                let stale = document
-                    .volume_is_stale()
-                    .then_some("Out of date: the surface mesh has changed since.");
-                result_box(ui, "volume result", &rows, problem.or(stale));
+                let summary = format!("min dihedral {:.1}°", c.min_dihedral_deg);
+                let state = result_state(c.required_hold(), document.volume_is_stale());
+                result_box(ui, "volume result", &rows, &summary, state);
             } else if !document.is_filling() {
                 ui.weak("Not generated yet.");
             }
-            // The plane that the volume mesh, or the layers of a part, are
-            // cut open at.
-            if let Some(target) = &clip_of {
-                ui.separator();
-                clip_ui(ui, document, target, &mut self.clip_in_view);
-            }
         }
-        if mode == Mode::Ridges && self.tool == Tool::Select && self.select_patches {
-            ui.separator();
-            ui.strong("Selected");
-            let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
-                .into_iter()
-                .collect();
-            let choice = patch_selection_ui(ui, document, &patches);
-            let (message, messages) = (&mut self.message, &mut self.messages);
-            if apply_patch_choice(document, &patches, choice, message, messages) {
-                self.patch_triangles.clear();
-                self.patch_anchor = None;
-            }
-        }
-        if mode == Mode::Ridges && !(self.tool == Tool::Select && self.select_patches) {
+        if mode == Mode::Ridges {
             ui.separator();
             ui.strong("Selected");
             // The ridges may just have been replaced by a button above (Detect,
@@ -3082,19 +3217,21 @@ impl App {
                 [id] => {
                     let ridge = &document.info.ridges[*id];
                     let grid = &document.grid_info.ridges[*id];
-                    ui.label(format!(
-                        "Ridge {}: length {:.4}, {}",
-                        ridge.id,
-                        ridge.length,
-                        match ridge.corners {
-                            Some([a, b]) => format!("corners {a} and {b}"),
-                            None => "closed".to_string(),
-                        }
-                    ));
-                    ui.label(format!(
-                        "{} grid segments, spacing {:.4} to {:.4}",
-                        grid.segments, grid.min_spacing, grid.max_spacing
-                    ));
+                    // What the fields below do not tell already.
+                    ui.label(format!("Ridge {}", ridge.id))
+                        .on_hover_text(match ridge.corners {
+                            Some([a, b]) => format!("From corner {a} to corner {b}."),
+                            None => "Closed: it has no corners.".to_string(),
+                        });
+                    let spacing = if grid.max_spacing - grid.min_spacing > 1e-9 * grid.max_spacing {
+                        format!("{:.4} to {:.4}", grid.min_spacing, grid.max_spacing)
+                    } else {
+                        format!("{:.4}", grid.min_spacing)
+                    };
+                    ui.weak(format!("length {:.4} · spacing {spacing}", ridge.length))
+                        .on_hover_text(
+                            "The length of the ridge, and how far its grid points are apart.",
+                        );
                 }
                 many => {
                     let segments: usize = many
@@ -3267,14 +3404,18 @@ impl App {
                         "A locked ridge keeps its segments and growth: changing the size under \
                          Grid points or the settings of several ridges at once leaves it alone."
                     });
-                ui.add(egui::Checkbox::new(&mut curved, "Curved").indeterminate(some_curved))
-                    .on_hover_text(
-                        "The ridge becomes a curve through its points, and its grid points \
-                         are put on the curve: a circle of few edges comes out round. The \
+                ui.add(
+                    egui::Checkbox::new(&mut curved, "Fit to a smooth curve")
+                        .indeterminate(some_curved),
+                )
+                .on_hover_text(
+                    "The ridge becomes a smooth curve through its points, instead of \
+                         the straight edges between them, and its grid points are put on \
+                         the curve: a circle of few edges comes out round. The \
                          line of the ridge is drawn along its edges, the grid points where \
                          the mesh will have them. Ridges in a straight line stay as they \
                          are. Turn it off for a ridge with turns that are to stay sharp.",
-                    );
+                );
                 let label = if chosen.len() > 1 {
                     format!("Delete {} ridges", chosen.len())
                 } else {
@@ -3283,9 +3424,15 @@ impl App {
                 delete = ui.button(label).clicked();
             });
             ui.separator();
-            if let Some(message) =
-                layers_ui(ui, document, &chosen, &mut self.layer_setting, &mut settled)
-            {
+            if let Some(message) = layers_ui(
+                ui,
+                document,
+                &chosen,
+                &mut self.layer_setting,
+                &mut self.layers_apart,
+                &mut self.layer_kept,
+                &mut settled,
+            ) {
                 self.message = match message {
                     Ok(done) => done,
                     Err(e) => self.messages.fail("Could not set the layers", e),
@@ -3314,32 +3461,6 @@ impl App {
                 // (With only some locked, a click ticks the box: all are locked.)
             }
         }
-        ui.separator();
-        // What the 3D view draws.
-        egui::CollapsingHeader::new(egui::RichText::new("Show").strong())
-            .default_open(true)
-            .show(ui, |ui| {
-                // Only what the picture in the 3D view has.
-                ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
-                if picture != Picture::VolumeMesh {
-                    ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
-                }
-                if ridges_drawn(mode) {
-                    ui.checkbox(&mut self.style.ridges, "Ridges");
-                    ui.checkbox(&mut self.style.corners, "Corners");
-                    ui.checkbox(&mut self.style.grid_points, "Grid points");
-                }
-                if picture == Picture::Parts
-                    && mode != Mode::Geometry
-                    && !document.layer_preview.faces.is_empty()
-                {
-                    ui.checkbox(&mut self.style.layers, "Layers").on_hover_text(
-                        "The layers as the surface mesh will make them. Where layers \
-                         meet other layers, it makes fewer.",
-                    );
-                }
-            });
-
         if settled {
             document.end_drag();
         }
@@ -3357,6 +3478,157 @@ impl App {
         }
     }
 
+    /// The bar over the top left corner of the 3D view, with what belongs
+    /// to the view and not to the settings of the step: in the Geometry and
+    /// Ridges steps what the pointer does in the view; Show, what the
+    /// view draws, and in the Volume step Clip, the plane that the volume
+    /// mesh or the layers of a part are cut open at. Each unfolds under
+    /// the bar.
+    fn view_bar(&mut self, ctx: &egui::Context) {
+        let mode = self.mode;
+        let picture = self.picture();
+        let clip_of = self.clip_target();
+        let Some(rect) = self.view_rect.filter(|_| self.document.is_some()) else {
+            return;
+        };
+        egui::Area::new(egui::Id::unique("view bar"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .shadow(egui::Shadow::NONE)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if glyph_button(ui, Glyph::Show, "", self.view_show)
+                                .on_hover_text("Show: what the 3D view draws.")
+                                .clicked()
+                            {
+                                self.view_show = !self.view_show;
+                            }
+                            if clip_of.is_some()
+                                && glyph_button(ui, Glyph::Clip, "", self.view_clip)
+                                    .on_hover_text(
+                                        "Clip: the plane that the volume mesh, or the layers of a \
+                                     part, are cut open at.",
+                                    )
+                                    .clicked()
+                            {
+                                self.view_clip = !self.view_clip;
+                            }
+                            // The settings of the tool at hand.
+                            if mode == Mode::Geometry && self.knife.on {
+                                ui.separator();
+                                self.knife_options(ui);
+                            }
+                        });
+                        let Some(document) = &mut self.document else {
+                            return;
+                        };
+                        if self.view_show {
+                            ui.separator();
+                            // Wide enough for the names, on one line each.
+                            ui.set_min_width(150.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            // Only what the picture in the 3D view has.
+                            ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
+                            if picture != Picture::VolumeMesh {
+                                ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
+                            }
+                            if ridges_drawn(mode) {
+                                ui.checkbox(&mut self.style.ridges, "Ridges");
+                                ui.checkbox(&mut self.style.corners, "Corners");
+                                ui.checkbox(&mut self.style.grid_points, "Grid points");
+                            }
+                            if picture == Picture::Parts
+                                && mode != Mode::Geometry
+                                && !document.layer_preview.faces.is_empty()
+                            {
+                                ui.checkbox(&mut self.style.layers, "Layers").on_hover_text(
+                                    "The layers as the surface mesh will make them. Where layers \
+                                 meet other layers, it makes fewer.",
+                                );
+                            }
+                        }
+                        if let Some(target) = clip_of.as_ref().filter(|_| self.view_clip) {
+                            ui.separator();
+                            ui.set_max_width(240.0);
+                            clip_ui(ui, document, target, &mut self.clip_in_view);
+                        }
+                    });
+            });
+    }
+
+    /// The strip of the tools of the step, down the left side of the 3D
+    /// view under the bar.
+    fn tool_strip(&mut self, ctx: &egui::Context) {
+        let Some(rect) = self.view_rect.filter(|_| self.document.is_some()) else {
+            return;
+        };
+        if !matches!(self.mode, Mode::Geometry | Mode::Ridges) {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("tool strip"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rect.min + egui::vec2(8.0, 52.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .shadow(egui::Shadow::NONE)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| self.pick_icons(ui));
+                    });
+            });
+    }
+
+    /// Do what a button under a warning in Messages asked for.
+    fn fix(&mut self, fix: Fix) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let done = match fix {
+            Fix::ShowFewer => {
+                let Some(generated) = &document.generated else {
+                    return;
+                };
+                self.show_fewer = !self.show_fewer;
+                self.marks_version += 1;
+                if self.show_fewer {
+                    // The marks are on the surface mesh, in its step.
+                    let fewer = fewer_places(generated);
+                    self.camera = turned_to(&self.camera, &generated.scene, &fewer);
+                    self.surface_hidden = false;
+                    self.set_mode(Mode::Surface);
+                    self.show_surface = true;
+                }
+                return;
+            }
+            Fix::AlignLayers => {
+                let chosen = existing(&self.selected, document.graph.ridges.len());
+                document.align_layers(&chosen).map(|n| match n {
+                    0 => "No layers meet the layers of the selected ridges".to_string(),
+                    n => format!("Aligned the layers of {n} sides of ridges"),
+                })
+            }
+            Fix::SetMissingBands(_) => document.set_missing_bands().map(|sides| {
+                document.start_surface();
+                format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
+            }),
+            Fix::SetNeededFans(_) => document
+                .set_offered_fans(true)
+                .map(|ridges| format!("Set fans along {ridges} ridges")),
+        };
+        if matches!(fix, Fix::SetMissingBands(_) | Fix::SetNeededFans(_)) && done.is_ok() {
+            // What is being worked on is shown: the layers, on the
+            // surface mesh.
+            self.show_volume = false;
+            self.show_layers = true;
+            self.show_surface = document.generated.is_some() && !self.surface_hidden;
+        }
+        self.message = match done {
+            Ok(done) => done,
+            Err(e) => self.messages.fail("Could not set the layers", e),
+        };
+    }
+
     /// Select a patch, as a click on its row in the outliner does.
     fn select_patch(&mut self, patch: usize) {
         let Some(document) = &self.document else {
@@ -3365,9 +3637,9 @@ impl App {
         let Some(triangle) = triangle_of(&document.graph, patch) else {
             return;
         };
-        if self.mode == Mode::Ridges {
-            self.tool = Tool::Select;
-            self.select_patches = true;
+        // The settings of patches are in the Surface step.
+        if matches!(self.mode, Mode::Geometry | Mode::Ridges) {
+            self.set_mode(Mode::Surface);
         }
         self.patch_triangles = BTreeSet::from([triangle]);
         self.patch_anchor = Some(triangle);
@@ -3379,48 +3651,47 @@ impl App {
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hint = match (self.mode, self.tool) {
-                    (Mode::Ridges, Tool::Select) if self.select_patches => {
-                        "Click / drag: select patches · Shift: add · "
-                    }
+                // The two or three things done most with the tool at hand;
+                // the rest, and how the view is turned, is told by the
+                // question mark.
+                let (hint, more) = match (self.mode, self.tool) {
                     (Mode::Ridges, Tool::Select) => {
-                        "Click / drag: select · Shift: add · Delete: remove · "
+                        ("Click / drag: select · Shift: add · Delete: remove", "")
                     }
-                    (Mode::Volume, _) if self.clip_in_view && self.clip_target().is_some() => {
-                        "Click / drag: select patches · Drag the plane: move it · \
-                         Drag its knob: tilt it · "
-                    }
+                    (Mode::Volume, _) if self.clip_in_view && self.clip_target().is_some() => (
+                        "Click / drag: select patches · Drag the plane: move it",
+                        "Shift: add to the selection\nDrag the knob of the plane: tilt it\n",
+                    ),
                     (Mode::Surface | Mode::Volume, _) => {
-                        "Click / drag: select patches · Shift: add · "
+                        ("Click / drag: select patches · Shift: add", "")
                     }
-                    (Mode::Geometry, _) if self.knife.on => {
-                        "Drag across a part: cut a line into it · Shift: straight · \
-                         X / Y / Z: along an axis · C: cut through · Esc: cancel · "
-                    }
-                    (Mode::Geometry, _) if self.pick_faces => {
-                        "Click: select connected faces · Shift: add · Delete: remove them · "
-                    }
-                    (Mode::Geometry, _) => "Click: select a part · Delete: remove it · ",
-                    (Mode::Ridges, Tool::Add) => {
-                        "Click points or edges: lay line · Alt: shortest path · \
-                         Double-click / Enter: add ridge · Backspace: back · Esc: cancel · "
-                    }
-                    (Mode::Ridges, Tool::Extend) => {
-                        "Point at an edge: line run on from it · Click: add ridge · \
-                         Alt: straight, whatever the creases · "
-                    }
+                    (Mode::Geometry, _) if self.knife.on => (
+                        "Drag across a part: cut a line into it · Esc: cancel",
+                        "Shift: straight\nX / Y / Z: along an axis\nC: cut through\n",
+                    ),
+                    (Mode::Geometry, _) if self.pick_faces => (
+                        "Click: select connected faces · Shift: add · Delete: remove them",
+                        "",
+                    ),
+                    (Mode::Geometry, _) => ("Click: select a part · Delete: remove it", ""),
+                    (Mode::Ridges, Tool::Add) => (
+                        "Click points or edges: lay line · Double-click / Enter: add ridge",
+                        "Alt: shortest path\nBackspace: back\nEsc: cancel\n",
+                    ),
+                    (Mode::Ridges, Tool::Extend) => (
+                        "Point at an edge: line run on from it · Click: add ridge",
+                        "Alt: straight, whatever the creases\n",
+                    ),
                 };
-                ui.weak(format!(
-                    "{hint}Right-drag: rotate · Wheel-drag: pan · Scroll: zoom"
+                ui.add(
+                    egui::Label::new(egui::RichText::new(" ? ").strong())
+                        .sense(egui::Sense::hover()),
+                )
+                .on_hover_text(format!(
+                    "{more}Right-drag, or Ctrl and drag: turn the view\nWheel-drag: move the \
+                     view\nScroll: zoom"
                 ));
-                // The connection for AI clients, while it is switched on.
-                if let Some(ai) = &self.ai {
-                    ui.separator();
-                    ui.label(ai.status()).on_hover_text(
-                        "An AI client can work on this window through pmesh-mcp. \
-                         File › AI connection switches it off.",
-                    );
-                }
+                ui.weak(hint);
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(&self.message).truncate());
@@ -3757,29 +4028,11 @@ impl App {
                 }
                 Some(Tool::Select) => {
                     self.hovered_target = None;
-                    let patches = self.select_patches;
-                    self.hovered = if patches {
-                        None
-                    } else if let Some(pointer) = &pointer {
-                        pick_ridge(document.mesh(), &document.graph, pointer)
-                    } else {
-                        self.hovered
+                    self.hovered = match &pointer {
+                        Some(pointer) => pick_ridge(document.mesh(), &document.graph, pointer),
+                        None => self.hovered,
                     };
-                    if response.clicked() && patches {
-                        let triangle = pointer
-                            .as_ref()
-                            .filter(|_| pickable)
-                            .and_then(|pointer| pick_triangle(document.mesh(), pointer))
-                            .map(|t| t as u32);
-                        let patch = view_click(
-                            &document.graph,
-                            &mut self.patch_triangles,
-                            triangle,
-                            shift || ctrl,
-                        );
-                        self.patch_anchor = patch.and_then(|p| triangle_of(&document.graph, p));
-                        self.message = patch_message(&document.graph, &self.patch_triangles);
-                    } else if response.clicked() {
+                    if response.clicked() {
                         // Shift or Ctrl adds the ridge or takes it away; a
                         // click off the ridges takes the selection away.
                         match (self.hovered, shift || ctrl) {
@@ -3811,42 +4064,20 @@ impl App {
                                 cuts: &[],
                                 hidden: &hidden,
                             };
-                            if patches {
-                                let seen = if pickable {
-                                    pick_patches_in_rect(
-                                        document.mesh(),
-                                        &document.graph,
-                                        &view,
-                                        local(start),
-                                        local(end),
-                                    )
-                                } else {
-                                    BTreeSet::new()
-                                };
-                                add_patches(
-                                    &document.graph,
-                                    &mut self.patch_triangles,
-                                    &seen,
-                                    shift || ctrl,
-                                );
-                                self.message =
-                                    patch_message(&document.graph, &self.patch_triangles);
-                            } else {
-                                let picked = pick_ridges_in_rect(
-                                    document.mesh(),
-                                    &document.graph,
-                                    &view,
-                                    local(start),
-                                    local(end),
-                                );
-                                // The rectangle replaces the selection
-                                // unless Shift or Ctrl is held.
-                                if !(shift || ctrl) {
-                                    self.selected.clear();
-                                }
-                                self.message = format!("Selected {} ridges", picked.len());
-                                self.selected.extend(picked);
+                            let picked = pick_ridges_in_rect(
+                                document.mesh(),
+                                &document.graph,
+                                &view,
+                                local(start),
+                                local(end),
+                            );
+                            // The rectangle replaces the selection
+                            // unless Shift or Ctrl is held.
+                            if !(shift || ctrl) {
+                                self.selected.clear();
                             }
+                            self.message = format!("Selected {} ridges", picked.len());
+                            self.selected.extend(picked);
                         }
                     }
                 }
@@ -4455,7 +4686,7 @@ impl eframe::App for App {
             .as_ref()
             .map_or_else(Vec::new, crate::messages::warnings);
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        let mut select = None;
+        let mut asked = None;
         egui::Panel::left("outliner")
             .default_size(240.0)
             .show(ui, |ui| {
@@ -4465,7 +4696,13 @@ impl eframe::App for App {
                 egui::Panel::bottom("messages")
                     .resizable(false)
                     .show(ui, |ui| {
-                        select = crate::messages::section(ui, &mut self.messages, &warnings, most);
+                        asked = crate::messages::section(
+                            ui,
+                            &mut self.messages,
+                            &warnings,
+                            most,
+                            self.show_fewer,
+                        );
                     });
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.document.is_none() {
@@ -4489,8 +4726,10 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
-        if let Some(patch) = select {
-            self.select_patch(patch);
+        match asked {
+            Some(Asked::Select(patch)) => self.select_patch(patch),
+            Some(Asked::Fix(fix)) => self.fix(fix),
+            None => {}
         }
         // A file that could not be opened: said where it cannot be
         // overlooked, as nothing else happened.
@@ -4518,7 +4757,96 @@ impl eframe::App for App {
                 self.problem = None;
             }
         }
+        self.view_bar(ui.ctx());
+        self.tool_strip(ui.ctx());
+        self.export_ui(ui);
         self.capture_window(ui);
+    }
+}
+
+/// The setting of patches that puts the points of the surface mesh on a
+/// smooth surface, as the window names it, and what it is instead of.
+const FIT_SURFACE: &str = "Fit to a smooth surface";
+const FIT_SURFACE_NOTE: &str = "    instead of the flat triangles of the part";
+
+/// What File › Export writes.
+enum ExportTarget {
+    /// A part, by its place in the list and its name.
+    Part(usize, String),
+    Surface,
+    Volume,
+}
+
+/// A format that File › Export writes, with the way it is written where
+/// a format has more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    VtkBinary,
+    VtkText,
+    Obj,
+    Stl,
+}
+
+impl ExportFormat {
+    fn label(self) -> &'static str {
+        match self {
+            ExportFormat::VtkBinary => "VTK, binary (.vtk)",
+            ExportFormat::VtkText => "VTK, text (.vtk)",
+            ExportFormat::Obj => "OBJ (.obj)",
+            ExportFormat::Stl => "STL (.stl)",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            ExportFormat::VtkBinary => "With the quality of the faces or cells. Small.",
+            ExportFormat::VtkText => {
+                "With the quality of the faces or cells. The numbers are written as text, \
+                 which is easy to read but large."
+            }
+            ExportFormat::Obj => "The points and the faces.",
+            ExportFormat::Stl => "Triangles only: a quadrilateral is written as two.",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::VtkBinary | ExportFormat::VtkText => "vtk",
+            ExportFormat::Obj => "obj",
+            ExportFormat::Stl => "stl",
+        }
+    }
+
+    /// How the numbers of a .vtk file are written.
+    fn encoding(self) -> VtkEncoding {
+        match self {
+            ExportFormat::VtkText => VtkEncoding::Ascii,
+            _ => VtkEncoding::Binary,
+        }
+    }
+}
+
+impl ExportTarget {
+    /// The formats it can be written in.
+    fn formats(&self) -> &'static [ExportFormat] {
+        match self {
+            ExportTarget::Part(..) | ExportTarget::Surface => &[
+                ExportFormat::VtkBinary,
+                ExportFormat::VtkText,
+                ExportFormat::Obj,
+                ExportFormat::Stl,
+            ],
+            ExportTarget::Volume => &[ExportFormat::VtkBinary, ExportFormat::VtkText],
+        }
+    }
+
+    /// As the menu names it.
+    fn name(&self) -> &str {
+        match self {
+            ExportTarget::Part(_, name) => name,
+            ExportTarget::Surface => "the surface mesh",
+            ExportTarget::Volume => "the volume mesh",
+        }
     }
 }
 
@@ -4533,16 +4861,36 @@ fn dash(field: egui::DragValue<'_>, mixed: bool) -> egui::DragValue<'_> {
     }
 }
 
-/// The measurements of a generated mesh, in a section of their own: one
-/// per line, as text that can be selected and copied.
-/// The result of a generation, in groups of rows under a heading each:
-/// what belongs together stands together. Groups without rows are left
-/// out.
+/// Whether a generated mesh is as it has to be.
+#[derive(Clone, Copy, PartialEq)]
+enum ResultState {
+    /// It has the required properties and is up to date.
+    Holds,
+    /// What it was made from has changed since.
+    OutOfDate,
+    /// It does not have the required properties.
+    Fails,
+}
+
+fn result_state(required_hold: bool, stale: bool) -> ResultState {
+    match (required_hold, stale) {
+        (false, _) => ResultState::Fails,
+        (true, true) => ResultState::OutOfDate,
+        (true, false) => ResultState::Holds,
+    }
+}
+
+/// The result of a generation. It is folded to one line, which tells in a
+/// dot whether the mesh is as it has to be, and `summary`; unfolded, it
+/// has the measurements in groups of rows under a heading each, as text
+/// that can be selected and copied. Groups without rows are left out. A
+/// mesh without the required properties is shown unfolded.
 fn result_box(
     ui: &mut egui::Ui,
     id: &str,
     groups: &[(&str, Vec<(&str, String)>)],
-    warning: Option<&str>,
+    summary: &str,
+    state: ResultState,
 ) {
     let width = groups
         .iter()
@@ -4564,8 +4912,23 @@ fn result_box(
     }
     let text = text.trim_end().to_string();
     ui.separator();
+    let folded = ui.make_persistent_id((id, "unfolded"));
+    let mut fold =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), folded, false);
+    if state == ResultState::Fails {
+        fold.set_open(true);
+    }
     ui.horizontal(|ui| {
-        ui.strong("Result");
+        fold.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+        let title = ui
+            .add(
+                egui::Label::new(egui::RichText::new("Result").strong())
+                    .sense(egui::Sense::click()),
+            )
+            .on_hover_text("Show the measurements of the mesh, or fold them away.");
+        if title.clicked() {
+            fold.toggle(ui);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("Copy")
@@ -4574,20 +4937,77 @@ fn result_box(
             {
                 ui.ctx().copy_text(text.clone());
             }
+            // The summary takes the space that is left and is cut short
+            // if needed.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (colour, told) = match state {
+                    ResultState::Holds => (
+                        egui::Color32::from_rgb(89, 179, 106),
+                        "The mesh has the required properties.",
+                    ),
+                    ResultState::OutOfDate => (
+                        egui::Color32::from_rgb(217, 151, 58),
+                        "Out of date: what the mesh was made from has changed since.",
+                    ),
+                    ResultState::Fails => (
+                        ui.visuals().error_fg_color,
+                        "The mesh does not have the required properties: Messages tells \
+                         which.",
+                    ),
+                };
+                let (rect, dot) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, colour);
+                dot.on_hover_text(told);
+                let summary = match state {
+                    ResultState::Holds => egui::RichText::new(summary).weak(),
+                    ResultState::OutOfDate => {
+                        egui::RichText::new(format!("out of date · {summary}")).weak()
+                    }
+                    ResultState::Fails => {
+                        egui::RichText::new("required properties do not hold").color(colour)
+                    }
+                };
+                ui.add(egui::Label::new(summary).truncate());
+            });
         });
     });
-    if let Some(warning) = warning {
-        ui.colored_label(ui.visuals().error_fg_color, warning);
+    fold.show_body_unindented(ui, |ui| {
+        // Text that is not changed, only read: it can be selected and
+        // copied.
+        let mut shown = text.as_str();
+        ui.add(
+            egui::TextEdit::multiline(&mut shown)
+                .id_salt(id)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(lines),
+        );
+    });
+}
+
+/// A checkbox of a setting that matters much, its name in strong letters.
+/// With nothing to set it for (`enabled` false) only the box is greyed:
+/// the name stays as easy to read.
+fn key_checkbox(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    mixed: bool,
+    name: &str,
+    enabled: bool,
+) -> egui::Response {
+    let name = egui::RichText::new(name).strong();
+    if enabled {
+        return ui.add(egui::Checkbox::new(on, name).indeterminate(mixed));
     }
-    // Text that is not changed, only read: it can be selected and copied.
-    let mut shown = text.as_str();
-    ui.add(
-        egui::TextEdit::multiline(&mut shown)
-            .id_salt(id)
-            .font(egui::TextStyle::Monospace)
-            .desired_width(f32::INFINITY)
-            .desired_rows(lines),
-    );
+    ui.horizontal(|ui| {
+        let spacing = ui.spacing().icon_spacing;
+        ui.spacing_mut().item_spacing.x = spacing;
+        let response = ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
+        ui.label(name);
+        response
+    })
+    .inner
 }
 
 /// The selected ridges that exist among `count` ridges, ascending.
@@ -4614,20 +5034,24 @@ fn names(extensions: &[&str]) -> String {
     names.join(", ")
 }
 
-/// Ask where to write a surface. The format follows the extension; a name
-/// without one gets .vtk.
-fn export_dialog(title: &str, name: &str) -> Option<PathBuf> {
+/// Ask where to write a file of `format`. The file gets the extension of
+/// the format, which is what tells the format when it is written.
+fn export_dialog(title: &str, name: &str, format: ExportFormat) -> Option<PathBuf> {
+    let extension = format.extension();
     let path = rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("VTK (with quality)", &["vtk"])
-        .add_filter("OBJ", &["obj"])
-        .add_filter("STL", &["stl"])
-        .set_file_name(format!("{name}.vtk"))
+        .add_filter(format.label(), &both_cases(&[extension]))
+        .set_file_name(format!("{name}.{extension}"))
         .save_file()?;
-    Some(if path.extension().is_none() {
-        path.with_extension("vtk")
-    } else {
+    let fits = path
+        .extension()
+        .is_some_and(|given| given.eq_ignore_ascii_case(extension));
+    Some(if fits {
         path
+    } else {
+        let mut with = path.into_os_string();
+        with.push(format!(".{extension}"));
+        PathBuf::from(with)
     })
 }
 
@@ -4982,10 +5406,11 @@ struct PatchChoice {
 /// all of them at once.
 fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize]) -> PatchChoice {
     if patches.is_empty() {
-        // The same lines as with a selection, greyed, as for ridges, so
-        // that the panel does not jump.
-        ui.weak("No patch selected.");
-        ui.weak("Click one in the 3D view or in the outliner.");
+        // The same lines as with a selection, as for ridges, so that the
+        // panel does not jump.
+        ui.weak("No patch selected: click one in the 3D view.");
+        key_checkbox(ui, &mut false, false, FIT_SURFACE, false);
+        ui.weak(FIT_SURFACE_NOTE);
         ui.add_enabled_ui(false, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Faces");
@@ -4993,7 +5418,6 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
                     .selected_text("")
                     .show_ui(ui, |_| {});
             });
-            ui.checkbox(&mut false, "Curved surface");
         });
         return PatchChoice::default();
     }
@@ -5016,6 +5440,19 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
             }
         });
     });
+    let some = patches.iter().any(|&p| document.patch_curved(p));
+    let all = patches.iter().all(|&p| document.patch_curved(p));
+    let mut curved = all;
+    let changed = key_checkbox(ui, &mut curved, some && !all, FIT_SURFACE, true)
+        .on_hover_text(
+            "When the surface mesh is generated, put its points on the selected patches \
+             on a smooth surface through the points of their part, made from the normals \
+             of its triangles (PN triangles), instead of on its flat triangles. Flat \
+             faces and ridges stay as they are; creases that are not ridges come out \
+             rounded.",
+        )
+        .changed();
+    ui.weak(FIT_SURFACE_NOTE);
     let mut methods: Vec<PatchMethod> = Vec::new();
     for &p in patches {
         let method = document.patch_method(p);
@@ -5069,18 +5506,6 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
                  own points as grid points.",
             );
     });
-    let some = patches.iter().any(|&p| document.patch_curved(p));
-    let all = patches.iter().all(|&p| document.patch_curved(p));
-    let mut curved = all;
-    let changed = ui
-        .add(egui::Checkbox::new(&mut curved, "Curved surface").indeterminate(some && !all))
-        .on_hover_text(
-            "Put the points of the surface mesh of the selected patches on a curved \
-             surface through the points of their part, made from the normals of its \
-             triangles (PN triangles), instead of on its flat triangles. Flat faces and \
-             ridges stay as they are; creases that are not ridges come out rounded.",
-        )
-        .changed();
     PatchChoice {
         method: chosen,
         curved: changed.then_some(curved),
@@ -5109,7 +5534,9 @@ fn apply_patch_choice(
             n => format!("{n} patches"),
         };
         *message = match document.set_patches_curved(patches, curved) {
-            Ok(()) if curved => format!("The surface mesh of {count} goes onto the curved surface"),
+            Ok(()) if curved => {
+                format!("The surface mesh of {count} is fitted to a smooth surface")
+            }
             Ok(()) => format!("The surface mesh of {count} stays on the flat triangles"),
             Err(e) => messages.fail("Could not set the patches", e),
         };
@@ -5290,8 +5717,11 @@ fn volume_layers_ui(
         });
         return done;
     }
-    if let Some(problem) = &document.layers_problem {
-        ui.colored_label(ui.visuals().error_fg_color, problem);
+    if document.layers_problem.is_some() {
+        ui.horizontal(|ui| {
+            crate::icons::warning(ui);
+            ui.weak("Not made: see Messages.");
+        });
         return done;
     }
     let Some(layers) = &document.layers else {
@@ -5317,43 +5747,15 @@ fn volume_layers_ui(
         if document.is_layering() {
             ui.spinner();
         }
+        if !layers.defects.is_empty() {
+            crate::icons::warning(ui).on_hover_text(
+                "The layers cannot be made as they are set: Messages tells where, and \
+                 what can be done about it.",
+            );
+        }
     });
     let offered = document.fan_candidates().len();
-    if !layers.defects.is_empty() {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            "The layers cannot be made as they are set (marked red in the view):",
-        );
-        let missing = document.missing_bands().len();
-        egui::ScrollArea::vertical()
-            .id_salt("layer defects")
-            .max_height(120.0)
-            .show(ui, |ui| {
-                for line in &layers.defects {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(format!("• {line}")).small()).wrap(),
-                    );
-                }
-            });
-        if missing > 0
-            && ui
-                .button(format!("Set the layers along {missing} sides of ridges"))
-                .on_hover_text(
-                    "Where the layers end at a ridge, the patch across it needs layers of \
-                     the surface mesh along the ridge, with the same first height and growth \
-                     and as many layers: their quadrilaterals are the side of the layers. \
-                     This sets them (as Layers in the Ridges step does) and generates the \
-                     surface mesh again. Undo takes them away.",
-                )
-                .clicked()
-        {
-            done.message = Some(document.set_missing_bands().map(|sides| {
-                document.start_surface();
-                format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
-            }));
-            done.changed = true;
-        }
-    }
+    let fit = layers.defects.is_empty();
     // Where a fan that is set cannot end, the ridges it needs fans along
     // are offered alone: the others are no part of putting that right.
     let needed = document
@@ -5362,17 +5764,20 @@ fn volume_layers_ui(
         .filter(|offer| offer.needed)
         .count();
     if needed > 0 {
-        if ui
-            .button(format!(
-                "Set fans along the {needed} ridges that the fans need to end"
-            ))
-            .on_hover_text(
-                "A fan ends only where it goes on into other fans. This gives a fan to \
+        // With layers that cannot be made, the button is under the
+        // warning in Messages.
+        if fit
+            && ui
+                .button(format!(
+                    "Set fans along the {needed} ridges that the fans need to end"
+                ))
+                .on_hover_text(
+                    "A fan ends only where it goes on into other fans. This gives a fan to \
                  the fewest ridges with which the fans that are set can end, of as many \
                  parts as fit them. Undo takes them away. Other ridges that fold \
                  outwards are offered fans once these are made.",
-            )
-            .clicked()
+                )
+                .clicked()
         {
             done.message = Some(
                 document
@@ -5426,30 +5831,28 @@ fn patch_layers_ui(
     // The values shown: those of the first patch with layers, or those
     // that a new one gets.
     let start = fresh.unwrap_or(LayerSetting {
-        first_height: two_digits(document.segment_size() / 20.0),
+        first_height: two_digits(document.segment_size() / 10.0),
         growth: 1.2,
-        layers: 5,
+        layers: 10,
     });
     let before = layered
         .first()
         .and_then(|&p| document.patch_layers(p))
         .unwrap_or(start);
+    let mut on = !patches.is_empty() && layered.len() == patches.len();
+    let mixed = !layered.is_empty() && layered.len() < patches.len();
+    let name = "Layers on the selected patches";
+    let response = key_checkbox(ui, &mut on, mixed, name, !patches.is_empty());
     ui.add_enabled_ui(!patches.is_empty(), |ui| {
-        let mut on = !patches.is_empty() && layered.len() == patches.len();
-        let mixed = !layered.is_empty() && layered.len() < patches.len();
-        let response = ui
-            .add(
-                egui::Checkbox::new(&mut on, "Layers on the selected patches").indeterminate(mixed),
-            )
-            .on_hover_text(
-                "Layers of the volume mesh that grow from the faces of the patch into \
+        let response = response.on_hover_text(
+            "Layers of the volume mesh that grow from the faces of the patch into \
                  the region: prisms on triangles, hexahedra on quadrilaterals. Where \
                  they end at a ridge, the patch across it needs layers of its own along \
                  the ridge, with the same first height and growth and as many layers: \
                  their quadrilaterals are the side of these. Patches \
                  with layers that meet at a ridge have the same layers; with layers \
                  along the ridge on both of them, a block of hexahedra is made there.",
-            );
+        );
         if response.changed() {
             if let Err(e) = document.set_patch_layers(patches, on.then_some(before)) {
                 error = Some(e);
@@ -5789,6 +6192,8 @@ fn layers_ui(
     document: &mut Document,
     chosen: &[usize],
     layer_setting: &mut Option<LayerSetting>,
+    apart: &mut bool,
+    kept: &mut Option<LayerSetting>,
     settled: &mut bool,
 ) -> Option<Result<String, String>> {
     let mut message = None;
@@ -5813,14 +6218,13 @@ fn layers_ui(
     let has = |document: &Document, (ridge, side): (usize, RidgeSide)| {
         document.ridge_layers(ridge).side(side)
     };
+    // The sides of the selected ridges that have layers.
     let layered: Vec<(usize, RidgeSide)> = by_patch
         .values()
         .flatten()
         .copied()
         .filter(|&key| has(document, key).is_some())
         .collect();
-    // The values shown: those of the first side with layers, or those
-    // that a new side gets.
     // The shortest spacing of the grid points of the selected ridges: the
     // triangles beside them are about as long.
     let spacing = chosen
@@ -5828,107 +6232,109 @@ fn layers_ui(
         .map(|&r| document.grid_info.ridges[r].min_spacing)
         .reduce(f64::min)
         .unwrap_or(document.segment_size());
-    // New layers start with the values of the layers they would meet at
-    // the ends of ridges, which they must agree with (layers 6.2).
-    let before = layered
-        .first()
-        .and_then(|&key| has(document, key))
-        .or(*layer_setting)
-        .or_else(|| {
-            let sides: Vec<(usize, RidgeSide)> = by_patch.values().flatten().copied().collect();
-            document.layers_to_meet(&sides)
-        })
-        .unwrap_or(LayerSetting {
-            first_height: two_digits(spacing / 20.0),
-            growth: 1.2,
-            layers: 5,
-        });
+    // The values that "Every side with layers" copies.
+    let before = layered.first().and_then(|&key| has(document, key));
     if chosen.is_empty() {
         ui.weak("Select ridges to set layers along them.");
     }
+    // The patches beside the selected ridges have their values together,
+    // in one set of fields, or each its own: the layers on the two sides
+    // of a ridge can differ. They are apart whenever they differ.
+    let differing = {
+        let mut values = layered.iter().filter_map(|&key| has(document, key));
+        let first = values.next();
+        values.any(|other| Some(other) != first)
+    };
+    if by_patch.len() > 1 {
+        let mut each = *apart || differing;
+        ui.add_enabled_ui(!differing, |ui| {
+            ui.checkbox(&mut each, "Each patch its own values")
+                .on_hover_text(
+                    "Set the layers in every patch beside the selected ridges by \
+                     themselves. Without this, one set of values is for all of them.",
+                )
+                .on_disabled_hover_text(
+                    "The layers in these patches differ, so each has its own values. To \
+                     set them together again, copy the values of one and paste them on \
+                     the others.",
+                );
+        });
+        if !differing {
+            *apart = each;
+        }
+    }
+    let each = by_patch.len() > 1 && (*apart || differing);
     for (&patch, sides) in &by_patch {
-        let set = sides
+        let with: Vec<(usize, RidgeSide)> = sides
             .iter()
-            .filter(|&&key| has(document, key).is_some())
-            .count();
-        let mut on = set == sides.len();
+            .copied()
+            .filter(|&key| has(document, key).is_some())
+            .collect();
+        let mut on = with.len() == sides.len();
+        let some = !with.is_empty() && !on;
         let response = ui
             .horizontal(|ui| {
-                let checkbox = ui.add(
-                    egui::Checkbox::new(&mut on, "").indeterminate(set > 0 && set < sides.len()),
-                );
+                let checkbox = ui.add(egui::Checkbox::new(&mut on, "").indeterminate(some));
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter()
                     .rect_filled(rect, 2.0, crate::scene::patch_swatch(patch));
-                ui.label(format!("patch {patch}"));
+                ui.label(format!("Layers in patch {patch}"));
                 checkbox
             })
             .inner
             .on_hover_text(
-                "Layers in this patch, along every selected ridge it lies beside. \
-                 The patches are coloured so in the view with Colour by patch.",
+                "Layers in this patch, along every selected ridge it lies beside. The \
+                 patches are coloured so in the view with Colour by patch.",
             );
+        let of_patch = with.first().and_then(|&key| has(document, key));
         if response.changed() {
-            let setting = on.then_some(before);
+            // New layers start with the values of the layers of the patch,
+            // else, where the patches are set together, of the layers
+            // here; else of those they would meet at the ends of ridges,
+            // which they must agree with (layers 6.2); else with those
+            // set last.
+            let setting = on.then(|| {
+                of_patch
+                    .or(before.filter(|_| !each))
+                    .or_else(|| document.layers_to_meet(sides))
+                    .or(*layer_setting)
+                    .unwrap_or(LayerSetting {
+                        first_height: two_digits(spacing / 10.0),
+                        growth: 1.2,
+                        layers: 10,
+                    })
+            });
             if let Err(e) = document.set_layers(sides, setting) {
                 message = Some(Err(e));
             }
             *settled = true;
         }
-    }
-    let mut setting = before;
-    ui.add_enabled_ui(!chosen.is_empty(), |ui| {
-        egui::Grid::new("layer values")
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("First height");
-                let field = ui
-                    .add(
-                        egui::DragValue::new(&mut setting.first_height)
-                            .speed(before.first_height * 0.01)
-                            .range(1e-12..=f64::MAX)
-                            .max_decimals(6),
-                    )
-                    .on_hover_text("The height of the first layer, next to the ridge.");
-                *settled |= field.drag_stopped() || field.lost_focus();
-                ui.end_row();
-                ui.label("Growth");
-                let field = ui
-                    .add(
-                        egui::DragValue::new(&mut setting.growth)
-                            .speed(0.005)
-                            .range(0.5..=3.0)
-                            .max_decimals(3),
-                    )
-                    .on_hover_text("The height of a layer divided by that of the one below it.");
-                *settled |= field.drag_stopped() || field.lost_focus();
-                ui.end_row();
-                ui.label("Layers");
-                let field = ui
-                    .add(
-                        egui::DragValue::new(&mut setting.layers)
-                            .speed(0.1)
-                            .range(1..=200),
-                    )
-                    .on_hover_text(
-                        "The number of layers. Fewer are made only where they would leave \
-                         the patch, make a face that is not valid, or meet other layers; \
-                         the result tells where.",
-                    );
-                *settled |= field.drag_stopped() || field.lost_focus();
-                ui.end_row();
-                ui.label("Thickness");
-                ui.label(format!("{:.5}", setting.total()));
-                ui.end_row();
-            });
-        stack_ui(ui, &setting, spacing);
-    });
-    if setting != before {
-        if layered.is_empty() {
+        let Some(before) = of_patch.filter(|_| each) else {
+            continue;
+        };
+        let mixed = mixed_values(with.iter().filter_map(|&key| has(document, key)));
+        let mut setting = before;
+        ui.indent(("layers in patch", patch), |ui| {
+            setting = layer_values_ui(ui, patch, before, mixed, spacing, settled, kept);
+        });
+        if setting != before {
+            if let Err(e) = document.set_layers(&with, Some(setting)) {
+                message = Some(Err(e));
+            }
+            // What new layers elsewhere start with.
             *layer_setting = Some(setting);
-        } else if let Err(e) = document.set_layers(&layered, Some(setting)) {
-            message = Some(Err(e));
+        }
+    }
+    // One set of fields for the layers in all the patches.
+    if let Some(before) = before.filter(|_| !each) {
+        let mixed = mixed_values(layered.iter().filter_map(|&key| has(document, key)));
+        let setting = layer_values_ui(ui, u32::MAX, before, mixed, spacing, settled, kept);
+        if setting != before {
+            if let Err(e) = document.set_layers(&layered, Some(setting)) {
+                message = Some(Err(e));
+            }
+            *layer_setting = Some(setting);
         }
     }
     // The layers as the surface mesh will make them, on the selected sides.
@@ -5979,27 +6385,46 @@ fn layers_ui(
         ui.add_enabled_ui(!layered.is_empty(), |ui| {
             ui.menu_button("Copy to", |ui| {
                 let mut targets = None;
-                for &patch in by_patch.keys() {
+                for (&patch, sides) in &by_patch {
+                    // The values of the layers in the patch.
+                    let Some(values) = sides.iter().find_map(|&key| has(document, key)) else {
+                        continue;
+                    };
                     if ui
                         .button(format!("Every ridge beside patch {patch}"))
                         .on_hover_text(
-                            "Layers with these values along the whole border of the \
-                             patch, on the side of every ridge that faces it.",
+                            "Layers with the values of this patch along the whole border \
+                             of the patch, on the side of every ridge that faces it.",
                         )
                         .clicked()
                     {
-                        targets = Some(document.sides_facing(patch));
+                        targets = Some((document.sides_facing(patch), values));
+                    }
+                    if by_patch.len() > 1
+                        && ui
+                            .button(format!("The other patches here, from patch {patch}"))
+                            .on_hover_text(
+                                "The values of this patch for the layers in the other \
+                                 patches beside the selected ridges.",
+                            )
+                            .clicked()
+                    {
+                        targets = Some((layered.clone(), values));
                     }
                 }
-                if ui
-                    .button("Every side with layers")
-                    .on_hover_text("These values for all the layers, on every ridge.")
-                    .clicked()
+                if let Some(values) = before
+                    && ui
+                        .button("Every side with layers")
+                        .on_hover_text(
+                            "The values of the first patch here for all the layers, on \
+                             every ridge.",
+                        )
+                        .clicked()
                 {
-                    targets = Some(document.layered_sides());
+                    targets = Some((document.layered_sides(), values));
                 }
-                if let Some(targets) = targets {
-                    if let Err(e) = document.set_layers(&targets, Some(before)) {
+                if let Some((targets, values)) = targets {
+                    if let Err(e) = document.set_layers(&targets, Some(values)) {
                         message = Some(Err(e));
                     }
                     *settled = true;
@@ -6007,99 +6432,228 @@ fn layers_ui(
                 }
             })
             .response
-            .on_hover_text("Give other ridges layers with the values shown.");
+            .on_hover_text("Give other sides of ridges the values of the layers here.");
         });
     });
-    if let Some(problem) = &document.layer_problem {
-        ui.colored_label(ui.visuals().warn_fg_color, problem);
-        if !layered.is_empty()
-            && ui
-                .button("Align the layers they meet")
-                .on_hover_text(
-                    "Give the layers that end on the same end of a ridge as the layers of \
-                     the selected ridges, from its other side, the same first height and \
-                     growth as theirs. Their numbers of layers stay.",
-                )
-                .clicked()
-        {
-            message = Some(document.align_layers(chosen).map(|n| match n {
-                0 => "No layers meet the layers of the selected ridges".to_string(),
-                n => format!("Aligned the layers of {n} sides of ridges"),
-            }));
-        }
+    if document.layer_problem.is_some() {
+        ui.horizontal(|ui| {
+            crate::icons::warning(ui);
+            ui.weak("The layers do not fit: see Messages.");
+        });
     }
     message
 }
 
-/// The layers of `setting` stacked on the ridge, next to a square as long
-/// as the triangles beside the ridge (`spacing`), to compare the last layer
-/// with them (theory: layers 5.2, L6).
-fn stack_ui(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
+/// Whether layers differ in their first height, their growth and their
+/// number.
+fn mixed_values(settings: impl Iterator<Item = LayerSetting>) -> [bool; 3] {
+    let mut mixed = [false; 3];
+    let mut first = None;
+    for setting in settings {
+        let first = first.get_or_insert(setting);
+        mixed[0] |= setting.first_height != first.first_height;
+        mixed[1] |= setting.growth != first.growth;
+        mixed[2] |= setting.layers != first.layers;
+    }
+    mixed
+}
+
+/// The fields of the values of layers along ridges, with the figure of
+/// their cells beside them and, below, the shape of the outermost cell
+/// and the buttons that act on the values. `before` are the values as
+/// they are, `mixed` tells in which of them the layers differ, and `kept`
+/// are the values that Copy keeps for Paste. Returns the values as they
+/// are set now.
+fn layer_values_ui(
+    ui: &mut egui::Ui,
+    id: u32,
+    before: LayerSetting,
+    mixed: [bool; 3],
+    spacing: f64,
+    settled: &mut bool,
+    kept: &mut Option<LayerSetting>,
+) -> LayerSetting {
+    let mut setting = before;
+    ui.horizontal(|ui| {
+        egui::Grid::new(("layer values", id))
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("First height");
+                let field = ui
+                    .add(dash(
+                        egui::DragValue::new(&mut setting.first_height)
+                            .speed(before.first_height * 0.01)
+                            .range(1e-12..=f64::MAX)
+                            .max_decimals(6),
+                        mixed[0],
+                    ))
+                    .on_hover_text("The height of the first layer, next to the ridge.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Growth");
+                let field = ui
+                    .add(dash(
+                        egui::DragValue::new(&mut setting.growth)
+                            .speed(0.005)
+                            .range(0.5..=3.0)
+                            .max_decimals(3),
+                        mixed[1],
+                    ))
+                    .on_hover_text("The height of a layer divided by that of the one below it.");
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Layers");
+                let field = ui
+                    .add(dash(
+                        egui::DragValue::new(&mut setting.layers)
+                            .speed(0.1)
+                            .range(1..=200),
+                        mixed[2],
+                    ))
+                    .on_hover_text(
+                        "The number of layers. Fewer are made only where they would \
+                         leave the patch, make a face that is not valid, or meet \
+                         other layers; the result tells where.",
+                    );
+                *settled |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+                ui.label("Thickness");
+                ui.label(format!("{:.5}", setting.total()));
+                ui.end_row();
+            });
+        stack_figure(ui, &setting, spacing);
+    });
+    ui.horizontal(|ui| {
+        stack_numbers(ui, &setting, spacing);
+        // As many layers as bring the outermost cell nearest to a
+        // square, with the first height and the growth as they are.
+        let fitting = layers_to_fit(&setting, spacing);
+        let differs = fitting.is_some_and(|layers| layers != f64::from(setting.layers));
+        if ui
+            .add_enabled(differs, egui::Button::new("Fit"))
+            .on_hover_text(
+                "Set the number of layers so that the last layer is as nearly as \
+                 tall as the grid points of the ridge are apart: the triangles \
+                 beyond the layers then follow them evenly. The first height and \
+                 the growth stay.",
+            )
+            .on_disabled_hover_text(
+                "The last layer is as near to the spacing as the number of layers \
+                 can bring it; with a growth of 1 or less, layers do not get taller.",
+            )
+            .clicked()
+            && let Some(layers) = fitting
+        {
+            setting.layers = layers as _;
+            *settled = true;
+        }
+        // The values go from here to other layers by way of Copy and
+        // Paste: to the other side of a ridge, or to other ridges.
+        if ui
+            .small_button("Copy")
+            .on_hover_text("Keep these values, to paste them on other layers.")
+            .clicked()
+        {
+            *kept = Some(setting);
+        }
+        if ui
+            .add_enabled(kept.is_some(), egui::Button::new("Paste").small())
+            .on_hover_text("Give these layers the values that were copied.")
+            .on_disabled_hover_text("No values were copied yet.")
+            .clicked()
+            && let Some(kept) = *kept
+        {
+            setting = kept;
+            *settled = true;
+        }
+    });
+    setting
+}
+
+/// The cells of the layers of `setting` on one segment of the ridge, in
+/// their true shape: as wide as the grid points of the ridge are apart
+/// (`spacing`) and as tall as each layer. The outermost cell, framed, is
+/// the one to look at: the triangles beyond it are about as long as it is
+/// wide (theory: layers 5.2, L6).
+fn stack_figure(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
     let heights: Vec<f64> = (1..=setting.layers as usize)
         .map(|k| setting.height(k))
         .collect();
-    let last = heights.last().copied().unwrap_or(0.0);
-    let ratio = last / spacing;
-    ui.horizontal(|ui| {
-        let tall = 64.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(128.0, tall + 8.0), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        let scale = tall as f64 / setting.total().max(spacing);
-        let base = rect.bottom() - 4.0;
-        let (left, width) = (rect.left() + 6.0, 40.0);
-        let mut z = base;
-        let line = ui.visuals().text_color();
-        for (k, &h) in heights.iter().enumerate() {
-            let dz = (h * scale) as f32;
-            let alpha = 0.45 + 0.5 * (k + 1) as f32 / heights.len() as f32;
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(left, z - dz), egui::pos2(left + width, z)),
-                0.0,
-                LAYER_COLOR.gamma_multiply(alpha),
-            );
-            if dz > 2.0 {
-                painter.hline(left..=left + width, z - dz, egui::Stroke::new(0.5, line));
-            }
-            z -= dz;
+    let (wide, tall) = (84.0, 72.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(wide + 12.0, tall + 8.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    // One scale both ways, so that the cells have their shape.
+    let scale = (f64::from(tall) / setting.total()).min(f64::from(wide) / spacing);
+    let base = rect.bottom() - 4.0;
+    // In the middle of its place, however narrow the cells are.
+    let width = (spacing * scale) as f32;
+    let left = rect.center().x - 0.5 * width;
+    let mut z = base;
+    let line = ui.visuals().text_color();
+    for (k, &h) in heights.iter().enumerate() {
+        let dz = (h * scale) as f32;
+        let cell = egui::Rect::from_min_max(egui::pos2(left, z - dz), egui::pos2(left + width, z));
+        let outermost = k + 1 == heights.len();
+        let alpha = if outermost { 0.95 } else { 0.4 };
+        painter.rect_filled(cell, 0.0, LAYER_COLOR.gamma_multiply(alpha));
+        if outermost {
+            let stroke = egui::Stroke::new(1.0, line);
+            painter.rect_stroke(cell, 0.0, stroke, egui::StrokeKind::Inside);
+        } else if dz > 2.0 {
+            painter.hline(left..=left + width, z - dz, egui::Stroke::new(0.5, line));
         }
-        let side = ((spacing * scale) as f32).min(tall);
-        let square = egui::Rect::from_min_max(
-            egui::pos2(left + width + 8.0, base - side),
-            egui::pos2(left + width + 8.0 + side, base),
-        );
-        painter.rect_stroke(
-            square,
-            0.0,
-            egui::Stroke::new(1.0, line),
-            egui::StrokeKind::Inside,
-        );
-        painter.hline(
-            rect.left()..=rect.right(),
-            base,
-            egui::Stroke::new(2.0, line),
-        );
-        ui.vertical(|ui| {
-            ui.label(format!("Last layer  {last:.5}"));
-            ui.label(format!("Ridge spacing  {spacing:.5}"));
-            let (taller, warn) = (ratio > 1.0, ui.visuals().warn_fg_color);
-            let color = if taller {
-                warn
-            } else {
-                ui.visuals().text_color()
-            };
-            ui.colored_label(color, format!("Last / spacing  {ratio:.2}"));
-            if taller {
-                ui.colored_label(warn, "last layer taller than the spacing");
-            }
-        });
-    })
-    .response
-    .on_hover_text(
-        "The layers on the ridge, and a square as long as the shortest spacing of \
-         its grid points: the triangles beside the ridge are about as long. Layers \
-         taller than that are made all the same, but they are no flatter than the \
-         triangles beside them.",
+        z -= dz;
+    }
+    painter.hline(
+        rect.left()..=rect.right(),
+        base,
+        egui::Stroke::new(2.0, line),
     );
+    response.on_hover_text(format!(
+        "The cells of the layers on one segment of the ridge, in their shape as they are \
+         set: as wide as the shortest spacing of the grid points of the ridge ({spacing:.5}), \
+         and as tall as each layer. The outermost cell, framed, meets the triangles beyond \
+         the layers, which are about as long as it is wide: with a height near its width \
+         they follow it evenly. Layers taller than that are made all the same."
+    ));
+}
+
+/// The shape of the outermost cell of the figure in numbers: its height,
+/// and its height divided by its width.
+fn stack_numbers(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
+    let last = setting.height(setting.layers as usize);
+    let ratio = last / spacing;
+    let (swatch, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(swatch, 0.0, LAYER_COLOR.gamma_multiply(0.95));
+    let (taller, warn) = (ratio > 1.0, ui.visuals().warn_fg_color);
+    let color = if taller {
+        warn
+    } else {
+        ui.visuals().text_color()
+    };
+    ui.colored_label(color, format!("last {last:.5} · h / w {ratio:.2}"))
+        .on_hover_text(if taller {
+            "The outermost cell: the height of the last layer, and that divided by the \
+             spacing of the grid points of the ridge. The last layer is taller than the \
+             grid points are apart."
+        } else {
+            "The outermost cell: the height of the last layer, and that divided by the \
+             spacing of the grid points of the ridge."
+        });
+}
+
+/// The number of layers, from 1 to 200, with which the last layer of
+/// `setting` is nearest in height to `spacing`, in proportion: `None` where
+/// the layers do not get taller.
+fn layers_to_fit(setting: &LayerSetting, spacing: f64) -> Option<f64> {
+    let (first, growth) = (setting.first_height, setting.growth);
+    if !(growth > 1.0 && first > 0.0 && spacing > 0.0) {
+        return None;
+    }
+    let steps = ((spacing / first).ln() / growth.ln()).round();
+    Some((1.0 + steps).clamp(1.0, 200.0))
 }
 
 /// `x` rounded to two significant digits.

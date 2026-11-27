@@ -135,7 +135,9 @@ struct LineIn {
     @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
                                // -3 for a selected ridge, -4 for an edge of
                                // layers, -5 for an edge where layers end,
-                               // -6 for a mark of where something is wrong
+                               // -6 for a mark of where something is wrong,
+                               // -7 and -8 for edges of layers that do not
+                               // fit each other
 }
 
 struct LineOut {
@@ -182,6 +184,17 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         color = vec3<f32>(1.0, 0.02, 0.02);
         width = g.sizes.x * 0.8;
         lift = 0.006;
+    }
+
+    // Layers that do not fit the layers they meet are drawn as layers,
+    // each as it would be alone, in the red of what is wrong.
+    if (in.ridge < -6.5) {
+        color = vec3<f32>(1.0, 0.02, 0.02);
+        width = g.sizes.x * 0.45;
+        lift = 0.002;
+    }
+    if (in.ridge < -7.5) {
+        width = g.sizes.x * 0.8;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

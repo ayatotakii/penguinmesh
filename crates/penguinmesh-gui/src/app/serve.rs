@@ -71,14 +71,9 @@ impl Ai {
         }
     }
 
-    /// What the status bar tells of the connection. Whether a client is
-    /// there is not told: `pmesh-mcp` connects anew for every tool.
-    pub(super) fn status(&self) -> String {
-        if self.act.is_some() {
-            "AI connection: working…".to_string()
-        } else {
-            "AI connection: on".to_string()
-        }
+    /// Whether a line of `act` is being done.
+    pub(super) fn working(&self) -> bool {
+        self.act.is_some()
     }
 }
 
@@ -123,8 +118,8 @@ fn three(value: &Value, what: &str) -> Result<DVec3, String> {
 }
 
 impl App {
-    /// Start with the connection for AI clients switched on, as File ›
-    /// AI connection does.
+    /// Start with the connection for AI clients switched on, as the AI
+    /// button of the window does.
     pub fn with_ai(mut self, on: bool) -> Self {
         self.ai_wanted = on;
         self
@@ -653,7 +648,7 @@ impl App {
     }
 
     /// Mark the places where fewer layers were made along ridges than set,
-    /// or not, as Show under the Result of the Surface step does: marking
+    /// or not, as Show under the warning in Messages does: marking
     /// them shows the surface mesh and turns the view to them.
     fn mark_fewer(&mut self, on: bool) {
         self.show_fewer = on;

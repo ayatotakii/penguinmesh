@@ -16,6 +16,69 @@ pub struct Entry {
     text: String,
     /// The patch it is about, which can be selected from here.
     patch: Option<usize>,
+    /// What can be done about it from here, each as a button.
+    fixes: Vec<Fix>,
+}
+
+/// Something that puts right what a warning tells of, or shows where it
+/// is, done from the button under the warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    /// Mark the grid points where fewer layers were made than set, and
+    /// turn the view to them; or take the marks away.
+    ShowFewer,
+    /// Give the layers that meet those of the selected ridges their first
+    /// height and growth.
+    AlignLayers,
+    /// Set the layers of the surface mesh along the sides of ridges where
+    /// the layers of the volume mesh end; there are this many.
+    SetMissingBands(usize),
+    /// Set fans along the ridges that the fans need to end; there are this
+    /// many.
+    SetNeededFans(usize),
+}
+
+/// What was asked for in the section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Select this patch.
+    Select(usize),
+    Fix(Fix),
+}
+
+impl Fix {
+    /// The button, and what it tells when pointed at. `fewer_shown`:
+    /// whether the places with fewer layers are marked now.
+    fn button(self, fewer_shown: bool) -> (String, &'static str) {
+        match self {
+            Fix::ShowFewer => (
+                if fewer_shown { "Hide" } else { "Show" }.to_string(),
+                "Mark the grid points where fewer layers were made than set, and turn the \
+                 view to them.",
+            ),
+            Fix::AlignLayers => (
+                "Align the layers they meet".to_string(),
+                "Give the layers that end on the same end of a ridge as the layers of the \
+                 ridges selected in the Ridges step, from its other side, the same first \
+                 height and growth as theirs. Their numbers of layers stay.",
+            ),
+            Fix::SetMissingBands(sides) => (
+                format!("Set the layers along {sides} sides of ridges"),
+                "Where the layers end at a ridge, the patch across it needs layers of the \
+                 surface mesh along the ridge, with the same first height and growth and \
+                 as many layers: their quadrilaterals are the side of the layers. This \
+                 sets them (as Layers in the Ridges step does) and generates the surface \
+                 mesh again. Undo takes them away.",
+            ),
+            Fix::SetNeededFans(ridges) => (
+                format!("Set fans along the {ridges} ridges that the fans need to end"),
+                "A fan ends only where it goes on into other fans. This gives a fan to the \
+                 fewest ridges with which the fans that are set can end, of as many parts \
+                 as fit them. Undo takes them away. Other ridges that fold outwards are \
+                 offered fans once these are made.",
+            ),
+        }
+    }
 }
 
 /// An error, or a warning that is told once, kept until cleared.
@@ -81,6 +144,7 @@ impl Messages {
                 title,
                 text,
                 patch: None,
+                fixes: Vec::new(),
             },
             error,
         });
@@ -105,6 +169,7 @@ pub fn warnings(document: &Document) -> Vec<Entry> {
                     capitalized(&document.patch_name(patch))
                 ),
                 patch: Some(patch),
+                fixes: Vec::new(),
             });
         }
     }
@@ -113,6 +178,7 @@ pub fn warnings(document: &Document) -> Vec<Entry> {
             title: "Layers".into(),
             text: problem.clone(),
             patch: None,
+            fixes: vec![Fix::AlignLayers],
         });
     }
     if let Some(generated) = &document.generated {
@@ -126,6 +192,7 @@ pub fn warnings(document: &Document) -> Vec<Entry> {
                     surface_failures(check).join(", ")
                 ),
                 patch: None,
+                fixes: Vec::new(),
             });
         }
         let fewer: usize = generated
@@ -138,12 +205,51 @@ pub fn warnings(document: &Document) -> Vec<Entry> {
         if fewer > 0 {
             out.push(Entry {
                 title: "Layers".into(),
-                text: format!(
-                    "Fewer layers than set were made at {fewer} places. Show, below the Result \
-                     of the Surface step, marks them."
-                ),
+                text: format!("Fewer layers than set were made at {fewer} places."),
                 patch: None,
+                fixes: vec![Fix::ShowFewer],
             });
+        }
+        // The layers of the volume mesh, which stand on a surface mesh
+        // that is up to date.
+        if !document.surface_is_stale() {
+            let defects = document.layers.as_ref().map(|layers| &layers.defects);
+            let text = match (&document.layers_problem, defects) {
+                (Some(problem), _) => Some(problem.clone()),
+                (None, Some(defects)) if !defects.is_empty() => {
+                    let lines: Vec<String> =
+                        defects.iter().map(|line| format!("• {line}")).collect();
+                    Some(format!(
+                        "The layers cannot be made as they are set (marked red in the \
+                         view):\n{}",
+                        lines.join("\n")
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
+                let mut fixes = Vec::new();
+                if document.layers_problem.is_none() {
+                    let missing = document.missing_bands().len();
+                    if missing > 0 {
+                        fixes.push(Fix::SetMissingBands(missing));
+                    }
+                    let needed = document
+                        .fan_candidates()
+                        .iter()
+                        .filter(|offer| offer.needed)
+                        .count();
+                    if needed > 0 {
+                        fixes.push(Fix::SetNeededFans(needed));
+                    }
+                }
+                out.push(Entry {
+                    title: "Layers of the volume mesh".into(),
+                    text,
+                    patch: None,
+                    fixes,
+                });
+            }
         }
     }
     if let Some(volume) = &document.volume
@@ -157,6 +263,7 @@ pub fn warnings(document: &Document) -> Vec<Entry> {
                 volume_failures(&volume.check).join(", ")
             ),
             patch: None,
+            fixes: Vec::new(),
         });
     }
     out
@@ -258,14 +365,17 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// The section, at most `most` high; more scrolls. Returns the patch to
-/// select when the Select button of a message about one is clicked.
+/// The section, at most `most` high; more scrolls. Returns what a button
+/// of a message asked for: to select the patch it is about, or to put
+/// right what it tells of. `fewer_shown`: whether the places with fewer
+/// layers than set are marked in the view now.
 pub fn section(
     ui: &mut egui::Ui,
     messages: &mut Messages,
     warnings: &[Entry],
     most: f32,
-) -> Option<usize> {
+    fewer_shown: bool,
+) -> Option<Asked> {
     let mut select = None;
     let mut clear = false;
     ui.add_space(6.0);
@@ -296,13 +406,13 @@ pub fn section(
             .show(ui, |ui| {
                 // The newest error first: it is the one just met.
                 for kept in messages.kept.iter().rev() {
-                    if let Some(patch) = entry_ui(ui, &kept.entry, kept.error) {
-                        select = Some(patch);
+                    if let Some(asked) = entry_ui(ui, &kept.entry, kept.error, fewer_shown) {
+                        select = Some(asked);
                     }
                 }
                 for entry in warnings {
-                    if let Some(patch) = entry_ui(ui, entry, false) {
-                        select = Some(patch);
+                    if let Some(asked) = entry_ui(ui, entry, false, fewer_shown) {
+                        select = Some(asked);
                     }
                 }
             });
@@ -315,8 +425,9 @@ pub fn section(
 }
 
 /// One message: its mark and title, with Copy (and Select for a patch),
-/// and the whole text below, wrapped.
-fn entry_ui(ui: &mut egui::Ui, entry: &Entry, error: bool) -> Option<usize> {
+/// the whole text below, wrapped, and a button for each thing that can be
+/// done about it.
+fn entry_ui(ui: &mut egui::Ui, entry: &Entry, error: bool, fewer_shown: bool) -> Option<Asked> {
     let mut select = None;
     ui.horizontal(|ui| {
         if error {
@@ -344,13 +455,23 @@ fn entry_ui(ui: &mut egui::Ui, entry: &Entry, error: bool) -> Option<usize> {
                     .on_hover_text("Select the patch, to see it in the view and to change it.")
                     .clicked()
             {
-                select = Some(patch);
+                select = Some(Asked::Select(patch));
             }
         });
     });
     // Messages from the library start in lower case, to be read after
     // other words; here each stands alone.
     ui.add(egui::Label::new(capitalized(&entry.text)).wrap());
+    for &fix in &entry.fixes {
+        let (label, hint) = fix.button(fewer_shown);
+        if ui
+            .add(egui::Button::new(label).wrap())
+            .on_hover_text(hint)
+            .clicked()
+        {
+            select = Some(Asked::Fix(fix));
+        }
+    }
     ui.add_space(6.0);
     select
 }

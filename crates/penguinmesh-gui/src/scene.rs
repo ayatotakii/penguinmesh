@@ -72,6 +72,10 @@ impl LineInstance {
     pub const LAYER_EDGE: f32 = -5.0;
     /// `ridge` value of an edge that marks where something is wrong.
     pub const DEFECT: f32 = -6.0;
+    /// `ridge` values of the edges of layers that do not fit each other,
+    /// drawn each as they would be alone: an edge, and one where they end.
+    pub const LAYER_UNFIT: f32 = -7.0;
+    pub const LAYER_UNFIT_EDGE: f32 = -8.0;
 }
 
 pub struct Scene {
@@ -783,8 +787,31 @@ impl Scene {
     /// Set the faces of the layers as they will be made, each with the
     /// patch it lies on; those on patches whose part is hidden are left out
     /// (`patch_opacity` 0). An edge of one face only is drawn wider: there
-    /// the layers end.
-    pub fn set_layers(&mut self, faces: &[(u32, Vec<[f64; 3]>)], patch_opacity: &[f32]) {
+    /// the layers end. `unfit` are the faces of layers that do not fit
+    /// the layers they meet, drawn in red.
+    pub fn set_layers(
+        &mut self,
+        faces: &[(u32, Vec<[f64; 3]>)],
+        unfit: &[(u32, Vec<[f64; 3]>)],
+        patch_opacity: &[f32],
+    ) {
+        self.layer_lines = self.layer_edges(faces, patch_opacity, false);
+        let wrong = self.layer_edges(unfit, patch_opacity, true);
+        self.layer_lines.extend(wrong);
+    }
+
+    /// The edges of faces of layers, as lines.
+    fn layer_edges(
+        &self,
+        faces: &[(u32, Vec<[f64; 3]>)],
+        patch_opacity: &[f32],
+        unfit: bool,
+    ) -> Vec<LineInstance> {
+        let (inner, end) = if unfit {
+            (LineInstance::LAYER_UNFIT, LineInstance::LAYER_UNFIT_EDGE)
+        } else {
+            (LineInstance::LAYER, LineInstance::LAYER_EDGE)
+        };
         let bits = |p: [f64; 3]| p.map(f64::to_bits);
         // By their two ends: the edge, and how many faces have it.
         type Edge = ([f64; 3], [f64; 3], usize);
@@ -803,18 +830,14 @@ impl Scene {
                 edges.entry(key).or_insert((a, b, 0)).2 += 1;
             }
         }
-        self.layer_lines = edges
+        edges
             .into_values()
             .map(|(a, b, faces)| LineInstance {
                 a: self.to_local(a).to_array(),
                 b: self.to_local(b).to_array(),
-                ridge: if faces == 1 {
-                    LineInstance::LAYER_EDGE
-                } else {
-                    LineInstance::LAYER
-                },
+                ridge: if faces == 1 { end } else { inner },
             })
-            .collect();
+            .collect()
     }
 
     /// Convert a point from file coordinates to the local frame.

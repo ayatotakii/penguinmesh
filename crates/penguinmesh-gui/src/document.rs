@@ -38,6 +38,9 @@ use penguinmesh_core::surface::{
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
+
+/// Faces of layers: the patch each lies on, and its corners.
+pub type LayerFaces = Vec<(u32, Vec<[f64; 3]>)>;
 use penguinmesh_core::volume::{
     Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
     check_volume_with_layers, fill_layers_watched, make_layers_watched,
@@ -265,6 +268,10 @@ pub struct Document {
     /// The layers as the surface mesh will make them, before it is made
     /// (without its grid, which is `layered_grid`).
     pub layer_preview: LayerPreview,
+    /// The faces of the layers that do not fit the layers they meet, each
+    /// ridge's as they would be without the others: drawn in red, so that
+    /// it is seen where layers are set while they are put right.
+    pub layer_unfit: LayerFaces,
     /// For every ridge, the patch on its left and on its right.
     pub ridge_sides: Vec<[Option<u32>; 2]>,
     pub grid_info: PointsReport,
@@ -461,6 +468,7 @@ impl Document {
             ridge_problem: None,
             layer_problem: None,
             layer_preview: LayerPreview::default(),
+            layer_unfit: Vec::new(),
             ridge_sides: Vec::new(),
             grid_info: PointsReport::default(),
             grid_obstacles: std::cell::OnceCell::new(),
@@ -583,14 +591,16 @@ impl Document {
         self.grid_obstacles = std::cell::OnceCell::new();
         self.met_layers = std::cell::RefCell::new(None);
         self.ridge_sides = ridge_sides(mesh, &self.graph);
-        let layered = layer_preview(mesh, &self.graph, &self.grid, &self.surface_options());
+        let options = self.surface_options();
+        let layered = layer_preview(mesh, &self.graph, &self.grid, &options);
+        self.layer_unfit = Vec::new();
         (self.layered_grid, self.layer_preview, self.layer_problem) = match layered {
             Ok(mut preview) => (std::mem::take(&mut preview.grid), preview, None),
-            Err(e) => (
-                self.grid.clone(),
-                LayerPreview::default(),
-                Some(e.to_string()),
-            ),
+            Err(e) => {
+                let (preview, unfit) = self.preview_apart(&options);
+                self.layer_unfit = unfit;
+                (self.grid.clone(), preview, Some(e.to_string()))
+            }
         };
         // A surface mesh belongs to the ridges it was made from, and a
         // volume mesh to its surface mesh: from now on they are out of
@@ -604,6 +614,79 @@ impl Document {
         self.layers_problem = None;
         self.layers_job = None;
         self.rebuild_scene();
+    }
+
+    /// The layers drawn while some of them do not fit the layers they meet
+    /// at the end of a ridge (layers 6.2). The sides of ridges with such
+    /// layers are left out, and the others are drawn as they will be made;
+    /// returns with them the faces of the layers of every side left out, as
+    /// they would be without the others.
+    fn preview_apart(&self, options: &SurfaceOptions) -> (LayerPreview, LayerFaces) {
+        let mesh = &self.assembly.mesh;
+        let count = options.layers.len();
+        // The ridges with a side whose layers differ from layers they meet
+        // in their first height or growth. Where that cannot be told, all.
+        let differs = |ridge: usize, side: RidgeSide| -> bool {
+            let Some(own) = options.layers[ridge].side(side) else {
+                return false;
+            };
+            match meeting_layers(mesh, &self.graph, options, (ridge, side)) {
+                Ok(met) => met.iter().any(|&(other, side)| {
+                    options.layers[other].side(side).is_some_and(|other| {
+                        other.first_height != own.first_height || other.growth != own.growth
+                    })
+                }),
+                Err(_) => true,
+            }
+        };
+        // By side: the layers on the other side of such a ridge may fit.
+        let unfit: Vec<[bool; 2]> = (0..count)
+            .map(|ridge| RidgeSide::BOTH.map(|side| differs(ridge, side)))
+            .collect();
+        let only = |keep: &dyn Fn(usize, RidgeSide) -> bool| {
+            let mut some = options.clone();
+            for (ridge, layers) in some.layers.iter_mut().enumerate() {
+                for side in RidgeSide::BOTH {
+                    if !keep(ridge, side) {
+                        layers.set(side, None);
+                    }
+                }
+            }
+            layer_preview(mesh, &self.graph, &self.grid, &some).ok()
+        };
+        // The layers that fit, together; if they cannot be made either,
+        // those of every side are drawn alone.
+        let together = only(&|ridge, side| !unfit[ridge][side.index()]);
+        // The sides left out, in lots with the same first height and
+        // growth: those of a lot fit each other, and are drawn together,
+        // so that layers round a closed line of ridges stay whole. A lot
+        // that cannot be made so is drawn side by side.
+        let mut lots: BTreeMap<(u64, u64), Vec<(usize, RidgeSide)>> = BTreeMap::new();
+        for ridge in 0..count {
+            for side in RidgeSide::BOTH {
+                let apart = together.is_none() || unfit[ridge][side.index()];
+                if let Some(setting) = options.layers[ridge].side(side).filter(|_| apart) {
+                    let key = (setting.first_height.to_bits(), setting.growth.to_bits());
+                    lots.entry(key).or_default().push((ridge, side));
+                }
+            }
+        }
+        let mut faces = Vec::new();
+        for lot in lots.values() {
+            match only(&|ridge, side| lot.contains(&(ridge, side))) {
+                Some(preview) => faces.extend(preview.faces),
+                None => {
+                    for &one in lot {
+                        if let Some(preview) = only(&|ridge, side| (ridge, side) == one) {
+                            faces.extend(preview.faces);
+                        }
+                    }
+                }
+            }
+        }
+        let mut preview = together.unwrap_or_default();
+        preview.grid = Vec::new();
+        (preview, faces)
     }
 
     /// Make the pictures again, for instance after a part was hidden.
@@ -652,7 +735,7 @@ impl Document {
         );
         self.scene.set_grid(&self.graph, &places);
         self.scene
-            .set_layers(&self.layer_preview.faces, &patch_opacity);
+            .set_layers(&self.layer_preview.faces, &self.layer_unfit, &patch_opacity);
         self.patch_opacity = patch_opacity;
         let scene = self
             .generated

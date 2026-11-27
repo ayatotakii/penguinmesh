@@ -85,6 +85,173 @@ pub fn icon(ui: &mut Ui, icon: Icon) -> Response {
     response
 }
 
+/// What a button with a small picture does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glyph {
+    /// Select with the pointer.
+    Select,
+    /// Lay a line through clicked points.
+    Draw,
+    /// Run a line on from an edge.
+    Extend,
+    /// Pick connected faces.
+    Faces,
+    /// Cut a line into a surface.
+    Knife,
+    /// Show the whole of something in the view.
+    Fit,
+    /// What the view draws.
+    Show,
+    /// The plane something is cut open at.
+    Clip,
+}
+
+/// A button with a small picture before its name, drawn as selected when
+/// `selected`: for the tools and the switches of the view, which are
+/// found faster by their picture than by reading.
+pub fn glyph_button(ui: &mut Ui, glyph: Glyph, text: &str, selected: bool) -> Response {
+    let padding = ui.spacing().button_padding;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER);
+    let gap = if text.is_empty() { 0.0 } else { 4.0 };
+    let size = Vec2::new(
+        2.0 * padding.x + 16.0 + gap + galley.size().x,
+        (2.0 * padding.y + 16.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect(
+            rect.expand(visuals.expansion),
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let colour = visuals.text_color();
+    let c = Pos2::new(rect.left() + padding.x + 8.0, rect.center().y);
+    paint_glyph(ui.painter(), c, glyph, colour);
+    let at = Pos2::new(c.x + 8.0 + gap, rect.center().y - 0.5 * galley.size().y);
+    ui.painter().galley(at, galley, colour);
+    response
+}
+
+fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) {
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let stroke = Stroke::new(1.3, colour);
+    let thin = Stroke::new(1.0, colour);
+    let faint = colour.gamma_multiply(0.3);
+    match glyph {
+        Glyph::Select => {
+            // The arrow of a pointer.
+            let arrow = vec![
+                at(-4.0, -6.5),
+                at(-4.0, 4.5),
+                at(-1.2, 2.0),
+                at(1.0, 6.5),
+                at(2.8, 5.6),
+                at(0.8, 1.4),
+                at(4.5, 1.4),
+            ];
+            painter.add(Shape::closed_line(arrow, stroke));
+        }
+        Glyph::Draw => {
+            // A line through the points clicked.
+            let points = [at(-6.0, 4.5), at(-2.0, -3.0), at(2.0, 2.5), at(6.0, -5.0)];
+            painter.add(Shape::line(points.to_vec(), thin));
+            for point in points {
+                painter.circle_filled(point, 1.8, colour);
+            }
+        }
+        Glyph::Extend => {
+            // An edge, and the line running on from it both ways.
+            painter.line_segment([at(-2.5, 2.0), at(2.5, -2.0)], Stroke::new(2.2, colour));
+            for sign in [-1.0, 1.0] {
+                let tip = at(sign * 6.5, -sign * 5.2);
+                painter.line_segment([at(sign * 3.6, -sign * 2.9), tip], thin);
+                let back = Vec2::new(-sign * 0.78, sign * 0.62);
+                let side = Vec2::new(back.y, -back.x);
+                painter.add(Shape::line(
+                    vec![
+                        tip + 3.2 * back + 2.2 * side,
+                        tip,
+                        tip + 3.2 * back - 2.2 * side,
+                    ],
+                    thin,
+                ));
+            }
+        }
+        Glyph::Faces => {
+            // Two pieces of a surface that are not connected: the one
+            // picked whole, filled and in solid lines, the other in
+            // dashed ones.
+            let picked = vec![at(-8.0, 5.0), at(-8.0, -3.0), at(-1.5, -5.5), at(-1.5, 2.5)];
+            let fill = colour.gamma_multiply(0.45);
+            painter.add(Shape::convex_polygon(picked.clone(), fill, Stroke::NONE));
+            painter.add(Shape::closed_line(picked, stroke));
+            let other = [at(1.5, 5.5), at(1.5, -2.5), at(8.0, -5.0), at(8.0, 3.0)];
+            let dashes = Stroke::new(1.1, colour);
+            for k in 0..4 {
+                let side = [other[k], other[(k + 1) % 4]];
+                painter.extend(Shape::dashed_line(&side, dashes, 1.7, 1.7));
+            }
+        }
+        Glyph::Knife => {
+            // A blade and its handle.
+            let blade = vec![at(-6.5, 6.0), at(2.0, -4.0), at(4.5, -1.5), at(-2.5, 4.5)];
+            painter.add(Shape::convex_polygon(blade.clone(), faint, Stroke::NONE));
+            painter.add(Shape::closed_line(blade, thin));
+            painter.line_segment([at(3.2, -2.8), at(6.3, -6.0)], Stroke::new(2.6, colour));
+        }
+        Glyph::Fit => {
+            // The corners of a frame, with what is shown in its middle.
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = vec![
+                    at(6.5 * x, 3.0 * y),
+                    at(6.5 * x, 6.0 * y),
+                    at(3.0 * x, 6.0 * y),
+                ];
+                painter.add(Shape::line(corner, stroke));
+            }
+            painter.rect_filled(
+                egui::Rect::from_center_size(c, Vec2::new(5.0, 4.0)),
+                0.5,
+                colour,
+            );
+        }
+        Glyph::Show => {
+            // An eye.
+            let lid = |sign: f32| -> Vec<Pos2> {
+                (0..=12)
+                    .map(|k| {
+                        let t = k as f32 / 12.0;
+                        let x = -7.0 + 14.0 * t;
+                        at(x, sign * 4.5 * (std::f32::consts::PI * t).sin())
+                    })
+                    .collect()
+            };
+            painter.add(Shape::line(lid(-1.0), stroke));
+            painter.add(Shape::line(lid(1.0), stroke));
+            painter.circle_filled(c, 2.2, colour);
+        }
+        Glyph::Clip => {
+            // A box, the part before the plane taken away.
+            let kept = vec![at(-6.0, -5.0), at(1.5, -5.0), at(-1.5, 5.5), at(-6.0, 5.5)];
+            painter.add(Shape::convex_polygon(kept.clone(), faint, Stroke::NONE));
+            painter.add(Shape::closed_line(kept, thin));
+            painter.line_segment([at(3.0, -7.0), at(-2.5, 7.0)], Stroke::new(1.8, colour));
+            let gone = vec![at(3.2, -5.0), at(6.5, -5.0), at(6.5, 5.5), at(0.2, 5.5)];
+            painter.add(Shape::line(
+                gone,
+                Stroke::new(0.8, colour.gamma_multiply(0.5)),
+            ));
+        }
+    }
+}
+
 /// A box with a cut through it, which switches cutting something open on
 /// and off. Returns the response; `clicked` tells that `on` was changed.
 pub fn clip_switch(ui: &mut Ui, on: &mut bool) -> Response {
@@ -250,6 +417,21 @@ pub fn error(ui: &mut Ui) -> Response {
     response
 }
 
+/// The mark of a patch set to a curved surface: an arc over its chord.
+pub fn curved(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, ui.visuals().text_color());
+    let arc: Vec<Pos2> = (0..=12)
+        .map(|k| {
+            let t = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+            Pos2::new(c.x + 5.5 * t.cos(), c.y + 3.5 + 6.5 * t.sin())
+        })
+        .collect();
+    ui.painter().add(Shape::line(arc, stroke));
+    response
+}
+
 /// A dot that tells the state of a mesh.
 pub fn state_dot(ui: &mut Ui, state: MeshState) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());
@@ -406,13 +588,15 @@ pub fn step(
 }
 
 /// The button of a step that makes its result: larger than the others and
-/// in the colour of what is selected, so that it is found at once.
-pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let fill = ui.visuals().selection.bg_fill;
-    let label = egui::RichText::new(text)
-        .strong()
-        .size(15.0)
-        .color(Color32::WHITE);
+/// in the colour of what is selected, so that it is found at once. With
+/// `stale`, what it made is out of date, and it is in the colour of that.
+pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool, stale: bool) -> Response {
+    let (fill, colour) = if stale {
+        (Color32::from_rgb(217, 151, 58), Color32::BLACK)
+    } else {
+        (ui.visuals().selection.bg_fill, Color32::WHITE)
+    };
+    let label = egui::RichText::new(text).strong().size(15.0).color(colour);
     ui.add_enabled(
         enabled,
         egui::Button::new(label)
