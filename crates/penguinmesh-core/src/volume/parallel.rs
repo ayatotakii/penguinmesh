@@ -22,17 +22,27 @@ pub(super) fn map<I: Sync, T: Send>(
     threads: usize,
     f: impl Fn(&I) -> T + Sync,
 ) -> Vec<T> {
+    filter_map(items, threads, |item| Some(f(item)))
+}
+
+/// The values of `f` of `items` that are there, in the order of the
+/// items, computed on up to `threads` threads.
+pub(super) fn filter_map<I: Sync, T: Send>(
+    items: &[I],
+    threads: usize,
+    f: impl Fn(&I) -> Option<T> + Sync,
+) -> Vec<T> {
     let threads = thread_count(threads)
         .min(items.len() / SMALLEST_SHARE)
         .max(1);
     if threads == 1 {
-        return items.iter().map(f).collect();
+        return items.iter().filter_map(f).collect();
     }
     let share = items.len().div_ceil(threads);
     std::thread::scope(|scope| {
         let parts: Vec<_> = items
             .chunks(share)
-            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<T>>()))
+            .map(|part| scope.spawn(|| part.iter().filter_map(&f).collect::<Vec<T>>()))
             .collect();
         parts
             .into_iter()
@@ -51,6 +61,11 @@ mod tests {
         let one = map(&items, 1, |&x| x * x % 977);
         for threads in [0, 2, 3, 7, 64] {
             assert_eq!(map(&items, threads, |&x| x * x % 977), one);
+        }
+        let odd = |&x: &u64| (x % 3 == 1).then_some(x * 7 % 101);
+        let some: Vec<u64> = items.iter().filter_map(odd).collect();
+        for threads in [1, 0, 2, 3, 7, 64] {
+            assert_eq!(filter_map(&items, threads, odd), some);
         }
     }
 }

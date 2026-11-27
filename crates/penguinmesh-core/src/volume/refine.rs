@@ -24,6 +24,9 @@ const ADVANCE_LIMIT: f64 = 1.1;
 const TOO_CLOSE: f64 = 0.7;
 /// Most rounds of adding points (`N_v` of section 6.4).
 const MAX_ROUNDS: usize = 500;
+/// The corners of the face opposite each corner of a tetrahedron, in
+/// their order.
+const FACE_CORNERS: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
 /// Points with a target size each, in a mesh of the region.
 pub(super) struct Refiner<'a> {
@@ -261,20 +264,24 @@ impl Look<'_> {
         if done[tet as usize] {
             return None;
         }
-        let from: Vec<usize> = (0..4)
-            .filter(|&slot| {
-                self.is_wall(tet, slot) || done[self.mesh.neighbors[tet as usize][slot] as usize]
-            })
-            .collect();
-        if from.is_empty() || from.len() > 2 {
+        // Without allocating: this is done for every tetrahedron in every
+        // round, on all threads.
+        let (mut from, mut count) = ([0; 4], 0);
+        for slot in 0..4 {
+            if self.is_wall(tet, slot) || done[self.mesh.neighbors[tet as usize][slot] as usize] {
+                from[count] = slot;
+                count += 1;
+            }
+        }
+        if count == 0 || count > 2 {
             return None;
         }
         let corners = self.mesh.corners(tet);
         let t = self.mesh.tets[tet as usize];
         let mut sum = [0.0; 3];
-        for &slot in &from {
-            let face: Vec<usize> = (0..4).filter(|&k| k != slot).collect();
-            let [a, b, c] = [corners[face[0]], corners[face[1]], corners[face[2]]];
+        for &slot in &from[..count] {
+            let face = FACE_CORNERS[slot];
+            let [a, b, c] = face.map(|k| corners[k]);
             let mut normal = cross(sub(b, a), sub(c, a));
             if dot(normal, sub(corners[slot], a)) < 0.0 {
                 normal = normal.map(|x| -x);
@@ -288,19 +295,18 @@ impl Look<'_> {
                 sum[k] += (a[k] + b[k] + c[k]) / 3.0 + normal[k] / length * advance;
             }
         }
-        let point = sum.map(|x| x / from.len() as f64);
+        let point = sum.map(|x| x / count as f64);
         let inside = self.locate(point, tet)?;
         let size = field.at(point);
         // Too close to a point of the tetrahedron it lies in or of one
         // next to it (section 6.2 step 5: the literature looks at the
         // first only).
-        let mut near = vec![inside];
-        near.extend(
+        let near = std::iter::once(inside).chain(
             self.mesh.neighbors[inside as usize]
                 .into_iter()
                 .filter(|&n| n != NONE),
         );
-        let crowded = near.iter().any(|&n| {
+        let crowded = near.into_iter().any(|n| {
             self.mesh.tets[n as usize].iter().any(|&v| {
                 distance(point, self.mesh.point(v)) < TOO_CLOSE * size.max(self.size[v as usize])
             })
@@ -442,12 +448,10 @@ impl Refiner<'_> {
             self.mesh.alive[t as usize] && look.is_done(t)
         });
         let live: Vec<u32> = self.mesh.live().collect();
-        let made: Vec<(Vec3, f64, u32)> = super::parallel::map(&live, self.threads, |&tet| {
-            look.candidate(self.field, &done, tet)
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        let made: Vec<(Vec3, f64, u32)> =
+            super::parallel::filter_map(&live, self.threads, |&tet| {
+                look.candidate(self.field, &done, tet)
+            });
         // Among new points that are too close to each other, the one with
         // the smaller target size stays; of equal ones, the earlier. All
         // the candidates of the round are compared (section 6.2 step 5).
