@@ -206,7 +206,7 @@ pub struct App {
     /// them. Selecting patches after that makes the patches so again.
     layers_with: Option<BTreeSet<u32>>,
     /// Whether the plane something is cut open at is shown in the view,
-    /// where it can be moved and tilted, while Clip is unfolded (see
+    /// where it can be moved and tilted (Plane in the view; see
     /// [`App::plane_in_view`]).
     clip_in_view: bool,
     /// The plane being moved or tilted in the view, and by what.
@@ -973,10 +973,10 @@ impl App {
     }
 
     /// Whether the plane something is cut open at is drawn in the view, to
-    /// be moved and tilted there: while Clip is unfolded, with Plane in the
-    /// view on. Folded, the cut stays where it is.
+    /// be moved and tilted there: with Plane in the view on, as it starts,
+    /// whether Clip is unfolded or not. Clip only shows and sets the plane.
     fn plane_in_view(&self) -> bool {
-        self.view_clip && self.clip_in_view && self.clip_target().is_some()
+        self.clip_in_view && self.clip_target().is_some()
     }
 
     /// The part whose layers are what is selected in the Volume step:
