@@ -33,6 +33,9 @@ pub struct WorkMesh {
     /// in the mesh, and one of the tetrahedra that took its place when it
     /// was removed ([`NONE`] while it is there).
     history: Vec<(u32, u32)>,
+    /// The tetrahedra at each point that is followed (see
+    /// [`WorkMesh::follow`]), in no order.
+    followed: std::collections::HashMap<u32, Vec<u32>, BuildHasherDefault<QuickHasher>>,
 }
 
 impl WorkMesh {
@@ -53,6 +56,49 @@ impl WorkMesh {
             point_tet,
             serial: (0..start.tets.len() as u32).collect(),
             history: (0..start.tets.len() as u32).map(|t| (t, NONE)).collect(),
+            followed: Default::default(),
+        }
+    }
+
+    /// Keep, from now on, the tetrahedra at each of these points, for
+    /// [`WorkMesh::followed_tets`]. It is for points whose tetrahedra
+    /// [`WorkMesh::star`] may not all reach, as apexes of pyramids, whose
+    /// pyramids part the tetrahedra around them into pieces.
+    pub fn follow(&mut self, points: impl IntoIterator<Item = u32>) {
+        for v in points {
+            self.followed.insert(v, Vec::new());
+        }
+        for tet in 0..self.tets.len() {
+            if self.alive[tet] {
+                for v in self.tets[tet] {
+                    if let Some(list) = self.followed.get_mut(&v) {
+                        list.push(tet as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tetrahedra at a followed point, in the order of their numbers;
+    /// `None` for a point that is not followed.
+    pub fn followed_tets(&self, v: u32) -> Option<Vec<u32>> {
+        let mut tets = self.followed.get(&v)?.clone();
+        tets.sort_unstable();
+        Some(tets)
+    }
+
+    /// Take a tetrahedron that is removed off the lists of its followed
+    /// points.
+    fn unfollow(&mut self, tet: u32) {
+        if self.followed.is_empty() {
+            return;
+        }
+        for v in self.tets[tet as usize] {
+            if let Some(list) = self.followed.get_mut(&v)
+                && let Some(i) = list.iter().position(|&t| t == tet)
+            {
+                list.swap_remove(i);
+            }
         }
     }
 
@@ -243,6 +289,7 @@ impl WorkMesh {
         }
         for &tet in old {
             self.alive[tet as usize] = false;
+            self.unfollow(tet);
         }
         let label = old.first().map_or(0, |&tet| self.label[tet as usize]);
         let ids: Vec<u32> = turned.iter().map(|&tet| self.add(tet, label)).collect();
@@ -313,6 +360,7 @@ impl WorkMesh {
             .collect();
         for &tet in old {
             self.alive[tet as usize] = false;
+            self.unfollow(tet);
         }
         let label = old.first().map_or(0, |&tet| self.label[tet as usize]);
         let ids: Vec<u32> = new.iter().map(|&tet| self.add(tet, label)).collect();
@@ -381,6 +429,7 @@ impl WorkMesh {
     pub fn remove(&mut self, tets: &[u32]) {
         for &tet in tets {
             self.alive[tet as usize] = false;
+            self.unfollow(tet);
         }
         for &tet in tets {
             for n in self.neighbors[tet as usize] {
@@ -406,6 +455,16 @@ impl WorkMesh {
     }
 
     fn add(&mut self, tet: [u32; 4], label: u32) -> u32 {
+        let id = self.make(tet, label);
+        for v in tet {
+            if let Some(list) = self.followed.get_mut(&v) {
+                list.push(id);
+            }
+        }
+        id
+    }
+
+    fn make(&mut self, tet: [u32; 4], label: u32) -> u32 {
         match self.free.pop() {
             Some(id) => {
                 self.serial[id as usize] = self.history.len() as u32;
@@ -519,6 +578,9 @@ impl<V> FaceMap<V> {
 
 /// A set of keys made of point numbers, looked up with [`QuickHasher`].
 pub type QuickSet<T> = std::collections::HashSet<T, BuildHasherDefault<QuickHasher>>;
+/// A hash map with [`QuickHasher`]: only for looking things up, as it is
+/// gone through in no fixed order.
+pub type QuickMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<QuickHasher>>;
 
 /// The corners of the face opposite a corner, smallest first.
 pub fn face_key(tet: [u32; 4], slot: usize) -> [u32; 3] {
@@ -598,6 +660,58 @@ mod tests {
         assert_eq!(by_cavity.tets, by_replace.tets);
         assert_eq!(by_cavity.neighbors, by_replace.neighbors);
         assert_eq!(by_cavity.alive, by_replace.alive);
+    }
+
+    // The tetrahedra kept for followed points are those at them, however
+    // the mesh is changed.
+    #[test]
+    fn the_tetrahedra_at_followed_points_are_kept() {
+        let mut mesh = sample();
+        let followed: Vec<u32> = (0..60).collect();
+        mesh.follow(followed.iter().copied());
+        let at = |mesh: &WorkMesh, v: u32| -> Vec<u32> {
+            mesh.live()
+                .filter(|&t| mesh.tets[t as usize].contains(&v))
+                .collect()
+        };
+        let lists = |mesh: &WorkMesh| -> Vec<Option<Vec<u32>>> {
+            followed.iter().map(|&v| mesh.followed_tets(v)).collect()
+        };
+        let agree = |mesh: &WorkMesh| {
+            followed
+                .iter()
+                .all(|&v| mesh.followed_tets(v) == Some(at(mesh, v)))
+        };
+        assert!(agree(&mesh));
+        let before = lists(&mesh);
+        let v = (8..60)
+            .find(|&v| {
+                mesh.star(v)
+                    .iter()
+                    .all(|&t| mesh.neighbors[t as usize].iter().all(|&n| n != NONE))
+            })
+            .expect("a point inside");
+        // By a cavity, by replacing, and by removing.
+        let (old, faces) = cavity_of(&mesh, v);
+        let apex = mesh.add_point(mesh.point(v));
+        mesh.replace_cavity(&old, &faces, apex).unwrap();
+        assert!(agree(&mesh));
+        let (old, faces) = cavity_of(&mesh, apex);
+        let second = mesh.add_point(mesh.point(v));
+        let new: Vec<[u32; 4]> = (faces.iter())
+            .map(|&(t, slot)| {
+                let mut tet = mesh.tets[t as usize];
+                tet[slot] = second;
+                tet
+            })
+            .collect();
+        mesh.replace(&old, &new).unwrap();
+        assert!(agree(&mesh));
+        let some: Vec<u32> = mesh.live().take(5).collect();
+        mesh.remove(&some);
+        assert!(agree(&mesh));
+        assert_ne!(lists(&mesh), before);
+        assert_eq!(mesh.followed_tets(second), None);
     }
 
     #[test]

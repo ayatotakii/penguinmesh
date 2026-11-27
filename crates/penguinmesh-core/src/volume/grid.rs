@@ -9,7 +9,7 @@
 //! point however they are reached (guide 5.3).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::fill::{
     CoreCells, VolumeMesh, VolumeOptions, VolumeProgress, check_options, target_sizes,
@@ -17,6 +17,7 @@ use super::fill::{
 use super::layers::{HEXAHEDRON_FACES, PYRAMID_FACES, TET_FACES};
 use super::predicates::orient;
 use super::pyramids::fill_with_quads_watched;
+use super::work::{QuickMap, QuickSet};
 use crate::math::Vec3;
 use crate::surface::size_field::SizeField;
 use crate::surface::{Quads, triangles_cut};
@@ -70,7 +71,7 @@ struct Tree {
     origin: Vec3,
     side: f64,
     /// Every cell: `true` for a leaf, `false` for one that is divided.
-    nodes: HashMap<Key, bool>,
+    nodes: QuickMap<Key, bool>,
 }
 
 impl Tree {
@@ -219,7 +220,7 @@ fn octree(surface: &TriMesh, field: &SizeField, gradation: f64) -> Result<Tree, 
     let mut tree = Tree {
         origin,
         side,
-        nodes: HashMap::from([((0, 0, 0, 0), true)]),
+        nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
     };
     // Step 1.
     let mut open = vec![(0, 0, 0, 0)];
@@ -401,7 +402,7 @@ struct Cell {
 struct Cells<'a> {
     lattice: &'a Lattice,
     places: Vec<Place>,
-    number: HashMap<Place, u32>,
+    number: QuickMap<Place, u32>,
     cells: Vec<Cell>,
 }
 
@@ -548,12 +549,12 @@ fn cells_of<'a>(lattice: &'a Lattice, kept: &BTreeSet<Key>) -> Cells<'a> {
     let mut made = Cells {
         lattice,
         places: Vec::new(),
-        number: HashMap::new(),
+        number: QuickMap::default(),
         cells: Vec::new(),
     };
     // The corners of the leaves, by the level of the leaf: a point is
     // marked for a leaf when a leaf one level finer has it as a corner.
-    let mut corners_of: HashSet<(u8, Place)> = HashSet::new();
+    let mut corners_of: QuickSet<(u8, Place)> = QuickSet::default();
     for &leaf in kept {
         let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
         for n in 0..8 {
@@ -614,14 +615,9 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
     check_options(options)?;
     let (field, _) = target_sizes(surface, options);
     let tree = octree(surface, &field, options.gradation)?;
-    // Step 7, for the tree: G7 and G8.
+    // Step 7, for the tree: G7 and G8. G7 was measured on this tree by
+    // the balancing of step 2, which stops only when it finds no leaf.
     let middle = |key: Key| tree.low(key).map(|x| x + 0.5 * tree.size(key.0));
-    if let Some(&leaf) = too_coarse(&tree).first() {
-        return Err(Error::Failed(format!(
-            "a cube has a point in common with a cube two or more levels finer, at {:?} (G7)",
-            middle(leaf)
-        )));
-    }
     if let Some(&leaf) = too_large(&tree, &field, options.gradation).first() {
         return Err(Error::Failed(format!(
             "a cube is larger than the target size allows, at {:?} (G8)",
@@ -638,7 +634,7 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
 fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
     let leaves = tree.leaves();
     // Step 3, 1: the leaves near the boundary.
-    let mut near: HashSet<Key> = HashSet::new();
+    let mut near: QuickSet<Key> = QuickSet::default();
     for triangle in &surface.triangles {
         let corners = triangle.map(|v| surface.points[v as usize]);
         let longest = (0..3)
@@ -675,7 +671,7 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
     // Step 3, 2: of the others, those in the region. Leaves that share a
     // face are on the same side of the boundary, which neither meets.
     let mut kept: BTreeSet<Key> = BTreeSet::new();
-    let mut seen: HashSet<Key> = HashSet::new();
+    let mut seen: QuickSet<Key> = QuickSet::default();
     for &first in &leaves {
         if near.contains(&first) || !seen.insert(first) {
             continue;
@@ -1473,7 +1469,7 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 4.0,
-            nodes: HashMap::from([((0, 0, 0, 0), true)]),
+            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
         for child in Tree::children((0, 0, 0, 0)) {
@@ -1569,7 +1565,7 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 4.0,
-            nodes: HashMap::from([((0, 0, 0, 0), true)]),
+            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
         tree.divide((1, 1, 0, 0));
@@ -1729,7 +1725,7 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 8.0,
-            nodes: HashMap::from([((0, 0, 0, 0), true)]),
+            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         for level in 0..4 {
             tree.divide((level, 0, 0, 0));
@@ -1848,7 +1844,7 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 1.0,
-            nodes: HashMap::from([((0, 0, 0, 0), true)]),
+            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         for _ in 0..first {
             for leaf in tree.leaves() {

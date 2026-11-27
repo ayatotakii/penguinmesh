@@ -34,18 +34,21 @@ impl Refiner<'_> {
         self.apex_bases.get(v as usize).map_or(&[], Vec::as_slice)
     }
 
-    /// The tetrahedra at a point. For an apex of pyramids, every one: the
-    /// pyramids may part the tetrahedra around it into pieces that
-    /// [`WorkMesh::star`], which goes from tetrahedron to tetrahedron, does
-    /// not all reach.
+    /// The tetrahedra at a point. For an apex of pyramids, every one, in
+    /// the order of their numbers: the pyramids may part the tetrahedra
+    /// around it into pieces that [`WorkMesh::star`], which goes from
+    /// tetrahedron to tetrahedron, does not all reach. The mesh keeps them
+    /// for the apexes (see [`Refiner::improve`]).
     fn tets_at(&self, v: u32) -> Vec<u32> {
         if self.bases_of(v).is_empty() {
             return self.mesh.star(v);
         }
-        self.mesh
-            .live()
-            .filter(|&t| self.mesh.tets[t as usize].contains(&v))
-            .collect()
+        self.mesh.followed_tets(v).unwrap_or_else(|| {
+            self.mesh
+                .live()
+                .filter(|&t| self.mesh.tets[t as usize].contains(&v))
+                .collect()
+        })
     }
 
     /// The worst quality of the pyramids with the apex `v`, the apex put at
@@ -71,6 +74,15 @@ impl Refiner<'_> {
 
     /// Improve the mesh (section 6.2 step 6).
     pub fn improve(&mut self) -> Result<(), Error> {
+        // The tetrahedra at the apexes of pyramids are kept as the mesh
+        // changes, for smoothing the apexes.
+        let apexes: Vec<u32> = (self.apex_bases.iter().enumerate())
+            .filter(|(_, bases)| !bases.is_empty())
+            .map(|(v, _)| v as u32)
+            .collect();
+        if !apexes.is_empty() {
+            self.mesh.follow(apexes);
+        }
         // Smoothing and reconnection, the first pass without smoothing.
         // The passes take about the first half of the stage; after them
         // the progress is the share of the bad tetrahedra that are gone.
