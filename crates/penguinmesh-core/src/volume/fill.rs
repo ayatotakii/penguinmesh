@@ -76,6 +76,16 @@ pub struct CoreCells {
 }
 
 impl VolumeMesh {
+    /// How many cells there are, of every kind.
+    pub fn cells(&self) -> usize {
+        self.tets.len()
+            + self.pyramids.len()
+            + self.prisms.len()
+            + self.hexahedra.len()
+            + self.layer_tets.len()
+            + self.layer_pyramids.len()
+    }
+
     pub fn corners(&self, tet: usize) -> [Vec3; 4] {
         self.tets[tet].map(|v| self.points[v as usize])
     }
@@ -481,6 +491,8 @@ fn depths(mesh: &WorkMesh, surface: &TriMesh) -> Vec<u32> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VolumeCheck {
     pub points: usize,
+    /// Every cell of the mesh, of whatever kind.
+    pub cells: usize,
     pub tetrahedra: usize,
     /// V1: triangles of the surface that are not a face of the mesh, or
     /// not of the right number of tetrahedra.
@@ -839,6 +851,7 @@ pub fn check_volume_with_quads(
         min_size_ratio: min_ratio_size,
         max_size_ratio: max_ratio_size,
         points: mesh.points.len(),
+        cells: mesh.cells(),
         tetrahedra: mesh.tets.len(),
         surface_triangles_missing,
         added_points: mesh

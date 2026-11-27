@@ -515,11 +515,17 @@ pub fn generate_surface_watched(
             part.put_back(&mut work, patch);
         }
     }
+    // Layers 6.3: the layers are grown on the curved surface that the
+    // points go onto in step 4 (guide 6.4).
+    let ridge_curved = options.curved_ridges(graph);
+    let curves = RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
+    let curved = CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
     for &patch in &plan.patches {
         layered.push(layers::build_patch(
             &mut work,
             mesh,
             graph,
+            &curved,
             grid,
             &ridge_points,
             (&plan.placed, &plan.tilts),
@@ -884,9 +890,6 @@ pub fn generate_surface_watched(
     }
     // Step 4: the points go onto the curved surface, and the grid points
     // of the curved ridges onto their curves (guide 6.4).
-    let ridge_curved = options.curved_ridges(graph);
-    let curves = RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
-    let curved = CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
     if curved.any() {
         let place = |patch: u32, p: Vec3| {
             let (q, _, local) = surface[patch as usize].nearest_triangle(p)?;

@@ -1302,6 +1302,18 @@ fn a_volume_mesh_can_have_cubes_inside() {
     // (G11), with what must hold of them (G2, G4, G9).
     let cubes = &asked["cubes"];
     assert!(cubes["cubes"].as_u64().unwrap() > 20, "{asked}");
+    // The report counts every cell: without layers and cubes, the
+    // tetrahedra and the pyramids; with cubes, these as well.
+    let count = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+    assert_eq!(
+        count(&plain["cells"]),
+        count(&plain["tetrahedra"]) + count(&plain["pyramids"]["pyramids"]),
+        "{plain}"
+    );
+    assert!(
+        count(&asked["cells"]) > count(&asked["tetrahedra"]) + count(&cubes["cubes"]),
+        "{asked}"
+    );
     assert_eq!(asked["layers"]["hexahedra"], 0);
     assert_eq!(asked["layers"]["prisms"], 0);
     assert_eq!(asked["layers"]["faces_wrong"], 0);

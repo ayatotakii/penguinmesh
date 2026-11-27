@@ -3205,6 +3205,7 @@ pub fn check_volume_with_layers(
         .map(f64::abs)
         .sum();
     check.points = mesh.points.len();
+    check.cells = mesh.cells();
     check.volume += layer_volume;
     check.boundary_volume += layer_volume;
     check.layers = Some(LayerCheck {

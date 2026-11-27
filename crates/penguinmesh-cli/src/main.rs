@@ -1317,6 +1317,7 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     let mark = |ok: bool| if ok { "ok" } else { "FAILED" };
     println!("{}", file.display());
     println!("  points       {}", c.points);
+    println!("  cells        {}", c.cells);
     println!("  tetrahedra   {}", c.tetrahedra);
     if let Some(p) = &c.pyramids {
         println!("  pyramids     {}", p.pyramids);

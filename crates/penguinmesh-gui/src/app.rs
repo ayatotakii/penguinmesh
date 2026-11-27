@@ -3107,6 +3107,7 @@ impl App {
                 let mut counts = vec![
                     ("points", c.points.to_string()),
                     ("added", c.added_points.to_string()),
+                    ("cells", c.cells.to_string()),
                     ("tetrahedra", c.tetrahedra.to_string()),
                 ];
                 let mut required = vec![
@@ -3190,7 +3191,10 @@ impl App {
                     ("Cubes", cubes),
                     ("Size", size),
                 ];
-                let summary = format!("min dihedral {:.1}°", c.min_dihedral_deg);
+                let summary = format!(
+                    "{} cells · min dihedral {:.1}°",
+                    c.cells, c.min_dihedral_deg
+                );
                 let state = result_state(c.required_hold(), document.volume_is_stale());
                 result_box(ui, "volume result", &rows, &summary, state);
             } else if !document.is_filling() {

@@ -14,7 +14,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::curved::CurvedSurface;
 use super::layer_setting::{LayerSetting, RidgeSide};
+use super::ridge_curve::RidgeCurves;
 use super::working_mesh::{EdgeKey, Work, area_normal, key, midpoint};
 use super::{PatchMethod, SurfaceOptions};
 use crate::bvh::{Bvh, Region, nearest_with_region};
@@ -1175,7 +1177,12 @@ pub fn layer_grid(
 /// A grid point on the border of a patch, as a side walks along it.
 #[derive(Debug, Clone, Copy)]
 struct GridPoint {
+    /// Where its growth curve starts (layers 6.3).
     at: Vec3,
+    /// Where it is on the curve of a curved ridge (guide 6.4), else where
+    /// it is: the growth curves beside it take their directions from it
+    /// (layers 6.3).
+    toward: Vec3,
     /// The point of the mesh being made.
     global: u32,
     /// The normal of the patch there (`n_P`, layers 6.3), of any length.
@@ -1215,7 +1222,12 @@ enum PointKey {
 
 #[derive(Debug, Clone, Copy)]
 struct CurvePoint {
+    /// Where it is on the triangles of the patch, until the surface mesh
+    /// goes onto the curved surface (guide 6.4, step 4).
     at: Vec3,
+    /// Where it is on the curved surface: where `at` goes then (layers
+    /// 6.3).
+    lifted: Vec3,
     key: PointKey,
     /// The triangle of the patch it lies on.
     triangle: u32,
@@ -1370,6 +1382,9 @@ pub struct SideLayers {
 
 struct Builder<'a> {
     shape: Shape<'a>,
+    /// The curved surface the surface mesh goes onto (guide 6.4), on
+    /// which the layers are grown (layers 6.3).
+    curved: &'a CurvedSurface,
     loops: Vec<LoopData>,
     curves: BTreeMap<CurveKey, Curve>,
     blocks: BTreeMap<(usize, usize), BlockGrid>,
@@ -1612,9 +1627,36 @@ impl<'a> Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    /// Layers 6.3: the point of the patch on the curved surface (guide
+    /// 6.4) nearest to `target`, by its place on the triangles of the
+    /// patch, searched from the triangle `start`, and the point of the
+    /// curved surface it goes to. From the point of the triangles nearest
+    /// to `target`, it is moved by how far its point on the curved surface
+    /// is from `target`, `LIFT_ROUNDS` times. Where the patch is not
+    /// curved, it is the point of the triangles itself.
+    fn project(&self, target: Vec3, start: u32) -> Option<(Projected, Vec3)> {
+        let lift = |p: &Projected| {
+            let t = self.shape.triangles[p.triangle as usize] as usize;
+            self.curved.lift(self.shape.mesh, t, p.at).unwrap_or(p.at)
+        };
+        let mut p = self.shape.project_from(target, start)?;
+        let mut lifted = lift(&p);
+        for _ in 0..LIFT_ROUNDS {
+            if lifted == target || lifted == p.at {
+                break;
+            }
+            p = self
+                .shape
+                .project_from(add(p.at, sub(target, lifted)), p.triangle)?;
+            lifted = lift(&p);
+        }
+        Some((p, lifted))
+    }
+
     fn point_of(g: GridPoint) -> CurvePoint {
         CurvePoint {
             at: g.at,
+            lifted: g.toward,
             key: PointKey::Grid(g.global),
             triangle: g.triangle,
         }
@@ -1693,7 +1735,7 @@ impl<'a> Builder<'a> {
                 .map(|k| at_start[k] + (at_finish[k] - at_start[k]) * part)
                 .collect()
         };
-        let frame = unit(sub(after.at, before.at))
+        let frame = unit(sub(after.toward, before.toward))
             .zip(unit(g.normal))
             .and_then(|(t, n)| Some((unit(cross(n, t))?, t)));
         let Some((m, t)) = frame else {
@@ -1750,9 +1792,7 @@ impl<'a> Builder<'a> {
             }
             // Each step goes h_k away from the ridge, whatever the tilt.
             let step = height * (1.0 + c * c).sqrt();
-            let Some(p) = self
-                .shape
-                .project_from(add(from.at, scale(d, step)), from.triangle)
+            let Some((p, lifted)) = self.project(add(from.lifted, scale(d, step)), from.triangle)
             else {
                 break;
             };
@@ -1761,6 +1801,7 @@ impl<'a> Builder<'a> {
             }
             curve.points.push(CurvePoint {
                 at: p.at,
+                lifted,
                 key: PointKey::Curve(key, k),
                 triangle: p.triangle,
             });
@@ -1785,9 +1826,7 @@ impl<'a> Builder<'a> {
                 };
                 d = renewed;
             }
-            let Some(p) = self
-                .shape
-                .project_from(add(from.at, scale(d, step)), from.triangle)
+            let Some((p, lifted)) = self.project(add(from.lifted, scale(d, step)), from.triangle)
             else {
                 break;
             };
@@ -1796,6 +1835,7 @@ impl<'a> Builder<'a> {
             }
             curve.points.push(CurvePoint {
                 at: p.at,
+                lifted,
                 key: PointKey::Curve(key, k),
                 triangle: p.triangle,
             });
@@ -1822,8 +1862,8 @@ impl<'a> Builder<'a> {
         let angle = lp.angles[s].expect("a corner");
         let half = (angle.to_radians() / 2.0).sin().abs();
         let direction = unit(v.normal).and_then(|n| {
-            let ta = unit(sub(v.at, a[a.len() - 2].at))?;
-            let tb = unit(sub(b[1].at, v.at))?;
+            let ta = unit(sub(v.toward, a[a.len() - 2].toward))?;
+            let tb = unit(sub(b[1].toward, v.toward))?;
             unit(add(cross(n, ta), cross(n, tb)))
         });
         let Some(d) = direction else {
@@ -1852,11 +1892,12 @@ impl<'a> Builder<'a> {
         for j in 1..=beta_max {
             b[j][0] = Self::point_of(r[j]);
             for k in 1..=alpha_max {
-                let target = add(b[j][k - 1].at, sub(q[k].at, q[k - 1].at));
-                match self.shape.project_from(target, b[j][k - 1].triangle) {
-                    Some(p) => {
+                let target = add(b[j][k - 1].lifted, sub(q[k].toward, q[k - 1].toward));
+                match self.project(target, b[j][k - 1].triangle) {
+                    Some((p, lifted)) => {
                         b[j][k] = CurvePoint {
                             at: p.at,
+                            lifted,
                             key: PointKey::Block { l, s, j, k },
                             triangle: p.triangle,
                         };
@@ -1865,6 +1906,7 @@ impl<'a> Builder<'a> {
                     None => {
                         b[j][k] = CurvePoint {
                             at: target,
+                            lifted: target,
                             key: PointKey::Block { l, s, j, k },
                             triangle: b[j][k - 1].triangle,
                         };
@@ -2947,11 +2989,16 @@ impl<'a> Builder<'a> {
 }
 
 /// The grid points of a side of a ridge, in the order it is walked, with
-/// the normal of the patch at each (layers 6.3).
+/// the normal of the patch at each (layers 6.3). `placed` puts them on
+/// the curve of a curved ridge (guide 6.4): the growth curves take their
+/// directions from there, but start on its edges, as the triangles
+/// beside the curve go onto the curved surface afterwards, which moves
+/// the points on them with the edges onto the curve.
 fn walk_points(
     shape: &Shape,
     graph: &RidgeGraph,
     grid: &[RidgePoints],
+    placed: &[Vec<Vec3>],
     ridge_points: &[Vec<u32>],
     walk: Walk,
 ) -> Vec<GridPoint> {
@@ -2988,7 +3035,8 @@ fn walk_points(
         .iter()
         .zip(&points.segments)
         .zip(&ridge_points[walk.ridge])
-        .map(|((&at, &segment), &global)| {
+        .zip(&placed[walk.ridge])
+        .map(|(((&at, &segment), &global), &place)| {
             let (a, b) = (chain[segment], chain[segment + 1]);
             let at_point = |c: usize| {
                 let (u, w) = around(c);
@@ -3005,6 +3053,7 @@ fn walk_points(
             };
             GridPoint {
                 at,
+                toward: place,
                 global,
                 normal,
                 triangle,
@@ -3016,6 +3065,10 @@ fn walk_points(
     }
     out
 }
+
+/// Layers 6.8, `N_l`: how many times a point of the layers is moved
+/// towards its place on the curved surface (layers 6.3).
+const LIFT_ROUNDS: usize = 8;
 
 /// Most attempts at cutting the outer edge of a patch. Every failed one
 /// lowers the number of layers somewhere, so this is reached only when
@@ -3033,6 +3086,7 @@ pub(super) fn build_patch(
     work: &mut Work,
     mesh: &TriMesh,
     graph: &RidgeGraph,
+    curved: &CurvedSurface,
     grid: &[RidgePoints],
     ridge_points: &[Vec<u32>],
     (placed, tilts): (&[[usize; 2]], &Tilts),
@@ -3040,7 +3094,16 @@ pub(super) fn build_patch(
     options: &SurfaceOptions,
 ) -> Result<PatchLayers, Error> {
     let ends = (placed, tilts);
-    let (mut builder, start) = prepare(mesh, graph, grid, ridge_points, ends, patch, options)?;
+    let (mut builder, start) = prepare(
+        mesh,
+        graph,
+        curved,
+        grid,
+        ridge_points,
+        ends,
+        patch,
+        options,
+    )?;
     let mut state = start.clone();
     let mut carved = None;
     for _ in 0..MAX_ATTEMPTS {
@@ -3176,6 +3239,7 @@ pub(super) fn build_patch(
 fn prepare<'a>(
     mesh: &'a TriMesh,
     graph: &'a RidgeGraph,
+    curved: &'a CurvedSurface,
     grid: &[RidgePoints],
     ridge_points: &[Vec<u32>],
     (placed, tilts): (&[[usize; 2]], &Tilts),
@@ -3188,6 +3252,11 @@ fn prepare<'a>(
     let sides = ridge_sides(mesh, graph);
     let loops = border_loops(&shape, graph, &sides, patch)
         .map_err(|why| Error::Patches(vec![(patch, format!("cannot have layers: {why}"))]))?;
+    // Layers 6.3: the growth curves of a curved ridge take their
+    // directions from its grid points on its curve (guide 6.4).
+    let curved_ridges = options.curved_ridges(graph);
+    let on_curves =
+        RidgeCurves::new(mesh, graph, |r| curved_ridges[r]).grid_points(mesh, graph, grid);
     let mut segments = BTreeSet::new();
     let mut data = Vec::with_capacity(loops.len());
     for border in loops {
@@ -3195,7 +3264,7 @@ fn prepare<'a>(
         let mut points: Vec<Vec<GridPoint>> = border
             .walks
             .iter()
-            .map(|&w| walk_points(&shape, graph, grid, ridge_points, w))
+            .map(|&w| walk_points(&shape, graph, grid, &on_curves, ridge_points, w))
             .collect();
         // At a corner, the normal of the patch from the triangles between
         // the side that arrives and the side that leaves.
@@ -3315,6 +3384,7 @@ fn prepare<'a>(
     }
     let builder = Builder {
         shape,
+        curved,
         loops: data,
         curves: BTreeMap::new(),
         blocks: BTreeMap::new(),
@@ -3451,10 +3521,15 @@ pub fn layer_preview(
                 .collect()
         })
         .collect();
+    // Layers 6.3: the layers are grown on the curved surface (guide 6.4).
+    let ridge_curved = options.curved_ridges(graph);
+    let curves = RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
+    let curved = CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
     for &patch in &plan.patches {
         let (mut builder, start) = prepare(
             mesh,
             graph,
+            &curved,
             &plan.grid,
             &ridge_points,
             (&plan.placed, &plan.tilts),
@@ -3466,7 +3541,7 @@ pub fn layer_preview(
         for element in builder.elements(&state) {
             out.faces.push((
                 patch,
-                element.corners.iter().map(|corner| corner.at).collect(),
+                element.corners.iter().map(|corner| corner.lifted).collect(),
             ));
         }
         out.sides
@@ -4254,7 +4329,7 @@ mod tilt_tests {
     use super::*;
     use crate::ridge::RidgeSet;
     use crate::spacing::distribute_points;
-    use crate::surface::generate_surface;
+    use crate::surface::{check_surface, generate_surface};
 
     fn setting(first_height: f64, growth: f64, layers: u32) -> LayerSetting {
         LayerSetting {
@@ -4664,5 +4739,76 @@ mod tilt_tests {
         let listed = patch_corners(&case.mesh, &graph, &case.options());
         let at = listed.iter().find(|c| c.point == corner).unwrap();
         assert_eq!((at.set, at.along), (Some(true), true));
+    }
+
+    /// A flat ring between two regular polygons of `n` sides about the
+    /// origin, of radii `inner` and `outer`, facing +z. Its borders are
+    /// two ridges, loops without corners.
+    fn ring(n: usize, inner: f64, outer: f64) -> Case {
+        let mut mesh = TriMesh::default();
+        for radius in [inner, outer] {
+            for i in 0..n {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                mesh.points.push([radius * a.cos(), radius * a.sin(), 0.0]);
+            }
+        }
+        let n32 = n as u32;
+        for i in 0..n32 {
+            let (p, q) = (i, (i + 1) % n32);
+            mesh.triangles.push([p, q + n32, q]);
+            mesh.triangles.push([p, p + n32, q + n32]);
+        }
+        // Turned to face +z.
+        for t in &mut mesh.triangles {
+            t.swap(1, 2);
+        }
+        Case::new(mesh, 0.05)
+    }
+
+    // Layers 6.9 (required): the layers along a ridge that is a curve
+    // (guide 6.4) are grown on the curved surface, from its grid points on
+    // the curve: along a circle drawn as a polygon, every point of them
+    // is as far from the centre as the curve plus the height of its
+    // layer, also where the polygon has a corner, whether the patch is
+    // set to go onto its curved surface or not.
+    #[test]
+    fn layers_along_a_curved_ridge_follow_the_curve() {
+        let (n, r) = (16, 0.5);
+        let mut case = ring(n, r, 0.9);
+        let inner = case.ridge(|p| (p[0].hypot(p[1]) - r).abs() < 1e-9);
+        let layers = setting(0.01, 1.2, 5);
+        case.layer(inner, layers);
+        let s = layers.distances();
+        // How far the polygon is inside the circle in the middle of a
+        // side: the layers on the polygon were that much off.
+        let sagitta = r * (1.0 - (std::f64::consts::PI / n as f64).cos());
+        let worst = |lifted: bool| {
+            let graph = case.ridges.graph(&case.mesh);
+            let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+            let mut options = case.options();
+            options.patch_curved = vec![lifted; graph.patches.len()];
+            let result = generate_surface(&case.mesh, &graph, &grid, &options).unwrap();
+            let check = check_surface(&case.mesh, &graph, &grid, &options, &result);
+            assert!(check.required_hold(), "{check:#?}");
+            let mut worst: f64 = 0.0;
+            for p in &result.mesh.points {
+                let radius = p[0].hypot(p[1]);
+                if radius < r - sagitta || radius > r + s[5] + 0.01 {
+                    continue;
+                }
+                let off = s
+                    .iter()
+                    .map(|&h| (radius - r - h).abs())
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(off);
+            }
+            worst
+        };
+        let (flat, lifted) = (worst(false), worst(true));
+        // The curve through the corners of the polygon is close to the
+        // circle: far closer than the polygon is.
+        for off in [flat, lifted] {
+            assert!(off < sagitta / 100.0, "{off} against {sagitta}");
+        }
     }
 }
