@@ -2156,3 +2156,79 @@ fn patches_are_curved_one_by_one_or_by_part() {
     assert!(fails(&nothing, &dir).contains("--patch-method or --curved"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// Volume meshing 6.2, "品質の改善のかけ直し": a volume mesh written by
+// `pmesh volume` can be improved again; the result keeps the required
+// properties, and with no rounds it is the mesh as it was. The rounds and
+// the angle can be set in the project. A surface file is refused.
+#[test]
+fn a_volume_mesh_is_improved_again() {
+    let dir = workdir("improve");
+    ok(&["project", "new", "p.pmesh.json"], &dir);
+    ok(
+        &[
+            "project",
+            "add-sphere",
+            "p.pmesh.json",
+            "--center",
+            "0,0,0",
+            "--radius",
+            "1",
+        ],
+        &dir,
+    );
+    ok(&["project", "set", "p.pmesh.json", "--size", "0.2"], &dir);
+    ok(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--volume-improve-angle",
+            "25",
+            "--volume-improve-rounds",
+            "0",
+        ],
+        &dir,
+    );
+    let report =
+        |args: &[&str]| -> serde_json::Value { serde_json::from_str(&ok(args, &dir)).unwrap() };
+    let made = report(&["volume", "p.pmesh.json", "--cubes", "--json", "-o", "a.vtk"]);
+    let same = report(&[
+        "improve",
+        "a.vtk",
+        "--project",
+        "p.pmesh.json",
+        "--json",
+        "-o",
+        "b.vtk",
+    ]);
+    assert_eq!(made["cells"], same["cells"], "{same}");
+    assert_eq!(
+        std::fs::read(dir.join("a.vtk")).unwrap(),
+        std::fs::read(dir.join("b.vtk")).unwrap()
+    );
+    let better = report(&[
+        "improve",
+        "a.vtk",
+        "--project",
+        "p.pmesh.json",
+        "--improve-rounds",
+        "10",
+        "--improve-angle",
+        "35",
+        "--json",
+        "-o",
+        "c.vtk",
+    ]);
+    let angle = |r: &serde_json::Value| r["min_dihedral_deg"].as_f64().unwrap();
+    assert!(angle(&better) >= angle(&made), "{better}");
+    assert_eq!(better["surface_triangles_missing"], 0);
+    assert_eq!(better["inverted"], 0);
+    assert!(better["cubes"]["cubes"].as_u64().unwrap() > 0);
+    // A surface mesh has no roles of cells.
+    ok(&["surface", "p.pmesh.json", "-o", "s.vtk"], &dir);
+    let out = pmesh(&["improve", "s.vtk", "-o", "d.vtk"], &dir);
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("role"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

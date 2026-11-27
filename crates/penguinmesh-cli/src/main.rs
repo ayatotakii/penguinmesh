@@ -35,7 +35,7 @@ use penguinmesh_core::surface::{
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, make_layers,
+    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume, make_layers,
 };
 
 #[derive(Parser)]
@@ -200,12 +200,73 @@ enum Command {
         /// Leave out the improvement of quality that follows the points.
         #[arg(long)]
         no_improve: bool,
+        /// The quality improvement treats the tetrahedra with a dihedral
+        /// angle below this many degrees, or above 180 less it; those
+        /// better than this are left as they are. Lower is faster.
+        /// Default: the project's, or 30.
+        #[arg(long, value_name = "DEGREES")]
+        improve_angle: Option<f64>,
+        /// The most rounds of the quality improvement over those
+        /// tetrahedra. More rounds take longer and can make the worst
+        /// better. Default: the project's, or 30.
+        #[arg(long, value_name = "COUNT")]
+        improve_rounds: Option<usize>,
         /// Threads to use; 0 uses every processor. The result is the same
         /// whatever the number.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
         threads: usize,
         /// Write the mesh to this .vtk file, with the quality of every
         /// tetrahedron as cell data.
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Write .vtk as text instead of binary.
+        #[arg(long)]
+        ascii: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply the quality improvement again to a volume mesh written by
+    /// `pmesh volume` or the window (.vtk): up to so many rounds over the
+    /// tetrahedra with a dihedral angle below the angle, or above 180 less
+    /// it. Only the tetrahedra filled in and the apexes of pyramids change;
+    /// the surface, the layers and a core of cubes stay as they are. The
+    /// target sizes are those the mesh was made with: give the project it
+    /// was made from, or the same --max-size and --growth as to `pmesh
+    /// volume`. A file written before the roles of cells were written is
+    /// refused: make the volume mesh again.
+    Improve {
+        /// Volume mesh (.vtk).
+        file: PathBuf,
+        /// Project file the mesh was made from, for its sizes and its
+        /// settings of the improvement.
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<PathBuf>,
+        /// Largest edge length inside, as given to `pmesh volume`.
+        /// Default: the project's, or the largest spacing of the border of
+        /// the tetrahedra.
+        #[arg(long, value_name = "LENGTH")]
+        max_size: Option<f64>,
+        /// How fast the edge length may grow away from the surface, as
+        /// given to `pmesh volume`. Default: the project's, or 0.25.
+        #[arg(long, value_name = "RATE")]
+        growth: Option<f64>,
+        /// The quality improvement treats the tetrahedra with a dihedral
+        /// angle below this many degrees, or above 180 less it; those
+        /// better than this are left as they are. Lower is faster.
+        /// Default: the project's, or 30.
+        #[arg(long, value_name = "DEGREES")]
+        improve_angle: Option<f64>,
+        /// The most rounds of the quality improvement over those
+        /// tetrahedra. More rounds take longer and can make the worst
+        /// better. Default: the project's, or 30.
+        #[arg(long, value_name = "COUNT")]
+        improve_rounds: Option<usize>,
+        /// Threads to use; 0 uses every processor. The result is the same
+        /// whatever the number.
+        #[arg(long, default_value_t = 0, value_name = "COUNT")]
+        threads: usize,
+        /// Write the improved mesh to this .vtk file.
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
@@ -876,6 +937,14 @@ enum ProjectAction {
         /// and the GUI.
         #[arg(long, value_name = "true|false")]
         volume_cubes: Option<bool>,
+        /// The angle below which the quality improvement of the volume
+        /// mesh treats tetrahedra (see `pmesh volume --improve-angle`).
+        #[arg(long, value_name = "DEGREES")]
+        volume_improve_angle: Option<f64>,
+        /// The most rounds of the quality improvement of the volume mesh
+        /// (see `pmesh volume --improve-rounds`).
+        #[arg(long, value_name = "COUNT")]
+        volume_improve_rounds: Option<usize>,
         /// Numbers or names of the ridges that --segments, --auto and
         /// --growth apply to.
         #[arg(long, value_name = "RIDGES", value_delimiter = ',')]
@@ -1092,6 +1161,8 @@ fn run(cli: Cli) -> Result<()> {
             cubes,
             no_points,
             no_improve,
+            improve_angle,
+            improve_rounds,
             threads,
             output,
             ascii,
@@ -1118,6 +1189,12 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
                 threads,
                 cubes: cubes || saved.as_ref().is_some_and(|p| p.volume_cubes),
+                improve_angle: improve_angle
+                    .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
+                    .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
+                improve_rounds: improve_rounds
+                    .or(saved.as_ref().and_then(|p| p.volume_improve_rounds))
+                    .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ROUNDS),
             };
             // The layers first; the rest is filled when they are made as
             // they are set.
@@ -1147,6 +1224,53 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !check.required_hold() {
                 return Err("the generated mesh does not have the required properties".into());
+            }
+        }
+        Command::Improve {
+            file,
+            project,
+            max_size,
+            growth,
+            improve_angle,
+            improve_rounds,
+            threads,
+            output,
+            ascii,
+            json,
+        } => {
+            let saved = project.as_deref().map(read_project).transpose()?;
+            let options = VolumeOptions {
+                max_size: max_size.or(saved.as_ref().and_then(|p| p.volume_max_size)),
+                gradation: growth
+                    .or(saved.as_ref().and_then(|p| p.volume_growth))
+                    .unwrap_or(SurfaceOptions::DEFAULT_GRADATION),
+                threads,
+                improve_angle: improve_angle
+                    .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
+                    .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
+                improve_rounds: improve_rounds
+                    .or(saved.as_ref().and_then(|p| p.volume_improve_rounds))
+                    .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ROUNDS),
+                ..VolumeOptions::default()
+            };
+            let mesh = penguinmesh_core::io::read_volume(&file)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            // The surface is the border of the mesh, which stays as it is.
+            let surface = read_surface_mesh(&file)?.surface;
+            let improved = improve_volume(&mesh, &options, &mut |_| true)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            let check = check_volume_with_layers(&surface, &improved, &options);
+            if let Some(path) = &output {
+                penguinmesh_core::io::write_volume(path, &improved, encoding(ascii))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                print_volume_check(&file, &check);
+            }
+            if !check.required_hold() {
+                return Err("the improved mesh does not have the required properties".into());
             }
         }
         Command::Layers {
@@ -2869,6 +2993,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             no_volume_max_size,
             volume_growth,
             volume_cubes,
+            volume_improve_angle,
+            volume_improve_rounds,
             ridge,
             segments,
             ridge_size,
@@ -2940,6 +3066,18 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             if let Some(cubes) = volume_cubes {
                 project.volume_cubes = cubes;
+            }
+            if let Some(angle) = volume_improve_angle {
+                if !(angle > 0.0 && angle < 90.0) {
+                    return Err(
+                        "the angle of the quality improvement must be between 0 and 90 degrees"
+                            .into(),
+                    );
+                }
+                project.volume_improve_angle = Some(angle);
+            }
+            if let Some(rounds) = volume_improve_rounds {
+                project.volume_improve_rounds = Some(rounds);
             }
             let mesh = &assembly.mesh;
             let mut ridges = assembly.ridges.clone();

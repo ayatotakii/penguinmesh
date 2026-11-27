@@ -136,6 +136,19 @@ pub struct VolumeOptions {
     /// only what is left between them and the surface is filled with
     /// tetrahedra (theory guide "階層直交格子による体積メッシュ生成").
     pub cubes: bool,
+    /// The quality improvement (section 6.2 step 6) treats the tetrahedra
+    /// with a dihedral angle below this many degrees, or above 180 less
+    /// it (`θ_v`).
+    pub improve_angle: f64,
+    /// The most rounds of treating the bad tetrahedra (`N_q`).
+    pub improve_rounds: usize,
+}
+
+impl VolumeOptions {
+    /// `θ_v` unless set.
+    pub const DEFAULT_IMPROVE_ANGLE: f64 = 30.0;
+    /// `N_q` unless set.
+    pub const DEFAULT_IMPROVE_ROUNDS: usize = 30;
 }
 
 impl Default for VolumeOptions {
@@ -147,6 +160,8 @@ impl Default for VolumeOptions {
             improve: true,
             threads: 0,
             cubes: false,
+            improve_angle: Self::DEFAULT_IMPROVE_ANGLE,
+            improve_rounds: Self::DEFAULT_IMPROVE_ROUNDS,
         }
     }
 }
@@ -300,7 +315,7 @@ pub(super) fn fill_moving(
         refiner.run()?;
         // Step 6: quality.
         if options.improve {
-            refiner.improve()?;
+            refiner.improve(options.improve_angle, options.improve_rounds)?;
         }
     }
     // The corners of the box go, and the points that were added and taken
@@ -355,6 +370,11 @@ pub(super) fn check_options(options: &VolumeOptions) -> Result<(), Error> {
     {
         return Err(Error::InvalidInput(
             "the sizes of the volume mesh must be positive".into(),
+        ));
+    }
+    if !(options.improve_angle > 0.0 && options.improve_angle < 90.0) {
+        return Err(Error::InvalidInput(
+            "the angle below which tetrahedra are improved must be between 0 and 90 degrees".into(),
         ));
     }
     Ok(())

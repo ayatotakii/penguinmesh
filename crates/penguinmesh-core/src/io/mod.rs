@@ -232,8 +232,19 @@ pub fn read_surface_with_quads(path: impl AsRef<Path>) -> Result<(TriMesh, Quads
     }
 }
 
-/// Write a volume mesh to a `.vtk` file, with the quality of every cell
-/// and the depth of its region as cell data. For a pyramid the angles are
+/// What a cell of a volume mesh is part of, as the cell data `role` of a
+/// `.vtk` file tells it: the part filled with tetrahedra (and pyramids),
+/// which the quality improvement may change again (theory: volume meshing
+/// 6.2, "品質の改善のかけ直し"); the layers; a core of cubes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeRole {
+    Filled = 0,
+    Layers = 1,
+    Core = 2,
+}
+
+/// Write a volume mesh to a `.vtk` file, with the quality of every cell,
+/// the depth of its region and its role ([`VolumeRole`]) as cell data. For a pyramid the angles are
 /// those between its faces, and there is no mean ratio. A prism or a
 /// hexahedron of the layers has its scaled Jacobian alone.
 pub fn write_volume(
@@ -314,6 +325,29 @@ pub fn write_volume(
     for values in [&mut min_angle, &mut max_angle, &mut ratio, &mut depth] {
         values.resize(jacobian.len(), f64::NAN);
     }
+    // What every cell is part of, in the order the cells are written (see
+    // [`VolumeRole`]): the cells of a core of cubes are the last of their
+    // kinds among those of the layers.
+    let (core_cubes, core_tets, core_pyramids) = mesh
+        .core
+        .map_or((0, 0, 0), |core| (core.cubes, core.tets, core.pyramids));
+    let mut role: Vec<f64> = Vec::with_capacity(jacobian.len());
+    let mut part = |filled: usize, others: usize, of_core: usize| {
+        role.extend(std::iter::repeat_n(VolumeRole::Filled as u8 as f64, filled));
+        role.extend(std::iter::repeat_n(
+            VolumeRole::Layers as u8 as f64,
+            others - of_core,
+        ));
+        role.extend(std::iter::repeat_n(VolumeRole::Core as u8 as f64, of_core));
+    };
+    part(mesh.tets.len(), mesh.layer_tets.len(), core_tets);
+    part(
+        mesh.pyramids.len(),
+        mesh.layer_pyramids.len(),
+        core_pyramids,
+    );
+    part(0, mesh.prisms.len(), 0);
+    part(0, mesh.hexahedra.len(), core_cubes);
     let cell_data = [
         vtk::CellData {
             name: "scaled_jacobian",
@@ -335,6 +369,10 @@ pub fn write_volume(
             name: "depth",
             values: &depth,
         },
+        vtk::CellData {
+            name: "role",
+            values: &role,
+        },
     ];
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     let cells = vtk::VolumeCells {
@@ -343,15 +381,207 @@ pub fn write_volume(
         prisms: &mesh.prisms,
         hexahedra: &mesh.hexahedra,
     };
-    vtk::write_vtk_cells(&mut w, &mesh.points, cells, &cell_data, encoding)?;
+    // The lattice of a core of cubes, for checking it when read back.
+    let lattice: Vec<f64> = mesh.core.map_or(Vec::new(), |core| {
+        vec![core.origin[0], core.origin[1], core.origin[2], core.unit]
+    });
+    let field = if lattice.is_empty() {
+        Vec::new()
+    } else {
+        vec![vtk::CellData {
+            name: CORE_LATTICE,
+            values: &lattice,
+        }]
+    };
+    vtk::write_vtk_cells_with_field(&mut w, &mesh.points, cells, &cell_data, &field, encoding)?;
     std::io::Write::flush(&mut w)?;
     Ok(())
+}
+
+/// The name of the field data with the lattice of a core of cubes: the
+/// origin and the unit length.
+const CORE_LATTICE: &str = "core_lattice";
+
+/// Read a volume mesh from a `.vtk` file that [`write_volume`] wrote: its
+/// cells by their roles (cell data `role`, see [`VolumeRole`]), the depths
+/// of the regions of the tetrahedra filled in (cell data `depth`), and the
+/// lattice of a core of cubes. A file without roles is refused: which
+/// cells the quality improvement may change could not be told.
+pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, Error> {
+    use crate::volume::{CoreCells, VolumeMesh};
+    let path = path.as_ref();
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension != "vtk" {
+        return Err(Error::InvalidInput(format!(
+            "unsupported volume format '.{extension}' (supported: .vtk)"
+        )));
+    }
+    let read = vtk::read_vtk_cells(&std::fs::read(path)?)?;
+    let named = |name: &str| {
+        read.cell_data
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, values)| values)
+    };
+    let Some(role) = named("role") else {
+        return Err(Error::InvalidInput(format!(
+            "{} does not tell the role of its cells (cell data 'role'): it was not written \
+             by this version of pmesh; make the volume mesh again",
+            path.display()
+        )));
+    };
+    if read.left_out {
+        return Err(Error::InvalidInput(format!(
+            "{} has vertices or lines among its cells",
+            path.display()
+        )));
+    }
+    let depth = named("depth");
+    let mut mesh = VolumeMesh {
+        points: read.points,
+        tets: Vec::new(),
+        depth: Vec::new(),
+        pyramids: Vec::new(),
+        prisms: Vec::new(),
+        hexahedra: Vec::new(),
+        layer_tets: Vec::new(),
+        layer_pyramids: Vec::new(),
+        core: None,
+    };
+    let (mut cubes, mut core_tets, mut core_pyramids) = (0, 0, 0);
+    let bad = |what: &str| Error::Format(format!("{}: {what}", path.display()));
+    for (i, (kind, c)) in read.cells.iter().enumerate() {
+        let role = match role[i] {
+            r if r == VolumeRole::Filled as u8 as f64 => VolumeRole::Filled,
+            r if r == VolumeRole::Layers as u8 as f64 => VolumeRole::Layers,
+            r if r == VolumeRole::Core as u8 as f64 => VolumeRole::Core,
+            _ => return Err(bad("a cell has a role that is not 0, 1 or 2")),
+        };
+        // The corners as the volume mesh counts them (see
+        // `vtk::write_vtk_cells`).
+        match (kind, role) {
+            (cells::CellKind::Tetra, VolumeRole::Filled) => {
+                mesh.tets.push([c[1], c[0], c[2], c[3]]);
+                let d = depth.map_or(1.0, |d| d[i]);
+                mesh.depth.push(if d.is_finite() && d >= 0.0 {
+                    d as u32
+                } else {
+                    1
+                });
+            }
+            (cells::CellKind::Tetra, other) => {
+                if other == VolumeRole::Layers && core_tets > 0 {
+                    return Err(bad("tetrahedra of the layers follow those of the core"));
+                }
+                core_tets += usize::from(other == VolumeRole::Core);
+                mesh.layer_tets.push([c[1], c[0], c[2], c[3]]);
+            }
+            (cells::CellKind::Pyramid, role) => {
+                let pyramid = [c[0], c[3], c[2], c[1], c[4]];
+                if role == VolumeRole::Filled {
+                    mesh.pyramids.push(pyramid);
+                } else {
+                    if role == VolumeRole::Layers && core_pyramids > 0 {
+                        return Err(bad("pyramids of the layers follow those of the core"));
+                    }
+                    core_pyramids += usize::from(role == VolumeRole::Core);
+                    mesh.layer_pyramids.push(pyramid);
+                }
+            }
+            (cells::CellKind::Wedge, VolumeRole::Layers) => {
+                mesh.prisms.push([c[0], c[1], c[2], c[3], c[4], c[5]]);
+            }
+            (cells::CellKind::Hexahedron, VolumeRole::Layers | VolumeRole::Core) => {
+                if role == VolumeRole::Layers && cubes > 0 {
+                    return Err(bad("hexahedra of the layers follow the cubes"));
+                }
+                cubes += usize::from(role == VolumeRole::Core);
+                mesh.hexahedra
+                    .push([c[0], c[3], c[2], c[1], c[4], c[7], c[6], c[5]]);
+            }
+            _ => return Err(bad("a cell has a kind that its role does not have")),
+        }
+    }
+    if cubes + core_tets + core_pyramids > 0 {
+        let lattice = read
+            .field_data
+            .iter()
+            .find(|(n, _)| n == CORE_LATTICE)
+            .map(|(_, values)| values)
+            .filter(|values| values.len() == 4)
+            .ok_or_else(|| bad("a core of cubes without its lattice"))?;
+        mesh.core = Some(CoreCells {
+            cubes,
+            tets: core_tets,
+            pyramids: core_pyramids,
+            origin: [lattice[0], lattice[1], lattice[2]],
+            unit: lattice[3],
+        });
+    }
+    Ok(mesh)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::cube;
+
+    // A volume mesh written to a .vtk file reads back as it was, its cells
+    // with their roles: filled in, of the layers, of a core of cubes. A
+    // file without roles is refused.
+    #[test]
+    fn a_volume_mesh_reads_back_with_the_roles_of_its_cells() {
+        use crate::volume::{CoreCells, VolumeMesh};
+        let points: Vec<crate::math::Vec3> = (0..24)
+            .map(|i| {
+                let t = f64::from(i);
+                [(t * 0.37).sin(), (t * 0.71).cos(), (t * 0.13).sin() * 0.5]
+            })
+            .collect();
+        let mesh = VolumeMesh {
+            points,
+            tets: vec![[0, 1, 2, 3], [4, 5, 6, 7]],
+            depth: vec![1, 3],
+            pyramids: vec![[0, 1, 2, 3, 4]],
+            prisms: vec![[1, 2, 3, 4, 5, 6]],
+            hexahedra: vec![[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14, 15]],
+            layer_tets: vec![[9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]],
+            layer_pyramids: vec![[16, 17, 18, 19, 20], [19, 20, 21, 22, 23]],
+            core: Some(CoreCells {
+                cubes: 1,
+                tets: 2,
+                pyramids: 1,
+                origin: [0.25, -1.5, 3.0],
+                unit: 0.125,
+            }),
+        };
+        let folder = std::env::temp_dir().join(format!("pmesh-io-volume-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for encoding in [VtkEncoding::Ascii, VtkEncoding::Binary] {
+            let path = folder.join("v.vtk");
+            write_volume(&path, &mesh, encoding).unwrap();
+            assert_eq!(read_volume(&path).unwrap(), mesh, "{encoding:?}");
+        }
+        // Without a core and its lattice.
+        let plain = VolumeMesh {
+            core: None,
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
+            hexahedra: Vec::new(),
+            ..mesh.clone()
+        };
+        let path = folder.join("p.vtk");
+        write_volume(&path, &plain, VtkEncoding::Binary).unwrap();
+        assert_eq!(read_volume(&path).unwrap(), plain);
+        // A surface file has no roles.
+        let path = folder.join("s.vtk");
+        write_surface(&path, &cube(), None, VtkEncoding::Ascii).unwrap();
+        assert!(read_volume(&path).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn surfaces_are_written_in_every_format_and_read_back() {

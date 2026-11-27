@@ -1,6 +1,7 @@
 //! Volume meshing: filling the region enclosed by surfaces with tetrahedra
 //! (theory guide "体積メッシュ生成").
 
+mod again;
 pub mod delaunay;
 pub mod fill;
 mod grid;
@@ -15,6 +16,7 @@ pub mod recover;
 mod refine;
 pub mod work;
 
+pub use again::improve_volume;
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
     CellKinds, CoreCells, CubeCheck, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh,

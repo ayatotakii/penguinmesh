@@ -13,11 +13,6 @@ use crate::math::{Vec3, cross, dot, norm, sub};
 
 /// Passes of smoothing and reconnection (section 4.3, item 10).
 const PASSES: usize = 3;
-/// Tetrahedra with a dihedral angle below this many degrees, or above 180
-/// less this many, are improved one by one (`θ_v` of section 6.4).
-const BAD_ANGLE_DEG: f64 = 30.0;
-/// Most sweeps over the bad tetrahedra.
-const MAX_SWEEPS: usize = 30;
 /// How often the step of a move is halved before the move is given up.
 const HALVINGS: usize = 6;
 
@@ -72,17 +67,10 @@ impl Refiner<'_> {
         worst
     }
 
-    /// Improve the mesh (section 6.2 step 6).
-    pub fn improve(&mut self) -> Result<(), Error> {
-        // The tetrahedra at the apexes of pyramids are kept as the mesh
-        // changes, for smoothing the apexes.
-        let apexes: Vec<u32> = (self.apex_bases.iter().enumerate())
-            .filter(|(_, bases)| !bases.is_empty())
-            .map(|(v, _)| v as u32)
-            .collect();
-        if !apexes.is_empty() {
-            self.mesh.follow(apexes);
-        }
+    /// Improve the mesh (section 6.2 step 6): the passes of smoothing and
+    /// reconnection, then up to `rounds` rounds over the tetrahedra with a
+    /// dihedral angle below `angle` degrees or above 180 less it.
+    pub fn improve(&mut self, angle: f64, rounds: usize) -> Result<(), Error> {
         // Smoothing and reconnection, the first pass without smoothing.
         // The passes take about the first half of the stage; after them
         // the progress is the share of the bad tetrahedra that are gone.
@@ -94,10 +82,33 @@ impl Refiner<'_> {
             let all: Vec<u32> = self.mesh.live().collect();
             self.reconnect(all)?;
         }
+        self.improve_bad(angle, rounds, 0.5)
+    }
+
+    /// The second half of section 6.2 step 6: up to `rounds` rounds over
+    /// the tetrahedra with a dihedral angle below `angle` degrees or above
+    /// 180 less it, the worst first, until a round improves none. It is
+    /// also what is applied again to a finished mesh ("品質の改善のかけ直
+    /// し"). The progress reported goes from `from` to 1.
+    pub(super) fn improve_bad(
+        &mut self,
+        angle: f64,
+        rounds: usize,
+        from: f64,
+    ) -> Result<(), Error> {
+        // The tetrahedra at the apexes of pyramids are kept as the mesh
+        // changes, for smoothing the apexes.
+        let apexes: Vec<u32> = (self.apex_bases.iter().enumerate())
+            .filter(|(_, bases)| !bases.is_empty())
+            .map(|(v, _)| v as u32)
+            .collect();
+        if !apexes.is_empty() {
+            self.mesh.follow(apexes);
+        }
         // The bad tetrahedra, the worst first.
-        let bad = BAD_ANGLE_DEG.to_radians().sin();
+        let bad = angle.to_radians().sin();
         let mut at_first = None;
-        for _ in 0..MAX_SWEEPS {
+        for _ in 0..rounds {
             let live: Vec<u32> = self.mesh.live().collect();
             let mesh: &WorkMesh = self.mesh;
             let mut list: Vec<(f64, u32)> = super::parallel::map(&live, self.threads, |&t| {
@@ -110,7 +121,7 @@ impl Refiner<'_> {
             let first = *at_first.get_or_insert(list.len().max(1));
             self.report(
                 VolumeStage::Improving,
-                0.5 + 0.5 * (1.0 - list.len() as f64 / first as f64),
+                from + (1.0 - from) * (1.0 - list.len() as f64 / first as f64),
             )?;
             let mut changed = false;
             for (was, tet) in list {

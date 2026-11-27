@@ -151,10 +151,23 @@ impl VolumeCells<'_> {
 /// legacy VTK unstructured grid. The cell data has a value for every cell,
 /// in this order of the kinds.
 pub fn write_vtk_cells(
+    w: impl Write,
+    points: &[Vec3],
+    cells: VolumeCells,
+    cell_data: &[CellData],
+    encoding: VtkEncoding,
+) -> Result<(), Error> {
+    write_vtk_cells_with_field(w, points, cells, cell_data, &[], encoding)
+}
+
+/// As [`write_vtk_cells`], with field data: values of the whole mesh, each
+/// array by its name, written before the points.
+pub fn write_vtk_cells_with_field(
     mut w: impl Write,
     points: &[Vec3],
     cells: VolumeCells,
     cell_data: &[CellData],
+    field: &[CellData],
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
     let count = cells.len();
@@ -164,6 +177,18 @@ pub fn write_vtk_cells(
     writeln!(w, "PenguinMesh volume")?;
     writeln!(w, "{}", if binary { "BINARY" } else { "ASCII" })?;
     writeln!(w, "DATASET UNSTRUCTURED_GRID")?;
+    if !field.is_empty() {
+        writeln!(w, "FIELD FieldData {}", field.len())?;
+        for array in field {
+            writeln!(w, "{} {} 1 double", array.name, array.values.len())?;
+            if binary {
+                write_f64(&mut w, array.values)?;
+            } else {
+                let words: Vec<String> = array.values.iter().map(f64::to_string).collect();
+                writeln!(w, "{}", words.join(" "))?;
+            }
+        }
+    }
     writeln!(w, "POINTS {} double", points.len())?;
     if binary {
         let values: Vec<f64> = points.iter().flatten().copied().collect();
@@ -277,6 +302,44 @@ pub struct VtkSurface {
 /// cell data, which belongs to the cells, is left out. Vertices and lines
 /// are left out, and so is what follows the cells that is not cell data.
 pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
+    let VtkCells {
+        points,
+        cells: kinds,
+        mut cell_data,
+        left_out,
+        ..
+    } = read_vtk_cells(bytes)?;
+    // The cell data belongs to the cells: it goes with the surface only
+    // where the cells are its faces.
+    if left_out || kinds.iter().any(|(kind, _)| kind.is_volume()) {
+        cell_data.clear();
+    }
+    let (mesh, quads) = surface(points, &kinds);
+    Ok(VtkSurface {
+        mesh,
+        quads,
+        cell_data,
+    })
+}
+
+/// The points and the cells of a legacy VTK unstructured grid, with its
+/// scalar cell data by name, one value for every cell of the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VtkCells {
+    pub points: Vec<Vec3>,
+    /// The cells, but for vertices and lines.
+    pub cells: Vec<(CellKind, Vec<u32>)>,
+    pub cell_data: Vec<(String, Vec<f64>)>,
+    /// The values of the whole mesh, each array by its name.
+    pub field_data: Vec<(String, Vec<f64>)>,
+    /// Whether vertices or lines were left out of `cells`.
+    pub left_out: bool,
+}
+
+/// Read a legacy VTK unstructured grid, ASCII or binary: its points, its
+/// cells (but for vertices and lines) and its scalar cell data. What
+/// follows the cells that is not cell data is left out.
+pub fn read_vtk_cells(bytes: &[u8]) -> Result<VtkCells, Error> {
     let mut r = VtkReader { bytes, at: 0 };
     let bad = |what: String| Error::Format(format!("VTK: {what}"));
     if !r.line()?.starts_with("# vtk DataFile") {
@@ -295,9 +358,22 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
     let mut cells: Vec<Vec<u32>> = Vec::new();
     let mut types: Vec<i64> = Vec::new();
     let mut cell_data = Vec::new();
+    let mut field_data = Vec::new();
     while let Some(line) = r.next_line()? {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
+            ["FIELD", _, n] => {
+                for _ in 0..number::<usize>(n)? {
+                    let header = r.line()?;
+                    let parts: Vec<&str> = header.split_whitespace().collect();
+                    let [name, components, tuples, kind] = parts[..] else {
+                        return Err(bad(format!("cannot read the field array '{header}'")));
+                    };
+                    let count = number::<usize>(components)? * number::<usize>(tuples)?;
+                    let values = r.reals(count, kind, binary)?;
+                    field_data.push((name.to_string(), values));
+                }
+            }
             [] => {}
             ["POINTS", n, kind] => {
                 let n: usize = number(n)?;
@@ -383,16 +459,12 @@ pub fn read_vtk(bytes: &[u8]) -> Result<VtkSurface, Error> {
         }
         kinds.push((kind, cell));
     }
-    // The cell data belongs to the cells: it goes with the surface only
-    // where the cells are its faces.
-    if kinds.len() != types.len() || kinds.iter().any(|(kind, _)| kind.is_volume()) {
-        cell_data.clear();
-    }
-    let (mesh, quads) = surface(points, &kinds);
-    Ok(VtkSurface {
-        mesh,
-        quads,
+    Ok(VtkCells {
+        left_out: kinds.len() != types.len(),
+        points,
+        cells: kinds,
         cell_data,
+        field_data,
     })
 }
 

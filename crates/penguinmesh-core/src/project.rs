@@ -75,6 +75,14 @@ pub struct Project {
     /// sizes, with tetrahedra between them and the surface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub volume_cubes: bool,
+    /// The quality improvement of the volume mesh treats the tetrahedra
+    /// with a dihedral angle below this many degrees, or above 180 less it
+    /// (volume meshing 6.2 step 6, `θ_v`), once it has been set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_improve_angle: Option<f64>,
+    /// The most rounds of the quality improvement (`N_q`), once set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_improve_rounds: Option<usize>,
     /// From where the parts were last looked at in the window, so that the
     /// work goes on with the same view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,6 +740,8 @@ impl Project {
             volume_max_size: None,
             volume_growth: None,
             volume_cubes: false,
+            volume_improve_angle: None,
+            volume_improve_rounds: None,
             view: None,
             parts: Vec::new(),
         }
@@ -1669,6 +1679,8 @@ impl Project {
         project.volume_max_size = None;
         project.volume_growth = None;
         project.volume_cubes = false;
+        project.volume_improve_angle = None;
+        project.volume_improve_rounds = None;
         for part in &mut project.parts {
             part.visible = true;
             part.opacity = 1.0;

@@ -207,9 +207,18 @@ With `--cubes` (or `pmesh project set --volume-cubes true` for a project, *Cubes
 pmesh volume case.pmesh.json --cubes -o volume.vtk
 ```
 
-The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality. With `--json` it also gives places to look at (`places`): the middle of the tetrahedron with the smallest dihedral angle, and of the first ten that are inverted.
+The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron, the depth of its region and the role of every cell as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality. With `--json` it also gives places to look at (`places`): the middle of the tetrahedron with the smallest dihedral angle, and of the first ten that are inverted.
 
 Parts of the work run on every processor; `--threads` sets how many to use. The mesh is the same whatever the number.
+
+The last step improves the quality: it goes over the tetrahedra with a dihedral angle below 30 degrees, or above 150, the worst first, and mends them by moving, removing, swapping, collapsing and splitting, round after round, up to 30 rounds. `--improve-angle` sets the angle and `--improve-rounds` the rounds; a project keeps them (`pmesh project set --volume-improve-angle --volume-improve-rounds`). A lower angle is faster: the tetrahedra better than it are left as they are. More rounds take longer and can make the worst better. A mesh that is not good enough can be improved again without making it anew:
+
+```
+pmesh volume case.pmesh.json --improve-rounds 10 -o volume.vtk
+pmesh improve volume.vtk --project case.pmesh.json --improve-rounds 20 -o better.vtk
+```
+
+`pmesh improve` changes only the tetrahedra filled in and the apexes of pyramids; the surface, the layers and a core of cubes stay as they are. It takes the sizes the mesh was made with: from the project given with `--project`, or the same `--max-size` and `--growth` as were given to `pmesh volume`. It needs the role of every cell, which `pmesh volume` writes with the mesh (in a `.vtk` file, the cell data `role`: 0 filled with tetrahedra, 1 layers, 2 core of cubes); a file without it (from an older version, or from another program) is refused. The method is in the theory manual `docs/theory/volume-meshing.md`, 6.2, "品質の改善のかけ直し".
 
 The triangles of the surface are brought into the tetrahedra by swaps and, where these do not suffice, with points added inside; no point is put on the surface. A surface for which this fails is refused with a message. The report gives the number of cells, in all and of each kind (in the window, the result line has the number in all).
 

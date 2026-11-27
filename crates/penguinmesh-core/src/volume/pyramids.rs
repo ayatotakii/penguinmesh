@@ -622,7 +622,7 @@ fn share(surface: &TriMesh, bases: &[Base]) -> Sharing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -630,7 +630,7 @@ mod tests {
 
     /// A box with a grid of quadrilaterals on every face, `n` of them
     /// along each axis, each as two triangles.
-    fn quad_box(n: [usize; 3], size: Vec3) -> (TriMesh, Quads) {
+    pub(crate) fn quad_box(n: [usize; 3], size: Vec3) -> (TriMesh, Quads) {
         let mut number: BTreeMap<[usize; 3], u32> = BTreeMap::new();
         let mut mesh = TriMesh::default();
         let mut quads = Quads::default();
