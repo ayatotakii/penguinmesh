@@ -822,11 +822,17 @@ pub(super) fn plan_ends(
 
 /// Layers 6.2: how the ridge beside a ridge with layers leaves their
 /// corner, measured along it: at the corner and after each of its edges,
-/// the distance along it, the height `H` above the ridge with the layers
-/// and the shift `A` along that ridge.
+/// the distance along it, the height `H` above the base of the ridge with
+/// the layers, the shift `A` along that base, and where it is in the
+/// plane the patch is unfolded into, along the base and square to it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Climb {
-    marks: Vec<[f64; 3]>,
+    marks: Vec<[f64; 5]>,
+    /// The curvature of the base, 0 for a line.
+    kappa: f64,
+    /// Whether the shift is counted along the base as it is, or the other
+    /// way.
+    forward: bool,
 }
 
 impl Climb {
@@ -837,35 +843,52 @@ impl Climb {
     /// given (the side with the layers then leaves the corner); it is on
     /// the other hand of `beside`. `first` is the first grid point of the
     /// ridge with the layers after the corner: the edge of `own` it lies
-    /// on, and where. The climb is followed until it is `reach` high.
+    /// on, and where. For a ridge that is a curve, `bend` is the angle of
+    /// its curve at the corner to its first edge, towards the patch, and
+    /// the curvature of the curve there across it in the patch, positive
+    /// away from the patch. The climb is followed until it is `reach`
+    /// high.
     fn of(
         shape: &Shape,
         theta: f64,
         (own, own_left): (&[u32], bool),
         first: (usize, Vec3),
+        bend: Option<(f64, f64)>,
         beside: &[u32],
         reach: f64,
     ) -> Climb {
-        // The ridge with the layers goes towards its first grid point:
-        // the direction its growth curves are measured from (layers 6.3).
+        // Layers 6.2, the base: along the curve of a ridge that is a
+        // curve; else towards the first grid point, the direction its
+        // growth curves are measured from (layers 6.3).
         let to_first = unfold(shape, own, own_left, first.0 + 1);
-        let turned = match to_first.get(first.0) {
-            Some(&(_, [x, y], direction)) => {
+        let kappa = bend.map_or(0.0, |(_, kappa)| kappa);
+        let turned = match (bend, to_first.get(first.0)) {
+            (Some((turned, _)), _) => turned,
+            (None, Some(&(_, [x, y], direction))) => {
                 let rest = norm(sub(first.1, shape.mesh.points[own[first.0] as usize]));
                 (y + rest * direction.sin()).atan2(x + rest * direction.cos())
             }
-            None => 0.0,
+            (None, None) => 0.0,
         };
         // The angle of the first edge of the ridge beside to that
         // direction, with the patch unfolded into a plane.
         let psi = theta.to_radians() - turned;
         let (sin, cos) = psi.sin_cos();
-        let mut climb = Climb::default();
+        let mut climb = Climb {
+            marks: Vec::new(),
+            kappa,
+            forward: own_left,
+        };
         for (distance, [x, y], _) in unfold(shape, beside, !own_left, usize::MAX) {
-            let height = x * sin - y * cos;
-            let along = x * cos + y * sin;
+            let (bx, by) = (x * cos + y * sin, x * sin - y * cos);
+            let (height, along) = from_base(bx, by, kappa);
+            // Past the centre of the circle of the base, the layers do
+            // not come to the ridge beside.
+            if !height.is_finite() {
+                break;
+            }
             let shift = if own_left { along } else { -along };
-            climb.marks.push([distance, height, shift]);
+            climb.marks.push([distance, height, shift, bx, by]);
             if height >= reach {
                 break;
             }
@@ -887,12 +910,51 @@ impl Climb {
                 break;
             };
             let part = (height - low[1]) / (high[1] - low[1]);
+            if self.kappa == 0.0 {
+                places.push((
+                    low[0] + (high[0] - low[0]) * part,
+                    low[2] + (high[2] - low[2]) * part,
+                ));
+                continue;
+            }
+            // Over a circle the height does not grow evenly along an
+            // edge: the edge reaches it where it meets the circle of that
+            // height about the centre of the base.
+            let part = self.meeting(low, high, height).unwrap_or(part);
+            let (x, y) = (
+                low[3] + (high[3] - low[3]) * part,
+                low[4] + (high[4] - low[4]) * part,
+            );
+            let along = from_base(x, y, self.kappa).1;
             places.push((
                 low[0] + (high[0] - low[0]) * part,
-                low[2] + (high[2] - low[2]) * part,
+                if self.forward { along } else { -along },
             ));
         }
         places
+    }
+
+    /// Where between the marks `low` and `high`, as a share of the way,
+    /// the height over the circle of the base is first `height`: where the
+    /// edge meets the circle of radius `(1 + kappa height) / kappa` about
+    /// its centre, `(0, -1 / kappa)`.
+    fn meeting(&self, low: &[f64; 5], high: &[f64; 5], height: f64) -> Option<f64> {
+        let k = self.kappa;
+        let (px, py) = (low[3], low[4] + 1.0 / k);
+        let (dx, dy) = (high[3] - low[3], high[4] - low[4]);
+        let radius = (1.0 + k * height) / k;
+        let a = dx * dx + dy * dy;
+        let b = 2.0 * (dx * px + dy * py);
+        let c = px * px + py * py - radius * radius;
+        let room = b * b - 4.0 * a * c;
+        if a == 0.0 || room < 0.0 {
+            return None;
+        }
+        let root = room.sqrt();
+        [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)]
+            .into_iter()
+            .filter(|t| (0.0..=1.0).contains(t))
+            .reduce(f64::min)
     }
 
     /// Layers 6.3: the tilt of each layer at this end of the ridge with
@@ -993,11 +1055,11 @@ fn unfold(shape: &Shape, points: &[u32], left: bool, most: usize) -> Vec<(f64, [
 /// with the layers of `setting`, at the corner of the angle `theta` where
 /// `layered` arrives if `arriving`, and leaves otherwise. `grid` has the
 /// grid points of the ridges as they are divided, without the heights of
-/// layers.
+/// layers, and `curves` the curves of the curved ridges (guide 6.4).
 fn climb_of(
     shape: &Shape,
     graph: &RidgeGraph,
-    grid: &[RidgePoints],
+    (grid, curves): (&[RidgePoints], &RidgeCurves),
     theta: f64,
     (layered, arriving): (Walk, bool),
     setting: &LayerSetting,
@@ -1031,9 +1093,61 @@ fn climb_of(
         theta,
         (&own, !arriving),
         first,
+        bend_at(shape, curves, &own, !arriving),
         &other,
         setting.total(),
     )
+}
+
+/// Layers 6.2: for a ridge that is a curve (guide 6.4), walked as `own`
+/// from a corner, with the patch on its left if `left`: the angle of its
+/// curve at the corner to its first edge, towards the patch, and the
+/// curvature of the curve there across it in the plane of the patch,
+/// positive away from the patch. `None` for a ridge that stays straight.
+fn bend_at(shape: &Shape, curves: &RidgeCurves, own: &[u32], left: bool) -> Option<(f64, f64)> {
+    let (&v, &w) = (own.first()?, own.get(1)?);
+    let [c1, c2] = curves.edge(v, w)?;
+    let at = |p: u32| shape.mesh.points[p as usize];
+    let (pv, pw) = (at(v), at(w));
+    // The triangle of the patch on the first edge, and its normal.
+    let k = if left {
+        shape.half_edge(v, w)
+    } else {
+        shape.half_edge(w, v)
+    }?;
+    let n = unit(area_normal(shape.corners(k)))?;
+    // In the plane of the patch, square to a direction, towards the patch.
+    let towards = |d: Vec3| unit(if left { cross(n, d) } else { cross(d, n) });
+    let edge = unit(sub(pw, pv))?;
+    // The curve over the edge, B(t), at t = 0: B' = 3 (c1 - v) and
+    // B'' = 6 (v - 2 c1 + c2).
+    let first = scale(sub(c1, pv), 3.0);
+    let second = scale(add(sub(pv, scale(c1, 2.0)), c2), 6.0);
+    let tangent = unit(first)?;
+    let turned = dot(tangent, towards(edge)?).atan2(dot(tangent, edge));
+    let bent = sub(second, scale(tangent, dot(second, tangent)));
+    let kappa = -dot(bent, towards(tangent)?) / dot(first, first);
+    Some((turned, kappa))
+}
+
+/// Layers 6.2: the height `H` over the base, a line or a circle of the
+/// curvature `kappa` through the corner, of the point at `x` along its
+/// direction and `y` square to it towards the patch, and its shift `A`
+/// along the base. Without curvature, `y` and `x` themselves. Past the
+/// centre of the circle the height is not finite.
+fn from_base(x: f64, y: f64, kappa: f64) -> (f64, f64) {
+    if kappa == 0.0 {
+        return (y, x);
+    }
+    let across = 1.0 + kappa * y;
+    if across <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    // (sqrt((kx)^2 + (1 + ky)^2) - 1) / k, written so that it stays
+    // exact as k goes to 0.
+    let grows = 2.0 * y + kappa * (x * x + y * y);
+    let height = grows / ((1.0 + kappa * grows).sqrt() + 1.0);
+    (height, (kappa * x).atan2(across) / kappa)
 }
 
 /// Layers 6.2: every place where the layers of the `patches` end against a
@@ -1047,6 +1161,9 @@ fn layer_ends(
     patches: impl Iterator<Item = u32>,
 ) -> Result<Vec<LayerEnd>, Error> {
     let sides = ridge_sides(mesh, graph);
+    // Layers 6.2: the base of a ridge that is a curve is a circle.
+    let curved_ridges = options.curved_ridges(graph);
+    let curves = RidgeCurves::new(mesh, graph, |r| curved_ridges[r]);
     let mut found = Vec::new();
     for patch in patches {
         let shape = Shape::new(mesh, graph, patch);
@@ -1080,7 +1197,15 @@ fn layer_ends(
                     let block = matches!(ending, Ending::Block { .. });
                     let climb = |layered: (Walk, bool), setting: &LayerSetting, beside: Walk| {
                         divided.map_or_else(Climb::default, |divided| {
-                            climb_of(&shape, graph, divided, angle, layered, setting, beside)
+                            climb_of(
+                                &shape,
+                                graph,
+                                (divided, &curves),
+                                angle,
+                                layered,
+                                setting,
+                                beside,
+                            )
                         })
                     };
                     if owner_arriving || block {
@@ -1183,6 +1308,10 @@ struct GridPoint {
     /// it is: the growth curves beside it take their directions from it
     /// (layers 6.3).
     toward: Vec3,
+    /// On the curve of a curved ridge, its curvature vector there; `None`
+    /// on an edge that stays straight (guide 6.4). A growth curve that
+    /// leans turns with it (layers 6.3).
+    bend: Option<Vec3>,
     /// The point of the mesh being made.
     global: u32,
     /// The normal of the patch there (`n_P`, layers 6.3), of any length.
@@ -1742,8 +1871,81 @@ impl<'a> Builder<'a> {
             return curve;
         };
         let heights: Vec<f64> = (1..=layers).map(|k| setting.height(k)).collect();
-        self.grow_tilted(&mut curve, key, (m, t), &tilts, &heights);
+        // Layers 6.3: on the curve of a ridge, a growth curve that leans
+        // turns about the centre of its curvature at the grid point,
+        // positive where the curve bends away from the patch.
+        let kappa = match g.bend {
+            Some(bend) if tilts.iter().any(|&c| c != 0.0) => -dot(bend, m),
+            _ => 0.0,
+        };
+        if kappa == 0.0 {
+            self.grow_tilted(&mut curve, key, (m, t), &tilts, &heights);
+        } else {
+            self.grow_turning(&mut curve, key, (m, t), kappa, (&tilts, &heights));
+        }
         curve
+    }
+
+    /// Layers 6.3: add points to `curve` (its grid point, so far) as
+    /// [`Builder::grow_tilted`] does, along a ridge that is a curve of the
+    /// curvature `kappa` at the grid point, positive where it bends away
+    /// from the patch. The layers lie on the circles about the centre of
+    /// that curvature, and in layer `k` the curve goes `h_k` further from
+    /// the ridge and turns about the centre by `kappa c_k h_k`: it goes
+    /// `c_k h_k` along the ridge. `m` (away from the ridge) and `t` (along
+    /// it) turn with it, and are projected on the triangle of the point
+    /// before.
+    fn grow_turning(
+        &self,
+        curve: &mut Curve,
+        key: CurveKey,
+        (mut m, mut t): (Vec3, Vec3),
+        kappa: f64,
+        (tilts, heights): (&[f64], &[f64]),
+    ) {
+        let mut below = 0.0;
+        for (k, (&c, &height)) in (1..).zip(tilts.iter().zip(heights)) {
+            let from = curve.points[k - 1];
+            if k > 1 {
+                let Some(n) = unit(area_normal(self.shape.corners(from.triangle))) else {
+                    break;
+                };
+                let onto = |v: Vec3| unit(sub(v, scale(n, dot(v, n))));
+                let (Some(away), Some(along)) = (onto(m), onto(t)) else {
+                    break;
+                };
+                (m, t) = (away, along);
+            }
+            let above = below + height;
+            // From the radius 1/kappa + s_{k-1} to 1/kappa + s_k, turning
+            // by `turn`: the chord, in m and t.
+            let turn = kappa * c * height;
+            let radius = 1.0 / kappa + above;
+            let half = (turn / 2.0).sin();
+            let step = add(
+                scale(m, height - 2.0 * radius * half * half),
+                scale(t, radius * turn.sin()),
+            );
+            let Some((p, lifted)) = self.project(add(from.lifted, step), from.triangle) else {
+                break;
+            };
+            if p.on_border {
+                break;
+            }
+            curve.points.push(CurvePoint {
+                at: p.at,
+                lifted,
+                key: PointKey::Curve(key, k),
+                triangle: p.triangle,
+            });
+            curve.max = k;
+            let (sin, cos) = turn.sin_cos();
+            (m, t) = (
+                add(scale(m, cos), scale(t, sin)),
+                sub(scale(t, cos), scale(m, sin)),
+            );
+            below = above;
+        }
     }
 
     /// Layers 6.3: add points to `curve` (its grid point, so far) with the
@@ -2998,7 +3200,7 @@ fn walk_points(
     shape: &Shape,
     graph: &RidgeGraph,
     grid: &[RidgePoints],
-    placed: &[Vec<Vec3>],
+    (placed, bends): (&[Vec<Vec3>], &[Vec<Option<Vec3>>]),
     ridge_points: &[Vec<u32>],
     walk: Walk,
 ) -> Vec<GridPoint> {
@@ -3036,7 +3238,8 @@ fn walk_points(
         .zip(&points.segments)
         .zip(&ridge_points[walk.ridge])
         .zip(&placed[walk.ridge])
-        .map(|(((&at, &segment), &global), &place)| {
+        .zip(&bends[walk.ridge])
+        .map(|((((&at, &segment), &global), &place), &bend)| {
             let (a, b) = (chain[segment], chain[segment + 1]);
             let at_point = |c: usize| {
                 let (u, w) = around(c);
@@ -3054,6 +3257,7 @@ fn walk_points(
             GridPoint {
                 at,
                 toward: place,
+                bend,
                 global,
                 normal,
                 triangle,
@@ -3255,8 +3459,9 @@ fn prepare<'a>(
     // Layers 6.3: the growth curves of a curved ridge take their
     // directions from its grid points on its curve (guide 6.4).
     let curved_ridges = options.curved_ridges(graph);
-    let on_curves =
-        RidgeCurves::new(mesh, graph, |r| curved_ridges[r]).grid_points(mesh, graph, grid);
+    let curves = RidgeCurves::new(mesh, graph, |r| curved_ridges[r]);
+    let on_curves = curves.grid_points(mesh, graph, grid);
+    let bends = curves.grid_bends(mesh, graph, grid);
     let mut segments = BTreeSet::new();
     let mut data = Vec::with_capacity(loops.len());
     for border in loops {
@@ -3264,7 +3469,7 @@ fn prepare<'a>(
         let mut points: Vec<Vec<GridPoint>> = border
             .walks
             .iter()
-            .map(|&w| walk_points(&shape, graph, grid, &on_curves, ridge_points, w))
+            .map(|&w| walk_points(&shape, graph, grid, (&on_curves, &bends), ridge_points, w))
             .collect();
         // At a corner, the normal of the patch from the triangles between
         // the side that arrives and the side that leaves.
@@ -4810,5 +5015,261 @@ mod tilt_tests {
         for off in [flat, lifted] {
             assert!(off < sagitta / 100.0, "{off} against {sagitta}");
         }
+    }
+
+    /// A flat ring between two polygons about the origin, facing +z: the
+    /// inner one through `inner(a)` and the outer one through `outer(a)`
+    /// at the angles `a` of `n` equal steps. Two ridges cut it into two
+    /// patches, each along an edge from inner point `i` to outer point
+    /// `i + 1`, for `i` 0 and `n / 2`; the polygons are ridges between
+    /// them. Returns the case, with the ridges `[cut at 0, cut at n / 2,
+    /// inner from 0, inner from n / 2]`.
+    fn cut_ring(
+        n: usize,
+        inner: impl Fn(f64) -> [f64; 2],
+        outer: impl Fn(f64) -> [f64; 2],
+    ) -> (Case, [usize; 4]) {
+        let mut mesh = TriMesh::default();
+        for place in [&inner as &dyn Fn(f64) -> [f64; 2], &outer] {
+            for i in 0..n {
+                let [x, y] = place(std::f64::consts::TAU * i as f64 / n as f64);
+                mesh.points.push([x, y, 0.0]);
+            }
+        }
+        let m = n as u32;
+        for i in 0..m {
+            let (p, q) = (i, (i + 1) % m);
+            mesh.triangles.push([p, q, q + m]);
+            mesh.triangles.push([p, q + m, p + m]);
+        }
+        let mut case = Case::new(mesh, 0.02);
+        case.ridges = RidgeSet::default();
+        let half = m / 2;
+        let chain = |from: u32, to: u32, offset: u32| -> Vec<u32> {
+            let mut path = vec![];
+            let mut k = from;
+            loop {
+                path.push(k + offset);
+                if k == to {
+                    break;
+                }
+                k = (k + 1) % m;
+            }
+            path
+        };
+        case.ridges.add(&case.mesh, &[0, 1 + m]);
+        case.ridges.add(&case.mesh, &[half, half + 1 + m]);
+        case.ridges.add(&case.mesh, &chain(0, half, 0));
+        case.ridges.add(&case.mesh, &chain(half, 0, 0));
+        case.ridges.add(&case.mesh, &chain(1, half + 1, m));
+        case.ridges.add(&case.mesh, &chain(half + 1, 1, m));
+        let find = |case: &Case, ends: [u32; 2]| {
+            case.ridges
+                .lines()
+                .iter()
+                .position(|line| {
+                    let (a, b) = (line.points[0], line.points[line.points.len() - 1]);
+                    (a, b) == (ends[0], ends[1]) || (b, a) == (ends[0], ends[1])
+                })
+                .expect("a ridge")
+        };
+        let cut = find(&case, [0, 1 + m]);
+        let other = find(&case, [half, half + 1 + m]);
+        let low = case
+            .ridges
+            .lines()
+            .iter()
+            .position(|line| line.points.len() > 2 && line.points.contains(&1))
+            .expect("the inner ridge from 0");
+        let high = case
+            .ridges
+            .lines()
+            .iter()
+            .position(|line| line.points.len() > 2 && line.points.contains(&(half + 1)))
+            .expect("the inner ridge from n / 2");
+        (case, [cut, other, low, high])
+    }
+
+    /// The grid points of ridge `r` as the layers placed them, from its
+    /// end at `start` on.
+    fn from_end(grid: &[RidgePoints], r: usize, start: Vec3) -> Vec<Vec3> {
+        let mut points = grid[r].points.clone();
+        if norm(sub(points[0], start)) > 1e-12 {
+            points.reverse();
+        }
+        points
+    }
+
+    // Layers 6.9 (required): a circle is split into two ridges that are
+    // curves, and a ridge leaves the place where they meet slantwise, with
+    // the layers of the patches on both of its sides ending along it. Its
+    // grid points are as far from the circle as the layers are high, so
+    // that the same points fit the layers on both sides.
+    #[test]
+    fn layers_on_both_sides_of_a_ridge_off_a_circle_meet_it_alike() {
+        let (n, r) = (16, 0.5);
+        let circle = |radius: f64| move |a: f64| [radius * a.cos(), radius * a.sin()];
+        let (mut case, [cut, _, low, high]) = cut_ring(n, circle(r), circle(0.9));
+        let layers = setting(0.005, 1.2, 5);
+        case.layer(low, layers);
+        case.layer(high, layers);
+        let corner = case.point([r, 0.0, 0.0]);
+        for patch in 0..2 {
+            case.corners.insert((corner, patch), true);
+        }
+        let (_, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        let points = from_end(&grid, cut, [r, 0.0, 0.0]);
+        let sagitta = r * (1.0 - (std::f64::consts::PI / n as f64).cos());
+        for k in 1..s.len() {
+            let height = points[k][0].hypot(points[k][1]) - r;
+            assert!(
+                (height - s[k]).abs() < sagitta / 50.0,
+                "point {k} is {height} from the circle, not {}",
+                s[k]
+            );
+        }
+    }
+
+    // Layers 6.9 (required): where the layers along a circle end along a
+    // ridge that leaves it slantwise, on both sides of that ridge, every
+    // point of the layers is as high over the circle as a layer, and the
+    // cells beside the ridge widen along the layers as the next ones do.
+    #[test]
+    fn leaning_layers_along_a_circle_keep_to_their_heights() {
+        let (n, r) = (24, 0.5);
+        let circle = |radius: f64| move |a: f64| [radius * a.cos(), radius * a.sin()];
+        let (mut case, [cut, _, low, high]) = cut_ring(n, circle(r), circle(0.9));
+        let layers = setting(0.005, 1.2, 6);
+        case.layer(low, layers);
+        case.layer(high, layers);
+        let corner = case.point([r, 0.0, 0.0]);
+        for patch in 0..2 {
+            case.corners.insert((corner, patch), true);
+        }
+        let (result, check, _) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        let s = layers.distances();
+        let at = |p: u32| result.mesh.points[p as usize];
+        let height = |p: u32| at(p)[0].hypot(at(p)[1]) - r;
+        let quads: Vec<[u32; 4]> = result
+            .layers
+            .quads
+            .iter()
+            .map(|&q| result.quads.corners[q as usize])
+            .collect();
+        let sagitta = r * (1.0 - (std::f64::consts::PI / n as f64).cos());
+        for quad in &quads {
+            for &p in quad {
+                let off = s
+                    .iter()
+                    .map(|&s_k| (height(p) - s_k).abs())
+                    .fold(f64::INFINITY, f64::min);
+                assert!(off < sagitta / 1000.0, "{:?} is {off} off a layer", at(p));
+            }
+        }
+        // The row edges of the first two columns beside the ridge, on each
+        // side, at the bottom and at the top of the layers.
+        let on_cut: Vec<u32> = {
+            let mut points = result.ridge_points[cut].clone();
+            if at(points[0])[0].hypot(at(points[0])[1]) > r + 1e-9 {
+                points.reverse();
+            }
+            points[..s.len()].to_vec()
+        };
+        // Which side of the ridge a point is on.
+        let (from, to) = (at(on_cut[0]), at(on_cut[s.len() - 1]));
+        let across = |p: u32| {
+            let (d, e) = (sub(to, from), sub(at(p), from));
+            d[0] * e[1] - d[1] * e[0]
+        };
+        let quad_with = |a: u32, b: u32, not: Option<usize>, side: f64| {
+            quads
+                .iter()
+                .enumerate()
+                .find(|&(i, q)| {
+                    Some(i) != not
+                        && q.contains(&a)
+                        && q.contains(&b)
+                        && q.iter()
+                            .all(|&p| p == a || p == b || side * across(p) > 0.0)
+                })
+                .map(|(i, &q)| (i, q))
+        };
+        // The corner of `quad` next to `b` that is not `a`.
+        let next_to = |quad: [u32; 4], a: u32, b: u32| {
+            let i = quad.iter().position(|&p| p == b).unwrap();
+            let (u, w) = (quad[(i + 1) % 4], quad[(i + 3) % 4]);
+            if u == a { w } else { u }
+        };
+        let top = s.len() - 1;
+        for side in [1.0, -1.0] {
+            let (mut first, mut second) = (Vec::new(), Vec::new());
+            for k in [1, top] {
+                let (a, b) = (on_cut[k - 1], on_cut[k]);
+                let (i, quad) = quad_with(a, b, None, side).expect("a cell beside the ridge");
+                let (pa, pb) = (next_to(quad, b, a), next_to(quad, a, b));
+                let (_, beyond) = quad_with(pa, pb, Some(i), side).expect("the next cell");
+                let (qa, qb) = (next_to(beyond, pb, pa), next_to(beyond, pa, pb));
+                first.extend([norm(sub(at(pa), at(a))), norm(sub(at(pb), at(b)))]);
+                second.extend([norm(sub(at(qa), at(pa))), norm(sub(at(qb), at(pb)))]);
+            }
+            // Rows 0, 1, top - 1 and top.
+            let widen = |w: &[f64]| w[3] / w[0];
+            assert!(
+                (widen(&first) / widen(&second) - 1.0).abs() < 1e-3,
+                "beside the ridge the cells widen {} times, the next {} times",
+                widen(&first),
+                widen(&second)
+            );
+        }
+    }
+
+    /// The distance of `p` from the ellipse of half axes `a` and `b`,
+    /// found on a fine walk round it.
+    fn from_ellipse(p: Vec3, a: f64, b: f64) -> f64 {
+        (0..20_000)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / 20_000.0;
+                (p[0] - a * t.cos()).hypot(p[1] - b * t.sin())
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    // Layers 6.9 (required): where the layers along an ellipse that is a
+    // curve end along a ridge that leaves it slantwise, the grid points of
+    // that ridge are nearer the heights of the layers over the ellipse
+    // than with a straight base.
+    #[test]
+    fn layers_along_an_ellipse_end_nearer_their_heights() {
+        let (n, a, b) = (24, 0.6, 0.35);
+        let ellipse = |a: f64, b: f64| move |t: f64| [a * t.cos(), b * t.sin()];
+        let (mut case, [cut, _, low, high]) = cut_ring(n, ellipse(a, b), ellipse(0.95, 0.8));
+        let layers = setting(0.006, 1.25, 6);
+        case.layer(low, layers);
+        case.layer(high, layers);
+        let corner = case.point([a, 0.0, 0.0]);
+        for patch in 0..2 {
+            case.corners.insert((corner, patch), true);
+        }
+        let s = layers.distances();
+        let worst = |case: &Case, straight: bool| {
+            let graph = case.ridges.graph(&case.mesh);
+            let grid = distribute_points(&case.mesh, &case.ridges, case.size).unwrap();
+            let mut options = case.options();
+            if straight {
+                options.ridge_curved = vec![false; graph.ridges.len()];
+            }
+            let layered = layer_grid(&case.mesh, &graph, &grid, &options).unwrap();
+            let points = from_end(&layered, cut, [a, 0.0, 0.0]);
+            (1..s.len())
+                .map(|k| (from_ellipse(points[k], a, b) - s[k]).abs())
+                .fold(0.0, f64::max)
+        };
+        let (curved, straight) = (worst(&case, false), worst(&case, true));
+        assert!(curved < straight / 4.0, "{curved} against {straight}");
+        let (_, check, _) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
     }
 }

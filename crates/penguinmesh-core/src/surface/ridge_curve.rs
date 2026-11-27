@@ -133,6 +133,65 @@ impl RidgeCurves {
     }
 }
 
+impl RidgeCurves {
+    /// For the grid points of every ridge, the curvature vector of the
+    /// curve of the edge each lies on, where it is on the edge as in
+    /// [`RidgeCurves::grid_points`]: `None` on an edge that stays straight.
+    pub fn grid_bends(
+        &self,
+        mesh: &TriMesh,
+        graph: &RidgeGraph,
+        grid: &[RidgePoints],
+    ) -> Vec<Vec<Option<Vec3>>> {
+        graph
+            .ridges
+            .iter()
+            .zip(grid)
+            .enumerate()
+            .map(|(r, (ridge, grid))| {
+                let controls = self.edges.get(r).map_or(&[][..], Vec::as_slice);
+                grid.points
+                    .iter()
+                    .zip(&grid.segments)
+                    .map(|(&q, &k)| {
+                        let Some(Some([c1, c2])) = controls.get(k) else {
+                            return None;
+                        };
+                        let a = mesh.points[ridge.points[k] as usize];
+                        let b = mesh.points[ridge.points[k + 1] as usize];
+                        let t = if q == a {
+                            0.0
+                        } else if q == b {
+                            1.0
+                        } else {
+                            norm(sub(q, a)) / norm(sub(b, a))
+                        };
+                        bend(a, *c1, *c2, b, t)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The curvature vector at the parameter `t` of the cubic Bézier curve
+/// with these control points: the change of its unit tangent per length
+/// along it. `None` where the curve stops.
+fn bend(a: Vec3, c1: Vec3, c2: Vec3, b: Vec3, t: f64) -> Option<Vec3> {
+    let s = 1.0 - t;
+    let first: Vec3 = [0, 1, 2].map(|k| {
+        3.0 * (s * s * (c1[k] - a[k]) + 2.0 * s * t * (c2[k] - c1[k]) + t * t * (b[k] - c2[k]))
+    });
+    let second: Vec3 = [0, 1, 2]
+        .map(|k| 6.0 * (s * (c2[k] - 2.0 * c1[k] + a[k]) + t * (b[k] - 2.0 * c2[k] + c1[k])));
+    let speed = dot(first, first);
+    if speed == 0.0 || !speed.is_finite() {
+        return None;
+    }
+    let along = dot(second, first) / speed;
+    Some([0, 1, 2].map(|k| (second[k] - along * first[k]) / speed))
+}
+
 /// The point at the parameter `t` of the cubic Bézier curve with these
 /// control points, as its first point plus differences from it: a
 /// coordinate that all control points share stays exactly as it is.
