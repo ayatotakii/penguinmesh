@@ -1875,9 +1875,9 @@ mod tests {
         let mut mixed = 0;
         for seed in 0..12 {
             let tree = random_tree(&mut random, 3);
-            let centre = [0, 1, 2].map(|_| 0.45 + 0.1 * random.fraction());
+            let center = [0, 1, 2].map(|_| 0.45 + 0.1 * random.fraction());
             let radius = 0.3 + 0.12 * random.fraction();
-            let surface = sphere_surface(centre, radius, 3).unwrap();
+            let surface = sphere_surface(center, radius, 3).unwrap();
             let lattice = lattice_of(&tree);
             let kept = kept_leaves(&tree, &surface);
             let levels: BTreeSet<u8> = kept.iter().map(|leaf| leaf.0).collect();

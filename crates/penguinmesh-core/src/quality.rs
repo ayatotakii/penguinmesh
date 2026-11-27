@@ -243,7 +243,7 @@ pub struct Summary {
     pub histogram: Histogram,
 }
 
-/// Summarise values that lie in `[lower, upper]`. Returns `None` when there
+/// Summarize values that lie in `[lower, upper]`. Returns `None` when there
 /// are no values.
 pub fn summarize(values: &[f64], lower: f64, upper: f64, bins: usize) -> Option<Summary> {
     if values.is_empty() {

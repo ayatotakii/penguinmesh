@@ -24,7 +24,7 @@ use penguinmesh_core::transform::Transform;
 
 use crate::action::Action;
 
-/// The colour that marks layers in the panels.
+/// The color that marks layers in the panels.
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
 use crate::clip::{Clip, Drag, Grip, Handle, KNOB, Plane};
@@ -1356,12 +1356,12 @@ impl App {
         let at = egui::pos2(response.rect.left() + 12.0, response.rect.center().y);
         let painter = ui.painter();
         if on {
-            let colour = if working {
+            let color = if working {
                 egui::Color32::from_rgb(217, 151, 58)
             } else {
                 egui::Color32::from_rgb(89, 179, 106)
             };
-            painter.circle_filled(at, 4.0, colour);
+            painter.circle_filled(at, 4.0, color);
         } else {
             let stroke = egui::Stroke::new(1.1, ui.visuals().weak_text_color());
             painter.circle_stroke(at, 3.6, stroke);
@@ -2180,7 +2180,7 @@ impl App {
                             radius,
                             subdivisions,
                         } => {
-                            coordinates(ui, "Centre", center);
+                            coordinates(ui, "Center", center);
                             ui.horizontal(|ui| {
                                 ui.label("Radius");
                                 let field = ui.add(
@@ -3548,7 +3548,7 @@ impl App {
                             // Only what the picture in the 3D view has.
                             ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
                             if picture != Picture::VolumeMesh {
-                                ui.checkbox(&mut self.style.patch_colors, "Colour by patch");
+                                ui.checkbox(&mut self.style.patch_colors, "Color by patch");
                             }
                             if ridges_drawn(mode) {
                                 ui.checkbox(&mut self.style.ridges, "Ridges");
@@ -4318,8 +4318,8 @@ impl App {
                 (Some(document), Picture::Parts) => cuts_in_scene(&view_cuts, &document.scene),
                 _ => [[0.0; 4]; 3],
             },
-            // The colours of the volume mesh tell its quality: they are
-            // not the colours of faces, which can be switched off.
+            // The colors of the volume mesh tell its quality: they are
+            // not the colors of faces, which can be switched off.
             patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
             ridges: self.style.ridges && ridges_drawn(self.mode),
             corners: self.style.corners && ridges_drawn(self.mode),
@@ -4345,7 +4345,7 @@ impl App {
 
         // The axes of the model, in the corner: which way x, y and z point.
         {
-            let centre = egui::pos2(rect.left() + 46.0, rect.bottom() - 46.0);
+            let center = egui::pos2(rect.left() + 46.0, rect.bottom() - 46.0);
             let length = 30.0;
             let colors = [
                 egui::Color32::from_rgb(224, 86, 86),
@@ -4362,10 +4362,10 @@ impl App {
             axes.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
             let painter = ui.painter();
             for (axis, on_screen) in axes {
-                let tip = centre + egui::vec2(on_screen.x, -on_screen.y) * length;
-                painter.line_segment([centre, tip], egui::Stroke::new(2.0, colors[axis]));
+                let tip = center + egui::vec2(on_screen.x, -on_screen.y) * length;
+                painter.line_segment([center, tip], egui::Stroke::new(2.0, colors[axis]));
                 painter.text(
-                    centre + egui::vec2(on_screen.x, -on_screen.y) * (length + 9.0),
+                    center + egui::vec2(on_screen.x, -on_screen.y) * (length + 9.0),
                     egui::Align2::CENTER_CENTER,
                     ["x", "y", "z"][axis],
                     egui::FontId::proportional(13.0),
@@ -4956,7 +4956,7 @@ fn result_box(
             // The summary takes the space that is left and is cut short
             // if needed.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let (colour, told) = match state {
+                let (color, told) = match state {
                     ResultState::Holds => (
                         egui::Color32::from_rgb(89, 179, 106),
                         "The mesh has the required properties.",
@@ -4973,7 +4973,7 @@ fn result_box(
                 };
                 let (rect, dot) =
                     ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, colour);
+                ui.painter().circle_filled(rect.center(), 4.0, color);
                 dot.on_hover_text(told);
                 let summary = match state {
                     ResultState::Holds => egui::RichText::new(summary).weak(),
@@ -4981,7 +4981,7 @@ fn result_box(
                         egui::RichText::new(format!("out of date · {summary}")).weak()
                     }
                     ResultState::Fails => {
-                        egui::RichText::new("required properties do not hold").color(colour)
+                        egui::RichText::new("required properties do not hold").color(color)
                     }
                 };
                 ui.add(egui::Label::new(summary).truncate());
@@ -5996,7 +5996,7 @@ fn clip_ui(ui: &mut egui::Ui, document: &mut Document, target: &ClipTarget, in_v
             ui.spacing_mut().slider_width = ui.available_width();
             ui.add(egui::Slider::new(&mut clip.position, 0.0..=1.0).show_value(false))
                 .on_hover_text(
-                    "Where the plane is, along its normal. Cells are shown whole; the colour \
+                    "Where the plane is, along its normal. Cells are shown whole; the color \
                      tells the smallest dihedral angle of a tetrahedron: red near 0°, \
                      yellow at 30°, green from 70°. For a prism or a hexahedron of the \
                      layers it tells the angle whose sine is the scaled Jacobian.",
@@ -6010,7 +6010,7 @@ fn clip_ui(ui: &mut egui::Ui, document: &mut Document, target: &ClipTarget, in_v
              or the stem to move it along the normal; seen along the normal, up pushes it \
              away and down pulls it nearer. Drag the knob at the end of the stem to tilt \
              the plane about the foot of the stem: within a few degrees of an axis it \
-             sets itself straight along it, and the stem takes the colour of the axis. \
+             sets itself straight along it, and the stem takes the color of the axis. \
              Double-click the knob to keep the other side. Where the plane lies under \
              the pointer, a drag moves it instead of drawing a selection rectangle.",
         );
@@ -6059,7 +6059,7 @@ fn clip_handle(
 
 /// Draw the plane something is cut open at over the 3D view: its outline,
 /// filled faintly, more where the pointer is on it; the stem along its
-/// normal, in the colour of the axis it lies along if it lies along one;
+/// normal, in the color of the axis it lies along if it lies along one;
 /// and the knob at the end of the stem. `label` is written beside the
 /// knob.
 fn paint_clip_handle(
@@ -6073,7 +6073,7 @@ fn paint_clip_handle(
 ) {
     let at = |p: Vec2| egui::pos2(rect.min.x + p.x, rect.min.y + p.y);
     let plain = egui::Color32::from_rgb(38, 190, 208);
-    // The colours of the axes in the corner of the view.
+    // The colors of the axes in the corner of the view.
     let color = match axis {
         Some(0) => egui::Color32::from_rgb(224, 86, 86),
         Some(1) => egui::Color32::from_rgb(96, 186, 96),
@@ -6298,7 +6298,7 @@ fn layers_ui(
             .inner
             .on_hover_text(
                 "Layers in this patch, along every selected ridge it lies beside. The \
-                 patches are coloured so in the view with Colour by patch.",
+                 patches are colored so in the view with Color by patch.",
             );
         // How the layers end at the corners of the patch at the ends of
         // the selected ridges (layers 6.2; 5.1, input 7).

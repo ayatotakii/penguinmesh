@@ -215,12 +215,12 @@ def arched_block(segments, height):
     of triangles from the first point on the arc, as a CAD system may do:
     most of the triangles have all three corners on the arc."""
     radius = (1.0 + 0.3 * 0.3) / (2 * 0.3)
-    centre = (1.0, 1.3 - radius)
+    center = (1.0, 1.3 - radius)
     half = math.asin(1.0 / radius)
     arc = [
         (
-            centre[0] + radius * math.sin(half - 2 * half * i / segments),
-            centre[1] + radius * math.cos(half - 2 * half * i / segments),
+            center[0] + radius * math.sin(half - 2 * half * i / segments),
+            center[1] + radius * math.cos(half - 2 * half * i / segments),
         )
         for i in range(1, segments)
     ]
@@ -253,7 +253,7 @@ def twisted_prism(across, up, twist, height):
     without stretching; each is cut into `across` by `up` cells of two
     triangles, and its corners are lines turning round the axis. The top
     and bottom are flat squares, cut into a fan of triangles from their
-    centre to the points of the sides on their border."""
+    center to the points of the sides on their border."""
     corners = [(0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5)]
 
     def at(k, u, j):
@@ -273,10 +273,10 @@ def twisted_prism(across, up, twist, height):
     # The border of the top and of the bottom, counter-clockwise seen from +z.
     for j, up_facing in ((0, False), (up, True)):
         ring = [at(k, i / across, j) for k in range(4) for i in range(across)]
-        centre = (0.0, 0.0, height * j / up)
+        center = (0.0, 0.0, height * j / up)
         for i in range(len(ring)):
             a, b = ring[i], ring[(i + 1) % len(ring)]
-            tris.append((centre, a, b) if up_facing else (centre, b, a))
+            tris.append((center, a, b) if up_facing else (center, b, a))
     return tris
 
 

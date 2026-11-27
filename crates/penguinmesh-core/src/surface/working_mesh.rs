@@ -35,7 +35,7 @@ pub(super) fn same_side(before: Vec3, after: Vec3) -> bool {
     norm(after) > 0.0 && (norm(before) == 0.0 || dot(before, after) > 0.0)
 }
 /// The mesh being changed: triangles with the list of triangles at every
-/// point, so that the neighbourhood of an edge or a point is found quickly.
+/// point, so that the neighborhood of an edge or a point is found quickly.
 pub(super) struct Work {
     pub(super) points: Vec<Vec3>,
     pub(super) triangles: Vec<[u32; 3]>,
@@ -186,7 +186,7 @@ impl Work {
     /// edge, and no triangle turns over.
     /// Nor may a triangle turn by `θ_f` or more, as for a flip: a turn of
     /// just under a right angle is not turning over, but later moves can
-    /// fold such a triangle back onto its neighbours.
+    /// fold such a triangle back onto its neighbors.
     pub(super) fn can_collapse(&self, gone: u32, kept: u32) -> bool {
         let shared = self.edge_triangles(gone, kept);
         if shared.is_empty() {

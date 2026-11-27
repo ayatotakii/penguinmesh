@@ -117,7 +117,7 @@ impl Refiner<'_> {
         Ok(())
     }
 
-    /// Move every free point towards the mean of the centres of the
+    /// Move every free point towards the mean of the centers of the
     /// tetrahedra around it (section 4.3, item 10): half the way, or a
     /// quarter for a point next to the boundary, and less if a tetrahedron
     /// would turn over.
@@ -342,7 +342,7 @@ impl Refiner<'_> {
         }
     }
 
-    /// Remove the free point `u` by moving it onto its neighbour `v`, if
+    /// Remove the free point `u` by moving it onto its neighbor `v`, if
     /// the tetrahedra that stay are valid and their worst is better than
     /// the worst now.
     fn collapse_edge(&mut self, u: u32, v: u32) -> Result<bool, Error> {

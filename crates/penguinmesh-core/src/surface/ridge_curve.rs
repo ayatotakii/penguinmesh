@@ -251,7 +251,7 @@ fn control_points(a: Vec3, b: Vec3, ta: Vec3, tb: Vec3) -> Option<[Vec3; 2]> {
 }
 
 /// Guide 6.4, "edges whose points lie in a line do not move": whether
-/// every three neighbouring points of the ridge that include edge `i` lie
+/// every three neighboring points of the ridge that include edge `i` lie
 /// in a line, decided exactly.
 fn stays_straight(p: &[Vec3], i: usize, cyclic: bool) -> bool {
     let n = p.len() - 1;

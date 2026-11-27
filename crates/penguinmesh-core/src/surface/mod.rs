@@ -285,7 +285,7 @@ pub struct SurfaceLayers {
     /// The triangles of the layers where the number of layers changes, as
     /// places in the triangles of the mesh.
     pub triangles: Vec<u32>,
-    /// The most layers by which neighbouring growth curves differ (L3).
+    /// The most layers by which neighboring growth curves differ (L3).
     pub max_step: u32,
     /// For every growth curve with layers whose last point is on the outer
     /// edge: the height of its last layer, and the mean length of the edges
@@ -757,7 +757,7 @@ pub fn generate_surface_watched(
 
     // Put the patches together. Points that were there before the patches
     // were cut out come first, in their old order; they include the points
-    // shared by neighbouring patches. Then the new points of every patch.
+    // shared by neighboring patches. Then the new points of every patch.
     let patches: Vec<PatchWork> = jobs
         .into_iter()
         .map(|job| job.into_inner().unwrap().expect("every patch finished"))
@@ -1628,7 +1628,7 @@ mod tests {
         let angle = triangle_min_angle_deg(&result.mesh.corners(worst));
         assert_eq!(angle, check.min_angle_deg);
 
-        // A point inside the face z = 1 is pushed across its neighbours:
+        // A point inside the face z = 1 is pushed across its neighbors:
         // the mesh is folded there, at edges of that face.
         let on_ridge: Vec<u32> = result.ridge_points.concat();
         let inside = (0..result.mesh.points.len())

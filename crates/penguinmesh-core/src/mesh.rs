@@ -69,7 +69,7 @@ mod tests {
         let bb = mesh.bounding_box().unwrap();
         assert_eq!(bb.min, [0.0, 0.0, 0.0]);
         assert_eq!(bb.max, [1.0, 1.0, 1.0]);
-        // Every face normal of the test cube must point away from the centre.
+        // Every face normal of the test cube must point away from the center.
         for t in 0..mesh.triangles.len() {
             let n = mesh.unit_normal(t).unwrap();
             let [a, _, _] = mesh.corners(t);

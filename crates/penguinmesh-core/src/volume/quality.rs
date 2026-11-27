@@ -42,8 +42,8 @@ pub fn pyramid_angles_deg(p: &[Vec3; 5]) -> [f64; 8] {
     let apex = p[4];
     let mut normal = cross(sub(p[2], p[0]), sub(p[3], p[1]));
     // Towards the apex.
-    let centre = [0, 1, 2].map(|k| 0.25 * (p[0][k] + p[1][k] + p[2][k] + p[3][k]));
-    if dot(normal, sub(apex, centre)) < 0.0 {
+    let center = [0, 1, 2].map(|k| 0.25 * (p[0][k] + p[1][k] + p[2][k] + p[3][k]));
+    if dot(normal, sub(apex, center)) < 0.0 {
         normal = normal.map(|x| -x);
     }
     let mut angles = [0.0; 8];
@@ -53,7 +53,7 @@ pub fn pyramid_angles_deg(p: &[Vec3; 5]) -> [f64; 8] {
         // its own, both as seen going along the edge.
         let edge = sub(b, a);
         let into_base = cross(normal, edge);
-        let into_base = if dot(into_base, sub(centre, a)) < 0.0 {
+        let into_base = if dot(into_base, sub(center, a)) < 0.0 {
             into_base.map(|x| -x)
         } else {
             into_base

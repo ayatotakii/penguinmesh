@@ -458,7 +458,7 @@ pub struct RidgePointsInfo {
     pub segments: usize,
     /// Whether the ridge has a rule of its own.
     pub own_rule: bool,
-    /// Shortest and longest distance between neighbouring grid points.
+    /// Shortest and longest distance between neighboring grid points.
     pub min_spacing: f64,
     pub max_spacing: f64,
     /// Largest distance of the ridge from the straight segments between its

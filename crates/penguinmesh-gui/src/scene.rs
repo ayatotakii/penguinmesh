@@ -1,6 +1,6 @@
 //! Geometry prepared for the GPU.
 //!
-//! Positions are stored relative to the centre of the model, in `f32`. This
+//! Positions are stored relative to the center of the model, in `f32`. This
 //! keeps precision for models that sit far from the origin of their file.
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +24,7 @@ use crate::clip::Plane;
 pub struct SurfaceVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    /// Colour of the vertex's patch, linear RGB, and the opacity of its part.
+    /// Color of the vertex's patch, linear RGB, and the opacity of its part.
     pub color: [f32; 4],
     /// Barycentric coordinate, used to draw the triangle edges.
     pub bary: [f32; 3],
@@ -79,7 +79,7 @@ impl LineInstance {
 }
 
 pub struct Scene {
-    /// Centre of the model in file coordinates; the local origin.
+    /// Center of the model in file coordinates; the local origin.
     pub origin: DVec3,
     /// Radius of a sphere around the origin that contains the model.
     pub radius: f32,
@@ -467,8 +467,8 @@ impl Scene {
     /// The scene of a volume mesh cut open, in the frame of this scene.
     ///
     /// The cells whose middle the plane keeps are drawn whole: their faces
-    /// on the boundary, and the faces they show where their neighbours
-    /// were taken away. Without a plane all are kept. The colour of a face tells the smallest
+    /// on the boundary, and the faces they show where their neighbors
+    /// were taken away. Without a plane all are kept. The color of a face tells the smallest
     /// dihedral angle of its tetrahedron, and for a prism or a hexahedron
     /// of the layers the angle whose sine is its scaled Jacobian. With
     /// `opacity` below 1 the faces let what lies behind them show through.
@@ -890,7 +890,7 @@ fn diagonal_corners(mesh: &TriMesh, quads: &Quads) -> Vec<Option<usize>> {
     corner
 }
 
-/// The colour for a tetrahedron whose smallest dihedral angle is `degrees`:
+/// The color for a tetrahedron whose smallest dihedral angle is `degrees`:
 /// red at 0, yellow at 30, green from 70 on. Linear RGB.
 pub fn angle_color(degrees: f32) -> [f32; 3] {
     const STOPS: [(f32, [f32; 3]); 3] = [
@@ -908,13 +908,13 @@ pub fn angle_color(degrees: f32) -> [f32; 3] {
     std::array::from_fn(|k| srgb_to_linear(low.1[k] + t * (high.1[k] - low.1[k])))
 }
 
-/// A light, distinct colour per patch. Neighbouring indices get hues far
-/// apart by stepping around the colour wheel with the golden ratio.
+/// A light, distinct color per patch. Neighboring indices get hues far
+/// apart by stepping around the color wheel with the golden ratio.
 fn patch_color(patch: u32) -> [f32; 3] {
     patch_srgb(patch).map(srgb_to_linear)
 }
 
-/// The colour of a patch as the view draws it, in sRGB from 0 to 1.
+/// The color of a patch as the view draws it, in sRGB from 0 to 1.
 fn patch_srgb(patch: u32) -> [f32; 3] {
     let hue = (patch as f32 * 0.618_034).fract();
     let (saturation, value) = (0.28, 0.92);
@@ -925,7 +925,7 @@ fn patch_srgb(patch: u32) -> [f32; 3] {
     [k(5.0), k(3.0), k(1.0)]
 }
 
-/// The colour of a patch, to show it beside its number in the panels.
+/// The color of a patch, to show it beside its number in the panels.
 pub fn patch_swatch(patch: u32) -> eframe::egui::Color32 {
     let [r, g, b] = patch_srgb(patch).map(|c| (c * 255.0).round() as u8);
     eframe::egui::Color32::from_rgb(r, g, b)
@@ -939,7 +939,7 @@ pub fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Linear RGBA from a `0xRRGGBB` colour and an alpha.
+/// Linear RGBA from a `0xRRGGBB` color and an alpha.
 pub fn color(hex: u32, alpha: f32) -> [f32; 4] {
     let channel = |shift: u32| srgb_to_linear(((hex >> shift) & 0xff) as f32 / 255.0);
     [channel(16), channel(8), channel(0), alpha]
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_is_centred_and_complete() {
+    fn scene_is_centered_and_complete() {
         let mesh = tetrahedron();
         let graph = extract_ridges(&mesh, &RidgeOptions::default());
         let scene = Scene::new(&mesh, &graph, Vec::new());
@@ -1019,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_colours_are_light_and_distinct() {
+    fn patch_colors_are_light_and_distinct() {
         let colors: Vec<_> = (0..8).map(patch_color).collect();
         for (i, a) in colors.iter().enumerate() {
             assert!(a.iter().all(|&c| (0.2..=1.0).contains(&c)));
@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn hex_colours_convert_to_linear() {
+    fn hex_colors_convert_to_linear() {
         assert_eq!(color(0xffffff, 1.0), [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(color(0x000000, 0.5), [0.0, 0.0, 0.0, 0.5]);
         assert!((color(0x808080, 1.0)[0] - 0.2159).abs() < 1e-3);
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn the_colour_of_an_angle_runs_from_red_to_green() {
+    fn the_color_of_an_angle_runs_from_red_to_green() {
         let [r, g, _] = angle_color(0.0);
         assert!(r > g);
         let [r, g, _] = angle_color(70.0);

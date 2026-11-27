@@ -312,7 +312,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         };
         let check = check_surface(&mesh, &graph, &grid, &options, &result);
         // Guide 6.4 (measured): the distance from the true shape, at the
-        // points, the middles of the edges and the centres of the
+        // points, the middles of the edges and the centers of the
         // triangles.
         if case["exact"].as_str() == Some("unit_sphere") {
             let out = &result.mesh;

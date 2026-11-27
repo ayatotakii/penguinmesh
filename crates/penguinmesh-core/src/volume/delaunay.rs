@@ -8,7 +8,7 @@ use super::predicates::{in_sphere, orient};
 use crate::Error;
 use crate::math::Vec3;
 
-/// Marks a face of a tetrahedron that has no neighbour: it lies on the
+/// Marks a face of a tetrahedron that has no neighbor: it lies on the
 /// outside of the box.
 pub const NONE: u32 = u32::MAX;
 
@@ -35,8 +35,8 @@ impl Tetrahedralization {
         self.tets[tet].map(|v| self.points[v as usize])
     }
 
-    /// Whether no tetrahedron has the far corner of a neighbour inside its
-    /// sphere. This holds for every pair of neighbours exactly when it
+    /// Whether no tetrahedron has the far corner of a neighbor inside its
+    /// sphere. This holds for every pair of neighbors exactly when it
     /// holds for all points.
     pub fn is_delaunay(&self) -> bool {
         let numbered = |v: u32| (self.points[v as usize], v);
@@ -45,7 +45,7 @@ impl Tetrahedralization {
                 let far = self.tets[n as usize]
                     .into_iter()
                     .find(|v| !tet.contains(v))
-                    .expect("neighbours differ in one corner");
+                    .expect("neighbors differ in one corner");
                 let [a, b, c, d] = tet.map(numbered);
                 in_sphere(a, b, c, d, numbered(far)) == Ordering::Less
             })
@@ -336,7 +336,7 @@ impl Builder {
                     let back = self.neighbors[outside as usize]
                         .iter()
                         .position(|&n| n == old)
-                        .expect("neighbours know each other");
+                        .expect("neighbors know each other");
                     self.neighbors[outside as usize][back] = new;
                 }
                 // The other three faces meet new tetrahedra, each along an
@@ -483,7 +483,7 @@ mod tests {
             let [a, b, c, d] = result.corners(tet);
             assert_eq!(orient(a, b, c, d), Ordering::Greater, "tetrahedron {tet}");
         }
-        // The neighbours are the ones the corners give.
+        // The neighbors are the ones the corners give.
         assert_eq!(result.neighbors, neighbors_of(&result.tets));
         // The tetrahedra fill the box: no gap and no overlap.
         let corners = &result.points[result.given_points..];
@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn the_curve_visits_neighbouring_cells_in_turn() {
+    fn the_curve_visits_neighboring_cells_in_turn() {
         // Along the Hilbert curve consecutive cells share a face.
         let bits = 3;
         let mut cells = Vec::new();

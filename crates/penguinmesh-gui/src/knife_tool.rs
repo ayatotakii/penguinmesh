@@ -389,8 +389,8 @@ mod tests {
     fn a_line_is_straight_or_along_an_axis() {
         let mut document = cube();
         let camera = document.scene.fitted_camera();
-        let centre = SIZE / 2.0;
-        let from = centre + Vec2::new(-30.0, 20.0);
+        let center = SIZE / 2.0;
+        let from = center + Vec2::new(-30.0, 20.0);
         let wander = [
             from,
             from + Vec2::new(20.0, -30.0),

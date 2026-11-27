@@ -52,7 +52,7 @@ enum Command {
         /// Surface file (.stl, .obj, .vtk or .vtp), or project file
         /// (.pmesh.json) for all its parts together.
         file: PathBuf,
-        /// Edges whose neighbouring normals differ by more than this many
+        /// Edges whose neighboring normals differ by more than this many
         /// degrees are counted as feature edges.
         #[arg(long, default_value_t = 30.0, value_name = "DEGREES")]
         feature_angle: f64,
@@ -317,7 +317,7 @@ enum ProjectAction {
     AddSphere {
         /// Project file to change; it is created if it does not exist.
         project: PathBuf,
-        /// Centre of the sphere.
+        /// Center of the sphere.
         #[arg(
             long,
             value_name = "X,Y,Z",
@@ -622,7 +622,7 @@ enum ProjectAction {
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         corner_angle: f64,
     },
-    /// Add a ridge through points of a part. Points that are not neighbours
+    /// Add a ridge through points of a part. Points that are not neighbors
     /// are joined by a path along mesh edges that keeps to the creases of
     /// the surface, as the draw tool of the window does. A ridge that the
     /// new one splits keeps its segments: its pieces are divided as those

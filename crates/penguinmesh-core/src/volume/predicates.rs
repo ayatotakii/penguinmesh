@@ -245,10 +245,10 @@ mod tests {
                 next(SIZE / 4).abs() + 1,
                 next(SIZE / 4).abs() + 1,
             ];
-            let centre = [next(SIZE / 2), next(SIZE / 2), next(SIZE / 2)];
+            let center = [next(SIZE / 2), next(SIZE / 2), next(SIZE / 2)];
             let corner = |n: i64| -> Whole {
                 std::array::from_fn(|k| {
-                    centre[k] + if (n >> k) & 1 == 1 { half[k] } else { -half[k] }
+                    center[k] + if (n >> k) & 1 == 1 { half[k] } else { -half[k] }
                 })
             };
             let first = next(3) + 4;

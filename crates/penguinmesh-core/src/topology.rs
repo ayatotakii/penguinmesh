@@ -57,7 +57,7 @@ pub(crate) fn unit_normals(mesh: &TriMesh) -> Vec<Option<Vec3>> {
         .collect()
 }
 
-/// Consistently oriented neighbours traverse their shared edge in opposite directions.
+/// Consistently oriented neighbors traverse their shared edge in opposite directions.
 fn misoriented(s: &Side, t: &Side) -> bool {
     s.3 == t.3
 }
@@ -116,7 +116,7 @@ pub fn connected_faces(mesh: &TriMesh, seeds: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Analyse the edges of a surface mesh.
+/// Analyze the edges of a surface mesh.
 pub fn analyze_topology(mesh: &TriMesh, feature_angle_deg: f64) -> TopologyReport {
     let normals = unit_normals(mesh);
     let sides = sorted_sides(mesh);

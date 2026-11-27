@@ -40,7 +40,7 @@ docs: add M1 completion criteria to the roadmap
 | `feat` | A new feature | Bumps MINOR |
 | `fix` | A bug fix | Bumps PATCH |
 | `perf` | A speed-up that does not change results | Bumps PATCH |
-| `refactor` | Restructuring without a change in behaviour | None |
+| `refactor` | Restructuring without a change in behavior | None |
 | `test` | Adding or correcting tests | None |
 | `docs` | Documentation only | None |
 | `build` | Build configuration or dependencies | None |

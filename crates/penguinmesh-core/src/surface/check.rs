@@ -26,7 +26,7 @@ pub struct SurfaceCheck {
     /// position, and consecutive grid points are joined by an edge.
     pub ridge_points_kept: bool,
     /// R2: largest distance to the original surface found among the
-    /// points, edge middles and triangle centres of the mesh. This samples
+    /// points, edge middles and triangle centers of the mesh. This samples
     /// the mesh, so the true largest distance can be somewhat larger.
     pub deviation: f64,
     /// R3: smallest of the smallest angles of the triangles, in degrees.
@@ -41,7 +41,7 @@ pub struct SurfaceCheck {
     pub max_size_ratio: f64,
     /// R5: no edge has more than two triangles.
     pub manifold: bool,
-    /// R5: neighbouring triangles agree in orientation.
+    /// R5: neighboring triangles agree in orientation.
     pub oriented: bool,
     /// R5: pairs of triangles without a common point that cut each other.
     /// Quadrilaterals are counted as their two triangles.
@@ -87,7 +87,7 @@ pub struct LayerCheck {
     /// L2 (required): quadrilaterals of the layers with a corner whose
     /// Jacobian is not positive, decided exactly.
     pub not_convex: usize,
-    /// L3 (required): the most layers by which neighbouring growth curves
+    /// L3 (required): the most layers by which neighboring growth curves
     /// differ.
     pub max_step: u32,
     /// L5: what was made on every side of a ridge with layers, with the
@@ -325,8 +325,8 @@ pub fn check_surface(
     }
     for t in 0..out.triangles.len() {
         let corners = out.corners(t);
-        let centre = scale(add(add(corners[0], corners[1]), corners[2]), 1.0 / 3.0);
-        deviation = deviation.max(away(centre));
+        let center = scale(add(add(corners[0], corners[1]), corners[2]), 1.0 / 3.0);
+        deviation = deviation.max(away(center));
     }
     // The triangles of the layers where the number of layers changes: they
     // belong to the layers, whose measures are their own (layers 5.2, L6),
@@ -400,7 +400,7 @@ pub fn check_surface(
                 let corners = out.corners(t as usize);
                 let angle = triangle_min_angle_deg(&corners);
                 if angle < min_angle {
-                    worst_triangle = Some(centre(&corners));
+                    worst_triangle = Some(center(&corners));
                 }
                 min_angle = min_angle.min(angle);
                 angle_sum += angle;
@@ -464,13 +464,13 @@ pub fn check_surface(
             .map(|&(a, b)| midpoint(point(a), point(b)))
             .collect(),
         self_intersections: (cutting.iter().take(MOST_PLACES))
-            .map(|pair| centre(&out.corners(pair[0] as usize)))
+            .map(|pair| center(&out.corners(pair[0] as usize)))
             .collect(),
         not_convex: (result.quads.corners.iter())
             .map(|quad| quad.map(point))
             .filter(|corners| !quad_corners_positive(corners))
             .take(MOST_PLACES)
-            .map(|corners| centre(&corners))
+            .map(|corners| center(&corners))
             .collect(),
     };
 
@@ -672,7 +672,7 @@ fn cutting_pairs(mesh: &TriMesh) -> Vec<[u32; 2]> {
 }
 
 /// The mean of the corners of a face.
-fn centre<const N: usize>(corners: &[Vec3; N]) -> Vec3 {
+fn center<const N: usize>(corners: &[Vec3; N]) -> Vec3 {
     let sum = corners.iter().fold([0.0; 3], |sum, &p| add(sum, p));
     scale(sum, 1.0 / N as f64)
 }
@@ -839,11 +839,11 @@ mod tests {
         for i in 0..150u32 {
             let f = |k: u32, m: f64| (f64::from(i * 3 + k) * m).sin();
             for k in 0..3 {
-                let centre = [f(0, 0.37) * 2.0, f(0, 0.91) * 2.0, f(0, 1.73) * 2.0];
+                let center = [f(0, 0.37) * 2.0, f(0, 0.91) * 2.0, f(0, 1.73) * 2.0];
                 mesh.points.push([
-                    centre[0] + f(k, 2.1) * 0.6,
-                    centre[1] + f(k, 3.3) * 0.6,
-                    centre[2] + f(k, 4.7) * 0.6,
+                    center[0] + f(k, 2.1) * 0.6,
+                    center[1] + f(k, 3.3) * 0.6,
+                    center[2] + f(k, 4.7) * 0.6,
                 ]);
             }
             mesh.triangles.push([i * 3, i * 3 + 1, i * 3 + 2]);

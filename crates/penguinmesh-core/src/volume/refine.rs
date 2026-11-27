@@ -606,7 +606,7 @@ impl Refiner<'_> {
     }
 
     /// Local reconnection (item 8): first until no point lies inside the
-    /// sphere of a neighbour, then until no reconnection raises the
+    /// sphere of a neighbor, then until no reconnection raises the
     /// smallest edge weight.
     pub(super) fn reconnect(&mut self, start: Vec<u32>) -> Result<(), Error> {
         let touched = self.reconnect_by(Criterion::Sphere, start)?;

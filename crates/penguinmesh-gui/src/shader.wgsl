@@ -1,12 +1,12 @@
 // Shaders of the 3D view: shaded surface, ridge lines, corner points.
-// Colours are computed in linear RGB and written sRGB-encoded, which is what
+// Colors are computed in linear RGB and written sRGB-encoded, which is what
 // both egui and PNG files expect of an 8-bit image.
 
 struct Globals {
     view_proj: mat4x4<f32>,
     eye: vec4<f32>,            // xyz: camera position
     viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
-    style: vec4<f32>,          // x: draw triangle edges; y: colour by patch;
+    style: vec4<f32>,          // x: draw triangle edges; y: color by patch;
                                // z: patches are selected (see `selected`);
                                // w: hovered ridge (-1: none)
     sizes: vec4<f32>,          // x: ridge width; y: highlighted ridge width;
@@ -102,9 +102,9 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     let diffuse = abs(dot(n, v));
 
     var base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
-    // While patches are selected, they are drawn in the colour of
-    // selections and the others in plain grey, so that the selection
-    // stands out from the colours of the patches.
+    // While patches are selected, they are drawn in the color of
+    // selections and the others in plain gray, so that the selection
+    // stands out from the colors of the patches.
     if (g.style.z > 0.5 && in.patch_id >= 0.0) {
         base = select(g.surface_color.rgb, g.selected_color.rgb, is_selected(in.patch_id));
     }
@@ -300,7 +300,7 @@ fn point_fs(in: PointOut) -> @location(0) vec4<f32> {
     if (in.kind > 0.5 && in.kind < 1.5) {
         return encode(g.vertex_color.rgb);
     }
-    // Dark rim around a light disc, readable on any surface colour.
+    // Dark rim around a light disc, readable on any surface color.
     var fill = g.corner_color.rgb;
     if (in.kind > 1.5) {
         fill = g.hovered_color.rgb;

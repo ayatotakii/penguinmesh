@@ -545,7 +545,7 @@ impl Triangulation {
         for (outside, was, now) in [(beyond_w, s, t), (t_u, t, s)] {
             if outside != NONE {
                 let k = (0..3).find(|&k| self.neighbors[outside as usize][k] == was);
-                self.neighbors[outside as usize][k.expect("a neighbour")] = now;
+                self.neighbors[outside as usize][k.expect("a neighbor")] = now;
             }
         }
         for (v, at) in [(x1, t), (u, t), (x2, t), (w, s)] {

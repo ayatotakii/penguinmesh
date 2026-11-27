@@ -40,7 +40,7 @@ enum Side {
 struct Base {
     corners: [u32; 4],
     side: Side,
-    centre: Vec3,
+    center: Vec3,
     /// Unit normal, towards the side that is filled.
     normal: Vec3,
     height: f64,
@@ -118,7 +118,7 @@ pub fn fill_with_quads_watched(
                  too close for pyramids",
                 low.len(),
                 1usize << HALVINGS,
-                first.centre
+                first.center
             )));
         }
         tries += 1;
@@ -285,7 +285,7 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
         }
     }
     at_edge.sort_unstable();
-    let centre_of = |q: usize| {
+    let center_of = |q: usize| {
         let c = quads.corners[q].map(point);
         scale(add(add(c[0], c[1]), add(c[2], c[3])), 0.25)
     };
@@ -295,7 +295,7 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
             continue;
         };
         let c = corners.map(point);
-        let centre = centre_of(q);
+        let center = center_of(q);
         let across = cross(sub(c[2], c[0]), sub(c[3], c[1]));
         let area = 0.5 * norm(across);
         let inward = match side {
@@ -316,15 +316,15 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
             else {
                 continue;
             };
-            let neighbour = quad_of[other as usize];
-            let (their_centre, shares) = if neighbour == usize::MAX {
+            let neighbor = quad_of[other as usize];
+            let (their_center, shares) = if neighbor == usize::MAX {
                 let [a, b, c] = surface.triangles[other as usize].map(point);
                 (scale(add(add(a, b), c), 1.0 / 3.0), 2.0)
-            } else if sides[neighbour] == Some(side) {
+            } else if sides[neighbor] == Some(side) {
                 // It gets a pyramid of its own on this side.
-                (centre_of(neighbour), 3.0)
+                (center_of(neighbor), 3.0)
             } else {
-                (centre_of(neighbour), 2.0)
+                (center_of(neighbor), 2.0)
             };
             // Across the edge: the directions into this quadrilateral and
             // into the face next to it, both at right angles to the edge.
@@ -334,9 +334,9 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
                 let d = sub(x, point(u));
                 sub(d, scale(along, dot(d, along)))
             };
-            let mine = from_edge(centre);
+            let mine = from_edge(center);
             let reach = norm(mine);
-            let theirs = from_edge(their_centre);
+            let theirs = from_edge(their_center);
             // The angle of the region at the edge, from this quadrilateral
             // through the filled side to the face next to it.
             let mut angle = dot(theirs, normal).atan2(dot(theirs, mine) / reach);
@@ -351,7 +351,7 @@ fn place(surface: &TriMesh, quads: &Quads, sides: &[Option<Side>]) -> Vec<Base> 
         bases.push(Base {
             corners: *corners,
             side,
-            centre,
+            center,
             normal,
             height,
         });
@@ -448,7 +448,7 @@ impl Sharing {
     fn apex_of(&self, bases: &[Base], b: usize) -> Vec3 {
         match self.group_of[b] {
             Some(g) => self.apex[g],
-            None => add(bases[b].centre, scale(bases[b].normal, bases[b].height)),
+            None => add(bases[b].center, scale(bases[b].normal, bases[b].height)),
         }
     }
 
@@ -502,14 +502,14 @@ fn in_one_plane(surface: &TriMesh, p: &Base, q: &Base) -> bool {
         .all(|&v| orient(a, b, c, point(v)) == Ordering::Equal)
 }
 
-/// The point nearest to the lines through the centres of the bases along
+/// The point nearest to the lines through the centers of the bases along
 /// their normals, in the sense of least squares. `None` if the lines are
 /// parallel.
 fn nearest_to_normals(bases: &[Base], members: &[usize]) -> Option<Vec3> {
     let mut m = [[0.0; 3]; 3];
     let mut r = [0.0; 3];
     for &b in members {
-        let (c, n) = (bases[b].centre, bases[b].normal);
+        let (c, n) = (bases[b].center, bases[b].normal);
         for i in 0..3 {
             for j in 0..3 {
                 let p = if i == j { 1.0 } else { 0.0 } - n[i] * n[j];

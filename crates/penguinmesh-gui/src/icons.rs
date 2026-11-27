@@ -131,19 +131,19 @@ pub fn glyph_button(ui: &mut Ui, glyph: Glyph, text: &str, selected: bool) -> Re
             egui::StrokeKind::Inside,
         );
     }
-    let colour = visuals.text_color();
+    let color = visuals.text_color();
     let c = Pos2::new(rect.left() + padding.x + 8.0, rect.center().y);
-    paint_glyph(ui.painter(), c, glyph, colour);
+    paint_glyph(ui.painter(), c, glyph, color);
     let at = Pos2::new(c.x + 8.0 + gap, rect.center().y - 0.5 * galley.size().y);
-    ui.painter().galley(at, galley, colour);
+    ui.painter().galley(at, galley, color);
     response
 }
 
-fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) {
+fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
     let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
-    let stroke = Stroke::new(1.3, colour);
-    let thin = Stroke::new(1.0, colour);
-    let faint = colour.gamma_multiply(0.3);
+    let stroke = Stroke::new(1.3, color);
+    let thin = Stroke::new(1.0, color);
+    let faint = color.gamma_multiply(0.3);
     match glyph {
         Glyph::Select => {
             // The arrow of a pointer.
@@ -163,12 +163,12 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) 
             let points = [at(-6.0, 4.5), at(-2.0, -3.0), at(2.0, 2.5), at(6.0, -5.0)];
             painter.add(Shape::line(points.to_vec(), thin));
             for point in points {
-                painter.circle_filled(point, 1.8, colour);
+                painter.circle_filled(point, 1.8, color);
             }
         }
         Glyph::Extend => {
             // An edge, and the line running on from it both ways.
-            painter.line_segment([at(-2.5, 2.0), at(2.5, -2.0)], Stroke::new(2.2, colour));
+            painter.line_segment([at(-2.5, 2.0), at(2.5, -2.0)], Stroke::new(2.2, color));
             for sign in [-1.0, 1.0] {
                 let tip = at(sign * 6.5, -sign * 5.2);
                 painter.line_segment([at(sign * 3.6, -sign * 2.9), tip], thin);
@@ -189,11 +189,11 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) 
             // picked whole, filled and in solid lines, the other in
             // dashed ones.
             let picked = vec![at(-8.0, 5.0), at(-8.0, -3.0), at(-1.5, -5.5), at(-1.5, 2.5)];
-            let fill = colour.gamma_multiply(0.45);
+            let fill = color.gamma_multiply(0.45);
             painter.add(Shape::convex_polygon(picked.clone(), fill, Stroke::NONE));
             painter.add(Shape::closed_line(picked, stroke));
             let other = [at(1.5, 5.5), at(1.5, -2.5), at(8.0, -5.0), at(8.0, 3.0)];
-            let dashes = Stroke::new(1.1, colour);
+            let dashes = Stroke::new(1.1, color);
             for k in 0..4 {
                 let side = [other[k], other[(k + 1) % 4]];
                 painter.extend(Shape::dashed_line(&side, dashes, 1.7, 1.7));
@@ -204,7 +204,7 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) 
             let blade = vec![at(-6.5, 6.0), at(2.0, -4.0), at(4.5, -1.5), at(-2.5, 4.5)];
             painter.add(Shape::convex_polygon(blade.clone(), faint, Stroke::NONE));
             painter.add(Shape::closed_line(blade, thin));
-            painter.line_segment([at(3.2, -2.8), at(6.3, -6.0)], Stroke::new(2.6, colour));
+            painter.line_segment([at(3.2, -2.8), at(6.3, -6.0)], Stroke::new(2.6, color));
         }
         Glyph::Fit => {
             // The corners of a frame, with what is shown in its middle.
@@ -219,7 +219,7 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) 
             painter.rect_filled(
                 egui::Rect::from_center_size(c, Vec2::new(5.0, 4.0)),
                 0.5,
-                colour,
+                color,
             );
         }
         Glyph::Show => {
@@ -235,18 +235,18 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, colour: Color32) 
             };
             painter.add(Shape::line(lid(-1.0), stroke));
             painter.add(Shape::line(lid(1.0), stroke));
-            painter.circle_filled(c, 2.2, colour);
+            painter.circle_filled(c, 2.2, color);
         }
         Glyph::Clip => {
             // A box, the part before the plane taken away.
             let kept = vec![at(-6.0, -5.0), at(1.5, -5.0), at(-1.5, 5.5), at(-6.0, 5.5)];
             painter.add(Shape::convex_polygon(kept.clone(), faint, Stroke::NONE));
             painter.add(Shape::closed_line(kept, thin));
-            painter.line_segment([at(3.0, -7.0), at(-2.5, 7.0)], Stroke::new(1.8, colour));
+            painter.line_segment([at(3.0, -7.0), at(-2.5, 7.0)], Stroke::new(1.8, color));
             let gone = vec![at(3.2, -5.0), at(6.5, -5.0), at(6.5, 5.5), at(0.2, 5.5)];
             painter.add(Shape::line(
                 gone,
-                Stroke::new(0.8, colour.gamma_multiply(0.5)),
+                Stroke::new(0.8, color.gamma_multiply(0.5)),
             ));
         }
     }
@@ -539,15 +539,15 @@ pub fn step(
     let painter = ui.painter();
     painter.rect_filled(rect, 14.0, fill);
     // The number.
-    let centre = Pos2::new(rect.left() + 10.0 + 9.0, rect.center().y);
+    let center = Pos2::new(rect.left() + 10.0 + 9.0, rect.center().y);
     let ring = if open {
         Color32::WHITE
     } else {
         ui.visuals().weak_text_color()
     };
-    painter.circle_stroke(centre, 9.0, Stroke::new(1.2, ring));
+    painter.circle_stroke(center, 9.0, Stroke::new(1.2, ring));
     painter.text(
-        centre,
+        center,
         egui::Align2::CENTER_CENTER,
         number.to_string(),
         egui::FontId::proportional(12.0),
@@ -556,7 +556,7 @@ pub fn step(
     // The name.
     painter.galley(
         Pos2::new(
-            centre.x + 9.0 + 6.0,
+            center.x + 9.0 + 6.0,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley.clone(),
@@ -588,15 +588,15 @@ pub fn step(
 }
 
 /// The button of a step that makes its result: larger than the others and
-/// in the colour of what is selected, so that it is found at once. With
-/// `stale`, what it made is out of date, and it is in the colour of that.
+/// in the color of what is selected, so that it is found at once. With
+/// `stale`, what it made is out of date, and it is in the color of that.
 pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool, stale: bool) -> Response {
-    let (fill, colour) = if stale {
+    let (fill, color) = if stale {
         (Color32::from_rgb(217, 151, 58), Color32::BLACK)
     } else {
         (ui.visuals().selection.bg_fill, Color32::WHITE)
     };
-    let label = egui::RichText::new(text).strong().size(15.0).color(colour);
+    let label = egui::RichText::new(text).strong().size(15.0).color(color);
     ui.add_enabled(
         enabled,
         egui::Button::new(label)

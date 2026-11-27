@@ -2,7 +2,7 @@
 //!
 //! The camera looks at a point given in the coordinates of the model. What
 //! it gives for drawing and picking (the eye, the matrices, rays) is in the
-//! scene's local frame, which is the model moved so that it is centred at
+//! scene's local frame, which is the model moved so that it is centered at
 //! `origin` and fits in a sphere of radius `scene_radius`: the GPU works in
 //! single precision, which a model far from the origin of its file would
 //! not have enough of.
@@ -15,7 +15,7 @@ const MAX_PITCH: f32 = 89.0 * std::f32::consts::PI / 180.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     /// Point the camera looks at and orbits around, in the coordinates of
-    /// the model. It stays when the scene is centred anew.
+    /// the model. It stays when the scene is centered anew.
     pub target: DVec3,
     /// The origin of the scene's local frame, in the coordinates of the
     /// model.
@@ -34,7 +34,7 @@ impl Camera {
         Camera::fit_to(scene_radius, DVec3::ZERO, DVec3::ZERO, scene_radius)
     }
 
-    /// A view of the sphere with this centre and radius, in a scene of
+    /// A view of the sphere with this center and radius, in a scene of
     /// `scene_radius` about `origin`, from the front, slightly from above.
     pub fn fit_to(scene_radius: f32, origin: DVec3, center: DVec3, radius: f32) -> Self {
         Camera {
@@ -63,10 +63,10 @@ impl Camera {
     /// target, so that a small part seen up close inside a large one is
     /// not cut.
     fn clip_planes(&self) -> (f32, f32) {
-        let to_centre = self.eye().length();
+        let to_center = self.eye().length();
         let close = (2e-3 * self.scene_radius).min(0.05 * self.distance);
-        let near = (to_centre - 1.01 * self.scene_radius).max(close);
-        (near, to_centre + 1.01 * self.scene_radius)
+        let near = (to_center - 1.01 * self.scene_radius).max(close);
+        (near, to_center + 1.01 * self.scene_radius)
     }
 
     pub fn near(&self) -> f32 {
@@ -170,7 +170,7 @@ mod tests {
     const SIZE: Vec2 = Vec2::new(800.0, 600.0);
 
     #[test]
-    fn target_projects_to_the_centre_of_the_view() {
+    fn target_projects_to_the_center_of_the_view() {
         let mut camera = Camera::fit(2.0);
         camera.orbit(Vec2::new(123.0, -45.0));
         let (pixel, depth) = camera.project(camera.look(), SIZE).unwrap();
@@ -196,10 +196,10 @@ mod tests {
         assert!((pixel - (0.5 * SIZE + Vec2::new(40.0, -25.0))).length() < 0.5);
     }
 
-    // The scene is centred anew when parts change: the camera keeps
+    // The scene is centered anew when parts change: the camera keeps
     // looking at the same point of the model, from the same distance.
     #[test]
-    fn the_target_stays_when_the_scene_is_centred_anew() {
+    fn the_target_stays_when_the_scene_is_centered_anew() {
         let mut camera = Camera::fit(2.0);
         camera.target = DVec3::new(1.0, 2.0, 3.0);
         let eye = camera.origin + camera.eye().as_dvec3();

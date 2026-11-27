@@ -577,7 +577,7 @@ mod tests {
         assert_eq!(outline.len(), 4);
         for (k, p) in outline.iter().enumerate() {
             assert!((p.x - 0.5).abs() < 1e-12);
-            // Neighbours share a side of the rectangle: one coordinate.
+            // Neighbors share a side of the rectangle: one coordinate.
             let q = outline[(k + 1) % 4];
             assert!((p.y - q.y).abs() < 1e-12 || (p.z - q.z).abs() < 1e-12);
         }

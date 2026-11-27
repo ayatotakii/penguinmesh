@@ -882,7 +882,7 @@ impl Climb {
         for (distance, [x, y], _) in unfold(shape, beside, !own_left, usize::MAX) {
             let (bx, by) = (x * cos + y * sin, x * sin - y * cos);
             let (height, along) = from_base(bx, by, kappa);
-            // Past the centre of the circle of the base, the layers do
+            // Past the center of the circle of the base, the layers do
             // not come to the ridge beside.
             if !height.is_finite() {
                 break;
@@ -919,7 +919,7 @@ impl Climb {
             }
             // Over a circle the height does not grow evenly along an
             // edge: the edge reaches it where it meets the circle of that
-            // height about the centre of the base.
+            // height about the center of the base.
             let part = self.meeting(low, high, height).unwrap_or(part);
             let (x, y) = (
                 low[3] + (high[3] - low[3]) * part,
@@ -937,7 +937,7 @@ impl Climb {
     /// Where between the marks `low` and `high`, as a share of the way,
     /// the height over the circle of the base is first `height`: where the
     /// edge meets the circle of radius `(1 + kappa height) / kappa` about
-    /// its centre, `(0, -1 / kappa)`.
+    /// its center, `(0, -1 / kappa)`.
     fn meeting(&self, low: &[f64; 5], high: &[f64; 5], height: f64) -> Option<f64> {
         let k = self.kappa;
         let (px, py) = (low[3], low[4] + 1.0 / k);
@@ -1134,7 +1134,7 @@ fn bend_at(shape: &Shape, curves: &RidgeCurves, own: &[u32], left: bool) -> Opti
 /// curvature `kappa` through the corner, of the point at `x` along its
 /// direction and `y` square to it towards the patch, and its shift `A`
 /// along the base. Without curvature, `y` and `x` themselves. Past the
-/// centre of the circle the height is not finite.
+/// center of the circle the height is not finite.
 fn from_base(x: f64, y: f64, kappa: f64) -> (f64, f64) {
     if kappa == 0.0 {
         return (y, x);
@@ -1406,7 +1406,7 @@ struct Sequence {
 }
 
 impl Sequence {
-    /// The pairs of neighbouring curves that make layers together.
+    /// The pairs of neighboring curves that make layers together.
     fn pairs(&self) -> Vec<(Item, Item)> {
         let mut pairs: Vec<(Item, Item)> = self
             .items
@@ -1520,7 +1520,7 @@ struct Builder<'a> {
     /// Whether the quadrilateral or triangle with these corners is valid
     /// (layers 6.4, condition 2).
     valid: BTreeMap<Vec<PointKey>, bool>,
-    /// Pairs of neighbouring grid points: the edges of the border.
+    /// Pairs of neighboring grid points: the edges of the border.
     segments: BTreeSet<EdgeKey>,
 }
 
@@ -1872,7 +1872,7 @@ impl<'a> Builder<'a> {
         };
         let heights: Vec<f64> = (1..=layers).map(|k| setting.height(k)).collect();
         // Layers 6.3: on the curve of a ridge, a growth curve that leans
-        // turns about the centre of its curvature at the grid point,
+        // turns about the center of its curvature at the grid point,
         // positive where the curve bends away from the patch.
         let kappa = match g.bend {
             Some(bend) if tilts.iter().any(|&c| c != 0.0) => -dot(bend, m),
@@ -1889,9 +1889,9 @@ impl<'a> Builder<'a> {
     /// Layers 6.3: add points to `curve` (its grid point, so far) as
     /// [`Builder::grow_tilted`] does, along a ridge that is a curve of the
     /// curvature `kappa` at the grid point, positive where it bends away
-    /// from the patch. The layers lie on the circles about the centre of
+    /// from the patch. The layers lie on the circles about the center of
     /// that curvature, and in layer `k` the curve goes `h_k` further from
-    /// the ridge and turns about the centre by `kappa c_k h_k`: it goes
+    /// the ridge and turns about the center by `kappa c_k h_k`: it goes
     /// `c_k h_k` along the ridge. `m` (away from the ridge) and `t` (along
     /// it) turn with it, and are projected on the triangle of the point
     /// before.
@@ -2322,7 +2322,7 @@ impl<'a> Builder<'a> {
                 return true;
             }
         }
-        // Condition 3: neighbouring curves differ by one layer at most.
+        // Condition 3: neighboring curves differ by one layer at most.
         for seq in &sequences {
             for (a, b) in seq.pairs() {
                 let (ma, mb) = (state.count(a), state.count(b));
@@ -3609,7 +3609,7 @@ fn prepare<'a>(
 
 impl<'a> Builder<'a> {
     /// What was made on every side with layers (layers 5.2, L5), and the
-    /// most layers by which neighbouring curves differ (L3). `start` is
+    /// most layers by which neighboring curves differ (L3). `start` is
     /// the state the numbers were lowered from, `state` where they ended.
     fn report(
         &mut self,
@@ -4992,7 +4992,7 @@ mod tilt_tests {
     // Layers 6.9 (required): the layers along a ridge that is a curve
     // (guide 6.4) are grown on the curved surface, from its grid points on
     // the curve: along a circle drawn as a polygon, every point of them
-    // is as far from the centre as the curve plus the height of its
+    // is as far from the center as the curve plus the height of its
     // layer, also where the polygon has a corner, whether the patch is
     // set to go onto its curved surface or not.
     #[test]

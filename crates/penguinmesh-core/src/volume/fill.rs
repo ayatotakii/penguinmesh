@@ -735,7 +735,7 @@ pub fn check_volume_with_quads(
             _ => open_faces += 1,
         }
     }
-    let centre = |t: usize| {
+    let center = |t: usize| {
         let [a, b, c, d] = mesh.corners(t);
         [0, 1, 2].map(|k| 0.25 * (a[k] + b[k] + c[k] + d[k]))
     };
@@ -748,7 +748,7 @@ pub fn check_volume_with_quads(
     let mut places = VolumePlaces {
         min_dihedral: None,
         inverted: (inverted.iter().take(MOST_PLACES))
-            .map(|&t| centre(t))
+            .map(|&t| center(t))
             .collect(),
     };
     let inverted = inverted.len();
@@ -760,7 +760,7 @@ pub fn check_volume_with_quads(
         let corners = mesh.corners(t);
         for angle in tet_dihedral_angles_deg(&corners) {
             if angle < min_angle {
-                places.min_dihedral = Some(centre(t));
+                places.min_dihedral = Some(center(t));
             }
             min_angle = min_angle.min(angle);
             max_angle = max_angle.max(angle);

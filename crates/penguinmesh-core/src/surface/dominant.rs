@@ -173,7 +173,7 @@ pub(super) fn maximum_matching(
             mate[b] = a;
         }
     }
-    // Step 4: the graph, neighbours by their number.
+    // Step 4: the graph, neighbors by their number.
     let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); vertices];
     for &c in &usable {
         let [a, b] = candidates[c].pair;
@@ -248,7 +248,7 @@ impl Search {
     }
 
     /// Look for an augmenting path from the unmatched `root`, breadth
-    /// first, neighbours by their number, and take the first one found
+    /// first, neighbors by their number, and take the first one found
     /// (quad-surface-meshing 7.5).
     fn augment_from(&mut self, root: usize, adjacent: &[Vec<usize>], mate: &mut [usize]) {
         self.reset();
@@ -345,7 +345,7 @@ impl Search {
 }
 
 /// quad-surface-meshing 7.6, step 5: move every point inside the patch at
-/// a quadrilateral towards the middle of its neighbours, in the tangent
+/// a quadrilateral towards the middle of its neighbors, in the tangent
 /// plane, onto the surface, and keep the move only if no corner of a
 /// quadrilateral turns concave, no triangle turns over, and the worst
 /// `q_C` of the quadrilaterals and the worst shape `q` of the triangles
@@ -382,23 +382,23 @@ fn smooth(
             triangles_at[v as usize].push(t);
         }
     }
-    // The neighbours along the edges of the faces, not the diagonals.
-    let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); work.points.len()];
+    // The neighbors along the edges of the faces, not the diagonals.
+    let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); work.points.len()];
     for (corners, _) in quads {
         for k in 0..4 {
             let (a, b) = (corners[k], corners[(k + 1) % 4]);
-            neighbours[a as usize].push(b);
-            neighbours[b as usize].push(a);
+            neighbors[a as usize].push(b);
+            neighbors[b as usize].push(a);
         }
     }
     for &t in &lone {
         let [a, b, c] = work.triangles[t as usize];
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            neighbours[u as usize].push(v);
-            neighbours[v as usize].push(u);
+            neighbors[u as usize].push(v);
+            neighbors[v as usize].push(u);
         }
     }
-    for list in &mut neighbours {
+    for list in &mut neighbors {
         list.sort_unstable();
         list.dedup();
     }
@@ -413,7 +413,7 @@ fn smooth(
     for _ in 0..rounds {
         for &v in &movable {
             let here = work.points[v as usize];
-            let around = &neighbours[v as usize];
+            let around = &neighbors[v as usize];
             let middle = scale(
                 around
                     .iter()

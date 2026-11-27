@@ -242,13 +242,13 @@ pub fn pick_patches_in_rect(
         let last = ((high - min) / cell).floor();
         for row in first.y as usize..=(last.y as usize).min(rows - 1) {
             for column in first.x as usize..=(last.x as usize).min(columns - 1) {
-                let centre = min + Vec2::new(column as f32 + 0.5, row as f32 + 0.5) * cell;
+                let center = min + Vec2::new(column as f32 + 0.5, row as f32 + 0.5) * cell;
                 // Barycentric coordinates in the view; the triangle covers
-                // the centre when they all have the sign of the area.
+                // the center when they all have the sign of the area.
                 let (u, v, w) = (
-                    (c - b).perp_dot(centre - b) / area,
-                    (a - c).perp_dot(centre - c) / area,
-                    (b - a).perp_dot(centre - a) / area,
+                    (c - b).perp_dot(center - b) / area,
+                    (a - c).perp_dot(center - c) / area,
+                    (b - a).perp_dot(center - a) / area,
                 );
                 if u < 0.0 || v < 0.0 || w < 0.0 {
                     continue;

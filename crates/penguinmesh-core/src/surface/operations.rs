@@ -134,8 +134,8 @@ pub(super) fn flip_for_angles(work: &mut Work) -> bool {
     any
 }
 /// Guide 6.2, step 2, smoothing (guide 4.4): a point that is not fixed
-/// moves, within its tangent plane, to the centre of the triangles around
-/// it, weighted by their area and the target length at their centres; then
+/// moves, within its tangent plane, to the center of the triangles around
+/// it, weighted by their area and the target length at their centers; then
 /// it is put back on the surface. Points are moved one after another in the
 /// order of their numbers, each seeing the moves made before it. A move
 /// that would turn a triangle over is not made.
@@ -149,13 +149,13 @@ pub(super) fn smooth(work: &mut Work, size: &SizeField, project: &impl Fn(Vec3) 
     points.dedup();
     for v in points {
         let here = work.points[v as usize];
-        let (mut centre, mut weight, mut normal) = ([0.0; 3], 0.0, [0.0; 3]);
+        let (mut center, mut weight, mut normal) = ([0.0; 3], 0.0, [0.0; 3]);
         for &t in &work.around[v as usize] {
             let corners = work.corners(t);
             let n = area_normal(corners);
             let middle = scale(add(add(corners[0], corners[1]), corners[2]), 1.0 / 3.0);
             let w = norm(n) * size.at(middle);
-            centre = add(centre, scale(middle, w));
+            center = add(center, scale(middle, w));
             weight += w;
             normal = add(normal, n);
         }
@@ -164,7 +164,7 @@ pub(super) fn smooth(work: &mut Work, size: &SizeField, project: &impl Fn(Vec3) 
             continue;
         }
         let normal = scale(normal, 1.0 / length);
-        let step = sub(scale(centre, 1.0 / weight), here);
+        let step = sub(scale(center, 1.0 / weight), here);
         let in_plane = sub(step, scale(normal, dot(normal, step)));
         let target = project(add(here, in_plane));
         let keeps = work.around[v as usize].iter().all(|&t| {

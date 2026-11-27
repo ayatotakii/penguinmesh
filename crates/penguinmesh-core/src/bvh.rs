@@ -64,7 +64,7 @@ impl Bvh {
         if count <= LEAF {
             return;
         }
-        // Halve along the longest side of the box, by triangle centres.
+        // Halve along the longest side of the box, by triangle centers.
         let axis = (0..3)
             .max_by(|&a, &b| {
                 (max[a] - min[a])
@@ -72,7 +72,7 @@ impl Bvh {
                     .then(b.cmp(&a))
             })
             .unwrap();
-        let centre = |t: &[Vec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
+        let center = |t: &[Vec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
         // Sorted as pairs, so that the numbers follow their triangles; the
         // sort is stable, so the order is that of the triangles alone.
         let mut pairs: Vec<([Vec3; 3], u32)> = slice
@@ -80,7 +80,7 @@ impl Bvh {
             .copied()
             .zip(self.ids[start..start + count].iter().copied())
             .collect();
-        pairs.sort_by(|a, b| centre(&a.0).total_cmp(&centre(&b.0)));
+        pairs.sort_by(|a, b| center(&a.0).total_cmp(&center(&b.0)));
         for (k, (triangle, id)) in pairs.into_iter().enumerate() {
             self.triangles[start + k] = triangle;
             self.ids[start + k] = id;

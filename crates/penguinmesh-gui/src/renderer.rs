@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 use crate::camera::Camera;
 use crate::scene::{LineInstance, PointInstance, Scene, SurfaceVertex, color};
 
-/// The shaders write sRGB-encoded colours themselves; see shader.wgsl.
+/// The shaders write sRGB-encoded colors themselves; see shader.wgsl.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Samples per pixel, for smooth edges.
@@ -30,8 +30,8 @@ pub struct ViewStyle {
     pub layers: bool,
     pub mesh_points: bool,
     pub hovered: Option<usize>,
-    /// Whether patches are selected: they are then drawn in the colour of
-    /// selections and the others in grey (see
+    /// Whether patches are selected: they are then drawn in the color of
+    /// selections and the others in gray (see
     /// [`Renderer::set_selected_patches`]).
     pub patch_selection: bool,
     /// Size of one logical pixel in physical pixels, to keep line widths
@@ -82,7 +82,7 @@ struct Globals {
     cuts: [[f32; 4]; 3],
 }
 
-/// Colour, depth and resolved textures of one size.
+/// Color, depth and resolved textures of one size.
 pub struct Target {
     pub width: u32,
     pub height: u32,
@@ -112,7 +112,7 @@ impl Target {
             })
         };
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let multisampled = texture("view colour", COLOR_FORMAT, SAMPLES, attachment);
+        let multisampled = texture("view color", COLOR_FORMAT, SAMPLES, attachment);
         let depth = texture("view depth", DEPTH_FORMAT, SAMPLES, attachment);
         let resolved = texture(
             "view image",
@@ -416,7 +416,7 @@ impl Renderer {
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
-        // The clear colour bypasses the shaders, so it is given sRGB-encoded.
+        // The clear color bypasses the shaders, so it is given sRGB-encoded.
         let channel = |shift: u32| f64::from((background >> shift) & 0xff) / 255.0;
         let (r, g, b, a) = (channel(16), channel(8), channel(0), 1.0);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

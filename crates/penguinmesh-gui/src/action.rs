@@ -416,7 +416,7 @@ pub fn told() -> Vec<Told> {
         told(
             "add-sphere",
             "X,Y,Z RADIUS [SUBDIVISIONS]",
-            "Add a sphere as a part, by its centre and radius; SUBDIVISIONS tells how finely \
+            "Add a sphere as a part, by its center and radius; SUBDIVISIONS tells how finely \
              its surface is divided.",
             "add-sphere 0,0,0 5 3",
         ),
@@ -429,7 +429,7 @@ pub fn told() -> Vec<Told> {
         told(
             "set-sphere",
             "PART X,Y,Z RADIUS [SUBDIVISIONS]",
-            "Give a sphere another centre, radius or division.",
+            "Give a sphere another center, radius or division.",
             "set-sphere 1 0,0,0 8 3",
         ),
         told(

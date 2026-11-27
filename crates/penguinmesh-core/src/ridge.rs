@@ -1133,7 +1133,7 @@ struct Tracer<'a> {
     mesh: &'a TriMesh,
     /// Feature edges `(a, b)` with `a < b`, sorted.
     feature: &'a [(u32, u32)],
-    /// Both directions of every feature edge, sorted: the neighbours of a
+    /// Both directions of every feature edge, sorted: the neighbors of a
     /// point are a contiguous run.
     links: Vec<(u32, u32)>,
     used: Vec<bool>,
@@ -1253,7 +1253,7 @@ pub fn magnet_factor(fold: Option<f64>) -> f64 {
 
 /// The edges of a mesh as a graph, for finding paths between points.
 pub struct EdgeNet {
-    /// Both directions of every edge, sorted: the neighbours of a point are
+    /// Both directions of every edge, sorted: the neighbors of a point are
     /// a contiguous run.
     links: Vec<Link>,
 }
@@ -1296,7 +1296,7 @@ impl EdgeNet {
         EdgeNet { links }
     }
 
-    /// The links from a point to its neighbours.
+    /// The links from a point to its neighbors.
     fn links_from(&self, v: u32) -> impl Iterator<Item = &Link> + '_ {
         let start = self.links.partition_point(|l| l.from < v);
         self.links[start..].iter().take_while(move |l| l.from == v)

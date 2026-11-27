@@ -235,7 +235,7 @@ fn pn_point(p: [Vec3; 3], n: [Vec3; 3], edges: [Edge; 3], w: [f64; 3]) -> Vec3 {
     ]
     .map(from);
     let (p1, p2) = (from(p[1]), from(p[2]));
-    let centre: Vec3 = [0, 1, 2].map(|k| {
+    let center: Vec3 = [0, 1, 2].map(|k| {
         let e = edges.iter().map(|c| c[k]).sum::<f64>() / 6.0;
         let v = (p1[k] + p2[k]) / 3.0;
         e + (e - v) / 2.0
@@ -252,7 +252,7 @@ fn pn_point(p: [Vec3; 3], n: [Vec3; 3], edges: [Edge; 3], w: [f64; 3]) -> Vec3 {
         (3.0 * b * c * c, edges[3]),
         (3.0 * c * c * a, edges[4]),
         (3.0 * c * a * a, edges[5]),
-        (6.0 * a * b * c, centre),
+        (6.0 * a * b * c, center),
     ];
     [0, 1, 2].map(|k| {
         p[0][k]

@@ -33,7 +33,7 @@ enum Lookup {
     /// spacing `h` matters only within the distance `(top - h) /
     /// gradation`, `top` being the largest size there is; the cells are at
     /// least as wide as the largest such distance, so only the cell of `x`
-    /// and its neighbours need to be looked at. Border points coarser than
+    /// and its neighbors need to be looked at. Border points coarser than
     /// `max_size` raise the size around them, within the distance `(h -
     /// max_size) / gradation`, and are in a grid of their own.
     Grid {
@@ -47,7 +47,7 @@ enum Lookup {
 
 /// The grid is used while a place has at most this many border points
 /// around it, on the average.
-const GRID_NEIGHBOURS: f64 = 1000.0;
+const GRID_NEIGHBORS: f64 = 1000.0;
 
 /// Most cells of a grid of points (used by the check of the surface mesh);
 /// wider cells are used rather than more.
@@ -307,9 +307,9 @@ impl Grid {
     /// Call `visit` with every point in the cell of `p` and the cells
     /// around it.
     pub(super) fn near(&self, p: Vec3, mut visit: impl FnMut(u32)) {
-        let centre = self.coordinates(p);
+        let center = self.coordinates(p);
         let range =
-            |k: usize| (centre[k] - 1).max(0)..=(centre[k] + 1).min(self.cells[k] as i64 - 1);
+            |k: usize| (center[k] - 1).max(0)..=(center[k] + 1).min(self.cells[k] as i64 - 1);
         for x in range(0) {
             for y in range(1) {
                 for z in range(2) {
@@ -327,7 +327,7 @@ impl Grid {
     /// About how many points a place among the points has in its cell
     /// and the cells around it: the cells hold the points unevenly, so the
     /// mean is taken over the points.
-    fn neighbours(&self) -> f64 {
+    fn neighbors(&self) -> f64 {
         let n = self.points.len() as f64;
         let mut own = 0.0;
         for c in 0..self.first.len() - 1 {
@@ -389,7 +389,7 @@ impl SizeField {
         let crowded = [&fine, &coarse]
             .into_iter()
             .flatten()
-            .any(|grid| grid.neighbours() > GRID_NEIGHBOURS);
+            .any(|grid| grid.neighbors() > GRID_NEIGHBORS);
         if crowded {
             Tree::new(border).map_or(Lookup::None, Lookup::Tree)
         } else {

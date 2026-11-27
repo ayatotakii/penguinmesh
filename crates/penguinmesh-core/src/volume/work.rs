@@ -9,7 +9,7 @@ use super::predicates::orient;
 use crate::Error;
 use crate::math::Vec3;
 
-/// Tetrahedra with their neighbours. Every tetrahedron is positive.
+/// Tetrahedra with their neighbors. Every tetrahedron is positive.
 /// Removed tetrahedra leave a gap that later ones fill, so the numbers of
 /// the others stay.
 #[derive(Debug, Clone)]
@@ -267,7 +267,7 @@ impl WorkMesh {
                     if n != NONE {
                         let back = (0..4)
                             .find(|&s| face_key(self.tets[n as usize], s) == key)
-                            .expect("neighbours share a face");
+                            .expect("neighbors share a face");
                         self.neighbors[n as usize][back] = id;
                     }
                 } else {
@@ -334,7 +334,7 @@ impl WorkMesh {
                 let back = self.neighbors[n as usize]
                     .iter()
                     .position(|&m| m == was)
-                    .expect("neighbours know each other");
+                    .expect("neighbors know each other");
                 self.neighbors[n as usize][back] = id;
             }
             // The other faces have the apex and an edge of the face of the

@@ -2811,7 +2811,7 @@ pub fn make_layers_watched(
         })
         .collect();
     let first_turned = built.turned.first().map(|&cell| {
-        cell_centre(
+        cell_center(
             &built.points,
             &built.prisms,
             &built.hexahedra,
@@ -2845,7 +2845,7 @@ pub fn make_layers_watched(
 
 /// The mean of the corners of a cell of the layers, by its number: prisms
 /// first, then hexahedra, tetrahedra and pyramids.
-fn cell_centre(
+fn cell_center(
     points: &[Vec3],
     prisms: &[[u32; 6]],
     hexahedra: &[[u32; 8]],
@@ -2885,9 +2885,9 @@ impl Layers {
         use serde_json::json;
         let defects = &self.defects;
         let at = |v: u32| self.points[v as usize];
-        let centre = |cell: u32| {
+        let center = |cell: u32| {
             let (prisms, hexahedra) = (&self.prisms, &self.hexahedra);
-            cell_centre(
+            cell_center(
                 &self.points,
                 prisms,
                 hexahedra,
@@ -2900,7 +2900,7 @@ impl Layers {
         let places = json!({
             "points_without_curve":
                 defects.no_curve.iter().take(first).map(|&v| at(v)).collect::<Vec<_>>(),
-            "turned": defects.turned.iter().take(first).map(|&c| centre(c)).collect::<Vec<_>>(),
+            "turned": defects.turned.iter().take(first).map(|&c| center(c)).collect::<Vec<_>>(),
             "open_sides":
                 defects.open_sides.iter().take(first).map(|side| at(side[0])).collect::<Vec<_>>(),
             "cuts": defects.cuts.iter().take(first).map(|pair| at(pair[0][0])).collect::<Vec<_>>(),

@@ -33,7 +33,7 @@ const SOLVER_TOLERANCE: f64 = 1e-13;
 const MAX_SOLVER_STEPS: usize = 5000;
 
 /// A corner of a quadrilateral: a point the patch shares with its
-/// neighbours (on a ridge), or a point made inside the patch.
+/// neighbors (on a ridge), or a point made inside the patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Vertex {
     Shared(u32),
@@ -341,7 +341,7 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
             count_of(ids.len()),
             ridge_names(&sorted),
             if ids.len() > 4 {
-                "; a side divided into several ridges, as where a ridge of a neighbouring \
+                "; a side divided into several ridges, as where a ridge of a neighboring \
                  patch ends on it, does not count as one side"
             } else {
                 ""
@@ -514,15 +514,15 @@ fn map_to_square(input: &Input, sides: &[Side; 4]) -> Result<Vec<[f64; 2]>, Stri
     ))
 }
 
-/// For every point, its neighbours with their weights, sorted by
-/// neighbour.
+/// For every point, its neighbors with their weights, sorted by
+/// neighbor.
 type Weights = Vec<Vec<(u32, f64)>>;
 
 /// Mean value weights (quad-surface-meshing 2.3, 6.3 step 3): the weight of the edge
 /// from `i` to `j` is `(tan(α/2) + tan(β/2)) / |x_j - x_i|`, with `α` and
 /// `β` the angles at `i` of the two triangles of the edge. At a point where
 /// one of them is not a finite positive number, as at a point repeated or
-/// next to a triangle of no area, all its neighbours weigh the same
+/// next to a triangle of no area, all its neighbors weigh the same
 /// instead (6.3, step 6).
 fn mean_value_weights(input: &Input) -> Weights {
     let mut weights: Weights = vec![Vec::new(); input.points.len()];
@@ -551,8 +551,8 @@ fn mean_value_weights(input: &Input) -> Weights {
             }
         }
         if !merged.iter().all(|&(_, w)| w.is_finite() && w > 0.0) {
-            for neighbour in &mut merged {
-                neighbour.1 = 1.0;
+            for neighbor in &mut merged {
+                neighbor.1 = 1.0;
             }
         }
         *list = merged;
@@ -578,7 +578,7 @@ fn equal_weights(input: &Input) -> Weights {
 }
 
 /// Place every point off the border at the weighted mean of its
-/// neighbours: solve `x_i - Σ_j λ_ij x_j = 0` with `λ_ij` the weights
+/// neighbors: solve `x_i - Σ_j λ_ij x_j = 0` with `λ_ij` the weights
 /// divided by their sum (quad-surface-meshing 6.3, step 3), for both
 /// coordinates. A patch without points inside has nothing to solve.
 fn solve_inside(weights: &Weights, on_border: &[bool], flat: &mut [[f64; 2]]) {
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     // quad-surface-meshing 6.3, step 6: where a mean value weight cannot
-    // be had, only that point's neighbours weigh the same; elsewhere the
+    // be had, only that point's neighbors weigh the same; elsewhere the
     // weights stay, and the map is made.
     #[test]
     fn equal_weights_only_where_mean_value_weights_cannot_be_had() {
