@@ -300,8 +300,8 @@ impl App {
                 Some("other lines are being done; wait for their answer")
             }
             (_, Some(document)) if document.is_generating() || document.is_filling() => Some(
-                "a mesh is being generated in the window; wait until it is there (`state` \
-                 tells), or ask the user to cancel it",
+                "a mesh is being generated or improved in the window; wait until it is there \
+                 (`state` tells), or ask the user to cancel it",
             ),
             _ => None,
         };
@@ -343,11 +343,14 @@ impl App {
             document.cancel_surface();
             stopped.push("surface-mesh");
         }
+        let improving = document.is_improving();
         if document.is_filling() {
             document.cancel_volume();
             stopped.push("volume-mesh");
         }
-        if !stopped.is_empty() {
+        if improving {
+            self.message = "AI connection: cancelled improving the volume mesh".into();
+        } else if !stopped.is_empty() {
             let meshes = stopped.join(" and ").replace('-', " ");
             self.message = format!("AI connection: cancelled the {meshes} generation");
         }

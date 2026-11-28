@@ -253,8 +253,8 @@ fn table() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
             "act",
             "Change the project",
             "Do actions on the project in the window, one line each, in their order (`actions` \
-             lists them). Every line is one step the user can undo. Generating a mesh is waited \
-             for. Stops at the first line that cannot be done, leaving the lines before it done, \
+             lists them). Every line is one step the user can undo. Generating a mesh, or \
+             improving it, is waited for. Stops at the first line that cannot be done, leaving the lines before it done, \
              and tells which line and why; if a line cannot be read, none is done. The answer \
              gives for every line what the window noted of it, such as the measurements of a \
              generated mesh. Lines that open, save or export files are not taken.",
@@ -373,9 +373,9 @@ fn table() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
         (
             "stop",
             "Stop generating",
-            "Stop the surface mesh or the volume mesh being generated in the window, as its \
-             Cancel button does, whoever began it. The meshes stay as they were before the \
-             generating began, and `act` lines that waited for it answer that generating was \
+            "Stop the surface mesh or the volume mesh being generated in the window, or the \
+             volume mesh being improved again, as its Cancel button does, whoever began it. \
+             The meshes stay as they were before the generating began, and `act` lines that waited for it answer that generating was \
              cancelled in the window. Giving up a call (notifications/cancelled) does not stop \
              what the window generates; this does. Tells under `stopped` what was stopped; \
              when nothing is being generated, nothing is done. The layers of the volume mesh, \

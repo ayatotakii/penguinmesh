@@ -20,7 +20,7 @@ enum Waiting {
     Nothing,
     /// The surface mesh being generated.
     Surface,
-    /// The volume mesh being generated.
+    /// The volume mesh being generated, or improved again.
     Volume,
     /// The volume layers, which are made again whenever
     /// something they depend on is set.
@@ -149,7 +149,7 @@ impl Act {
             }
             self.waiting = match action {
                 Action::GenerateSurface { .. } => Waiting::Surface,
-                Action::GenerateVolume { .. } => Waiting::Volume,
+                Action::GenerateVolume { .. } | Action::ImproveVolume { .. } => Waiting::Volume,
                 _ if document.is_layering() => Waiting::Layers,
                 _ => Waiting::Nothing,
             };
@@ -349,6 +349,38 @@ mod tests {
         let answer = run(&mut document, &mut act);
         assert_eq!(answer["done"], 0, "{answer}");
         assert!(answer["stopped"].as_str().unwrap().starts_with("line 1"));
+    }
+
+    // 4.7: improving the volume mesh again is waited for, as generating
+    // is, and what the log notes of it is told with its line. A line that
+    // would change nothing says why.
+    #[test]
+    fn improving_the_volume_mesh_again_is_waited_for() {
+        let mut document = sample();
+        let text = lines(&[
+            "segment-size 0.25",
+            "generate-surface 0.25 0.25 0.5",
+            "generate-volume none 0.25 30 0",
+            "improve-volume 30 10",
+        ]);
+        let mut act = Act::read(&text).unwrap();
+        let answer = run(&mut document, &mut act);
+        assert_eq!(answer["done"], 4, "{answer}");
+        let noted = answer["lines"][3]["noted"][0].as_str().unwrap();
+        assert!(noted.starts_with("volume mesh improved: "), "{noted}");
+        assert_eq!(
+            (
+                document.volume_improve_angle,
+                document.volume_improve_rounds
+            ),
+            (30.0, 10)
+        );
+        assert!(!document.volume_is_stale() && !document.is_filling());
+        let mut act = Act::read(&lines(&["improve-volume 30 0"])).unwrap();
+        let answer = run(&mut document, &mut act);
+        assert_eq!(answer["done"], 0, "{answer}");
+        let stopped = answer["stopped"].as_str().unwrap();
+        assert!(stopped.contains("nothing would change"), "{stopped}");
     }
 
     // 4.7: the volume layers are made again on a new surface

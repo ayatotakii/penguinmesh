@@ -135,6 +135,7 @@ pub fn state(document: &Document) -> Value {
         (None, None) => json!({ "state": "none" }),
     };
     let volume = match (&document.volume, document.is_filling()) {
+        (_, true) if document.is_improving() => json!({ "state": "being improved" }),
         (_, true) => json!({ "state": "being generated" }),
         (None, false) => json!({ "state": "none" }),
         (Some(volume), false) => {

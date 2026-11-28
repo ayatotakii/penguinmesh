@@ -143,7 +143,19 @@ pub enum Action {
         growth: f64,
         /// With cubes of several sizes inside.
         cubes: bool,
+        /// The quality improvement: the tetrahedra with a dihedral angle
+        /// below this many degrees, or above 180 less it, are treated.
+        improve_angle: f64,
+        /// The most rounds of the quality improvement.
+        improve_rounds: usize,
     },
+    /// Apply the quality improvement again to the volume mesh as it is
+    /// (theory: volume meshing 6.2, "品質の改善のかけ直し").
+    ImproveVolume {
+        angle: f64,
+        rounds: usize,
+    },
+    /// Stop generating the volume mesh, or improving it again.
     CancelVolume,
     Save(PathBuf),
     ExportSurface(PathBuf),
@@ -353,13 +365,16 @@ impl fmt::Display for Action {
                 max_size,
                 growth,
                 cubes,
+                improve_angle,
+                improve_rounds,
             } => {
                 write!(f, "generate-volume {} {growth}", optional(max_size))?;
                 if *cubes {
                     write!(f, " cubes")?;
                 }
-                Ok(())
+                write!(f, " {improve_angle} {improve_rounds}")
             }
+            ImproveVolume { angle, rounds } => write!(f, "improve-volume {angle} {rounds}"),
             CancelVolume => write!(f, "cancel-volume"),
             Save(path) => write!(f, "save {}", quoted_path(path)),
             ExportSurface(path) => write!(f, "export-surface {}", quoted_path(path)),
@@ -701,20 +716,34 @@ pub fn told() -> Vec<Told> {
         ),
         told(
             "generate-volume",
-            "MAX_SIZE|none GROWTH [cubes]",
+            "MAX_SIZE|none GROWTH [cubes] [ANGLE ROUNDS]",
             "Generate the volume mesh in the region enclosed by the surface mesh, which must be \
              there: MAX_SIZE is the largest edge length inside (none: as coarse as the \
              coarsest part of the surface mesh), GROWTH how fast the edge length may grow away \
              from the surface. With `cubes`, the inside is made of cubes of several sizes \
              first, and only what is left between them and the surface is filled with \
-             tetrahedra. It is waited for. Not a step to undo: `undo` after it takes back the \
-             step before it.",
-            "generate-volume none 0.25",
+             tetrahedra. The quality improvement at the end treats the tetrahedra with a \
+             dihedral angle below ANGLE degrees, or above 180 less it, in up to ROUNDS rounds \
+             (30 and 30 if not given; 0 rounds leaves the tetrahedra as they are filled). It \
+             is waited for. Not a step to undo: `undo` after it takes back the step before it.",
+            "generate-volume none 0.25 30 30",
+        ),
+        told(
+            "improve-volume",
+            "ANGLE ROUNDS",
+            "Apply the quality improvement again to the volume mesh as it is, which must be \
+             there and up to date: up to ROUNDS rounds over the tetrahedra with a dihedral \
+             angle below ANGLE degrees, or above 180 less it, worst first. Only the \
+             tetrahedra filled in and the apexes of pyramids change; the surface, the layers \
+             and the cubes stay as they are. It is waited for. Not a step to undo: the mesh \
+             before is not kept.",
+            "improve-volume 30 20",
         ),
         told(
             "cancel-volume",
             "",
-            "Stop generating the volume mesh.",
+            "Stop generating the volume mesh, or improving it again; the mesh stays as it was \
+             before.",
             "cancel-volume",
         ),
         told("undo", "", "Take back the last step.", "undo"),
@@ -1092,14 +1121,42 @@ impl std::str::FromStr for Action {
                 },
             },
             "cancel-surface" => CancelSurface,
-            "generate-volume" => GenerateVolume {
-                max_size: a.optional()?,
-                growth: a.value()?,
-                cubes: match a.words.next().map(String::as_str) {
-                    None => false,
-                    Some("cubes") => true,
-                    Some(word) => return Err(format!("'{word}' is not understood")),
-                },
+            "generate-volume" => {
+                let max_size = a.optional()?;
+                let growth = a.value()?;
+                let cubes = a
+                    .words
+                    .as_slice()
+                    .first()
+                    .is_some_and(|word| word == "cubes");
+                if cubes {
+                    a.words.next();
+                }
+                // Logs written before the improvement could be set have
+                // neither value; the defaults are what was done then.
+                use penguinmesh_core::volume::VolumeOptions;
+                let (improve_angle, improve_rounds) = match a.words.next() {
+                    None => (
+                        VolumeOptions::DEFAULT_IMPROVE_ANGLE,
+                        VolumeOptions::DEFAULT_IMPROVE_ROUNDS,
+                    ),
+                    Some(word) => (
+                        word.parse()
+                            .map_err(|_| format!("'{word}' is not understood"))?,
+                        a.value()?,
+                    ),
+                };
+                GenerateVolume {
+                    max_size,
+                    growth,
+                    cubes,
+                    improve_angle,
+                    improve_rounds,
+                }
+            }
+            "improve-volume" => ImproveVolume {
+                angle: a.value()?,
+                rounds: a.value()?,
             },
             "cancel-volume" => CancelVolume,
             "save" => Save(a.path()?),
@@ -1309,11 +1366,19 @@ mod tests {
                 max_size: None,
                 growth: 0.3,
                 cubes: false,
+                improve_angle: 30.0,
+                improve_rounds: 30,
             },
             GenerateVolume {
                 max_size: Some(0.5),
                 growth: 0.3,
                 cubes: true,
+                improve_angle: 25.5,
+                improve_rounds: 0,
+            },
+            ImproveVolume {
+                angle: 20.0,
+                rounds: 10,
             },
             CancelVolume,
             Save(file()),
@@ -1350,6 +1415,26 @@ mod tests {
     }
 
     #[test]
+    fn logs_from_before_the_improvement_was_set_still_read() {
+        use penguinmesh_core::volume::VolumeOptions;
+        for (line, cubes) in [
+            ("generate-volume none 0.25", false),
+            ("generate-volume 0.5 0.25 cubes", true),
+        ] {
+            assert_eq!(
+                line.parse::<Action>(),
+                Ok(Action::GenerateVolume {
+                    max_size: line.contains("0.5").then_some(0.5),
+                    growth: 0.25,
+                    cubes,
+                    improve_angle: VolumeOptions::DEFAULT_IMPROVE_ANGLE,
+                    improve_rounds: VolumeOptions::DEFAULT_IMPROVE_ROUNDS,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn lines_that_are_not_actions_are_refused() {
         for line in [
             "",
@@ -1359,6 +1444,9 @@ mod tests {
             "segment-size big",
             "name-ridge 2 'rim",
             "patch-method 0 3 hexagons",
+            "generate-volume none 0.25 cubes 30",
+            "generate-volume none 0.25 30 30 cubes",
+            "improve-volume 30",
         ] {
             assert!(line.parse::<Action>().is_err(), "{line}");
         }

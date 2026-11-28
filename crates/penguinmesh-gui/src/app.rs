@@ -3226,7 +3226,8 @@ impl App {
                     .on_hover_text(
                         "Fill the region enclosed by the surface mesh with cells: the layers \
                          of the volume mesh first, then the rest, with Cubes inside a core of \
-                         cubes, and tetrahedra, with a pyramid on every quadrilateral. The \
+                         cubes, and tetrahedra, with a pyramid on every quadrilateral; the \
+                         worst tetrahedra are improved at the end (Improvement below). The \
                          surface mesh must be closed: every edge of it has two faces.",
                     )
                     .on_disabled_hover_text(why_not.unwrap_or("It is being generated."))
@@ -3239,13 +3240,19 @@ impl App {
                     };
                 }
                 if filling {
-                    if ui
-                        .button("Cancel")
-                        .on_hover_text("Stop generating. Nothing is kept.")
-                        .clicked()
-                    {
+                    let improving = document.is_improving();
+                    let hover = if improving {
+                        "Stop improving. The volume mesh stays as it was."
+                    } else {
+                        "Stop generating. Nothing is kept."
+                    };
+                    if ui.button("Cancel").on_hover_text(hover).clicked() {
                         document.cancel_volume();
-                        self.message = "Cancelled the volume mesh generation".into();
+                        self.message = if improving {
+                            "Cancelled improving the volume mesh: it stays as it was".into()
+                        } else {
+                            "Cancelled the volume mesh generation".into()
+                        };
                     }
                     ui.spinner();
                 } else if stale {
@@ -3368,6 +3375,62 @@ impl App {
                      two sizes of cubes meet, the larger ones are divided into pyramids and \
                      tetrahedra, so that all cells fit.",
                 );
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Improvement");
+                ui.weak("of the worst tetrahedra").on_hover_text(
+                    "Done at the end of Generate, and on the volume mesh as it is with \
+                     Improve again. Changing these leaves the volume mesh up to date.",
+                );
+            });
+            egui::Grid::new("improvement")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Dihedral angle below").on_hover_text(
+                        "The tetrahedra with a dihedral angle below this, or above 180° less it, \
+                     are mended, the worst first, by moving, removing, swapping, collapsing \
+                     and splitting. Those better than this are left as they are: a lower \
+                     angle is faster.",
+                    );
+                    ui.add(
+                        number_field(&mut document.volume_improve_angle)
+                            .speed(0.5)
+                            .range(1.0..=89.0)
+                            .suffix("°"),
+                    );
+                    ui.end_row();
+                    ui.label("Rounds").on_hover_text(
+                        "The most rounds over those tetrahedra. More rounds take longer and can \
+                     make the worst better; 0 leaves the tetrahedra as they are filled.",
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut document.volume_improve_rounds)
+                            .speed(0.2)
+                            .range(0..=1000),
+                    );
+                    ui.end_row();
+                });
+            let why_not_improve = document.why_not_improve();
+            if ui
+                .add_enabled(
+                    why_not_improve.is_none(),
+                    egui::Button::new("Improve again"),
+                )
+                .on_hover_text(
+                    "Apply the improvement again to the volume mesh as it is, with the angle \
+                     and rounds above. Only the tetrahedra filled in and the apexes of \
+                     pyramids change; the surface, the layers and the cubes stay as they are. \
+                     The mesh before is not kept.",
+                )
+                .on_disabled_hover_text(why_not_improve.unwrap_or_default())
+                .clicked()
+            {
+                self.messages.settle("Could not improve the volume mesh");
+                self.message = match document.start_improve() {
+                    Ok(()) => "Improving the volume mesh…".into(),
+                    Err(e) => self.messages.fail("Could not improve the volume mesh", e),
+                };
+            }
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
                 let degrees = |x: f64| format!("{}°", number(x));
@@ -5046,11 +5109,31 @@ impl eframe::App for App {
                     self.message = self.messages.fail("Volume mesh failed", e);
                 }
             }
+            // What the mesh was like before it is improved, to tell the
+            // difference.
+            let improving = document.is_improving();
+            let before = document.volume.as_ref().map(|v| v.check.min_dihedral_deg);
             if let Some(outcome) = document.poll_volume() {
                 if let Some(ai) = &mut self.ai {
                     ai.volume_came(&outcome);
                 }
                 match outcome {
+                    Ok(()) if improving => {
+                        self.show_volume = true;
+                        let after = document.volume.as_ref().map(|v| v.check.min_dihedral_deg);
+                        self.message = match (before, after) {
+                            (Some(before), Some(after)) => format!(
+                                "Improved the volume mesh: min dihedral angle {}° before, {}° now",
+                                number(before),
+                                number(after)
+                            ),
+                            _ => "Improved the volume mesh".into(),
+                        };
+                        self.messages.settle("Could not improve the volume mesh");
+                    }
+                    Err(e) if improving => {
+                        self.message = self.messages.fail("Could not improve the volume mesh", e)
+                    }
                     Ok(()) => {
                         // The surface mesh stays as it is shown: its
                         // patches are picked with the volume mesh too.

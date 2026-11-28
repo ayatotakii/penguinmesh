@@ -44,7 +44,7 @@ use penguinmesh_core::volume::delaunay::neighbors_of;
 pub type LayerFaces = Vec<(u32, Vec<[f64; 3]>)>;
 use penguinmesh_core::volume::{
     Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
-    check_volume_with_layers, fill_layers_watched, make_layers_watched,
+    check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_watched,
 };
 
 use crate::action::Action;
@@ -61,6 +61,29 @@ pub struct Generated {
     /// saved with the mesh, and tells on opening whether the mesh is
     /// still that of the project (ADR 0016).
     made_from: String,
+    /// The sizes it was made with: other sizes leave it out of date.
+    made_with: SurfaceSizes,
+}
+
+/// The settings of the surface mesh generation besides the parts and the
+/// ridges.
+#[derive(Clone, Copy, PartialEq)]
+struct SurfaceSizes {
+    max_size: f64,
+    growth: f64,
+    quad_threshold: f64,
+}
+
+/// The settings of the filling that a volume mesh is made with, besides
+/// the surface mesh and its layers: other ones leave it out of date. The
+/// quality improvement is not among them: it says how hard the filling
+/// tries, not what is filled, and it can be applied again to the mesh as
+/// it is.
+#[derive(Clone, Copy, PartialEq)]
+struct FillSizes {
+    max_size: Option<f64>,
+    growth: f64,
+    cubes: bool,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -70,6 +93,9 @@ pub struct GeneratedVolume {
     /// The tetrahedron across every face, for cutting the mesh open.
     neighbors: Vec<[u32; 4]>,
     pub scene: Scene,
+    /// The settings it was made with; the quality improvement applied
+    /// again takes its target sizes from them.
+    made_with: FillSizes,
 }
 
 /// The volume layers as the settings make them from the
@@ -156,6 +182,10 @@ struct VolumeJob {
     progress: Arc<Mutex<VolumeProgress>>,
     /// Set to ask the generation to stop.
     cancel: Arc<AtomicBool>,
+    made_with: FillSizes,
+    /// Whether it improves the volume mesh there is again, rather than
+    /// making a new one.
+    improving: bool,
 }
 
 impl Drop for VolumeJob {
@@ -179,6 +209,7 @@ struct Job {
     result: Receiver<SurfaceResult>,
     /// What the mesh is being made from (`Project::surface_recipe`).
     made_from: String,
+    made_with: SurfaceSizes,
     progress: Arc<Mutex<Progress>>,
     /// Set to ask the generation to stop.
     cancel: Arc<AtomicBool>,
@@ -337,6 +368,12 @@ pub struct Document {
     /// Whether the inside of the volume mesh is made of cubes of several
     /// sizes.
     pub volume_cubes: bool,
+    /// The quality improvement of the volume mesh treats the tetrahedra
+    /// with a dihedral angle below this many degrees, or above 180 less it
+    /// (theory: volume meshing 6.2).
+    pub volume_improve_angle: f64,
+    /// The most rounds of the quality improvement.
+    pub volume_improve_rounds: usize,
     /// The volume mesh made from the generated surface mesh, if any. It is
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
@@ -403,6 +440,8 @@ struct MeshSizes {
     volume_max_size: Option<f64>,
     volume_growth: f64,
     volume_cubes: bool,
+    volume_improve_angle: f64,
+    volume_improve_rounds: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -487,6 +526,12 @@ impl Document {
         let volume_growth = project
             .volume_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
+        let volume_improve_angle = project
+            .volume_improve_angle
+            .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE);
+        let volume_improve_rounds = project
+            .volume_improve_rounds
+            .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ROUNDS);
         let document_growth = project
             .surface_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
@@ -535,6 +580,8 @@ impl Document {
             volume_max_size,
             volume_growth,
             volume_cubes,
+            volume_improve_angle,
+            volume_improve_rounds,
             volume: None,
             volume_job: None,
             layers: None,
@@ -566,6 +613,8 @@ impl Document {
                     volume_max_size,
                     volume_growth,
                     volume_cubes,
+                    volume_improve_angle,
+                    volume_improve_rounds,
                 },
             ),
         };
@@ -1579,6 +1628,7 @@ impl Document {
         self.job = Some(Job {
             result: receiver,
             made_from: self.project_to_save().surface_recipe(),
+            made_with: self.surface_sizes(),
             progress,
             cancel,
         });
@@ -1651,11 +1701,10 @@ impl Document {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
         };
-        let made_from = self
-            .job
-            .take()
-            .map(|job| job.made_from.clone())
-            .unwrap_or_default();
+        let (made_from, made_with) = match self.job.take() {
+            Some(job) => (job.made_from.clone(), job.made_with),
+            None => (String::new(), self.surface_sizes()),
+        };
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
                 "surface mesh: {} triangles, {} points, min angle {:.2} deg, edge/size {:.3} to {:.3}, \
@@ -1693,6 +1742,7 @@ impl Document {
                 check,
                 scene,
                 made_from,
+                made_with,
             });
             self.scene_version += 1;
             self.layers = None;
@@ -1708,12 +1758,14 @@ impl Document {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
             cubes: self.volume_cubes,
+            improve_angle: self.volume_improve_angle,
+            improve_rounds: self.volume_improve_rounds,
         });
         let generated = self
             .generated
             .as_ref()
             .ok_or("generate the surface mesh first")?;
-        if self.surface_stale {
+        if self.surface_is_stale() {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
         let surface = generated.surface.clone();
@@ -1724,12 +1776,7 @@ impl Document {
         let names: Vec<String> = (0..self.graph.patches.len())
             .map(|patch| self.patch_name(patch))
             .collect();
-        let options = VolumeOptions {
-            max_size: self.volume_max_size,
-            gradation: self.volume_growth,
-            cubes: self.volume_cubes,
-            ..VolumeOptions::default()
-        };
+        let options = self.volume_options(self.fill_sizes());
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(VolumeProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1770,24 +1817,133 @@ impl Document {
             result: receiver,
             progress,
             cancel,
+            made_with: self.fill_sizes(),
+            improving: false,
         });
         Ok(())
+    }
+
+    /// Why the quality improvement cannot be applied again to the volume
+    /// mesh now, if it cannot.
+    pub fn why_not_improve(&self) -> Option<&'static str> {
+        if self.is_filling() {
+            Some("The volume mesh is being generated or improved.")
+        } else if self.volume.is_none() {
+            Some("Generate the volume mesh first.")
+        } else if self.volume_is_stale() {
+            Some("The volume mesh is out of date: generate it again first.")
+        } else if self.volume_improve_rounds == 0 {
+            Some("Rounds is 0: nothing would change.")
+        } else {
+            None
+        }
+    }
+
+    /// Apply the quality improvement again to the volume mesh as it is, in
+    /// the background, with the angle and rounds as they are set now and
+    /// the target sizes the mesh was made with (theory: volume meshing
+    /// 6.2, "品質の改善のかけ直し"). Only the tetrahedra filled in and the
+    /// apexes of pyramids change.
+    pub fn start_improve(&mut self) -> Result<(), String> {
+        self.log(&Action::ImproveVolume {
+            angle: self.volume_improve_angle,
+            rounds: self.volume_improve_rounds,
+        });
+        if let Some(why) = self.why_not_improve() {
+            return Err(why.trim_end_matches('.').to_lowercase());
+        }
+        let (Some(generated), Some(volume)) = (&self.generated, &self.volume) else {
+            return Err("there is no volume mesh".into());
+        };
+        let surface = generated.surface.clone();
+        let mesh = volume.mesh.clone();
+        let made_with = volume.made_with;
+        let options = self.volume_options(made_with);
+        let (sender, receiver) = channel();
+        let progress = Arc::new(Mutex::new(VolumeProgress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (shown, stop) = (progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let mut watch = |now: VolumeProgress| {
+                if let Ok(mut slot) = shown.lock() {
+                    *slot = now;
+                }
+                !stop.load(Ordering::Relaxed)
+            };
+            let result = improve_volume(&mesh, &options, &mut watch)
+                .map_err(|e| e.to_string())
+                .map(|mesh| {
+                    let check = check_volume_with_layers(&surface, &mesh, &options);
+                    (mesh, check)
+                });
+            let _ = sender.send(result);
+        });
+        self.volume_job = Some(VolumeJob {
+            result: receiver,
+            progress,
+            cancel,
+            made_with,
+            improving: true,
+        });
+        Ok(())
+    }
+
+    /// The settings of the filling as they are now.
+    fn fill_sizes(&self) -> FillSizes {
+        FillSizes {
+            max_size: self.volume_max_size,
+            growth: self.volume_growth,
+            cubes: self.volume_cubes,
+        }
+    }
+
+    /// The settings of the surface mesh generation as they are now.
+    fn surface_sizes(&self) -> SurfaceSizes {
+        SurfaceSizes {
+            max_size: self.surface_max_size,
+            growth: self.surface_growth,
+            quad_threshold: self.quad_threshold,
+        }
+    }
+
+    /// The options of the volume mesh generation: the filling as given,
+    /// the quality improvement as it is set now.
+    fn volume_options(&self, fill: FillSizes) -> VolumeOptions {
+        VolumeOptions {
+            max_size: fill.max_size,
+            gradation: fill.growth,
+            cubes: fill.cubes,
+            improve_angle: self.volume_improve_angle,
+            improve_rounds: self.volume_improve_rounds,
+            ..VolumeOptions::default()
+        }
     }
 
     /// Whether the surface mesh was made from ridges or sizes that have
     /// changed since.
     pub fn surface_is_stale(&self) -> bool {
-        self.surface_stale && self.generated.is_some()
+        self.generated.as_ref().is_some_and(|generated| {
+            self.surface_stale || generated.made_with != self.surface_sizes()
+        })
     }
 
     /// Whether the volume mesh was made from a surface mesh that has been
-    /// replaced or is out of date.
+    /// replaced or is out of date, or with settings of the filling that
+    /// have changed since.
     pub fn volume_is_stale(&self) -> bool {
-        self.volume_stale && self.volume.is_some()
+        self.volume.as_ref().is_some_and(|volume| {
+            self.volume_stale || self.surface_is_stale() || volume.made_with != self.fill_sizes()
+        })
     }
 
+    /// Whether the volume mesh is being generated, or improved again.
     pub fn is_filling(&self) -> bool {
         self.volume_job.is_some()
+    }
+
+    /// Whether the volume mesh there is is being improved again.
+    pub fn is_improving(&self) -> bool {
+        self.volume_job.as_ref().is_some_and(|job| job.improving)
     }
 
     /// How far the volume mesh being generated has come.
@@ -1796,7 +1952,8 @@ impl Document {
         job.progress.lock().ok().map(|progress| *progress)
     }
 
-    /// Stop generating the volume mesh.
+    /// Stop generating the volume mesh, or improving it again: the mesh
+    /// stays as it was before.
     pub fn cancel_volume(&mut self) {
         if self.volume_job.is_some() {
             self.log(&Action::CancelVolume);
@@ -1807,15 +1964,22 @@ impl Document {
     /// Take over a volume mesh that has finished. Returns the outcome
     /// once, when it arrives.
     pub fn poll_volume(&mut self) -> Option<Result<(), String>> {
-        let outcome = match self.volume_job.as_ref()?.result.try_recv() {
+        let job = self.volume_job.as_ref()?;
+        let (made_with, improving) = (job.made_with, job.improving);
+        let outcome = match job.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("the volume mesh generation stopped".into()),
         };
         self.volume_job = None;
+        let what = if improving {
+            "volume mesh improved"
+        } else {
+            "volume mesh"
+        };
         match &outcome {
             Ok((_, c)) => self.journal.note(&format!(
-                "volume mesh: {} tetrahedra, {}{}{} points ({} added), dihedral angles {:.2} to {:.2} deg, \
+                "{what}: {} tetrahedra, {}{}{} points ({} added), dihedral angles {:.2} to {:.2} deg, \
                  edge/size {:.3} to {:.3}, surface triangles lost {}, inverted {}, open faces {}{}",
                 c.tetrahedra,
                 c.pyramids.as_ref().map_or(String::new(), |p| format!(
@@ -1841,7 +2005,7 @@ impl Document {
                     "  -- REQUIRED PROPERTIES DO NOT HOLD"
                 }
             )),
-            Err(e) => self.journal.note(&format!("volume mesh failed: {e}")),
+            Err(e) => self.journal.note(&format!("{what} failed: {e}")),
         }
         Some(outcome.map(|(mesh, check)| {
             let neighbors = neighbors_of(&mesh.tets);
@@ -1852,6 +2016,7 @@ impl Document {
                 check,
                 neighbors,
                 scene,
+                made_with,
             });
             self.scene_version += 1;
         }))
@@ -1875,7 +2040,7 @@ impl Document {
         self.journal
             .action(&Action::ExportVolume(path.to_path_buf()));
         let volume = self.volume.as_ref().ok_or("there is no volume mesh yet")?;
-        if self.volume_stale {
+        if self.volume_is_stale() {
             return Err("the volume mesh is out of date: generate it again first".into());
         }
         write_volume(path, &volume.mesh, encoding).map_err(|e| format!("{}: {e}", path.display()))
@@ -1890,7 +2055,7 @@ impl Document {
             .generated
             .as_ref()
             .ok_or("there is no surface mesh yet")?;
-        if self.surface_stale {
+        if self.surface_is_stale() {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
         write_surface_mesh(path, &generated.surface, encoding)
@@ -2147,11 +2312,20 @@ impl Document {
                 max_size,
                 growth,
                 cubes,
+                improve_angle,
+                improve_rounds,
             } => {
                 self.volume_max_size = *max_size;
                 self.volume_growth = *growth;
                 self.volume_cubes = *cubes;
+                self.volume_improve_angle = *improve_angle;
+                self.volume_improve_rounds = *improve_rounds;
                 self.start_volume()?;
+            }
+            ImproveVolume { angle, rounds } => {
+                self.volume_improve_angle = *angle;
+                self.volume_improve_rounds = *rounds;
+                self.start_improve()?;
             }
             CancelVolume => self.cancel_volume(),
             Save(_) | ExportSurface(_) | ExportVolume(_) | ExportPart(..) => {}
@@ -2320,6 +2494,7 @@ impl Document {
             GenerateSurface { .. } => "Generate the surface mesh".into(),
             CancelSurface => "Cancel the surface mesh".into(),
             GenerateVolume { .. } => "Generate the volume mesh".into(),
+            ImproveVolume { .. } => "Improve the volume mesh again".into(),
             CancelVolume => "Cancel the volume mesh".into(),
             Save(path) => format!("Save {}", file(path)),
             ExportSurface(path) | ExportVolume(path) | ExportPart(_, path) => {
@@ -2832,6 +3007,8 @@ impl Document {
             volume_max_size: self.volume_max_size,
             volume_growth: self.volume_growth,
             volume_cubes: self.volume_cubes,
+            volume_improve_angle: self.volume_improve_angle,
+            volume_improve_rounds: self.volume_improve_rounds,
         }
     }
 
@@ -2893,6 +3070,8 @@ impl Document {
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
         project.volume_cubes = self.volume_cubes;
+        project.volume_improve_angle = Some(self.volume_improve_angle);
+        project.volume_improve_rounds = Some(self.volume_improve_rounds);
         project
     }
 
@@ -2927,11 +3106,13 @@ impl Document {
             )
         });
         let scene = self.surface_scene(&surface);
+        // It was made from the project as it is, sizes and all.
         self.generated = Some(Generated {
             surface,
             check,
             scene,
             made_from: stored.recipe,
+            made_with: self.surface_sizes(),
         });
         self.surface_stale = false;
         self.scene_version += 1;
@@ -4861,6 +5042,8 @@ mod tests {
         });
         doc.volume_max_size = Some(0.4);
         doc.volume_growth = 0.1;
+        doc.volume_improve_angle = 25.0;
+        doc.volume_improve_rounds = 12;
         doc.save(&project).unwrap();
         let mut written: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
@@ -4881,6 +5064,10 @@ mod tests {
         assert_eq!(
             (opened.volume_max_size, opened.volume_growth),
             (Some(0.4), 0.1)
+        );
+        assert_eq!(
+            (opened.volume_improve_angle, opened.volume_improve_rounds),
+            (25.0, 12)
         );
 
         // Once the ridges change, the mesh stays to look at but is out of
@@ -5298,6 +5485,84 @@ mod tests {
         // Without layers there are none.
         doc.set_patch_layers(&[0], None).unwrap();
         assert!(doc.layers.is_none() && !doc.is_layering());
+    }
+
+    /// Wait for the volume mesh being generated or improved.
+    fn wait_for_volume(doc: &mut Document) -> Result<(), String> {
+        loop {
+            if let Some(outcome) = doc.poll_volume() {
+                return outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    // A volume mesh stayed up to date when the settings of the filling or
+    // of the surface mesh changed, though it would be made otherwise from
+    // them. It is out of date while they differ from those it was made
+    // with; the settings of the improvement leave it as it is. The
+    // improvement applied again (theory: volume meshing 6.2) keeps the
+    // required properties and makes the worst tetrahedron no worse;
+    // cancelled, it leaves the mesh as it was.
+    #[test]
+    fn the_volume_mesh_follows_the_settings_and_is_improved_again() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.end_drag();
+        doc.surface_max_size = 0.25;
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        doc.volume_improve_rounds = 0;
+        doc.start_volume().unwrap();
+        wait_for_volume(&mut doc).unwrap();
+        assert!(!doc.volume_is_stale());
+        assert!(doc.why_not_improve().is_some());
+        // The improvement is set: the mesh stays up to date.
+        doc.volume_improve_angle = 35.0;
+        doc.volume_improve_rounds = 20;
+        assert!(!doc.volume_is_stale());
+        assert_eq!(doc.why_not_improve(), None);
+        // The filling and the surface mesh are set otherwise, and back.
+        let growth = doc.volume_growth;
+        doc.volume_cubes = true;
+        assert!(doc.volume_is_stale());
+        assert!(doc.why_not_improve().is_some());
+        doc.volume_cubes = false;
+        doc.volume_growth = growth + 0.1;
+        assert!(doc.volume_is_stale());
+        doc.volume_growth = growth;
+        doc.surface_max_size = 0.3;
+        assert!(doc.surface_is_stale() && doc.volume_is_stale());
+        assert!(doc.start_volume().is_err());
+        doc.surface_max_size = 0.25;
+        assert!(!doc.surface_is_stale() && !doc.volume_is_stale());
+        // Improved again, through its line as the window writes it.
+        let before = doc.volume.as_ref().unwrap();
+        let (mesh, worst) = (before.mesh.clone(), before.check.min_dihedral_deg);
+        let line = Action::ImproveVolume {
+            angle: 35.0,
+            rounds: 20,
+        }
+        .to_string();
+        doc.apply(&line.parse().unwrap()).unwrap();
+        assert!(doc.is_improving() && doc.is_filling());
+        wait_for_volume(&mut doc).unwrap();
+        let after = doc.volume.as_ref().unwrap();
+        assert!(after.check.required_hold());
+        assert!(after.check.min_dihedral_deg >= worst);
+        assert_ne!(after.mesh, mesh);
+        assert!(!doc.volume_is_stale());
+        // Cancelled, the mesh is as it was.
+        let mesh = after.mesh.clone();
+        doc.start_improve().unwrap();
+        doc.cancel_volume();
+        assert!(!doc.is_filling());
+        assert_eq!(doc.volume.as_ref().unwrap().mesh, mesh);
+        // With no rounds there is nothing to do.
+        doc.volume_improve_rounds = 0;
+        assert!(doc.start_improve().is_err());
     }
 
     #[test]

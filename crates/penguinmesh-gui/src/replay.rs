@@ -64,7 +64,9 @@ pub fn replay(
             Action::GenerateSurface { .. } if next != Some(&Action::CancelSurface) => {
                 wait(document, Document::poll_surface)
             }
-            Action::GenerateVolume { .. } if next != Some(&Action::CancelVolume) => {
+            Action::GenerateVolume { .. } | Action::ImproveVolume { .. }
+                if next != Some(&Action::CancelVolume) =>
+            {
                 wait(document, Document::poll_volume)
             }
             _ => Ok(()),
