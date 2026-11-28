@@ -187,7 +187,7 @@ pub struct App {
     /// title, and why.
     problem: Option<(String, String)>,
     /// The patch whose row the pointer is on, in the outliner or the panel
-    /// on the right: it is drawn alone in the color of selections, to see
+    /// on the right: it is drawn as if it alone were selected, to see
     /// which it is. Found again every frame.
     hover_patch: Option<usize>,
     /// The places a Show button of Messages or of a Result marks in the
@@ -6036,9 +6036,8 @@ fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f6
         });
 }
 
-/// Add a box or a sphere as a part. It is left unselected: drawn in the
-/// color of selections, it would hide what lies inside it. Returns its
-/// name.
+/// Add a box or a sphere as a part. It is left unselected: selected, it
+/// would leave the parts inside it faded. Returns its name.
 fn add_shape(
     document: &mut Document,
     shape: Source,
@@ -7638,8 +7637,8 @@ mod tests {
         Document::open(Path::new(path)).unwrap()
     }
 
-    // A box or sphere added around the parts is not selected: drawn in the
-    // color of selections, it would hide them (G2).
+    // A box or sphere added around the parts is not selected: selected, it
+    // would leave them faded (G2).
     #[test]
     fn a_box_or_sphere_that_is_added_is_not_selected() {
         let mut doc = sample();

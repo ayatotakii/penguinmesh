@@ -108,11 +108,16 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     if (in.patch_id >= 0.0) {
         base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
     }
-    // While patches are selected, they are drawn in the color of
-    // selections and the others in plain gray, so that the selection
-    // stands out from the colors of the patches.
+    // While patches are selected, they keep their colors and the others
+    // are faded toward gray, so that the selection stands out without
+    // hiding the colors of the patches; a line goes round it (renderer.rs).
+    // With Color by patch off, the selected ones are tinted instead.
     if (g.style.z > 0.5 && in.patch_id >= 0.0) {
-        base = select(g.surface_color.rgb, g.selected_color.rgb, is_selected(in.patch_id));
+        if (is_selected(in.patch_id)) {
+            base = mix(base, g.selected_color.rgb, 0.35 * (1.0 - g.style.y));
+        } else {
+            base = mix(base, g.surface_color.rgb, 0.75);
+        }
     }
     if (!front) {
         base = mix(base, g.back_color.rgb, 0.65);
@@ -139,7 +144,8 @@ struct LineIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
     @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
-                               // -3 for a selected ridge, -4 for an edge of
+                               // -3 for a selected ridge or the line round
+                               // selected patches, -4 for an edge of
                                // layers, -5 for an edge where layers end,
                                // -6 for a mark of where something is wrong,
                                // -7 and -8 for edges of layers that do not

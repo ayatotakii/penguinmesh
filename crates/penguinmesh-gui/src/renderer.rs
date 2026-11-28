@@ -30,9 +30,13 @@ pub struct ViewStyle {
     pub layers: bool,
     pub mesh_points: bool,
     pub hovered: Option<usize>,
-    /// Whether patches are selected: they are then drawn in the color of
-    /// selections and the others in gray (see
-    /// [`Renderer::set_selected_patches`]).
+    /// Whether patches are selected (see
+    /// [`Renderer::set_selected_patches`]): they keep their colors and the
+    /// others are drawn faded toward gray. With patch colors off, the
+    /// selected ones are tinted in the color of selections. A line in the
+    /// color of selections goes round them where neither ridges nor grid
+    /// points are drawn: there, these mark the borders of patches, and the
+    /// line would hide the grid points or look like selected ridges.
     pub patch_selection: bool,
     /// Size of one logical pixel in physical pixels, to keep line widths
     /// the same on high-resolution screens.
@@ -178,6 +182,13 @@ pub struct Renderer {
     mesh_points: Option<Batch>,
     overlay_lines: Option<Batch>,
     overlay_points: Option<Batch>,
+    /// The edges of the scene between faces of two patches, and at the
+    /// border of the surface, for the line round selected patches.
+    borders: Vec<Border>,
+    /// The bits last given to [`Renderer::set_selected_patches`].
+    selected_bits: Vec<u32>,
+    /// The line round the selected patches.
+    selection_border: Option<Batch>,
 }
 
 impl Renderer {
@@ -333,6 +344,9 @@ impl Renderer {
             mesh_points: None,
             overlay_lines: None,
             overlay_points: None,
+            borders: Vec::new(),
+            selected_bits: Vec::new(),
+            selection_border: None,
         }
     }
 
@@ -345,6 +359,12 @@ impl Renderer {
         self.grid_points = Batch::new(device, "grid points", &scene.grid_points);
         self.layers = Batch::new(device, "layers", &scene.layer_lines);
         self.mesh_points = Batch::new(device, "mesh points", &scene.mesh_points);
+        self.borders = patch_borders(scene.surface.iter().chain(&scene.transparent));
+        self.selection_border = Batch::new(
+            device,
+            "selection border",
+            &selection_border(&self.borders, &self.selected_bits),
+        );
     }
 
     /// Mark the selected patches: bit `i % 32` of word `i / 32` is set for
@@ -366,6 +386,12 @@ impl Renderer {
         let mut all = vec![0u32; self.selection_words as usize];
         all[..words.len()].copy_from_slice(words);
         queue.write_buffer(&self.selection, 0, bytemuck::cast_slice(&all));
+        self.selected_bits = words.to_vec();
+        self.selection_border = Batch::new(
+            device,
+            "selection border",
+            &selection_border(&self.borders, words),
+        );
     }
 
     /// Upload the temporary marks of the tool in use, replacing the previous ones.
@@ -464,6 +490,11 @@ impl Renderer {
             instanced(&self.point_pipeline, &self.mesh_points, style.mesh_points);
             instanced(&self.line_pipeline, &self.layers, style.layers);
             instanced(&self.line_pipeline, &self.ridges, style.ridges);
+            instanced(
+                &self.line_pipeline,
+                &self.selection_border,
+                style.patch_selection && !style.ridges && !style.grid_points,
+            );
             instanced(&self.point_pipeline, &self.grid_points, style.grid_points);
             instanced(&self.point_pipeline, &self.corners, style.corners);
             instanced(&self.line_pipeline, &self.overlay_lines, true);
@@ -510,6 +541,71 @@ fn bind_group_of(
     })
 }
 
+/// An edge of the faces of patches: its two ends, and the patches of the
+/// faces on its sides (one at the border of the surface).
+#[derive(Debug, Clone, PartialEq)]
+struct Border {
+    ends: [[f32; 3]; 2],
+    patches: Vec<u32>,
+}
+
+/// The edges between faces of different patches, and those of one face
+/// alone, of the faces of patches among `vertices` (three to a face). Faces
+/// without a patch (cells) are left out. Ends that are the same point have
+/// the same coordinates, as the faces are made from the same points.
+fn patch_borders<'a>(vertices: impl Iterator<Item = &'a SurfaceVertex>) -> Vec<Border> {
+    let vertices: Vec<&SurfaceVertex> = vertices.collect();
+    let key = |v: &SurfaceVertex| v.position.map(f32::to_bits);
+    // Every edge of every face, by its ends in order, with the patch.
+    let mut edges: Vec<([[u32; 3]; 2], u32)> = Vec::new();
+    for face in vertices.as_chunks::<3>().0 {
+        if face[0].patch < 0.0 {
+            continue;
+        }
+        let patch = face[0].patch.round() as u32;
+        for k in 0..3 {
+            let (a, b) = (key(face[k]), key(face[(k + 1) % 3]));
+            edges.push(([a.min(b), a.max(b)], patch));
+        }
+    }
+    edges.sort_unstable();
+    let mut borders = Vec::new();
+    for same in edges.chunk_by(|a, b| a.0 == b.0) {
+        let mut patches: Vec<u32> = same.iter().map(|&(_, patch)| patch).collect();
+        patches.dedup();
+        if same.len() == 1 || patches.len() > 1 {
+            borders.push(Border {
+                ends: same[0].0.map(|end| end.map(f32::from_bits)),
+                patches,
+            });
+        }
+    }
+    borders
+}
+
+/// The line round the patches whose bits are set: the borders with a
+/// selected patch on one side and none on the other, or with nothing on
+/// the other.
+fn selection_border(borders: &[Border], bits: &[u32]) -> Vec<LineInstance> {
+    let selected = |patch: u32| {
+        let i = patch as usize;
+        bits.get(i / 32)
+            .is_some_and(|word| (word >> (i % 32)) & 1 == 1)
+    };
+    borders
+        .iter()
+        .filter(|border| {
+            let n = border.patches.iter().filter(|&&p| selected(p)).count();
+            n > 0 && (n < border.patches.len() || border.patches.len() == 1)
+        })
+        .map(|border| LineInstance {
+            a: border.ends[0],
+            b: border.ends[1],
+            ridge: -3.0,
+        })
+        .collect()
+}
+
 /// The bits of [`Renderer::set_selected_patches`] for a set of patches.
 pub fn patch_bits(patches: impl IntoIterator<Item = usize>) -> Vec<u32> {
     let mut words = Vec::new();
@@ -520,6 +616,52 @@ pub fn patch_bits(patches: impl IntoIterator<Item = usize>) -> Vec<u32> {
         words[patch / 32] |= 1 << (patch % 32);
     }
     words
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn face(points: [[f32; 3]; 3], patch: f32) -> [SurfaceVertex; 3] {
+        points.map(|position| SurfaceVertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            bary: [0.0; 3],
+            patch,
+        })
+    }
+
+    /// Patch 0 is one triangle, patch 1 two beside it; a cell (no patch)
+    /// shares an edge with patch 0.
+    fn faces() -> Vec<SurfaceVertex> {
+        let p = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        [
+            face([p[0], p[1], p[2]], 0.0),
+            face([p[1], p[3], p[2]], 1.0),
+            face([p[1], p[4], p[3]], 1.0),
+            face([p[0], p[1], p[5]], -1.0),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_line_goes_round_the_selected_patches_and_not_between_them() {
+        let borders = patch_borders(faces().iter());
+        // All edges but the one inside patch 1; the cell is left out.
+        assert_eq!(borders.len(), 6);
+        assert_eq!(selection_border(&borders, &patch_bits([0])).len(), 3);
+        // Patches 0 and 1 together: not the edge between them.
+        assert_eq!(selection_border(&borders, &patch_bits([0, 1])).len(), 5);
+        assert!(selection_border(&borders, &[]).is_empty());
+    }
 }
 
 #[cfg(test)]
