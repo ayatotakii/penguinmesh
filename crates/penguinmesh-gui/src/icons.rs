@@ -136,6 +136,10 @@ pub enum Glyph {
     Show,
     /// The plane something is cut open at.
     Clip,
+    /// Copy values.
+    Copy,
+    /// Paste the values copied.
+    Paste,
 }
 
 /// A button with a small picture before its name, drawn as selected when
@@ -280,6 +284,26 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, glyph: Glyph, color: Color32) {
                 gone,
                 Stroke::new(0.8, color.gamma_multiply(0.5)),
             ));
+        }
+        Glyph::Copy => {
+            // Two sheets, one over the other.
+            let sheet = |x: f32, y: f32| egui::Rect::from_min_size(at(x, y), Vec2::new(8.5, 10.0));
+            let back = sheet(-6.0, -6.5);
+            painter.rect_stroke(back, 1.0, thin, egui::StrokeKind::Middle);
+            let front = sheet(-2.5, -3.0);
+            painter.rect(front, 1.0, faint, stroke, egui::StrokeKind::Middle);
+        }
+        Glyph::Paste => {
+            // A clipboard, with a sheet on it.
+            let board = egui::Rect::from_min_max(at(-5.5, -5.5), at(5.5, 7.0));
+            painter.rect_stroke(board, 1.0, stroke, egui::StrokeKind::Middle);
+            let clip = egui::Rect::from_min_max(at(-2.5, -7.5), at(2.5, -4.0));
+            painter.rect_filled(clip, 1.0, color);
+            let sheet = egui::Rect::from_min_max(at(-3.0, -2.0), at(3.0, 4.5));
+            painter.rect_filled(sheet, 0.5, faint);
+            for y in [0.0, 2.3] {
+                painter.line_segment([at(-1.8, y), at(1.8, y)], thin);
+            }
         }
     }
 }

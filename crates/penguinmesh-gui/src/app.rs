@@ -3290,6 +3290,7 @@ impl App {
                 document,
                 &patches,
                 &mut self.patch_layer_setting,
+                &mut self.layer_kept,
                 &mut settled,
             );
             if done.clear {
@@ -6321,6 +6322,7 @@ fn volume_layers_ui(
     document: &mut Document,
     patches: &[usize],
     fresh: &mut Option<LayerSetting>,
+    kept: &mut Option<LayerSetting>,
     settled: &mut bool,
 ) -> LayersDone {
     let mut done = LayersDone::default();
@@ -6380,7 +6382,7 @@ fn volume_layers_ui(
     }
     let before: Vec<Option<LayerSetting>> =
         patches.iter().map(|&p| document.patch_layers(p)).collect();
-    if let Some(e) = patch_layers_ui(ui, document, patches, fresh, settled) {
+    if let Some(e) = patch_layers_ui(ui, document, patches, fresh, kept, settled) {
         done.message = Some(Err(e));
     }
     let after: Vec<Option<LayerSetting>> =
@@ -6542,6 +6544,7 @@ fn patch_layers_ui(
     document: &mut Document,
     patches: &[usize],
     fresh: &mut Option<LayerSetting>,
+    kept: &mut Option<LayerSetting>,
     settled: &mut bool,
 ) -> Option<String> {
     let mut error = None;
@@ -6632,6 +6635,16 @@ fn patch_layers_ui(
                 });
                 ui.end_row();
             });
+        // Pasted, the values are those of every selected patch, with
+        // layers or not before.
+        ui.horizontal(|ui| {
+            if let Some(pasted) = copy_paste_ui(ui, setting, kept, !none) {
+                if let Err(e) = document.set_patch_layers(patches, Some(pasted)) {
+                    error = Some(e);
+                }
+                *settled = true;
+            }
+        });
         if setting != before {
             if layered.is_empty() {
                 *fresh = Some(setting);
@@ -7384,26 +7397,55 @@ fn layer_values_ui(
             *settled = true;
         }
         // The values go from here to other layers by way of Copy and
-        // Paste: to the other side of a ridge, or to other ridges.
-        if ui
-            .small_button("Copy")
-            .on_hover_text("Keep these values, to paste them on other layers.")
-            .clicked()
-        {
-            *kept = Some(setting);
-        }
-        if ui
-            .add_enabled(kept.is_some(), egui::Button::new("Paste").small())
-            .on_hover_text("Give these layers the values that were copied.")
-            .on_disabled_hover_text("No values were copied yet.")
-            .clicked()
-            && let Some(kept) = *kept
-        {
-            setting = kept;
+        // Paste: to the other side of a ridge, to other ridges, or to
+        // volume layers.
+        if let Some(pasted) = copy_paste_ui(ui, setting, kept, true) {
+            setting = pasted;
             *settled = true;
         }
     });
     setting
+}
+
+/// Copy and Paste of the values of layers, as icons: `setting` are the
+/// values shown, and `kept` those copied, which layers along ridges and
+/// volume layers share. Returns the values to paste, when Paste is
+/// clicked; `can_paste`, whether there is something to paste them on.
+fn copy_paste_ui(
+    ui: &mut egui::Ui,
+    setting: LayerSetting,
+    kept: &mut Option<LayerSetting>,
+    can_paste: bool,
+) -> Option<LayerSetting> {
+    let copied = |k: &LayerSetting| {
+        format!(
+            "first height {}, growth ratio {}, {}",
+            number(k.first_height),
+            number(k.growth),
+            count(k.layers as usize, "layer")
+        )
+    };
+    if glyph_button(ui, Glyph::Copy, "", false)
+        .on_hover_text(format!("Copy: {}.", copied(&setting)))
+        .clicked()
+    {
+        *kept = Some(setting);
+    }
+    let mut pasted = None;
+    ui.add_enabled_ui(can_paste && kept.is_some(), |ui| {
+        let hint = match kept {
+            Some(k) => format!("Paste: {}.", copied(k)),
+            None => "Paste: nothing is copied yet.".to_string(),
+        };
+        if glyph_button(ui, Glyph::Paste, "", false)
+            .on_hover_text(hint.clone())
+            .on_disabled_hover_text(hint)
+            .clicked()
+        {
+            pasted = *kept;
+        }
+    });
+    pasted
 }
 
 /// The cells of the layers of `setting` on one segment of the ridge, in
