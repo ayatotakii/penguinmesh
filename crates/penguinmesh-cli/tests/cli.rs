@@ -1837,8 +1837,8 @@ fn ridges_of_a_project_can_have_fans() {
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["layers"]["inverted"], 0);
     assert_eq!(report["layers"]["faces_wrong"], 0);
-    // A fan along a ridge of the outer box, which has no layers, cannot
-    // be made, and the rest is not filled.
+    // A fan along a ridge of the outer box, which has no layers, is not
+    // used, and is no defect: the rest is filled all the same.
     let other = listed["ridges"]
         .as_array()
         .unwrap()
@@ -1847,11 +1847,10 @@ fn ridges_of_a_project_can_have_fans() {
         .unwrap()["id"]
         .to_string();
     run(&["project", "fan", "p.pmesh.json", &other, "--parts", "2"]);
-    let error = fails(&["volume", "p.pmesh.json"], &dir);
-    assert!(
-        error.contains(&format!("ridge {other} cannot have its fan")),
-        "{error}"
-    );
+    let made = run(&["layers", "p.pmesh.json", "--json"]);
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    assert!(made["defects"]["no_fans"].as_array().unwrap().is_empty());
+    run(&["volume", "p.pmesh.json"]);
     // Taken away again, nothing is left of the fans in the file.
     run(&[
         "project",

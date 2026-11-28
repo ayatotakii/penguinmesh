@@ -807,10 +807,13 @@ enum ProjectAction {
     /// and hexahedra on the quadrilaterals of a patch, which grow in
     /// height away from it into the region that is filled. Every patch
     /// gets all its layers, or `pmesh volume` tells why it cannot. Where
-    /// the layers end at a ridge, the patch across it must have layers of
-    /// its own along the ridge, with the same first height and growth and
-    /// as many layers (`pmesh project layers`): their quadrilaterals are
-    /// the side of these layers. Patches with layers that meet at a ridge
+    /// the layers end at a ridge that folds into the region, the patch
+    /// across it must have layers of its own along the ridge, with the
+    /// same first height and growth and as many layers (`pmesh project
+    /// layers`): their quadrilaterals are the side of these layers. At
+    /// other ridges beside a patch without layers, the side is left open,
+    /// and the rest of the region is filled up to it. Patches with layers
+    /// that meet at a ridge
     /// have the same layers; with layers along the ridge on both of them,
     /// a block of hexahedra is made there.
     PatchLayers {
@@ -1316,6 +1319,10 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 if let Some(least) = layers.min_scaled_jacobian() {
                     println!("  scaled Jacobian at least {least:.4}");
+                }
+                if !layers.left_open.is_empty() {
+                    // No defect: sides beside patches without layers.
+                    println!("  sides left open {}", layers.left_open.len());
                 }
                 println!();
                 if lines.is_empty() {

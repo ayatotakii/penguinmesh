@@ -1024,7 +1024,7 @@ impl Document {
                     }
                 }
                 self.journal.note(&format!(
-                    "layers: {} prisms, {} hexahedra{}{}",
+                    "layers: {} prisms, {} hexahedra{}{}{}",
                     layers.prisms.len(),
                     layers.hexahedra.len(),
                     layers
@@ -1032,6 +1032,10 @@ impl Document {
                         .map_or(String::new(), |q| format!(
                             ", scaled Jacobian at least {q:.3}"
                         )),
+                    match layers.left_open.len() {
+                        0 => String::new(),
+                        n => format!(", {} left open", crate::words::count(n, "side")),
+                    },
                     if defects.is_empty() {
                         String::new()
                     } else {

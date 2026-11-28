@@ -6457,6 +6457,16 @@ fn volume_layers_ui(
                      with right angles, 0 or less for one that is flat or turned inside out.",
                 );
         }
+        let open = layers.layers.left_open.len();
+        if open > 0 {
+            ui.label(format!("· {} left open", count(open, "side")))
+                .on_hover_text(
+                    "Sides of the layers beside patches without layers, on ridges that do \
+                     not fold into the region: the rest of the region is filled up to \
+                     them. They are as high as the layers, so the tetrahedra on them are \
+                     smaller.",
+                );
+        }
         if document.is_layering() {
             ui.spinner();
         }
@@ -6587,9 +6597,11 @@ fn patch_layers_ui(
         let response = response.on_hover_text(
             "Volume layers: layers that grow from the faces of the patch into the \
                  region: prisms on triangles, hexahedra on quadrilaterals. Where \
-                 they end at a ridge, the patch across it needs layers of its own along \
-                 the ridge, with the same first height and growth and as many layers: \
-                 their quadrilaterals are the side of these. Patches \
+                 they end at a ridge that folds into the region, the patch across it \
+                 needs layers of its own along the ridge, with the same first height \
+                 and growth and as many layers: their quadrilaterals are the side of \
+                 these. At other ridges beside a patch without layers, the side is \
+                 left open, and the rest of the region is filled up to it. Patches \
                  with layers that meet at a ridge have the same layers; with layers \
                  along the ridge on both of them, a block of hexahedra is made there.",
         );

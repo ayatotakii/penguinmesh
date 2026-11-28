@@ -288,6 +288,10 @@ pub struct Layers {
     /// The outer faces of the layers: the upper faces of their cells that
     /// no other cell shares, by their corners.
     pub tops: Vec<Vec<u32>>,
+    /// The sides of the layers left open beside patches without layers
+    /// (layers 8.2 (b)), by their corners: they bound the rest of the
+    /// region as the outer faces do. No defect.
+    pub left_open: Vec<Vec<u32>>,
     pub defects: LayerDefects,
     /// The ridges that could have a fan and have none, with numbers of
     /// parts that fit: a help to set fans, no defect.
@@ -507,6 +511,8 @@ impl Corner {
     fn misfit(&self) -> Option<String> {
         let parts = &self.parts;
         let fits = match parts.len() {
+            // A fan whose end is left open (the end (4)).
+            1 => true,
             2 => parts[0] == parts[1],
             3 => parts[0] == parts[1] || parts[1] == parts[2] || parts[2] == parts[0],
             4 => parts[0] == parts[2] && parts[1] == parts[3],
@@ -610,7 +616,7 @@ fn fan_corner(
         return Err("layers on the surface decide the curves there".into());
     }
     if !all_layered[c as usize] {
-        return Err("a patch without layers is there".into());
+        return open_end(b, parts, groups, ridges_at, c);
     }
     let at = groups.get(&c).ok_or("no fan is there")?;
     let key_of = |patch: u32| {
@@ -722,6 +728,48 @@ fn fan_corner(
     Ok(corner)
 }
 
+/// The end of a fan at a point with a patch without layers round it, if
+/// the fan can end there with its end left open (layers 8.5, the end (4)):
+/// two groups of patches with layers, the one fan between them, and the
+/// sides of the layers left open on every ridge through the point between
+/// a patch with layers and one without.
+fn open_end(
+    b: &Builder,
+    parts: &[Option<u32>],
+    groups: &HashMap<u32, Vec<Vec<u32>>>,
+    ridges_at: &HashMap<u32, Vec<usize>>,
+    c: u32,
+) -> Result<Corner, String> {
+    let without = "a patch without layers is there";
+    let at = groups.get(&c).ok_or(without)?;
+    let mut fans = Vec::new();
+    for &ridge in &ridges_at[&c] {
+        let Some([p, q]) = b.ridge_patches[ridge] else {
+            continue;
+        };
+        let (with_p, with_q) = (b.setting(p).is_some(), b.setting(q).is_some());
+        if with_p != with_q && !b.open_ridges.contains(&ridge) {
+            return Err(format!(
+                "{without}, and the side of the layers needs layers on its surface there"
+            ));
+        }
+        if let Some(m) = parts[ridge]
+            && with_p
+            && with_q
+        {
+            fans.push((m, ridge));
+        }
+    }
+    match (&at[..], &fans[..]) {
+        ([first, second], &[(m, ridge)]) => Ok(Corner {
+            keys: vec![first[0], second[0]],
+            parts: vec![m],
+            ridges: vec![ridge],
+        }),
+        _ => Err(without.into()),
+    }
+}
+
 /// What the fans need of the surface, found once.
 struct FanGround {
     ridges_at: HashMap<u32, Vec<usize>>,
@@ -764,6 +812,56 @@ impl FanGround {
             .copied()
             .find(|&t| b.surface.triangle_patch[t as usize] == patch)
     }
+}
+
+/// How the surface folds at an edge of a ridge (layers 8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Outwards,
+    Inwards,
+    Flat,
+}
+
+/// How the surface folds at every edge of a ridge, seen from the patch
+/// `p` on one side of it (layers 8.2): where the third corner of the
+/// triangle across the edge lies against the plane of the triangle of `p`,
+/// with the side of it that is filled. `None` where the ridge is not
+/// between `p` and another patch at every edge.
+fn ridge_folds(
+    b: &Builder,
+    ground: &FanGround,
+    sides: &[[bool; 2]],
+    ridge: usize,
+    p: u32,
+) -> Option<Vec<Fold>> {
+    let mesh = &b.surface.mesh;
+    let [x, y] = b.ridge_patches[ridge]?;
+    let q = if x == p { y } else { x };
+    if p == q || (x != p && y != p) {
+        return None;
+    }
+    b.surface.ridge_points[ridge]
+        .windows(2)
+        .map(|pair| {
+            let (g, h) = (pair[0], pair[1]);
+            let (tp, tq) = (ground.triangle(b, g, h, p)?, ground.triangle(b, g, h, q)?);
+            let apex = mesh.triangles[tq as usize]
+                .into_iter()
+                .find(|&v| v != g && v != h)?;
+            let [x, y, z] = mesh.triangles[tp as usize].map(|v| mesh.points[v as usize]);
+            // Behind the triangle where the region in front of it is
+            // filled, in front of it where the one behind is.
+            let outwards = match sides[tp as usize] {
+                [true, false] => Ordering::Greater,
+                _ => Ordering::Less,
+            };
+            Some(match orient(x, y, z, mesh.points[apex as usize]) {
+                Ordering::Equal => Fold::Flat,
+                side if side == outwards => Fold::Outwards,
+                _ => Fold::Inwards,
+            })
+        })
+        .collect()
 }
 
 /// Whether a ridge can have a fan as far as the ridge alone tells (layers
@@ -1130,6 +1228,15 @@ fn plan_fans(
         if part.is_none() {
             continue;
         }
+        // Beside a patch without layers the setting is not used, and is
+        // no defect: there is nothing for a fan to fill (8.5).
+        if let Some([p, q]) = b.ridge_patches[ridge]
+            && p != q
+            && (b.setting(p).is_none() || b.setting(q).is_none())
+        {
+            *part = None;
+            continue;
+        }
         if let Err(why) = fan_fold(b, &ground, sides, is_fixed, ridge) {
             *part = None;
             failed.push(no_fan(ridge, why));
@@ -1444,6 +1551,8 @@ struct Built {
     patches: Vec<u32>,
     /// The upper faces of the cells, by their keys.
     top_faces: std::collections::HashSet<[u32; 4]>,
+    /// The sides left open (8.2 (b)), by their keys.
+    left_open: std::collections::HashSet<[u32; 4]>,
     missing_bands: Vec<MissingBand>,
     no_fans: Vec<NoFan>,
     fan_candidates: Vec<FanCandidate>,
@@ -1485,6 +1594,9 @@ struct Builder<'a> {
     /// Points where the bands along two ridges give the faces of a patch
     /// two curves: they have none (8.5).
     broken: std::collections::BTreeSet<(u32, u32)>,
+    /// The ridges between a patch with layers and one without on which
+    /// the sides of the layers are left open (8.2 (b)).
+    open_ridges: BTreeSet<usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -1708,6 +1820,7 @@ fn build(
         ridge_patches: Vec::new(),
         fixed: HashMap::new(),
         broken: std::collections::BTreeSet::new(),
+        open_ridges: BTreeSet::new(),
     };
     // Step 1: the side of every face with layers that is filled.
     for f in 0..b.faces.len() {
@@ -1786,12 +1899,26 @@ fn build(
         .collect();
     // Why a patch has no band along a ridge, for the messages.
     let mut no_band: BTreeMap<(usize, u32), String> = BTreeMap::new();
+    let ground = FanGround::new(&b);
+    // The ridges that fold inwards (8.2), as seen from a patch with layers
+    // beside them; those whose folds cannot be told are taken as such.
+    let mut inward: BTreeSet<usize> = BTreeSet::new();
     for ridge in 0..surface.ridge_points.len() {
         let Some([p, q]) = b.ridge_patches[ridge] else {
             continue;
         };
         if p == q {
             continue;
+        }
+        let folds = [p, q]
+            .into_iter()
+            .find(|&patch| b.setting(patch).is_some())
+            .and_then(|patch| ridge_folds(&b, &ground, sides, ridge, patch));
+        let outwards = folds
+            .as_ref()
+            .is_some_and(|folds| !folds.is_empty() && folds.iter().all(|&f| f == Fold::Outwards));
+        if folds.is_none_or(|folds| folds.contains(&Fold::Inwards)) {
+            inward.insert(ridge);
         }
         if let (Some(mine), Some(theirs)) = (b.setting(p), b.setting(q))
             && mine != theirs
@@ -1809,6 +1936,11 @@ fn build(
             let Some(wanted) = wanted else {
                 continue;
             };
+            // Layers on the surface along a ridge that folds outwards are
+            // no band: the layers on it would turn inside out (8.2).
+            if outwards {
+                continue;
+            }
             let made: Vec<_> = surface
                 .layers
                 .sides
@@ -1867,13 +1999,20 @@ fn build(
                 if b.setting(across).is_none() {
                     // Nothing bears the side of the layers here: the grid
                     // points of the ridge get curves as other points do.
-                    missing_bands.push(missing(
-                        &b,
-                        ridge,
-                        across,
-                        patch,
-                        no_band.get(&(ridge, across)),
-                    ));
+                    // Where the ridge folds inwards the side would come
+                    // near the patch across, which needs a band; elsewhere
+                    // the side is left open (8.2 (b)).
+                    if inward.contains(&ridge) {
+                        missing_bands.push(missing(
+                            &b,
+                            ridge,
+                            across,
+                            patch,
+                            no_band.get(&(ridge, across)),
+                        ));
+                    } else {
+                        b.open_ridges.insert(ridge);
+                    }
                     continue;
                 }
                 if mine {
@@ -2204,6 +2343,42 @@ fn build(
             }
         }
     }
+    // The sides that are left open (8.2 (b)): over the edges of the ridges
+    // beside patches without layers, and at the ends of fans there (8.5,
+    // the end (4)). By their keys, as the outer faces are found.
+    let open_edges: std::collections::HashSet<(u32, u32)> = b
+        .open_ridges
+        .iter()
+        .flat_map(|&ridge| surface.ridge_points[ridge].windows(2))
+        .map(|pair| (pair[0].min(pair[1]), pair[0].max(pair[1])))
+        .collect();
+    let open_ends: BTreeSet<u32> = surface
+        .ridge_points
+        .iter()
+        .enumerate()
+        .filter(|(ridge, points)| fan_parts[*ridge].is_some() && points.first() != points.last())
+        .flat_map(|(_, points)| [points.first(), points.last()])
+        .flatten()
+        .copied()
+        .filter(|&c| !ground.all_layered[c as usize])
+        .collect();
+    let mut left_open: std::collections::HashSet<[u32; 4]> = std::collections::HashSet::new();
+    // The sides over the edges of a face between curves `curves` whose
+    // starts `open` tells.
+    let mut leave_open = |curves: &[Curve], open: &dyn Fn(u32, u32) -> bool| {
+        let n = curves.len();
+        for i in 0..n {
+            let (a, c) = (&curves[i], &curves[(i + 1) % n]);
+            if !open(a[0], c[0]) {
+                continue;
+            }
+            for k in 1..a.len() {
+                let mut corners = vec![a[k - 1], c[k - 1], c[k], a[k]];
+                corners.dedup();
+                left_open.insert(face_key(&corners));
+            }
+        }
+    };
     let mut cells = CellsMade::default();
     for &patch in &layered {
         for f in 0..b.faces.len() {
@@ -2236,6 +2411,7 @@ fn build(
                 continue;
             }
             let curves: Vec<Curve> = curves.into_iter().flatten().collect();
+            leave_open(&curves, &|g, h| open_edges.contains(&(g.min(h), g.max(h))));
             cells.stand_on(&b.points, &curves, front, patch);
         }
     }
@@ -2243,6 +2419,7 @@ fn build(
     for face in &added {
         let start = face.curves[0][0];
         let patch = b.faces[b.point_faces[start as usize][0] as usize].patch;
+        leave_open(&face.curves, &|g, h| g == h && open_ends.contains(&g));
         cells.stand_on(&b.points, &face.curves, face.front, patch);
     }
     let (prisms, hexahedra) = (cells.prisms.len() as u32, cells.hexahedra.len() as u32);
@@ -2281,6 +2458,7 @@ fn build(
         front,
         patches,
         top_faces: cells.top_faces,
+        left_open,
         missing_bands,
         no_fans,
         fan_candidates,
@@ -2823,6 +3001,12 @@ pub fn make_layers_watched(
             pair.map(|t| outer.mesh.triangles[t as usize].map(|v| outer.number[v as usize]))
         })
         .collect();
+    // The sides left open on purpose, and the others (8.7).
+    let (left_open, open_sides): (Vec<Vec<u32>>, Vec<Vec<u32>>) = outer
+        .sides
+        .iter()
+        .cloned()
+        .partition(|corners| built.left_open.contains(&face_key(corners)));
     let first_turned = built.turned.first().map(|&cell| {
         cell_center(
             &built.points,
@@ -2841,6 +3025,7 @@ pub fn make_layers_watched(
         pyramids: built.pyramids,
         cell_patches: built.patches,
         tops: outer.tops.clone(),
+        left_open,
         fan_candidates: built.fan_candidates,
         defects: LayerDefects {
             missing_bands: built.missing_bands,
@@ -2848,7 +3033,7 @@ pub fn make_layers_watched(
             no_curve: built.no_curve,
             turned: built.turned,
             first_turned,
-            open_sides: outer.sides.clone(),
+            open_sides,
             cuts,
             not_closed,
         },
@@ -2957,6 +3142,7 @@ impl Layers {
             "tetrahedra": self.tets.len(),
             "pyramids": self.pyramids.len(),
             "min_scaled_jacobian": self.min_scaled_jacobian(),
+            "sides_left_open": self.left_open.len(),
             "defects": {
                 "missing_bands": bands,
                 "no_fans": no_fans,
@@ -4049,7 +4235,10 @@ mod tests {
         assert_eq!(made.defects.no_fans.len(), 12);
         assert!(made.defects.no_fans[0].why.contains("parts"));
 
-        // A ridge between a patch with layers and one without.
+        // A fan beside a patch without layers is not used, and is no
+        // defect (8.5): here only the top of the cube has layers, and the
+        // sides of its layers are left open on the four ridges round it,
+        // which fold outwards (8.2 (b)).
         let (mut case, _) = cube_with_fans(3);
         let top = case.patch(|p| p[2] == 2.0 && p.iter().all(|x| (1.0..=2.0).contains(x)));
         for patch in 0..case.layers.len() {
@@ -4058,7 +4247,57 @@ mod tests {
             }
         }
         let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
-        assert_eq!(made.defects.no_fans.len(), 12);
+        assert_no_defects(&made);
+        assert!(made.tets.is_empty() && made.pyramids.is_empty());
+        assert!(!made.left_open.is_empty());
+        assert_sound(&case.fill().unwrap().2);
+    }
+
+    // Layers 8.10 (required): a cube with layers on all its faces but the
+    // bottom, fans along the eight ridges between them and fans set along
+    // the four round the bottom too. The sides of the layers on the ridges
+    // round the bottom, and the ends of the fans at its corners, are left
+    // open in the plane of the bottom; nothing is a defect, and the rest is
+    // filled.
+    #[test]
+    fn a_patch_without_layers_leaves_the_sides_of_the_layers_open() {
+        let (mut case, _) = cube_with_fans(2);
+        let bottom = case.patch(|p| p[2] == 1.0 && p.iter().all(|x| (1.0..=2.0).contains(x)));
+        case.layers[bottom as usize] = None;
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        // The fans meet at the top corners and end at the bottom ones.
+        assert!(!made.tets.is_empty());
+        assert!(!made.left_open.is_empty());
+        for side in &made.left_open {
+            for &v in side {
+                let p = made.points[v as usize];
+                assert!((p[2] - 1.0).abs() < 1e-9, "{p:?}");
+                assert!(
+                    !(1.0..=2.0).contains(&p[0]) || !(1.0..=2.0).contains(&p[1]) || {
+                        // A point of the bottom ridges themselves.
+                        [p[0], p[1]].iter().any(|&x| x == 1.0 || x == 2.0)
+                    }
+                );
+            }
+        }
+        // Sides of the fans at the corners too: faces of three corners.
+        assert!(made.left_open.iter().any(|side| side.len() == 3));
+        assert_sound(&case.fill().unwrap().2);
+    }
+
+    // Layers 8.10 (required): layers on the surface along ridges that fold
+    // outwards, with the setting of the layers, are no band: the fans along
+    // them are made.
+    #[test]
+    fn layers_on_the_surface_along_ridges_that_fold_outwards_are_no_band() {
+        let (mut case, layers) = cube_with_fans(2);
+        let top = case.patch(|p| p[2] == 2.0 && p.iter().all(|x| (1.0..=2.0).contains(x)));
+        case.bands_around(top, layers);
+        let made = make_layers(&case.surface(), &case.layers, &case.fans).unwrap();
+        assert_no_defects(&made);
+        assert!(made.left_open.is_empty());
+        assert_sound(&case.fill().unwrap().2);
     }
 
     // Fans are offered along the ridges that fold outwards between
