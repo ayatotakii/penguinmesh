@@ -1018,7 +1018,8 @@ impl Document {
                         .missing_bands
                         .iter()
                         .map(|band| band.ridge)
-                        .chain(layers.defects.no_fans.iter().map(|fan| fan.ridge));
+                        .chain(layers.defects.no_fans.iter().map(|fan| fan.ridge))
+                        .chain(layers.defects.differing.iter().map(|meet| meet.ridge));
                     for ridge in ridges {
                         if let Some(grid) = generated.surface.ridge_points.get(ridge) {
                             lines.extend(grid.windows(2).map(|pair| [at(pair[0]), at(pair[1])]));

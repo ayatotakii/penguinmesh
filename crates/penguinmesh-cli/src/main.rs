@@ -813,8 +813,9 @@ enum ProjectAction {
     /// layers`): their quadrilaterals are the side of these layers. At
     /// other ridges beside a patch without layers, the side is left open,
     /// and the rest of the region is filled up to it. Patches with layers
-    /// that meet at a ridge
-    /// have the same layers; with layers along the ridge on both of them,
+    /// that meet at a ridge have the same layers, but at a ridge that folds
+    /// outwards: layers that differ are made each on its own there, with
+    /// their sides left open. With layers along the ridge on both of them,
     /// a block of hexahedra is made there.
     PatchLayers {
         /// Project file to change.

@@ -502,6 +502,46 @@ fn layer_defects(
         None => String::new(),
     };
     let mut items = Vec::new();
+    for (patch, why) in &defects.refused {
+        let mut names = PatchNames::new(part);
+        items.push(item(
+            format!(
+                "{} cannot have layers: {why}.",
+                capitalized(&names.name(*patch as usize))
+            ),
+            Vec::new(),
+        ));
+    }
+    // Layers that differ and would run into each other, ridge by ridge.
+    let layers = |s: &penguinmesh_core::surface::LayerSetting| {
+        format!(
+            "first height {}, growth ratio {}, {}",
+            crate::words::number(s.first_height),
+            crate::words::number(s.growth),
+            count(s.layers as usize, "layer")
+        )
+    };
+    for meet in &defects.differing {
+        let mut names = PatchNames::new(part);
+        let [p, q] = meet.patches;
+        let places = ridge_points
+            .get(meet.ridge)
+            .map(|line| line.iter().map(|&v| at(v)).collect())
+            .unwrap_or_default();
+        items.push(item(
+            format!(
+                "{} ({}) and {} ({}) meet at {} with other layers, which would run into each \
+                 other there. Layers that meet at a ridge that does not fold outwards must be \
+                 the same.",
+                capitalized(&names.name(p as usize)),
+                layers(&meet.settings[0]),
+                names.name(q as usize),
+                layers(&meet.settings[1]),
+                meet.ridge_name()
+            ),
+            places,
+        ));
+    }
     // The bands that are missing, by the patch whose layers need them and
     // what they must be.
     let mut groups: Vec<(u32, String, Vec<&penguinmesh_core::volume::MissingBand>)> = Vec::new();
@@ -1011,6 +1051,48 @@ mod tests {
                 "patch 9"
             ]
         );
+    }
+
+    // Layers that differ where they meet are told with the layers of both
+    // patches, and the place to show is the ridge; a patch that cannot
+    // have layers is told why.
+    #[test]
+    fn layers_that_differ_and_patches_without_a_side_are_told() {
+        use penguinmesh_core::surface::LayerSetting;
+        use penguinmesh_core::volume::{DifferingLayers, LayerDefects};
+        let thin = LayerSetting {
+            first_height: 0.002,
+            growth: 1.2,
+            layers: 10,
+        };
+        let thick = LayerSetting {
+            first_height: 0.0045,
+            growth: 1.2,
+            layers: 5,
+        };
+        let defects = LayerDefects {
+            refused: vec![(3, "no region beside it is filled".into())],
+            differing: vec![DifferingLayers {
+                ridge: 0,
+                ridge_id: Some(24),
+                patches: [5, 9],
+                settings: [thick, thin],
+            }],
+            ..LayerDefects::default()
+        };
+        let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let part = |_: usize| Some("box".to_string());
+        let items = layer_defects(&defects, &points, Vec::new(), &[vec![0, 1]], &part);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].text,
+            "Patch 3 of part 'box' cannot have layers: no region beside it is filled."
+        );
+        assert!(items[1].text.starts_with(
+            "Patch 5 of part 'box' (first height 0.0045, growth ratio 1.2, 5 layers) and \
+             patch 9 (first height 0.002, growth ratio 1.2, 10 layers) meet at ridge 24"
+        ));
+        assert_eq!(items[1].places, points);
     }
 
     // The ridges and their segments are read from the reason, whether a
