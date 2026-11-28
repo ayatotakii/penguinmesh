@@ -1605,13 +1605,13 @@ impl Project {
                 let size = GeometrySize::of(&surface.mesh);
                 if size != part.geometry {
                     return Err(Error::InvalidInput(format!(
-                        "part '{}' was made from a surface with {} points and {} triangles, \
-                         but it now has {} points and {} triangles",
+                        "part '{}' was made from a surface with {} and {}, but it now has {} \
+                         and {}",
                         part.name,
-                        part.geometry.points,
-                        part.geometry.triangles,
-                        size.points,
-                        size.triangles
+                        crate::words::count(part.geometry.points, "point"),
+                        crate::words::count(part.geometry.triangles, "triangle"),
+                        crate::words::count(size.points, "point"),
+                        crate::words::count(size.triangles, "triangle")
                     )));
                 }
                 Ok(surface)

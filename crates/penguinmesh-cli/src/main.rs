@@ -37,6 +37,7 @@ use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
     VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume, make_layers,
 };
+use penguinmesh_core::words::{self, count};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -342,7 +343,7 @@ enum ProjectAction {
         recipe: Option<PathBuf>,
     },
     /// Add a box between two opposite corners, for example as the outer
-    /// boundary of the flow around a body. Its edges become ridges.
+    /// boundary of the region to mesh. Its edges become ridges.
     AddBox {
         /// Project file to change; it is created if it does not exist.
         project: PathBuf,
@@ -373,8 +374,8 @@ enum ProjectAction {
         #[arg(long, value_name = "LENGTH")]
         mesh_size: Option<f64>,
     },
-    /// Add a sphere, for example as the outer boundary of the flow around
-    /// a body. It has no ridges.
+    /// Add a sphere, for example as the outer boundary of the region to
+    /// mesh. It has no ridges.
     AddSphere {
         /// Project file to change; it is created if it does not exist.
         project: PathBuf,
@@ -1358,10 +1359,10 @@ fn run(cli: Cli) -> Result<()> {
             let mesh = read_surface(&input)?;
             write_surface_with(&output, &mesh, None, encoding(ascii))?;
             println!(
-                "wrote {} ({} points, {} triangles)",
+                "wrote {} ({}, {})",
                 output.display(),
-                mesh.points.len(),
-                mesh.triangles.len()
+                count(mesh.points.len(), "point"),
+                count(mesh.triangles.len(), "triangle")
             );
         }
     }
@@ -1461,17 +1462,17 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     println!();
     println!("Required");
     println!(
-        "  V1 surface kept          {} ({} triangles missing, {} points added)",
+        "  V1 surface kept          {} ({} missing, {} added)",
         mark(c.surface_triangles_missing == 0),
-        c.surface_triangles_missing,
-        c.added_points
+        count(c.surface_triangles_missing, "triangle"),
+        count(c.added_points, "point")
     );
     if let Some(p) = &c.pyramids {
         println!(
-            "     quadrilaterals kept   {} ({} without a pyramid, {} sides of pyramids missing)",
+            "     quadrilaterals kept   {} ({} without a pyramid, {} of pyramids missing)",
             mark(p.quads_without == 0 && p.sides_missing == 0),
             p.quads_without,
-            p.sides_missing
+            count(p.sides_missing, "side")
         );
     }
     if let Some(l) = &c.layers {
@@ -1481,9 +1482,9 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
             _ => "layers fit",
         };
         println!(
-            "     {fit:<22}{} ({} faces of their elements neither shared nor kept)",
+            "     {fit:<22}{} ({} of their elements neither shared nor kept)",
             mark(l.faces_wrong == 0),
-            l.faces_wrong
+            count(l.faces_wrong, "face")
         );
     }
     let turned = c.pyramids.as_ref().map_or(0, |p| p.inverted)
@@ -1497,9 +1498,9 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
     let scale = c.volume.abs().max(c.boundary_volume.abs());
     let filled = c.open_faces == 0 && (c.volume - c.boundary_volume).abs() <= 1e-9 * scale;
     println!(
-        "  V3 no gap, no overlap    {} ({} open faces, volume {:.6e}, inside the boundary {:.6e})",
+        "  V3 no gap, no overlap    {} ({}, volume {:.6e}, inside the boundary {:.6e})",
         mark(filled),
-        c.open_faces,
+        count(c.open_faces, "open face"),
         c.volume,
         c.boundary_volume
     );
@@ -1638,11 +1639,11 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
         println!("    max warp [deg]   {:>7.2}", q.max_warp_deg);
         println!("    max edge ratio   {:>7.2}", q.max_edge_ratio);
         println!(
-            "    four-quad points {:>6.1}%  (degree {} to {}; {} points with triangles too)",
+            "    four-quad points {:>6.1}%  (degree {} to {}; {} with triangles too)",
             100.0 * q.regular_points,
             q.min_degree,
             q.max_degree,
-            q.mixed_points
+            count(q.mixed_points, "point")
         );
         println!(
             "    edge / target    {:.2} to {:.2}  (measured only)",
@@ -1650,8 +1651,9 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
         );
         if let Some(d) = &q.dominant {
             println!(
-                "  quad-dominant patches: {} quadrilaterals, {} triangles",
-                d.quads, d.triangles
+                "  quad-dominant patches: {}, {}",
+                count(d.quads, "quadrilateral"),
+                count(d.triangles, "triangle")
             );
             println!("    quadrilaterals   {:>6.1}%", 100.0 * d.quad_share);
             println!(
@@ -1663,8 +1665,9 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
     if let Some(l) = &c.layers {
         println!();
         println!(
-            "layers              {} quadrilaterals, {} triangles where the number changes",
-            l.quads, l.triangles
+            "layers              {}, {} where the number changes",
+            count(l.quads, "quadrilateral"),
+            count(l.triangles, "triangle")
         );
         println!("  required");
         println!(
@@ -1695,7 +1698,7 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
             let fewer = if side.fewer.is_empty() {
                 String::new()
             } else {
-                format!("  fewer at {} places", side.fewer.len())
+                format!("  fewer at {}", count(side.fewer.len(), "place"))
             };
             println!(
                 "  {:>5}  {:<5}  {:>5}  {:>6}  {}{}",
@@ -2070,8 +2073,8 @@ fn vec3(values: &[f64]) -> Result<[f64; 3]> {
     match values {
         &[x, y, z] => Ok([x, y, z]),
         _ => Err(format!(
-            "give three coordinates as X,Y,Z, not {} numbers",
-            values.len()
+            "give three coordinates as X,Y,Z, not {}",
+            count(values.len(), "number")
         )
         .into()),
     }
@@ -2135,10 +2138,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 };
                 let part = project.add(name.as_deref(), source, &mesh, ridges)?;
                 added.push(format!(
-                    "'{}' ({} triangles, {} ridges)",
+                    "'{}' ({}, {})",
                     project.parts[part].name,
-                    mesh.triangles.len(),
-                    project.parts[part].ridges.len()
+                    count(mesh.triangles.len(), "triangle"),
+                    count(project.parts[part].ridges.len(), "ridge")
                 ));
                 surfaces.push(PartSurface { mesh, quads });
             }
@@ -2292,7 +2295,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     project.parts[part].opacity = opacity;
                 }
             }
-            (path, project, format!("{} parts shown", parts.len()))
+            (
+                path,
+                project,
+                format!("{} shown", count(parts.len(), "part")),
+            )
         }
         ProjectAction::Hide {
             project: path,
@@ -2303,7 +2310,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             for &part in &parts {
                 project.parts[part].visible = false;
             }
-            (path, project, format!("{} parts hidden", parts.len()))
+            (
+                path,
+                project,
+                format!("{} hidden", count(parts.len(), "part")),
+            )
         }
         ProjectAction::Remove {
             project: path,
@@ -2329,9 +2340,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             for part in find_parts(&parts, &project)? {
                 surfaces[part] = project.restore_part(part)?;
                 restored.push(format!(
-                    "'{}' ({} triangles)",
+                    "'{}' ({})",
                     project.parts[part].name,
-                    surfaces[part].mesh.triangles.len()
+                    count(surfaces[part].mesh.triangles.len(), "triangle")
                 ));
             }
             project.write_geometry(&path, &surfaces).map_err(context)?;
@@ -2360,8 +2371,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     .remove_faces(part, &surfaces[part], &faces)
                     .map_err(context)?;
                 removed.push(format!(
-                    "{} faces of '{}'",
-                    faces.len(),
+                    "{} of '{}'",
+                    count(faces.len(), "face"),
                     project.parts[part].name
                 ));
             }
@@ -2400,8 +2411,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     CutPart::Untouched => {}
                     CutPart::Cut(left) => {
                         cut.push(format!(
-                            "'{name}' ({} triangles left)",
-                            left.mesh.triangles.len()
+                            "'{name}' ({} left)",
+                            count(left.mesh.triangles.len(), "triangle")
                         ));
                         surfaces[part] = left;
                     }
@@ -2531,8 +2542,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let skipped = match line.skipped {
                 0 => String::new(),
                 n => format!(
-                    "; {n} stretches of it were left out, where the surface does not go on \
-                     under the line"
+                    "; {} of it {} left out, where the surface does not go on under the line",
+                    count(n, "stretch"),
+                    words::noun(n, "was")
                 ),
             };
             // Every line as its points, the lines apart.
@@ -2550,8 +2562,8 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         n => format!("{n} lines"),
                     };
                     let done = format!(
-                        "scored {lines} into '{name}' ({} triangles): {numbers}{skipped}",
-                        surface.mesh.triangles.len(),
+                        "scored {lines} into '{name}' ({}): {numbers}{skipped}",
+                        count(surface.mesh.triangles.len(), "triangle"),
                     );
                     surfaces[part] = surface;
                     done
@@ -2635,10 +2647,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 .close_borders(&surfaces, &assembly, &chosen, name.as_deref())
                 .map_err(context)?;
             let mut done = format!(
-                "closed {} borders with part '{}' ({} triangles)",
-                chosen.len(),
+                "closed {} with part '{}' ({})",
+                count(chosen.len(), "border"),
                 project.parts[closed.cap].name,
-                closed.surface.mesh.triangles.len()
+                count(closed.surface.mesh.triangles.len(), "triangle")
             );
             if !closed.turned.is_empty() {
                 let names: Vec<String> = closed
@@ -2670,9 +2682,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let mesh = assembly.part_mesh(at);
             write_surface_with(&output, &mesh, None, encoding(ascii))?;
             let written = format!(
-                "part '{}' ({} triangles)",
+                "part '{}' ({})",
                 project.parts[at].name,
-                mesh.triangles.len()
+                count(mesh.triangles.len(), "triangle")
             );
             println!("wrote {}: {written}", output.display());
             return Ok(());
@@ -2705,7 +2717,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 count += ridges.len();
                 project.set_ridges(part, &surfaces[part].mesh, ridges)?;
             }
-            let done = format!("detected {count} ridges on {} parts", parts.len());
+            let done = format!(
+                "detected {} on {}",
+                words::count(count, "ridge"),
+                words::count(parts.len(), "part")
+            );
             (path, project, done)
         }
         ProjectAction::AddRidge {
@@ -2773,9 +2789,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             project.take_ridges(&assembly, &ridges)?;
             let done = format!(
-                "added a line through {} points; {} ridges, was {before}",
-                line.len(),
-                ridges.len()
+                "added a line through {}; {}, was {before}",
+                count(line.len(), "point"),
+                count(ridges.len(), "ridge")
             );
             (path, project, done)
         }
@@ -2790,12 +2806,14 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let before = ridges.len();
             let stay = ridges.remove(&assembly.mesh, &ridge, join_angle, &assembly.bounds);
             project.take_ridges(&assembly, &ridges)?;
-            let mut done = format!("{} ridges, was {before}", ridges.len());
+            let mut done = format!("{}, was {before}", count(ridges.len(), "ridge"));
             if stay > 0 {
                 // ADR 0019.
                 done.push_str(&format!(
-                    "; {stay} of those to remove stay where they run along the border of a \
-                     part, which always has a ridge"
+                    "; {stay} of those to remove {} where {} along the border of a part, \
+                     which always has a ridge",
+                    if stay == 1 { "stays" } else { "stay" },
+                    if stay == 1 { "it runs" } else { "they run" }
                 ));
             }
             (path, project, done)
@@ -2869,11 +2887,11 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     done.push(match setting {
                         Some(x) => format!(
                             "ridge {} {side} (patch {patch}): first height {}, growth {}, \
-                             at most {} layers, {} thick",
+                             at most {}, {} thick",
                             line.id,
                             x.first_height,
                             x.growth,
-                            x.layers,
+                            count(x.layers as usize, "layer"),
                             x.total()
                         ),
                         None => format!("ridge {} {side} (patch {patch}): no layers", line.id),
@@ -2907,7 +2925,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 ridges.set_fan(r, fan);
                 let id = ridges.lines()[r].id;
                 done.push(match fan {
-                    Some(parts) => format!("ridge {id}: a fan of {parts} parts"),
+                    Some(parts) => {
+                        format!("ridge {id}: a fan of {}", count(parts as usize, "part"))
+                    }
                     None => format!("ridge {id}: no fan"),
                 });
             }
@@ -2969,8 +2989,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 let name = &project.parts[part].name;
                 done.push(match setting {
                     Some(s) => format!(
-                        "patch {at} ({name}:{triangle}): {} layers from {}, growing by {}",
-                        s.layers, s.first_height, s.growth
+                        "patch {at} ({name}:{triangle}): {} from {}, growing by {}",
+                        count(s.layers as usize, "layer"),
+                        s.first_height,
+                        s.growth
                     ),
                     None => format!("patch {at} ({name}:{triangle}): no layers"),
                 });
@@ -3218,7 +3240,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 }
             }
             project.take_ridges(&assembly, &ridges)?;
-            let mut done = format!("set the sizes; {} ridges changed", ridge.len());
+            let mut done = format!("set the sizes; {} changed", count(ridge.len(), "ridge"));
             match curved.filter(|_| !part.is_empty()) {
                 Some(true) => done += "; the parts' surface mesh goes onto their curved surface",
                 Some(false) => done += "; the parts' surface mesh stays on their flat triangles",
@@ -3531,8 +3553,11 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
     for patch in &r.patches {
         if let Some(l) = &patch.layers {
             println!(
-                "patch {} has {} layers of the volume mesh, from {}, growing by {}",
-                patch.id, l.layers, l.first_height, l.growth
+                "patch {} has {} of the volume mesh, from {}, growing by {}",
+                patch.id,
+                count(l.layers as usize, "layer"),
+                l.first_height,
+                l.growth
             );
         }
     }

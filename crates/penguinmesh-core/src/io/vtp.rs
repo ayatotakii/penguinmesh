@@ -44,9 +44,9 @@ pub fn read_vtp(bytes: &[u8]) -> Result<(TriMesh, Quads), Error> {
         };
         if piece.points.checked_mul(3) != Some(coordinates.len()) {
             return Err(bad(format!(
-                "a piece of {} points has {} coordinates",
-                piece.points,
-                coordinates.len()
+                "a piece of {} has {}",
+                crate::words::count(piece.points, "point"),
+                crate::words::count(coordinates.len(), "coordinate")
             )));
         }
         points.extend(coordinates.as_chunks::<3>().0);
@@ -59,8 +59,8 @@ pub fn read_vtp(bytes: &[u8]) -> Result<(TriMesh, Quads), Error> {
                 4 => CellKind::Quad,
                 corners => {
                     return Err(bad(format!(
-                        "a polygon of {corners} points is not read (only triangles and \
-                         quadrilaterals are)"
+                        "a polygon of {} is not read (only triangles and quadrilaterals are)",
+                        crate::words::count(corners, "point")
                     )));
                 }
             };
@@ -69,8 +69,8 @@ pub fn read_vtp(bytes: &[u8]) -> Result<(TriMesh, Quads), Error> {
         for strip in encoding.cells(&piece.strips, "Strips", piece.points, first)? {
             if strip.len() < 3 {
                 return Err(bad(format!(
-                    "a triangle strip of {} points has no triangle",
-                    strip.len()
+                    "a triangle strip of {} has no triangle",
+                    crate::words::count(strip.len(), "point")
                 )));
             }
             // Every second triangle of a strip goes round the other way
@@ -372,17 +372,17 @@ impl Encoding<'_> {
         }
         let (Some(connectivity), Some(offsets)) = (&cells.connectivity, &cells.offsets) else {
             return Err(bad(format!(
-                "{name} has {} cells without connectivity and offsets",
-                cells.count
+                "{name} has {} without connectivity and offsets",
+                crate::words::count(cells.count, "cell")
             )));
         };
         let connectivity = self.counts(connectivity)?;
         let offsets = self.counts(offsets)?;
         if offsets.len() != cells.count {
             return Err(bad(format!(
-                "{name} has {} offsets for {} cells",
-                offsets.len(),
-                cells.count
+                "{name} has {} for {}",
+                crate::words::count(offsets.len(), "offset"),
+                crate::words::count(cells.count, "cell")
             )));
         }
         let mut lists = Vec::with_capacity(offsets.len());

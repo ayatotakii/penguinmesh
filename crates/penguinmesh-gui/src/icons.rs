@@ -18,14 +18,46 @@ pub enum Icon {
     VolumeMesh,
 }
 
-/// Whether a mesh is there, and whether it still belongs to what it was
-/// made from.
+/// Whether a mesh is there, whether it still belongs to what it was made
+/// from, and whether it has the properties it must have. The dot of a mesh
+/// tells it in the same colors wherever it is: in the bar of the steps, in
+/// the outliner and beside its Result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshState {
     None,
     Generating,
     UpToDate,
     OutOfDate,
+    /// It does not have the required properties. It can be looked at and
+    /// used all the same.
+    Fails,
+}
+
+/// The colors of the dots of [`MeshState`].
+pub const GREEN: Color32 = Color32::from_rgb(89, 179, 106);
+pub const AMBER: Color32 = Color32::from_rgb(217, 151, 58);
+pub const RED: Color32 = Color32::from_rgb(220, 76, 70);
+
+impl MeshState {
+    /// What the dot tells of a mesh, when pointed at.
+    pub fn hint(self) -> &'static str {
+        match self {
+            MeshState::None => "Not generated yet.",
+            MeshState::Generating => "Being generated.",
+            MeshState::UpToDate => {
+                "Green: made from the settings as they are now, and it has the required \
+                 properties. That says nothing of its quality: the numbers of its Result tell \
+                 that."
+            }
+            MeshState::OutOfDate => {
+                "Out of date: what it was made from has changed since. Generate it again."
+            }
+            MeshState::Fails => {
+                "Red: it does not have the required properties; Messages tells which. It can \
+                 be looked at and exported all the same."
+            }
+        }
+    }
 }
 
 const SIZE: Vec2 = Vec2::new(18.0, 16.0);
@@ -392,7 +424,7 @@ pub fn warning(ui: &mut Ui) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
     let c = rect.center();
     let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
-    let amber = Color32::from_rgb(217, 151, 58);
+    let amber = AMBER;
     let painter = ui.painter();
     painter.add(egui::Shape::closed_line(
         vec![at(0.0, -5.5), at(6.0, 5.0), at(-6.0, 5.0)],
@@ -409,7 +441,7 @@ pub fn error(ui: &mut Ui) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
     let c = rect.center();
     let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
-    let red = Color32::from_rgb(220, 76, 70);
+    let red = RED;
     let painter = ui.painter();
     painter.circle_stroke(c, 6.0, Stroke::new(1.3, red));
     painter.line_segment([at(0.0, -3.4), at(0.0, 1.0)], Stroke::new(1.4, red));
@@ -432,37 +464,71 @@ pub fn curved(ui: &mut Ui) -> Response {
     response
 }
 
-/// A dot that tells the state of a mesh.
+/// A dot that tells the state of a mesh. The caller tells what it means
+/// when pointed at (see [`MeshState::hint`]).
 pub fn state_dot(ui: &mut Ui, state: MeshState) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::hover());
     let c = rect.center();
     let painter = ui.painter();
-    let (green, amber) = (
-        Color32::from_rgb(89, 179, 106),
-        Color32::from_rgb(217, 151, 58),
-    );
     match state {
         MeshState::None => {
             painter.circle_stroke(c, 3.6, Stroke::new(1.1, ui.visuals().weak_text_color()));
         }
         MeshState::Generating => {
-            painter.circle_stroke(c, 3.6, Stroke::new(1.4, green));
+            painter.circle_stroke(c, 3.6, Stroke::new(1.4, GREEN));
         }
         MeshState::UpToDate => {
-            painter.circle_filled(c, 4.0, green);
+            painter.circle_filled(c, 4.0, GREEN);
         }
         MeshState::OutOfDate => {
-            painter.circle_filled(c, 4.0, amber);
+            painter.circle_filled(c, 4.0, AMBER);
+        }
+        MeshState::Fails => {
+            painter.circle_filled(c, 4.0, RED);
         }
     }
-    response.on_hover_text(match state {
-        MeshState::None => "Not generated yet.",
-        MeshState::Generating => "Being generated.",
-        MeshState::UpToDate => "Made from the settings as they are now.",
-        MeshState::OutOfDate => {
-            "Out of date: what it was made from has changed since. Generate it again."
-        }
-    })
+    response
+}
+
+/// The mark of a ridge with layers along it on the surface: the ridge,
+/// thick, with two rows of thin quadrilaterals along it.
+pub fn ridge_layers_mark(ui: &mut Ui, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let painter = ui.painter();
+    painter.line_segment([at(-6.0, 5.0), at(6.0, 5.0)], Stroke::new(2.2, color));
+    for y in [1.0, -2.5] {
+        painter.line_segment([at(-6.0, y), at(6.0, y)], Stroke::new(1.0, color));
+    }
+    for x in [-6.0, -2.0, 2.0, 6.0] {
+        painter.line_segment([at(x, 5.0), at(x, -2.5)], Stroke::new(0.8, color));
+    }
+    response
+}
+
+/// The mark of a patch with volume layers on it: a stack of
+/// slabs, as prisms stand on its faces.
+pub fn volume_layers_mark(ui: &mut Ui, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let at = |x: f32, y: f32| Pos2::new(c.x + x, c.y + y);
+    let painter = ui.painter();
+    for (k, y) in [5.0, 1.5, -2.0].into_iter().enumerate() {
+        let slab = vec![at(-6.5, y), at(2.5, y), at(6.5, y - 3.0), at(-2.5, y - 3.0)];
+        let fill = color.gamma_multiply(0.25 + 0.25 * k as f32);
+        painter.add(Shape::convex_polygon(slab.clone(), fill, Stroke::NONE));
+        painter.add(Shape::closed_line(slab, Stroke::new(1.0, color)));
+    }
+    response
+}
+
+/// A small square in the color of a patch, as the view draws it with
+/// Color by patch.
+pub fn swatch(ui: &mut Ui, color: Color32, sense: Sense) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), sense);
+    ui.painter().rect_filled(rect, 2.0, color);
+    response
 }
 
 /// A button with an arrow that turns back (undo) or forward (redo).
@@ -565,9 +631,12 @@ pub fn step(
     // The state of its mesh.
     if let Some(state) = state {
         let at = Pos2::new(rect.right() - 14.0, rect.center().y);
-        let (green, amber) = (
+        // Lighter than in the outliner, to stand out on the fill of the
+        // step that is open.
+        let (green, amber, red) = (
             Color32::from_rgb(120, 214, 140),
             Color32::from_rgb(236, 170, 76),
+            Color32::from_rgb(244, 98, 90),
         );
         match state {
             MeshState::None => {
@@ -581,6 +650,12 @@ pub fn step(
             }
             MeshState::OutOfDate => {
                 painter.circle_filled(at, 3.8, amber);
+            }
+            MeshState::Fails => {
+                // Ringed in white, so that red stands out on the blue of
+                // the step that is open.
+                painter.circle_filled(at, 4.6, Color32::WHITE);
+                painter.circle_filled(at, 3.8, red);
             }
         }
     }

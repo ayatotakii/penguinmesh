@@ -213,7 +213,7 @@ pub fn query(document: &Document, what: &str, ids: Option<&[u64]>) -> Result<Val
                 .report(&|patch| document.patch_name(patch as usize))),
             (None, Some(problem)) => Err(format!("the layers could not be made: {problem}")),
             (None, None) => Err(
-                "there are no layers of the volume mesh: none are set on a patch, or there is \
+                "there are no volume layers: none are set on a patch, or there is \
                  no surface mesh that is up to date to make them on"
                     .into(),
             ),

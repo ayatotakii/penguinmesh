@@ -16,6 +16,7 @@ use super::pyramids::{fill_with_quads_watched, triangle_sides};
 use super::quality::tet_volume;
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::surface::{Face, LayerSetting, MOST_PLACES, Quads, SurfaceMesh, intersecting_triangles};
+use crate::words::{count, noun};
 use crate::{Error, TriMesh};
 
 /// `ε_t` (layers 8.9): the tilts are found when no residual of their
@@ -369,12 +370,12 @@ impl LayerDefects {
         for band in &self.missing_bands {
             lines.push(format!(
                 "{} must have layers on the surface along {} (first height {}, growth {}, \
-                 {} layers or more) for the layers of {}: {}",
+                 {} or more) for the layers of {}: {}",
                 patch(band.patch),
                 band.ridge_name(),
                 band.setting.first_height,
                 band.setting.growth,
-                band.setting.layers,
+                count(band.setting.layers as usize, "layer"),
                 patch(band.for_patch),
                 band.why
             ));
@@ -388,11 +389,17 @@ impl LayerDefects {
         }
         let at = |v: u32| points[v as usize];
         if let Some(&v) = self.no_curve.first() {
+            let n = self.no_curve.len();
+            let (them, theirs) = if n == 1 {
+                ("it", "its curve")
+            } else {
+                ("them", "theirs")
+            };
             lines.push(format!(
-                "{} points have no growth curve: no direction is seen from all the faces \
-                 around them, or the patches around them decide theirs differently (first: \
-                 at {:?})",
-                self.no_curve.len(),
+                "{} {} no growth curve: no direction is seen from all the faces around {them}, \
+                 or the patches around {them} decide {theirs} differently (first: at {:?})",
+                count(n, "point"),
+                noun(n, "has"),
                 at(v)
             ));
         }
@@ -402,24 +409,30 @@ impl LayerDefects {
                 None => String::new(),
             };
             lines.push(format!(
-                "{} elements are turned inside out: the layers are too thick for the shape \
-                 there, or for the edges of the surface{first}",
-                self.turned.len()
+                "{} {} turned inside out: the layers are too thick for the shape there, or for \
+                 the edges of the surface{first}",
+                count(self.turned.len(), "element"),
+                noun(self.turned.len(), "is")
             ));
         }
         if let Some(side) = self.open_sides.first() {
             lines.push(format!(
-                "{} sides of the layers are open: neither shared nor on the surface (first: \
-                 at {:?})",
-                self.open_sides.len(),
+                "{} of the layers {} open: neither shared nor on the surface (first: at {:?})",
+                count(self.open_sides.len(), "side"),
+                noun(self.open_sides.len(), "is"),
                 at(side[0])
             ));
         }
         if let Some(pair) = self.cuts.first() {
             lines.push(format!(
-                "the layers cut each other or the surface: {} pairs of faces pass through \
-                 each other (first: at {:?}); there is no room for layers this thick there",
-                self.cuts.len(),
+                "the layers cut each other or the surface: {} of faces {} through each other \
+                 (first: at {:?}); there is no room for layers this thick there",
+                count(self.cuts.len(), "pair"),
+                if self.cuts.len() == 1 {
+                    "passes"
+                } else {
+                    "pass"
+                },
                 at(pair[0][0])
             ));
         }
@@ -2797,10 +2810,10 @@ pub fn make_layers_watched(
         Some(&built.top_faces),
     );
     let not_closed = if outer.wrong > 0 {
-        Some(format!(
-            "{} faces belong to more elements than they can",
-            outer.wrong
-        ))
+        Some(match outer.wrong {
+            1 => "1 face belongs to more elements than it can".to_string(),
+            n => format!("{n} faces belong to more elements than they can"),
+        })
     } else {
         check_input(&outer.mesh).err().map(|e| e.to_string())
     };

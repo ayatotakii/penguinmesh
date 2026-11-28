@@ -12,6 +12,7 @@ use robust::{Coord, orient2d};
 use crate::bvh::Bvh;
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::quality::{quad_corners_positive, quad_quality};
+use crate::words::{count, noun};
 
 use super::working_mesh::{EdgeKey, key};
 
@@ -131,9 +132,10 @@ pub(super) fn structured_grid(
     let invalid = grid.cells.iter().filter(|cell| !grid.valid(cell)).count();
     if invalid > 0 {
         return Err(fail(format!(
-            "{invalid} of its {} quadrilaterals have a corner that is not convex, \
-             even after smoothing; a ridge along the fold of the surface there may help",
-            grid.cells.len()
+            "{invalid} of its {} {} a corner that is not convex, even after smoothing; a ridge \
+             along the fold of the surface there may help",
+            count(grid.cells.len(), "quadrilateral"),
+            noun(invalid, "has")
         )));
     }
     Ok(grid.finish())
@@ -274,7 +276,7 @@ fn border_loop(input: &Input) -> Result<Border, String> {
         return Err(format!(
             "its border is {loops} loops with {} in all ({}), as for a patch with a hole; \
              a structured grid needs a border of one loop of exactly four ridges",
-            count_of(ridges.len()),
+            count(ridges.len(), "ridge"),
             ridge_names(&ridges)
         ));
     }
@@ -287,15 +289,6 @@ fn border_loop(input: &Input) -> Result<Border, String> {
         points: border,
         inner,
     })
-}
-
-/// `1 ridge`, `5 ridges`.
-fn count_of(ridges: usize) -> String {
-    if ridges == 1 {
-        "1 ridge".to_string()
-    } else {
-        format!("{ridges} ridges")
-    }
 }
 
 /// A side of the grid: one ridge of the border, or the outer edge of the
@@ -338,7 +331,7 @@ fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
         return Err(format!(
             "its border has {} ({}), and a structured grid needs a border of exactly four \
              ridges, one for each side{}",
-            count_of(ids.len()),
+            count(ids.len(), "ridge"),
             ridge_names(&sorted),
             if ids.len() > 4 {
                 "; a side divided into several ridges, as where a ridge of a neighboring \
@@ -389,9 +382,10 @@ fn check_sides(sides: &[Side; 4]) -> Result<(), String> {
         let (m, n) = (segments(a), segments(b));
         if m != n {
             problems.push(format!(
-                "{} has {m} segments and the opposite {} has {n}; \
+                "{} has {} and the opposite {} has {n}; \
                  give both the same number, for example {m} or {n}",
                 sides[a].along,
+                count(m, "segment"),
                 match sides[b].along {
                     Along::Ridge(id) => format!("ridge {id}"),
                     layers => layers.to_string(),

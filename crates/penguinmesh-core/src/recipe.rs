@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::ridge::{Edge, RidgeGraph, RidgeSet};
+use crate::words::count;
 use crate::{Error, TriMesh};
 
 /// Version of the recipe file format written by this build.
@@ -156,9 +157,11 @@ fn check_size(expected: GeometrySize, mesh: &TriMesh) -> Result<(), Error> {
     let actual = GeometrySize::of(mesh);
     if actual != expected {
         return Err(Error::InvalidInput(format!(
-            "the recipe was made for a geometry with {} points and {} triangles, \
-             but this one has {} points and {} triangles",
-            expected.points, expected.triangles, actual.points, actual.triangles
+            "the recipe was made for a geometry with {} and {}, but this one has {} and {}",
+            count(expected.points, "point"),
+            count(expected.triangles, "triangle"),
+            count(actual.points, "point"),
+            count(actual.triangles, "triangle")
         )));
     }
     Ok(())

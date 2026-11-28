@@ -1469,7 +1469,7 @@ fn recover_with_points_on_surface(
             return Err(Error::Cancelled);
         }
         if splits.len() > most {
-            return Err(cannot(format!("{} edges", edges.len())));
+            return Err(cannot(crate::words::count(edges.len(), "edge")));
         }
         if let Some([a, b]) = edges.pop() {
             if !surface.has_edge(a, b)

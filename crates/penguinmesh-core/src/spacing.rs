@@ -262,9 +262,9 @@ pub fn distribute_points_by(
 ) -> Result<Vec<RidgePoints>, Error> {
     if sizes.len() != ridges.len() {
         return Err(Error::InvalidInput(format!(
-            "{} segment sizes for {} ridges",
-            sizes.len(),
-            ridges.len()
+            "{} for {}",
+            crate::words::count(sizes.len(), "segment size"),
+            crate::words::count(ridges.len(), "ridge")
         )));
     }
     if let Some(size) = sizes

@@ -426,7 +426,8 @@ fn ridge_commands_edit_the_project_step_by_step() {
         "--through",
         "0,1,2",
     ]);
-    assert!(text.contains("1 ridges, was 0"), "{text}");
+    // One ridge is named in the singular.
+    assert!(text.contains("; 1 ridge, was 0"), "{text}");
 
     // Ridges keep their numbers: 0 and 3 are gone, 5 is still 5, and it
     // can be named and then referred to by name.

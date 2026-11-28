@@ -72,7 +72,7 @@ pub struct GeneratedVolume {
     pub scene: Scene,
 }
 
-/// The layers of the volume mesh as the settings make them from the
+/// The volume layers as the settings make them from the
 /// generated surface mesh, before the rest is filled (theory: layers 8.1).
 pub struct GeneratedLayers {
     pub layers: Layers,
@@ -102,7 +102,7 @@ impl Drop for LayersJob {
     }
 }
 
-/// The layers of the volume mesh on the patches of one part.
+/// The volume layers on the patches of one part.
 pub struct PartLayers {
     /// The name of the part, which tells how they are shown (see
     /// [`Document::layer_view`]).
@@ -208,7 +208,7 @@ impl PartialEq for State {
 }
 
 /// Whether two states make the same surface mesh: whether they differ in
-/// nothing but the layers of the volume mesh on the patches.
+/// nothing but the volume layers on the patches.
 fn same_for_surface(a: &State, b: &State) -> bool {
     let without = |state: &State| state.project.without_volume_layers();
     same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
@@ -225,6 +225,17 @@ struct ClosedBorders {
 
 fn same_surfaces(a: &[Arc<PartSurface>], b: &[Arc<PartSurface>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+/// The name of a way to make the faces of a patch, as the window names
+/// it.
+pub fn method_label(method: PatchMethod) -> &'static str {
+    match method {
+        PatchMethod::Triangles => "Triangles",
+        PatchMethod::StructuredQuads => "Quad grid",
+        PatchMethod::QuadDominant => "Quad dominant",
+        PatchMethod::Keep => "Keep",
+    }
 }
 
 /// The faintest a part can be drawn; hiding it is for less.
@@ -330,18 +341,18 @@ pub struct Document {
     /// dropped with the surface mesh.
     pub volume: Option<GeneratedVolume>,
     volume_job: Option<VolumeJob>,
-    /// The layers of the volume mesh as they are set now, made whenever
+    /// The volume layers as they are set now, made whenever
     /// their settings or the surface mesh change. While new ones are being
     /// made, the ones before stay to look at.
     pub layers: Option<GeneratedLayers>,
     /// Why no layers can be made as they are set, if none can.
     pub layers_problem: Option<String>,
     layers_job: Option<LayersJob>,
-    /// The surface mesh, whole, with the layers of the volume mesh on it,
+    /// The surface mesh, whole, with the volume layers on it,
     /// which are cut open as the volume mesh is: what the Volume step
     /// shows before the rest is filled.
     cut_surface: Option<Scene>,
-    /// The layers of the volume mesh alone, cut open.
+    /// The volume layers alone, cut open.
     layer_cells: Option<Scene>,
     /// What those two are put together from.
     layer_pictures: Option<LayerPictures>,
@@ -362,11 +373,36 @@ pub struct Document {
     pub view: Option<SavedView>,
     /// Where what is done is written down (ADR 0010).
     pub journal: Journal,
-    undo: Vec<State>,
-    redo: Vec<State>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// What the last edit changed, if it was a setting that is dragged:
     /// further changes of the same setting join it as one undo step.
     dragging: Option<Setting>,
+    /// The name of what is being done, for the undo step it makes: set
+    /// when the action is written to the log.
+    doing: Option<String>,
+    /// The project as it was opened or last saved, and the sizes of the
+    /// meshes with it: what tells whether there are changes to save.
+    saved: (State, MeshSizes),
+}
+
+/// A step that Undo takes back, or Redo does again: the state on the
+/// other side of it, and what was done, in words.
+struct Step {
+    state: State,
+    name: String,
+}
+
+/// The settings of the meshes that are saved with the project, besides
+/// the state that undo restores.
+#[derive(Clone, Copy, PartialEq)]
+struct MeshSizes {
+    surface_max_size: f64,
+    surface_growth: f64,
+    quad_threshold: f64,
+    volume_max_size: Option<f64>,
+    volume_growth: f64,
+    volume_cubes: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -375,7 +411,7 @@ enum Setting {
     Rule,
     /// The layers along ridges.
     Layers,
-    /// The layers of the volume mesh on patches.
+    /// The volume layers on patches.
     PatchLayers,
     /// The fans along ridges.
     Fans,
@@ -517,7 +553,23 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             dragging: None,
+            doing: None,
+            saved: (
+                State {
+                    project: Project::new(),
+                    surfaces: Vec::new(),
+                },
+                MeshSizes {
+                    surface_max_size: document_max_size,
+                    surface_growth: document_growth,
+                    quad_threshold,
+                    volume_max_size,
+                    volume_growth,
+                    volume_cubes,
+                },
+            ),
         };
+        document.saved.0 = document.state.clone();
         // The segment size is checked here once; later it is checked wherever it is set.
         distribute_points(&document.assembly.mesh, &document.assembly.ridges, size)
             .map_err(|e| e.to_string())?;
@@ -615,7 +667,7 @@ impl Document {
         self.volume_stale = self.volume.is_some();
         self.job = None;
         self.volume_job = None;
-        // The layers of the volume mesh stand on the surface mesh.
+        // The volume layers stand on the surface mesh.
         self.layers = None;
         self.layers_problem = None;
         self.layers_job = None;
@@ -849,6 +901,7 @@ impl Document {
     /// Change the state. Returns whether anything changed; a change can be
     /// undone. Changes of the same `setting` in a row are one undo step.
     fn change(&mut self, setting: Option<Setting>, change: impl FnOnce(&mut State)) -> bool {
+        let name = self.doing.take().unwrap_or_else(|| "Change".to_string());
         let before = self.state.clone();
         change(&mut self.state);
         if self.state == before {
@@ -856,7 +909,13 @@ impl Document {
         }
         let same_surface = same_for_surface(&before, &self.state);
         if setting.is_none() || setting != self.dragging {
-            self.undo.push(before);
+            self.undo.push(Step {
+                state: before,
+                name,
+            });
+        } else if let Some(step) = self.undo.last_mut() {
+            // A setting that is dragged is named by where it ends.
+            step.name = name;
         }
         self.dragging = setting;
         self.redo.clear();
@@ -881,7 +940,7 @@ impl Document {
         }
     }
 
-    /// Make the layers of the volume mesh again, in the background, from
+    /// Make the volume layers again, in the background, from
     /// the surface mesh and their settings as they are now. Without a
     /// surface mesh that is up to date, or without layers set, there are
     /// none.
@@ -915,7 +974,7 @@ impl Document {
         });
     }
 
-    /// Whether the layers of the volume mesh are being made.
+    /// Whether the volume layers are being made.
     pub fn is_layering(&self) -> bool {
         self.layers_job.is_some()
     }
@@ -1170,7 +1229,7 @@ impl Document {
         }
     }
 
-    /// The parts that have layers of the volume mesh, in the order of the
+    /// The parts that have volume layers, in the order of the
     /// parts.
     pub fn layer_parts(&self) -> &[PartLayers] {
         self.layers.as_ref().map_or(&[], |layers| &layers.parts)
@@ -1316,7 +1375,7 @@ impl Document {
         }
     }
 
-    /// The layers on the surface that the layers of the volume mesh need
+    /// The layers on the surface that the volume layers need
     /// and do not have (theory: layers 8.2), each once.
     pub fn missing_bands(&self) -> Vec<&MissingBand> {
         let Some(layers) = &self.layers else {
@@ -1332,7 +1391,7 @@ impl Document {
             .collect()
     }
 
-    /// Set the layers on the surface that the layers of the volume mesh
+    /// Set the layers on the surface that the volume layers
     /// need and do not have, as one step that can be undone. The surface
     /// mesh is out of date after it. Returns how many sides of ridges
     /// were set.
@@ -1353,12 +1412,19 @@ impl Document {
         }
         for &(ridge, side, setting) in &wanted {
             let key = (self.ridges().lines()[ridge].id, side);
-            self.journal.setting(
+            self.log_setting(
                 &format!("layers {:?}", [key]),
                 &Action::RidgeLayers(vec![key], Some(setting)),
             );
         }
         self.dragging = None;
+        self.doing = Some(format!(
+            "Set the layers along {} that the volume layers need",
+            match wanted.len() {
+                1 => "1 side of a ridge".to_string(),
+                n => format!("{n} sides of ridges"),
+            }
+        ));
         self.change_ridges(None, |all| {
             for &(ridge, side, setting) in &wanted {
                 let mut layers = all.lines()[ridge].layers;
@@ -1377,7 +1443,7 @@ impl Document {
         Ok(wanted.len())
     }
 
-    /// The ridges that could have a fan for the layers of the volume mesh
+    /// The ridges that could have a fan for the volume layers
     /// and have none, with numbers of parts that fit (theory: layers 8.5).
     pub fn fan_candidates(&self) -> &[penguinmesh_core::volume::FanCandidate] {
         self.layers
@@ -1407,12 +1473,16 @@ impl Document {
             for ridge in self.ridges_at(ids)? {
                 wanted.push((ridge, parts));
             }
-            self.journal.setting(
+            self.log_setting(
                 &format!("fans {ids:?}"),
                 &Action::RidgeFans(ids.clone(), Some(parts)),
             );
         }
         self.dragging = None;
+        self.doing = Some(format!(
+            "Set fans along {}",
+            crate::words::count(wanted.len(), "ridge")
+        ));
         self.change_ridges(None, |all| {
             for &(ridge, parts) in &wanted {
                 all.set_fan(ridge, Some(parts));
@@ -1427,7 +1497,7 @@ impl Document {
     }
 
     /// Give ridges (by their place in the list) a fan of so many parts
-    /// for the layers of the volume mesh, or take their fans away.
+    /// for the volume layers, or take their fans away.
     pub fn set_fans(&mut self, ridges: &[usize], parts: Option<u32>) -> Result<(), String> {
         if parts == Some(0) {
             return Err("a fan has one part or more".into());
@@ -1436,8 +1506,7 @@ impl Document {
             .iter()
             .map(|&ridge| self.ridges().lines()[ridge].id)
             .collect();
-        self.journal
-            .setting(&format!("fans {ids:?}"), &Action::RidgeFans(ids, parts));
+        self.log_setting(&format!("fans {ids:?}"), &Action::RidgeFans(ids, parts));
         self.change_ridges(Some(Setting::Fans), |all| {
             for &ridge in ridges {
                 all.set_fan(ridge, parts);
@@ -1464,7 +1533,7 @@ impl Document {
     /// Start generating a surface mesh from the current ridges, in the
     /// background: large meshes take a while.
     pub fn start_surface(&mut self) {
-        self.journal.action(&Action::GenerateSurface {
+        self.log(&Action::GenerateSurface {
             max_size: self.surface_max_size,
             growth: self.surface_growth,
             quad_threshold: self.quad_threshold,
@@ -1557,7 +1626,7 @@ impl Document {
     /// Stop generating the surface mesh.
     pub fn cancel_surface(&mut self) {
         if self.job.is_some() {
-            self.journal.action(&Action::CancelSurface);
+            self.log(&Action::CancelSurface);
         }
         self.job = None; // dropping the job asks it to stop
     }
@@ -1627,7 +1696,7 @@ impl Document {
     /// Start generating a volume mesh from the generated surface mesh, in
     /// the background.
     pub fn start_volume(&mut self) -> Result<(), String> {
-        self.journal.action(&Action::GenerateVolume {
+        self.log(&Action::GenerateVolume {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
             cubes: self.volume_cubes,
@@ -1722,7 +1791,7 @@ impl Document {
     /// Stop generating the volume mesh.
     pub fn cancel_volume(&mut self) {
         if self.volume_job.is_some() {
-            self.journal.action(&Action::CancelVolume);
+            self.log(&Action::CancelVolume);
         }
         self.volume_job = None; // dropping the job asks it to stop
     }
@@ -1848,8 +1917,7 @@ impl Document {
     /// except on locked ridges.
     pub fn set_segment_size(&mut self, size: f64) {
         if size.is_finite() && size > 0.0 {
-            self.journal
-                .setting("segment size", &Action::SegmentSize(size));
+            self.log_setting("segment size", &Action::SegmentSize(size));
             self.change(Some(Setting::Size), |state| {
                 state.project.segment_size = Some(size);
                 for part in &mut state.project.parts {
@@ -2085,6 +2153,173 @@ impl Document {
         Ok(())
     }
 
+    /// Write an action to the log, and keep its name for the undo step
+    /// that it makes.
+    fn log(&mut self, action: &Action) {
+        self.doing = Some(self.step_name(action));
+        self.journal.action(action);
+    }
+
+    /// As [`Document::log`], for a setting that may be dragged (see
+    /// [`Journal::setting`]).
+    fn log_setting(&mut self, key: &str, action: &Action) {
+        self.doing = Some(self.step_name(action));
+        self.journal.setting(key, action);
+    }
+
+    /// What an action does, in words, as Undo and Redo name the step it
+    /// makes: "Set layers along ridge 12".
+    pub fn step_name(&self, action: &Action) -> String {
+        use crate::words::{count, number, numbered};
+        use Action::*;
+        let part = |part: &usize| match self.state.project.parts.get(*part) {
+            Some(part) => format!("part '{}'", part.name),
+            None => format!("part {part}"),
+        };
+        let patches = |keys: &[(usize, u32)]| {
+            let numbers: Vec<usize> = keys
+                .iter()
+                .filter_map(|&(part, triangle)| self.patch_of_key(part, triangle))
+                .collect();
+            numbered("patch", &numbers, 4)
+        };
+        let ridges = |ids: &[u32]| numbered("ridge", ids, 4);
+        let file = |path: &PathBuf| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            )
+        };
+        match action {
+            Open(path) => format!("Open {}", file(path)),
+            Import { files, .. } => {
+                let names: Vec<String> = files.iter().map(file).collect();
+                format!("Import {}", names.join(", "))
+            }
+            AddShape(Source::Box { .. }) => "Add a box".into(),
+            AddShape(Source::Sphere { .. }) => "Add a sphere".into(),
+            AddShape(Source::Imported { from, .. }) => format!("Import {}", file(from)),
+            SetShape(at, Source::Imported { .. }) => format!("Read {} from another file", part(at)),
+            SetShape(at, _) => format!("Change the size of {}", part(at)),
+            RemovePart(at) => format!("Remove {}", part(at)),
+            RestorePart(at) => format!("Restore {} from its file", part(at)),
+            RenamePart(at, name) => format!("Rename {} to '{name}'", part(at)),
+            PartMeshSize(at, Some(size)) => {
+                format!("Set the mesh size of {} to {}", part(at), number(*size))
+            }
+            PartMeshSize(at, None) => format!("Remove the mesh size of {}", part(at)),
+            PartCurved(at, true) => format!("Fit {} to a smooth surface", part(at)),
+            PartCurved(at, false) => format!("Keep {} on its flat triangles", part(at)),
+            PatchesCurved(keys, true) => format!("Fit {} to a smooth surface", patches(keys)),
+            PatchesCurved(keys, false) => {
+                format!("Keep {} on the flat triangles", patches(keys))
+            }
+            LayerEnd { patch, .. } => format!(
+                "Set how the layers end at a corner of {}",
+                patches(std::slice::from_ref(patch))
+            ),
+            PartVisible(at, true) => format!("Show {}", part(at)),
+            PartVisible(at, false) => format!("Hide {}", part(at)),
+            PartOpacity(at, _) => format!("Set the opacity of {}", part(at)),
+            PartTransform(at, _) => format!("Place {}", part(at)),
+            DuplicatePart(at) => format!("Duplicate {}", part(at)),
+            SetPatchMethod {
+                part,
+                triangle,
+                method,
+            } => format!(
+                "Set {} to {}",
+                patches(&[(*part, *triangle)]),
+                method_label(*method).to_lowercase()
+            ),
+            SetPatchMethods {
+                patches: keys,
+                method,
+            } => {
+                format!(
+                    "Set {} to {}",
+                    patches(keys),
+                    method_label(*method).to_lowercase()
+                )
+            }
+            PatchLayers(keys, Some(_)) => {
+                format!("Set the volume layers on {}", patches(keys))
+            }
+            PatchLayers(keys, None) => {
+                format!("Remove the volume layers on {}", patches(keys))
+            }
+            RemoveConnectedFaces(_) => "Remove faces".into(),
+            Cut { axis, at, .. } => {
+                format!(
+                    "Cut the parts at {} = {}",
+                    ["x", "y", "z"][axis % 3],
+                    number(*at)
+                )
+            }
+            Knife { part: at, .. } => format!("Cut a line into {}", part(at)),
+            FillBorders(numbers) if numbers.is_empty() => {
+                "Close all borders that lie in planes".into()
+            }
+            FillBorders(numbers) => format!("Close {}", numbered("border", numbers, 4)),
+            SegmentSize(size) => format!("Set the size for all ridges to {}", number(*size)),
+            RidgeSegments(ids, segments) => {
+                format!(
+                    "Give {} {}",
+                    ridges(ids),
+                    count(*segments as usize, "segment")
+                )
+            }
+            RidgeSize(ids, size) => {
+                format!(
+                    "Set the segment size of {} to {}",
+                    ridges(ids),
+                    number(*size)
+                )
+            }
+            RidgeGrowth(ids, ratio) => {
+                format!("Set last / first of {} to {}", ridges(ids), number(*ratio))
+            }
+            ResetRidges(ids) => format!("Reset the segments of {}", ridges(ids)),
+            LockRidges(ids, true) => format!("Lock {}", ridges(ids)),
+            LockRidges(ids, false) => format!("Unlock {}", ridges(ids)),
+            CurveRidges(ids, true) => format!("Fit {} to a smooth curve", ridges(ids)),
+            CurveRidges(ids, false) => format!("Keep {} straight", ridges(ids)),
+            NameRidge(id, name) if name.is_empty() => format!("Remove the name of ridge {id}"),
+            NameRidge(id, name) => format!("Name ridge {id} '{name}'"),
+            RidgeLayers(sides, setting) => {
+                let mut ids: Vec<u32> = sides.iter().map(|&(ridge, _)| ridge).collect();
+                ids.dedup();
+                match setting {
+                    Some(_) => format!("Set layers along {}", ridges(&ids)),
+                    None => format!("Remove the layers along {}", ridges(&ids)),
+                }
+            }
+            RidgeFans(ids, Some(parts)) => format!(
+                "Set a fan of {} along {}",
+                count(*parts as usize, "part"),
+                ridges(ids)
+            ),
+            RidgeFans(ids, None) => format!("Remove the fan along {}", ridges(ids)),
+            AlignLayers(ids) => format!("Align the layers that meet those of {}", ridges(ids)),
+            Detect { feature_angle, .. } => {
+                format!("Detect ridges at {}°", number(*feature_angle))
+            }
+            ClearRidges => "Remove all ridges".into(),
+            DeleteRidges { ridges: ids, .. } => format!("Delete {}", ridges(ids)),
+            AddRidge(points) => format!("Add a ridge through {}", count(points.len(), "point")),
+            Undo => "Undo".into(),
+            Redo => "Redo".into(),
+            GenerateSurface { .. } => "Generate the surface mesh".into(),
+            CancelSurface => "Cancel the surface mesh".into(),
+            GenerateVolume { .. } => "Generate the volume mesh".into(),
+            CancelVolume => "Cancel the volume mesh".into(),
+            Save(path) => format!("Save {}", file(path)),
+            ExportSurface(path) | ExportVolume(path) | ExportPart(_, path) => {
+                format!("Export {}", file(path))
+            }
+        }
+    }
+
     /// Say that a setting is no longer being dragged: its next change is a
     /// new undo step.
     pub fn end_drag(&mut self) {
@@ -2100,8 +2335,7 @@ impl Document {
     /// Set whether ridges become curves through their points, on which
     /// their grid points are put, or stay the lines of edges they are.
     pub fn set_ridges_curved(&mut self, ridges: &[usize], curved: bool) {
-        self.journal
-            .action(&Action::CurveRidges(self.ridge_ids(ridges), curved));
+        self.log(&Action::CurveRidges(self.ridge_ids(ridges), curved));
         self.change_ridges(None, |all| {
             for &ridge in ridges {
                 all.set_curved(ridge, curved);
@@ -2131,7 +2365,7 @@ impl Document {
     /// Give each of the ridges this number of segments.
     pub fn set_ridge_segments(&mut self, ridges: &[usize], segments: u32) {
         let ids = self.ridge_ids(ridges);
-        self.journal.setting(
+        self.log_setting(
             &format!("segments {ids:?}"),
             &Action::RidgeSegments(ids, segments.max(1)),
         );
@@ -2145,8 +2379,7 @@ impl Document {
     pub fn set_ridge_size(&mut self, ridges: &[usize], size: f64) {
         if size.is_finite() && size > 0.0 {
             let ids = self.ridge_ids(ridges);
-            self.journal
-                .setting(&format!("size {ids:?}"), &Action::RidgeSize(ids, size));
+            self.log_setting(&format!("size {ids:?}"), &Action::RidgeSize(ids, size));
             self.change_rules(ridges, |rule| {
                 rule.segments = None;
                 rule.size = Some(size);
@@ -2159,8 +2392,7 @@ impl Document {
         if ratio.is_finite() {
             let ratio = ratio.clamp(*RATIO_RANGE.start(), *RATIO_RANGE.end());
             let ids = self.ridge_ids(ridges);
-            self.journal
-                .setting(&format!("growth {ids:?}"), &Action::RidgeGrowth(ids, ratio));
+            self.log_setting(&format!("growth {ids:?}"), &Action::RidgeGrowth(ids, ratio));
             self.change_rules(ridges, |rule| rule.ratio = ratio);
         }
     }
@@ -2220,7 +2452,7 @@ impl Document {
             .iter()
             .map(|&(ridge, side)| (self.ridges().lines()[ridge].id, side))
             .collect();
-        self.journal.setting(
+        self.log_setting(
             &format!("layers {keys:?}"),
             &Action::RidgeLayers(keys, setting),
         );
@@ -2278,7 +2510,7 @@ impl Document {
             .iter()
             .map(|&r| self.ridges().lines()[r].id)
             .collect();
-        self.journal.action(&Action::AlignLayers(ids));
+        self.log(&Action::AlignLayers(ids));
         let options = self.surface_options();
         let mut changes: Vec<(usize, RidgeSide, LayerSetting)> = Vec::new();
         for &ridge in ridges {
@@ -2317,16 +2549,14 @@ impl Document {
 
     /// Give the ridges equal segments that follow the size of the model.
     pub fn reset_ridge_rules(&mut self, ridges: &[usize]) {
-        self.journal
-            .action(&Action::ResetRidges(self.ridge_ids(ridges)));
+        self.log(&Action::ResetRidges(self.ridge_ids(ridges)));
         self.change_rules(ridges, |rule| *rule = RidgeRule::default());
     }
 
     /// Lock or unlock the division of the given ridges. Locking fixes the
     /// number of segments a ridge has now.
     pub fn set_ridges_locked(&mut self, ridges: &[usize], locked: bool) {
-        self.journal
-            .action(&Action::LockRidges(self.ridge_ids(ridges), locked));
+        self.log(&Action::LockRidges(self.ridge_ids(ridges), locked));
         let counts: Vec<u32> = ridges
             .iter()
             .map(|&ridge| self.grid_info.ridges[ridge].segments as u32)
@@ -2346,7 +2576,7 @@ impl Document {
 
     /// Name a ridge, or take its name away with an empty name.
     pub fn set_ridge_name(&mut self, ridge: usize, name: &str) -> Result<(), String> {
-        self.journal.action(&Action::NameRidge(
+        self.log(&Action::NameRidge(
             self.info.ridges[ridge].id,
             name.trim().to_string(),
         ));
@@ -2361,7 +2591,7 @@ impl Document {
 
     /// Replace all ridges by automatic detection with the current angles.
     pub fn detect(&mut self) -> bool {
-        self.journal.action(&Action::Detect {
+        self.log(&Action::Detect {
             feature_angle: self.feature_angle,
             corner_angle: self.corner_angle,
         });
@@ -2376,7 +2606,7 @@ impl Document {
     /// Remove every ridge. Those along the borders of parts stay
     /// (ADR 0019).
     pub fn clear_ridges(&mut self) -> bool {
-        self.journal.action(&Action::ClearRidges);
+        self.log(&Action::ClearRidges);
         let mut left = self.ridges().clone();
         let all: Vec<usize> = (0..left.len()).collect();
         left.remove(self.mesh(), &all, self.corner_angle, &self.assembly.bounds);
@@ -2400,7 +2630,7 @@ impl Document {
 
     /// Remove ridges by index.
     pub fn delete_ridges(&mut self, ridges: &[usize]) -> bool {
-        self.journal.action(&Action::DeleteRidges {
+        self.log(&Action::DeleteRidges {
             ridges: self.ridge_ids(ridges),
             join_angle: self.corner_angle,
         });
@@ -2471,7 +2701,7 @@ impl Document {
 
     /// Make a path of mesh points a ridge.
     pub fn add_ridge(&mut self, points: &[u32]) -> bool {
-        self.journal.action(&Action::AddRidge(points.to_vec()));
+        self.log(&Action::AddRidge(points.to_vec()));
         let mut ridges = self.ridges().clone();
         ridges.add(&self.assembly.mesh, points);
         self.change_ridges(None, |all| *all = ridges)
@@ -2532,8 +2762,12 @@ impl Document {
     pub fn undo(&mut self) {
         self.journal.action(&Action::Undo);
         if let Some(previous) = self.undo.pop() {
-            let same_surface = same_for_surface(&previous, &self.state);
-            self.redo.push(std::mem::replace(&mut self.state, previous));
+            let same_surface = same_for_surface(&previous.state, &self.state);
+            let now = std::mem::replace(&mut self.state, previous.state);
+            self.redo.push(Step {
+                state: now,
+                name: previous.name,
+            });
             self.dragging = None;
             self.rebuild_after(same_surface);
         }
@@ -2542,10 +2776,54 @@ impl Document {
     pub fn redo(&mut self) {
         self.journal.action(&Action::Redo);
         if let Some(next) = self.redo.pop() {
-            let same_surface = same_for_surface(&next, &self.state);
-            self.undo.push(std::mem::replace(&mut self.state, next));
+            let same_surface = same_for_surface(&next.state, &self.state);
+            let now = std::mem::replace(&mut self.state, next.state);
+            self.undo.push(Step {
+                state: now,
+                name: next.name,
+            });
             self.dragging = None;
             self.rebuild_after(same_surface);
+        }
+    }
+
+    /// What Undo takes back, in words.
+    pub fn undo_name(&self) -> Option<&str> {
+        self.undo.last().map(|step| step.name.as_str())
+    }
+
+    /// What Redo does again, in words.
+    pub fn redo_name(&self) -> Option<&str> {
+        self.redo.last().map(|step| step.name.as_str())
+    }
+
+    /// The steps that were done, the first first, and those that can be
+    /// done again, the next first: the history that Undo and Redo go
+    /// through.
+    pub fn history(&self) -> (Vec<&str>, Vec<&str>) {
+        let done = self.undo.iter().map(|step| step.name.as_str()).collect();
+        let again = self
+            .redo
+            .iter()
+            .rev()
+            .map(|step| step.name.as_str())
+            .collect();
+        (done, again)
+    }
+
+    /// Whether the project has changed since it was opened or last saved.
+    pub fn unsaved_changes(&self) -> bool {
+        self.saved.0 != self.state || self.saved.1 != self.mesh_sizes()
+    }
+
+    fn mesh_sizes(&self) -> MeshSizes {
+        MeshSizes {
+            surface_max_size: self.surface_max_size,
+            surface_growth: self.surface_growth,
+            quad_threshold: self.quad_threshold,
+            volume_max_size: self.volume_max_size,
+            volume_growth: self.volume_growth,
+            volume_cubes: self.volume_cubes,
         }
     }
 
@@ -2570,7 +2848,7 @@ impl Document {
     /// Save the project, with the surfaces of its imported parts in the
     /// geometry file next to it.
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
-        self.journal.action(&Action::Save(path.to_path_buf()));
+        self.log(&Action::Save(path.to_path_buf()));
         let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         if !is_project_path(path) {
             return Err(context(&"a project file ends with .pmesh.json"));
@@ -2592,6 +2870,7 @@ impl Document {
             .map_err(|e| context(&e))?;
         project.write(path).map_err(|e| context(&e))?;
         self.path = Some(path.to_path_buf());
+        self.saved = (self.state.clone(), self.mesh_sizes());
         Ok(())
     }
 
@@ -2656,7 +2935,7 @@ impl Document {
     /// Add surface files as parts, without ridges. This can be undone.
     /// Returns the names of the new parts.
     pub fn import(&mut self, paths: &[PathBuf]) -> Result<Vec<String>, String> {
-        self.journal.action(&Action::Import {
+        self.log(&Action::Import {
             feature_angle: self.feature_angle,
             corner_angle: self.corner_angle,
             files: paths.to_vec(),
@@ -2686,7 +2965,7 @@ impl Document {
     /// Add a box or a sphere as a part, with its ridges detected. This can
     /// be undone. Returns the position of the new part.
     pub fn add_shape(&mut self, source: Source) -> Result<usize, String> {
-        self.journal.action(&Action::AddShape(source.clone()));
+        self.log(&Action::AddShape(source.clone()));
         let mesh = source.surface().map_err(|e| e.to_string())?.mesh;
         let ridges = RidgeSet::detect(&mesh, &RidgeOptions::default());
         let size = source.suggested_mesh_size();
@@ -2707,7 +2986,7 @@ impl Document {
     /// Give a box or a sphere other dimensions. Its ridges are detected
     /// again. This can be undone.
     pub fn set_shape(&mut self, part: usize, source: Source) -> Result<(), String> {
-        self.journal.setting(
+        self.log_setting(
             &format!("shape {part}"),
             &Action::SetShape(part, source.clone()),
         );
@@ -2738,8 +3017,7 @@ impl Document {
     /// faces goes with them (see [`Project::remove_faces`]). This can be
     /// undone. Returns how many faces were removed.
     pub fn remove_connected_faces(&mut self, triangles: &[(usize, u32)]) -> Result<usize, String> {
-        self.journal
-            .action(&Action::RemoveConnectedFaces(triangles.to_vec()));
+        self.log(&Action::RemoveConnectedFaces(triangles.to_vec()));
         let mut seeds: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         for &(part, triangle) in triangles {
             seeds
@@ -2767,7 +3045,7 @@ impl Document {
     /// side of it (see [`Project::cut_part`]); a part with nothing there is
     /// removed. This can be undone. Returns what was done, in words.
     pub fn cut(&mut self, plane: Cut) -> Result<String, String> {
-        self.journal.action(&Action::Cut {
+        self.log(&Action::Cut {
             axis: plane.axis,
             at: plane.at,
             keep_above: plane.keep_above,
@@ -2865,6 +3143,9 @@ impl Document {
         // One step to undo.
         self.undo.truncate(undone + 1);
         let planes: Vec<String> = planes.iter().map(at).collect();
+        if let Some(step) = self.undo.get_mut(undone) {
+            step.name = format!("Cut and close at {}", planes.join(" and "));
+        }
         let mut done = format!("Cut at {}", planes.join(" and "));
         match caps.len() {
             0 => {}
@@ -2912,7 +3193,7 @@ impl Document {
 
     /// Close borders as [`Document::fill_borders`] does.
     fn close_borders(&mut self, numbers: &[usize]) -> Result<ClosedBorders, String> {
-        self.journal.action(&Action::FillBorders(numbers.to_vec()));
+        self.log(&Action::FillBorders(numbers.to_vec()));
         let chosen: Vec<&Border> = if numbers.is_empty() {
             self.borders.iter().filter(|b| b.plane.is_some()).collect()
         } else {
@@ -2952,7 +3233,7 @@ impl Document {
 
     /// Remove a part with its ridges. This can be undone.
     pub fn remove_part(&mut self, part: usize) -> bool {
-        self.journal.action(&Action::RemovePart(part));
+        self.log(&Action::RemovePart(part));
         self.change(None, |state| {
             state.project.remove(part);
             state.surfaces.remove(part);
@@ -3072,12 +3353,18 @@ impl Document {
         self.assembly.patch_name(&self.graph, patch)
     }
 
-    /// The layers of the volume mesh on a patch (theory: layers 7.1).
+    /// The name of the part a patch lies on.
+    pub fn patch_part(&self, patch: usize) -> Option<String> {
+        let (part, _) = self.assembly.patch_key(&self.graph, patch)?;
+        self.assembly.names.get(part).cloned()
+    }
+
+    /// The volume layers on a patch (theory: layers 7.1).
     pub fn patch_layers(&self, patch: usize) -> Option<LayerSetting> {
         self.info.patches.get(patch).and_then(|info| info.layers)
     }
 
-    /// Set the layers of the volume mesh on patches, or take them away.
+    /// Set the volume layers on patches, or take them away.
     /// The surface mesh does not depend on them and stays as it is. This
     /// can be undone; dragging a value is one undo step.
     pub fn set_patch_layers(
@@ -3096,7 +3383,7 @@ impl Document {
                     .ok_or_else(|| format!("there is no patch {patch}"))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.journal.setting(
+        self.log_setting(
             &format!("patch layers {keys:?}"),
             &Action::PatchLayers(keys, layers),
         );
@@ -3141,7 +3428,7 @@ impl Document {
             .assembly
             .patch_key(&self.graph, patch)
             .ok_or_else(|| format!("there is no patch {patch}"))?;
-        self.journal.action(&Action::SetPatchMethod {
+        self.log(&Action::SetPatchMethod {
             part,
             triangle,
             method,
@@ -3178,7 +3465,7 @@ impl Document {
                     .ok_or_else(|| format!("there is no patch {patch}"))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.journal.action(&Action::SetPatchMethods {
+        self.log(&Action::SetPatchMethods {
             patches: keys,
             method,
         });
@@ -3213,7 +3500,7 @@ impl Document {
     /// the project with `None`. This can be undone; dragging the value is
     /// one undo step.
     pub fn set_part_mesh_size(&mut self, part: usize, size: Option<f64>) {
-        self.journal.setting(
+        self.log_setting(
             &format!("mesh size {part}"),
             &Action::PartMeshSize(part, size),
         );
@@ -3245,7 +3532,7 @@ impl Document {
                     .ok_or_else(|| format!("there is no patch {patch}"))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.journal.action(&Action::PatchesCurved(keys, curved));
+        self.log(&Action::PatchesCurved(keys, curved));
         let mut project = self.state.project.clone();
         for &patch in patches {
             project
@@ -3278,7 +3565,7 @@ impl Document {
         project
             .set_corner_end(&self.assembly, &self.graph, point, patch, along)
             .map_err(|e| e.to_string())?;
-        self.journal.action(&Action::LayerEnd {
+        self.log(&Action::LayerEnd {
             corner: (key.0, own),
             patch: key,
             along,
@@ -3301,7 +3588,7 @@ impl Document {
         pieces: &[Vec<Glance>],
         through: bool,
     ) -> Result<String, String> {
-        self.journal.action(&Action::Knife {
+        self.log(&Action::Knife {
             part,
             eye,
             pieces: pieces.to_vec(),
@@ -3326,11 +3613,15 @@ impl Document {
             ));
         };
         let points: usize = line.lines.iter().map(Vec::len).sum();
+        let points = crate::words::count(points, "point");
         let mut done = match line.lines.len() {
-            1 => format!("Cut a line of {points} points into '{name}'"),
-            lines => format!("Cut {lines} lines of {points} points into '{name}'"),
+            1 => format!("Cut a line of {points} into '{name}'"),
+            lines => format!("Cut {lines} lines of {points} into '{name}'"),
         };
-        done.push_str(&format!(": {} triangles", scored.mesh.triangles.len()));
+        done.push_str(&format!(
+            ": {}",
+            crate::words::count(scored.mesh.triangles.len(), "triangle")
+        ));
         if line.skipped > 0 {
             done.push_str(&format!(
                 "; {} stretches were left out, where the surface does not go on under the line",
@@ -3347,7 +3638,7 @@ impl Document {
     /// comes without ridges and settings of patches, as when it was
     /// imported. This can be undone. Returns what was done, in words.
     pub fn restore_part(&mut self, part: usize) -> Result<String, String> {
-        self.journal.action(&Action::RestorePart(part));
+        self.log(&Action::RestorePart(part));
         let mut state = self.state.clone();
         let surface = state
             .project
@@ -3367,14 +3658,14 @@ impl Document {
     /// from its triangles, or leave them on the flat triangles (guide 6.4),
     /// on all its patches. This can be undone.
     pub fn set_part_curved(&mut self, part: usize, curved: bool) {
-        self.journal.action(&Action::PartCurved(part, curved));
+        self.log(&Action::PartCurved(part, curved));
         self.change(None, |state| state.project.set_curved(part, curved));
     }
 
     /// Move, turn, scale or mirror a part (ADR 0012). This can be undone;
     /// dragging a value is one undo step.
     pub fn set_part_transform(&mut self, part: usize, transform: Transform) -> Result<(), String> {
-        self.journal.setting(
+        self.log_setting(
             &format!("transform {part}"),
             &Action::PartTransform(part, transform),
         );
@@ -3392,7 +3683,7 @@ impl Document {
     /// place (ADR 0012). This can be undone. Returns the position of the
     /// copy.
     pub fn duplicate_part(&mut self, part: usize) -> Result<usize, String> {
-        self.journal.action(&Action::DuplicatePart(part));
+        self.log(&Action::DuplicatePart(part));
         let mut state = self.state.clone();
         let copy = state
             .project
@@ -3404,8 +3695,7 @@ impl Document {
     }
 
     pub fn rename_part(&mut self, part: usize, name: &str) -> Result<(), String> {
-        self.journal
-            .action(&Action::RenamePart(part, name.trim().to_string()));
+        self.log(&Action::RenamePart(part, name.trim().to_string()));
         let mut project = self.state.project.clone();
         project
             .rename(part, name.trim())
@@ -3418,10 +3708,10 @@ impl Document {
     /// keeps the generated mesh, and it is not an undo step.
     pub fn set_part_visible(&mut self, part: usize, visible: bool) {
         if self.state.project.parts[part].visible != visible {
-            self.journal.action(&Action::PartVisible(part, visible));
+            self.log(&Action::PartVisible(part, visible));
             self.state.project.parts[part].visible = visible;
-            for state in self.undo.iter_mut().chain(&mut self.redo) {
-                if let Some(entry) = state.project.parts.get_mut(part) {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if let Some(entry) = step.state.project.parts.get_mut(part) {
                     entry.visible = visible;
                 }
             }
@@ -3434,13 +3724,13 @@ impl Document {
     pub fn set_part_opacity(&mut self, part: usize, opacity: f64) {
         let opacity = opacity.clamp(MIN_OPACITY, 1.0);
         if self.state.project.parts[part].opacity != opacity {
-            self.journal.setting(
+            self.log_setting(
                 &format!("opacity {part}"),
                 &Action::PartOpacity(part, opacity),
             );
             self.state.project.parts[part].opacity = opacity;
-            for state in self.undo.iter_mut().chain(&mut self.redo) {
-                if let Some(entry) = state.project.parts.get_mut(part) {
+            for step in self.undo.iter_mut().chain(&mut self.redo) {
+                if let Some(entry) = step.state.project.parts.get_mut(part) {
                     entry.opacity = opacity;
                 }
             }
@@ -3449,7 +3739,7 @@ impl Document {
     }
 
     /// A box around all parts, three times their size, for the outer
-    /// boundary of the flow around them.
+    /// boundary of the region to mesh around them.
     pub fn default_box(&self) -> Source {
         let (min, max) = self.bounds();
         let size: Vec<f64> = (0..3).map(|k| max[k] - min[k]).collect();
@@ -3751,7 +4041,7 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    // The fan of a ridge is a setting of the layers of the volume mesh: it
+    // The fan of a ridge is a setting of the volume layers: it
     // is set and undone as other settings of ridges are, and leaves the
     // surface mesh what it is.
     #[test]
@@ -3777,7 +4067,7 @@ mod tests {
     }
 
     // ADR 0016: the surface mesh is saved with the project and is there
-    // when the project is opened, with the layers of the volume mesh made
+    // when the project is opened, with the volume layers made
     // on it; a project whose settings changed since has none.
     #[test]
     fn a_saved_project_opens_with_its_surface_mesh() {
@@ -3808,7 +4098,7 @@ mod tests {
         assert_eq!(read.surface, saved.surface);
         assert_eq!(read.check, saved.check);
         assert!(!fresh.surface_is_stale());
-        // The layers of the volume mesh are made on it right away.
+        // The volume layers are made on it right away.
         assert!(fresh.is_layering());
         while !fresh.poll_layers() {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4806,7 +5096,7 @@ mod tests {
         assert!(doc.surface_is_stale());
     }
 
-    // The layers of the volume mesh are made whenever they are set, with
+    // The volume layers are made whenever they are set, with
     // what is wrong told; the layers along ridges they need can be set
     // from there, and the rest is filled once nothing is wrong.
     #[test]
@@ -5063,5 +5353,79 @@ mod tests {
         // of the division.
         doc.undo();
         assert_eq!(doc.grid_obstacle(0), None);
+    }
+
+    // Undo and Redo tell what they take back or do again, by the names of
+    // the steps, and the history lists them all; a setting that is dragged
+    // is one step, named by where it ends.
+    #[test]
+    fn undo_steps_are_named_and_listed() {
+        let mut doc = sample();
+        assert_eq!(doc.undo_name(), None);
+        let ridge = (0..doc.graph.ridges.len())
+            .find(|&r| doc.ridge_sides[r].iter().any(Option::is_some))
+            .unwrap();
+        let id = doc.info.ridges[ridge].id;
+        doc.set_ridge_segments(&[ridge], 5);
+        doc.set_ridge_segments(&[ridge], 7);
+        doc.end_drag();
+        let segments = format!("Give ridge {id} 7 segments");
+        assert_eq!(doc.undo_name(), Some(segments.as_str()));
+        let side = RidgeSide::BOTH
+            .into_iter()
+            .find(|side| doc.ridge_sides[ridge][side.index()].is_some())
+            .unwrap();
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        doc.set_layers(&[(ridge, side)], Some(setting)).unwrap();
+        doc.end_drag();
+        let layers = format!("Set layers along ridge {id}");
+        assert_eq!(doc.undo_name(), Some(layers.as_str()));
+        assert_eq!(
+            doc.history(),
+            (vec![segments.as_str(), layers.as_str()], vec![])
+        );
+        doc.undo();
+        assert_eq!(doc.redo_name(), Some(layers.as_str()));
+        assert_eq!(doc.undo_name(), Some(segments.as_str()));
+        assert_eq!(
+            doc.history(),
+            (vec![segments.as_str()], vec![layers.as_str()])
+        );
+        doc.redo();
+        assert_eq!(doc.undo_name(), Some(layers.as_str()));
+        assert_eq!(doc.redo_name(), None);
+        // Parts and patches are named as the window shows them.
+        doc.set_patch_method(0, PatchMethod::QuadDominant).unwrap();
+        assert_eq!(doc.undo_name(), Some("Set patch 0 to quad dominant"));
+        let name = doc.project().parts[0].name.clone();
+        doc.rename_part(0, "body").unwrap();
+        assert_eq!(
+            doc.undo_name(),
+            Some(format!("Rename part '{name}' to 'body'").as_str())
+        );
+    }
+
+    // The window tells whether the project has changes that are not saved:
+    // changes undone are none, and the sizes of the meshes count as well.
+    #[test]
+    fn changes_that_are_not_saved_are_told() {
+        let mut doc = sample();
+        assert!(!doc.unsaved_changes());
+        doc.set_segment_size(0.2);
+        doc.end_drag();
+        assert!(doc.unsaved_changes());
+        doc.undo();
+        assert!(!doc.unsaved_changes());
+        doc.surface_max_size *= 2.0;
+        assert!(doc.unsaved_changes());
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-unsaved-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        doc.save(&folder.join("case.pmesh.json")).unwrap();
+        assert!(!doc.unsaved_changes());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

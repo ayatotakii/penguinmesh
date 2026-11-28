@@ -794,9 +794,13 @@ pub(super) fn plan_ends(
                     patch,
                     format!(
                         "cannot have its layers as a structured grid: ridge {} is too short \
-                         for the {layers} layers that end on it, with what ends on its other \
-                         end; a grid cannot have fewer layers in places",
-                        graph.ridges[r].id
+                         for the {} on it, with what ends on its other end; a grid cannot \
+                         have fewer layers in places",
+                        graph.ridges[r].id,
+                        match layers {
+                            1 => "1 layer that ends".to_string(),
+                            n => format!("{n} layers that end"),
+                        }
                     ),
                 )]));
             }

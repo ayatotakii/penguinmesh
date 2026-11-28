@@ -22,7 +22,7 @@ enum Waiting {
     Surface,
     /// The volume mesh being generated.
     Volume,
-    /// The layers of the volume mesh, which are made again whenever
+    /// The volume layers, which are made again whenever
     /// something they depend on is set.
     Layers,
 }
@@ -113,7 +113,7 @@ impl Act {
                         _ => document.is_filling(),
                     };
                     match self.outcome.take() {
-                        // The layers of the volume mesh are made again on
+                        // The volume layers are made again on
                         // a new surface mesh: the line waits for them too.
                         Some(Ok(())) if self.waiting == Waiting::Surface => {
                             self.waiting = Waiting::Layers;
@@ -351,7 +351,7 @@ mod tests {
         assert!(answer["stopped"].as_str().unwrap().starts_with("line 1"));
     }
 
-    // 4.7: the layers of the volume mesh are made again on a new surface
+    // 4.7: the volume layers are made again on a new surface
     // mesh, and the line that generated it waits for them: what is asked
     // for after the answer finds them there.
     #[test]

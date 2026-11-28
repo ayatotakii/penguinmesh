@@ -72,7 +72,7 @@ pub enum Action {
         patches: Vec<(usize, u32)>,
         method: PatchMethod,
     },
-    /// The layers of the volume mesh on patches, each by a part and a
+    /// The volume layers on patches, each by a part and a
     /// triangle of it, or none.
     PatchLayers(Vec<(usize, u32)>, Option<LayerSetting>),
     /// Remove from parts the connected faces that hold these triangles,
@@ -113,7 +113,7 @@ pub enum Action {
     /// side, or take them away.
     RidgeLayers(Vec<(u32, RidgeSide)>, Option<LayerSetting>),
     /// Give ridges, by their numbers, a fan of so many parts for the
-    /// layers of the volume mesh, or take their fans away.
+    /// volume layers, or take their fans away.
     RidgeFans(Vec<u32>, Option<u32>),
     /// Give the layers that end on the same end of a ridge as the layers of
     /// these ridges do the same first height and growth as theirs.
@@ -656,7 +656,7 @@ pub fn told() -> Vec<Told> {
         told(
             "ridge-fans",
             "RIDGES PARTS|none",
-            "Give ridges that fold outwards between two patches with layers of the volume mesh \
+            "Give ridges that fold outwards between two patches with volume layers \
              a fan of so many parts, or take their fans away.",
             "ridge-fans 13,16 3",
         ),
@@ -675,7 +675,7 @@ pub fn told() -> Vec<Told> {
         told(
             "patch-layers",
             "PATCHES FIRST_HEIGHT GROWTH LAYERS | PATCHES none",
-            "Set layers of the volume mesh on patches: prisms and hexahedra that grow in \
+            "Set volume layers on patches: prisms and hexahedra that grow in \
              height away from them. Where they end at a ridge, the patch across it needs \
              layers along the ridge with the same first height and growth and as many layers \
              or more (ridge-layers). `none` takes them away. The layers are made at once: what \
@@ -689,7 +689,7 @@ pub fn told() -> Vec<Told> {
              GROWTH how fast the edge length may grow away from the ridges (the increase in \
              length per unit of distance), QUAD_QUALITY the least angle quality of a \
              quadrilateral in quad-dominant patches. It is waited for, and so are the \
-             layers of the volume mesh, which are made again on the new surface mesh. Not a \
+             volume layers, which are made again on the new surface mesh. Not a \
              step to undo: `undo` after it takes back the step before it.",
             "generate-surface 0.2 0.25 0.5",
         ),

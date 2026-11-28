@@ -113,10 +113,10 @@ pub fn fill_with_quads_watched(
         if tries == HALVINGS {
             let first = &bases[low[0]];
             return Err(Error::Failed(format!(
-                "the pyramids on {} quadrilaterals cut the surface or each other even at a \
-                 {}th of their height (first: the quadrilateral at {:?}); the faces there are \
-                 too close for pyramids",
-                low.len(),
+                "the pyramids on {} cut the surface or each other even at a {}th of their \
+                 height (first: the quadrilateral at {:?}); the faces there are too close for \
+                 pyramids",
+                crate::words::count(low.len(), "quadrilateral"),
                 1usize << HALVINGS,
                 first.center
             )));

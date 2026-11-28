@@ -23,6 +23,7 @@ pub mod surface;
 pub mod topology;
 pub mod transform;
 pub mod volume;
+pub mod words;
 
 pub use mesh::{BoundingBox, TriMesh};
 

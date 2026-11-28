@@ -468,8 +468,12 @@ pub(super) fn check_input(surface: &TriMesh) -> Result<(), Error> {
             .find(|&(_, &n)| n != 2)
             .expect("an edge that is wrong");
         return Err(Error::InvalidInput(format!(
-            "the surface is not closed: {open} edges belong to one triangle only and {branching} \
-             to more than two (first: the edge between the points {u} and {v})"
+            "the surface is not closed: {} to one triangle only and {branching} to more than \
+             two (first: the edge between the points {u} and {v})",
+            match open {
+                1 => "1 edge belongs".to_string(),
+                n => format!("{n} edges belong"),
+            }
         )));
     }
     Ok(())

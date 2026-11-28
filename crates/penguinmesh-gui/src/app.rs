@@ -28,11 +28,13 @@ use crate::action::Action;
 const LAYER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8a, 0x3d);
 use crate::camera::Camera;
 use crate::clip::{Clip, Drag, Grip, Handle, KNOB, Plane};
-use crate::document::{ClipTarget, Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE};
+use crate::document::{
+    ClipTarget, Document, Generated, GeneratedLayers, MIN_OPACITY, RATIO_RANGE, method_label,
+};
 use crate::headless::write_png;
 use crate::icons::{
     Glyph, Icon, MeshState, clip_switch, eye, glyph_button, icon, padlock, primary_button,
-    state_dot, step, turn_button,
+    ridge_layers_mark, state_dot, step, swatch, turn_button, volume_layers_mark,
 };
 use crate::journal::Journal;
 use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
@@ -44,6 +46,7 @@ use crate::pick::{
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
 use crate::stroke::{PointOrEdge, Stroke, addition};
+use crate::words::{count, number, numbered};
 
 /// What a click in the 3D view does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,8 +183,16 @@ pub struct App {
     /// outliner.
     messages: Messages,
     /// A file that could not be opened, shown over the 3D view until it is
-    /// dismissed: nothing else happened, so it must not be overlooked.
-    problem: Option<String>,
+    /// dismissed: nothing else happened, so it must not be overlooked. The
+    /// title, and why.
+    problem: Option<(String, String)>,
+    /// The patch whose row the pointer is on, in the outliner or the panel
+    /// on the right: it is drawn alone in the color of selections, to see
+    /// which it is. Found again every frame.
+    hover_patch: Option<usize>,
+    /// The places a Show button of Messages or of a Result marks in the
+    /// view, while they are marked.
+    marked: Option<Vec<[f64; 3]>>,
     path_input: String,
     camera: Camera,
     style: ViewStyle,
@@ -194,7 +205,7 @@ pub struct App {
     surface_hidden: bool,
     /// Show the generated volume mesh, cut open, instead of the surfaces.
     show_volume: bool,
-    /// Show the layers of the volume mesh in the Volume step, where the
+    /// Show the volume layers in the Volume step, where the
     /// volume mesh is not shown.
     show_layers: bool,
     /// The part whose layers the plane in the view and the Clip settings
@@ -265,7 +276,7 @@ pub struct App {
     /// The layers to set when a patch is ticked for ridges that have none
     /// yet, as last edited.
     layer_setting: Option<LayerSetting>,
-    /// The layers of the volume mesh that the next patch gets, once they
+    /// The volume layers that the next patch gets, once they
     /// were edited with no patch having any.
     patch_layer_setting: Option<LayerSetting>,
     /// Whether the places where fewer layers were made than set are marked
@@ -320,6 +331,8 @@ impl App {
             message: String::new(),
             messages: Messages::default(),
             problem: None,
+            hover_patch: None,
+            marked: None,
             path_input: String::new(),
             camera: Camera::fit(1.0),
             style: ViewStyle::default(),
@@ -411,10 +424,9 @@ impl App {
             Ok(document) => self.adopt(path, document),
             Err(e) => {
                 self.journal.note(&format!("open failed: {e}"));
-                self.message = self
-                    .messages
-                    .fail(format!("Could not open {}", file_name(path)), e.clone());
-                self.problem = Some(e);
+                let title = format!("Could not open {}", file_name(path));
+                self.message = self.messages.fail(title.clone(), e.clone());
+                self.problem = Some((title, e));
             }
         }
     }
@@ -434,10 +446,10 @@ impl App {
             self.camera.pitch = (view.pitch_deg as f32).to_radians().clamp(-1.55, 1.55);
         }
         self.message = format!(
-            "Opened {}: {} parts, {} ridges",
+            "Opened {}: {}, {}",
             file_name(path),
-            document.project().parts.len(),
-            document.graph.ridges.len()
+            count(document.project().parts.len(), "part"),
+            count(document.graph.ridges.len(), "ridge")
         );
         // The surface mesh that was saved with the project (ADR 0016).
         if let Some(generated) = &document.generated {
@@ -603,7 +615,7 @@ impl App {
                 let default = document.default_path();
                 let mut dialog = rfd::FileDialog::new()
                     .set_title("Save the project")
-                    .add_filter("PenguinMesh project", &["json"]);
+                    .add_filter("PenguinMesh project (.pmesh.json)", &["json"]);
                 if let Some(folder) = default.parent().filter(|f| !f.as_os_str().is_empty()) {
                     dialog = dialog.set_directory(folder);
                 }
@@ -642,6 +654,8 @@ impl App {
         self.hovered = None;
         self.knife.cancel();
         self.cancel_stroke();
+        // What was marked was found in the document as it was.
+        self.marked = None;
     }
 
     /// Drop the line being drawn.
@@ -719,7 +733,7 @@ impl App {
             return;
         }
         self.message = match document.remove_connected_faces(&triangles) {
-            Ok(removed) => format!("Removed {removed} faces"),
+            Ok(removed) => format!("Removed {}", count(removed, "face")),
             Err(e) => self.messages.fail("Could not remove the faces", e),
         };
         // The triangles of the parts are numbered again.
@@ -743,22 +757,36 @@ impl App {
             ([_], _) => format!(
                 "Ridge {first} stays where it runs along the border of a part, which always has a ridge"
             ),
-            (_, 0) => format!("Deleted {} ridges", ridges.len()),
+            (_, 0) => format!("Deleted {}", count(ridges.len(), "ridge")),
             _ => format!(
-                "Deleted {} ridges; {stay} stay where they run along the border of a part, \
-                 which always has a ridge",
-                ridges.len() - stay
+                "Deleted {}; {} where {} along the border of a part, which always has a \
+                 ridge",
+                count(ridges.len() - stay, "ridge"),
+                if stay == 1 {
+                    "1 stays".to_string()
+                } else {
+                    format!("{stay} stay")
+                },
+                if stay == 1 { "it runs" } else { "they run" }
             ),
         };
         self.clear_interaction();
     }
 
     fn undo(&mut self, redo: bool) {
+        self.undo_steps(1, redo);
+    }
+
+    /// Undo so many steps, or do them again with `redo`: to go back to a
+    /// step of the history.
+    fn undo_steps(&mut self, steps: usize, redo: bool) {
         if let Some(document) = &mut self.document {
-            if redo {
-                document.redo();
-            } else {
-                document.undo();
+            for _ in 0..steps {
+                if redo {
+                    document.redo();
+                } else {
+                    document.undo();
+                }
             }
             // Undoing may bring back or take away a part, and with it the
             // numbers of the triangles after it.
@@ -859,7 +887,7 @@ impl App {
             .set_title("Open a project or a surface")
             .add_filter(
                 format!(
-                    "Project or surface (.pmesh.json, {})",
+                    "Project (.pmesh.json) or surface ({})",
                     names(&SURFACE_EXTENSIONS)
                 ),
                 &extensions,
@@ -899,7 +927,7 @@ impl App {
             Some(document) if self.show_surface && document.generated.is_some() => {
                 Picture::SurfaceMesh
             }
-            // The layers of the volume mesh can be shown without the
+            // The volume layers can be shown without the
             // surface mesh they stand on.
             Some(document)
                 if self.mode == Mode::Volume
@@ -1158,10 +1186,11 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui
                     .button("Open…")
-                    .on_hover_text(
-                        "Open a project (.pmesh.json), or another file as a new project of \
-                         one part; the dialog lists the formats that can be read.",
-                    )
+                    .on_hover_text(format!(
+                        "Open a project (.pmesh.json), or a surface ({}) as a new project of \
+                         one part.",
+                        names(&SURFACE_EXTENSIONS)
+                    ))
                     .clicked()
                 {
                     ui.close();
@@ -1169,10 +1198,11 @@ impl App {
                 }
                 if ui
                     .button("Import…")
-                    .on_hover_text(
-                        "Add files as parts; the dialog lists the formats that can be read. \
-                     You can also drop them on the window.",
-                    )
+                    .on_hover_text(format!(
+                        "Add surfaces ({}) as parts. You can also drop the files on the \
+                         window.",
+                        names(&SURFACE_EXTENSIONS)
+                    ))
                     .clicked()
                 {
                     ui.close();
@@ -1260,21 +1290,8 @@ impl App {
             ui.add_enabled_ui(has_document, |ui| {
                 // The steps of the work, in their order. A step that makes
                 // a mesh tells whether the mesh is there.
-                let states = self.document.as_ref().map(|document| {
-                    let surface = match (&document.generated, document.is_generating()) {
-                        (_, true) => MeshState::Generating,
-                        (None, false) => MeshState::None,
-                        (Some(_), false) if document.surface_is_stale() => MeshState::OutOfDate,
-                        (Some(_), false) => MeshState::UpToDate,
-                    };
-                    let volume = match (&document.volume, document.is_filling()) {
-                        (_, true) => MeshState::Generating,
-                        (None, false) => MeshState::None,
-                        (Some(_), false) if document.volume_is_stale() => MeshState::OutOfDate,
-                        (Some(_), false) => MeshState::UpToDate,
-                    };
-                    (surface, volume)
-                });
+                let states = (self.document.as_ref())
+                    .map(|document| (surface_state(document), volume_state(document)));
                 for (i, mode) in Mode::ALL.into_iter().enumerate() {
                     if i > 0 {
                         ui.weak("›");
@@ -1284,8 +1301,12 @@ impl App {
                         Mode::Volume => states.map(|s| s.1),
                         Mode::Geometry | Mode::Ridges => None,
                     };
+                    let hint = match state {
+                        Some(state) => format!("{}\n\n{}", mode.hint(), state.hint()),
+                        None => mode.hint().to_string(),
+                    };
                     if step(ui, i + 1, mode.name(), self.mode == mode, state)
-                        .on_hover_text(mode.hint())
+                        .on_hover_text(hint)
                         .clicked()
                     {
                         self.set_mode(mode);
@@ -1293,22 +1314,39 @@ impl App {
                 }
                 ui.separator();
 
+                // What Undo and Redo would do, in words.
                 let (can_undo, can_redo) = self
                     .document
                     .as_ref()
                     .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
-                if turn_button(ui, false, can_undo)
-                    .on_hover_text("Undo (Ctrl+Z)")
-                    .clicked()
-                {
+                let (undo_name, redo_name) = self.document.as_ref().map_or((None, None), |d| {
+                    (
+                        d.undo_name().map(str::to_string),
+                        d.redo_name().map(str::to_string),
+                    )
+                });
+                let undo_hint = match &undo_name {
+                    Some(name) => {
+                        format!("Undo: {name} (Ctrl+Z). Right-click for the steps before it.")
+                    }
+                    None => "Nothing to undo (Ctrl+Z)".to_string(),
+                };
+                let undo_button = turn_button(ui, false, can_undo).on_hover_text(undo_hint);
+                if undo_button.clicked() {
                     self.undo(false);
                 }
-                if turn_button(ui, true, can_redo)
-                    .on_hover_text("Redo (Ctrl+Shift+Z or Ctrl+Y)")
-                    .clicked()
-                {
+                self.steps_menu(&undo_button, false);
+                let redo_hint = match &redo_name {
+                    Some(name) => format!(
+                        "Redo: {name} (Ctrl+Shift+Z or Ctrl+Y). Right-click for the steps after it."
+                    ),
+                    None => "Nothing to redo (Ctrl+Shift+Z or Ctrl+Y)".to_string(),
+                };
+                let redo_button = turn_button(ui, true, can_redo).on_hover_text(redo_hint);
+                if redo_button.clicked() {
                     self.undo(true);
                 }
+                self.steps_menu(&redo_button, true);
                 ui.separator();
 
                 if glyph_button(ui, Glyph::Fit, "Fit view", false)
@@ -1324,8 +1362,32 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.ai_button(ui);
-                if let Some(path) = self.document.as_ref().and_then(|d| d.path.as_ref()) {
-                    ui.weak(file_name(path));
+                if let Some(document) = &self.document {
+                    // The project, and whether it has changes to save.
+                    let changed = document.unsaved_changes();
+                    let (name, hint) = match &document.path {
+                        Some(path) => (
+                            file_name(path),
+                            format!(
+                                "{}\n{}",
+                                path.display(),
+                                if changed {
+                                    "• Changes since it was last saved: File › Save (Ctrl+S) \
+                                     saves them."
+                                } else {
+                                    "Saved as it is."
+                                }
+                            ),
+                        ),
+                        None => (
+                            "Untitled (not saved)".to_string(),
+                            "The project was not saved yet: File › Save (Ctrl+S) asks where."
+                                .to_string(),
+                        ),
+                    };
+                    let shown = if changed { format!("• {name}") } else { name };
+                    ui.add(egui::Label::new(egui::RichText::new(shown).weak()).truncate())
+                        .on_hover_text(hint);
                 }
             });
         });
@@ -1368,6 +1430,44 @@ impl App {
         }
         if response.clicked() {
             self.switch_ai(ui.ctx(), !on);
+        }
+    }
+
+    /// The steps that Undo goes through, or with `redo` those that Redo
+    /// does again, nearest first, in a menu that a right-click on its
+    /// button opens: a click on a step undoes it and every step after it,
+    /// or does again every step up to it.
+    fn steps_menu(&mut self, button: &egui::Response, redo: bool) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let (done, again) = document.history();
+        let steps: Vec<String> = if redo {
+            again.into_iter().map(str::to_string).collect()
+        } else {
+            done.into_iter().rev().map(str::to_string).collect()
+        };
+        if steps.is_empty() {
+            return;
+        }
+        let mut asked = None;
+        button.context_menu(|ui| {
+            ui.set_min_width(260.0);
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    for (k, name) in steps.iter().enumerate() {
+                        if ui.button(name).clicked() {
+                            asked = Some(k + 1);
+                        }
+                    }
+                });
+            if asked.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(steps) = asked {
+            self.undo_steps(steps, redo);
         }
     }
 
@@ -1443,7 +1543,7 @@ impl App {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ridges = document.ridges_of_part.get(i).copied().unwrap_or(0);
-                        ui.weak(format!("{ridges} ridges"));
+                        ui.weak(count(ridges, "ridge"));
                     });
                 })
                 .body(|ui| {
@@ -1485,21 +1585,20 @@ impl App {
                                         self.hovered = Some(at);
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.weak(format!("{segments} seg"));
+                                        ui.weak(count(segments, "segment"));
                                         // Layers along the ridge, and into which patches.
                                         let layers = document.ridge_layers(at);
                                         if !layers.is_empty() {
-                                            let patches: Vec<String> = RidgeSide::BOTH
+                                            let patches: Vec<u32> = RidgeSide::BOTH
                                                 .into_iter()
                                                 .filter(|&side| layers.side(side).is_some())
                                                 .filter_map(|side| document.ridge_sides[at][side.index()])
-                                                .map(|patch| patch.to_string())
                                                 .collect();
-                                            ui.label(egui::RichText::new("≡").color(LAYER_COLOR))
-                                                .on_hover_text(format!(
-                                                    "Layers into patch {}",
-                                                    patches.join(" and ")
-                                                ));
+                                            ridge_layers_mark(ui, LAYER_COLOR).on_hover_text(format!(
+                                                "Layers along this ridge, on the surface in {} (set \
+                                                 in the Ridges step).",
+                                                numbered("patch", &patches, 2)
+                                            ));
                                         }
                                             let mut locked = document.ridge_rule(at).locked;
                                             if padlock(ui, &mut locked)
@@ -1533,16 +1632,19 @@ impl App {
                         .default_open(marked)
                         .show(ui, |ui| {
                             for (patch, triangles) in patches {
-                                ui.horizontal(|ui| {
+                                let row = ui.horizontal(|ui| {
                                     let selected = chosen.contains(&patch);
+                                    swatch(ui, crate::scene::patch_swatch(patch as u32), egui::Sense::hover());
                                     let row = ui
                                         .selectable_label(selected, format!("patch {patch}"))
                                         .on_hover_text(format!(
-                                            "Select the patch, and show it in the view. Shift-click \
-                                             selects the patches from the one clicked before, \
-                                             Ctrl-click adds a patch or takes it away. The settings \
-                                             of the selected patches are in the panel on the right. \
-                                             {triangles} triangles of the part's surface."
+                                            "Select the patch; pointing at it shows it alone in the \
+                                             view. Shift-click selects the patches from the one \
+                                             clicked before, Ctrl-click adds a patch or takes it \
+                                             away. The settings of the selected patches are in the \
+                                             Surface and Volume steps. The square is its color with \
+                                             Color by patch. {} of the part's surface.",
+                                            count(triangles, "triangle")
                                         ));
                                     if row.clicked() {
                                         clicked_patch = Some(patch);
@@ -1578,12 +1680,13 @@ impl App {
                                             })
                                             .response
                                             .on_hover_text(
-                                                "How the faces of the patch are made: triangles, a structured \
-                                                 grid of quadrilaterals, or mostly quadrilaterals made by merging \
-                                                 triangles two by two where they make good ones (quad dominant). \
-                                                 A grid needs a patch whose border is exactly four ridges, the \
-                                                 opposite ones with the same number of segments; it cannot be \
-                                                 chosen for other patches.",
+                                                "How the faces of the patch are made: triangles; a quad grid, \
+                                                 a structured grid of quadrilaterals in rows and columns; or \
+                                                 mostly quadrilaterals made by merging triangles two by two \
+                                                 where they make good ones (quad dominant). A quad grid needs a \
+                                                 patch whose border is exactly four ridges, the opposite ones \
+                                                 with the same number of segments; it cannot be chosen for \
+                                                 other patches.",
                                             );
                                         // Set to a grid before, and the ridges have changed since.
                                         if before == PatchMethod::StructuredQuads
@@ -1598,10 +1701,10 @@ impl App {
                                         // What is set for the patch in the Surface and
                                         // Volume steps, seen without selecting it.
                                         if document.patch_layers(patch).is_some() {
-                                            ui.label(egui::RichText::new("≡").color(LAYER_COLOR))
-                                                .on_hover_text(
-                                                    "Layers of the volume mesh on this patch (set in the Volume step).",
-                                                );
+                                            volume_layers_mark(ui, LAYER_COLOR).on_hover_text(
+                                                "Volume layers on this patch (set in the \
+                                                 Volume step).",
+                                            );
                                         }
                                         if document.patch_curved(patch) {
                                             crate::icons::curved(ui).on_hover_text(
@@ -1613,6 +1716,9 @@ impl App {
                                         }
                                     });
                                 });
+                                if row.response.contains_pointer() {
+                                    self.hover_patch = Some(patch);
+                                }
                             }
                         });
                 });
@@ -1620,16 +1726,15 @@ impl App {
         ui.add_space(8.0);
         ui.weak("MESHES");
         // The surface mesh.
-        let state = match (&document.generated, document.is_generating()) {
-            (_, true) => MeshState::Generating,
-            (None, false) => MeshState::None,
-            (Some(_), false) if document.surface_is_stale() => MeshState::OutOfDate,
-            (Some(_), false) => MeshState::UpToDate,
-        };
+        let state = surface_state(document);
         let note = match (&document.generated, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(generated), _) => format!("{} faces", generated.check.faces().total()),
+            (Some(generated), MeshState::Fails) => format!(
+                "{}; required properties do not hold",
+                count(generated.check.faces().total(), "face")
+            ),
+            (Some(generated), _) => count(generated.check.faces().total(), "face"),
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -1651,14 +1756,10 @@ impl App {
                 go_to = Some(Mode::Surface);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                state_dot(ui, state);
+                state_dot(ui, state).on_hover_text(state.hint());
             });
         });
-        ui.horizontal(|ui| {
-            // Under the name, past the eye and the icon.
-            ui.add_space(50.0);
-            ui.weak(egui::RichText::new(note).small());
-        });
+        outliner_note(ui, &note);
         // The parts of the surface mesh and their patches, each of which
         // can be shown or hidden in it.
         // The part, the patches whose eye was set, and to what. An eye is
@@ -1707,7 +1808,7 @@ impl App {
                     })
                     .body(|ui| {
                         for &patch in &patches {
-                            ui.horizontal(|ui| {
+                            let row = ui.horizontal(|ui| {
                                 let mut shown = part.visible && document.surface_patch_shown(patch);
                                 if eye(ui, &mut shown)
                                     .on_hover_text(
@@ -1719,6 +1820,11 @@ impl App {
                                 {
                                     patches_shown = Some((i, vec![patch], shown));
                                 }
+                                swatch(
+                                    ui,
+                                    crate::scene::patch_swatch(patch as u32),
+                                    egui::Sense::hover(),
+                                );
                                 if ui
                                     .selectable_label(
                                         chosen.contains(&patch),
@@ -1734,49 +1840,40 @@ impl App {
                                     clicked_patch = Some(patch);
                                 }
                             });
+                            if row.response.contains_pointer() {
+                                self.hover_patch = Some(patch);
+                            }
                         }
                     });
                 }
             });
         }
-        // The layers of the volume mesh, which are made from the surface
+        // The volume layers, which are made from the surface
         // mesh whenever they are set anew.
-        let note = match &document.layers {
-            _ if document.is_layering() => "being made…".to_string(),
-            Some(layers) => {
-                let mut note = format!(
-                    "{} prisms, {} hexahedra",
-                    layers.layers.prisms.len(),
-                    layers.layers.hexahedra.len()
-                );
-                if !layers.defects.is_empty() {
-                    note += ", cannot be made as set";
-                }
-                note
-            }
-            None => "none set".to_string(),
-        };
+        let (state, note) = layers_state(document);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(document.layers.is_some(), |ui| {
                 eye(ui, &mut self.show_layers).on_hover_text(
-                    "Show the layers of the volume mesh in the Volume step, on the surface \
+                    "Show the volume layers in the Volume step, on the surface \
                      mesh or without it. The volume mesh has them in it when it is shown.",
                 );
             });
             icon(ui, Icon::VolumeMesh);
             if ui
-                .selectable_label(false, "Layers")
-                .on_hover_text("Go to the Volume step, where the layers are set.")
+                .selectable_label(false, "Volume layers")
+                .on_hover_text(
+                    "Prisms and hexahedra stacked on patches. Click to go to the Volume step, \
+                     where they are set.",
+                )
                 .clicked()
             {
                 go_to = Some(Mode::Volume);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                state_dot(ui, state).on_hover_text(layers_hint(state));
+            });
         });
-        ui.horizontal(|ui| {
-            // Under the name, past the eye and the icon.
-            ui.add_space(50.0);
-            ui.weak(egui::RichText::new(note).small());
-        });
+        outliner_note(ui, &note);
         // The layers of every part that has some: whether they are shown,
         // whether they are cut open, and which of them the plane in the
         // view and the Clip settings are of.
@@ -1791,8 +1888,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space(18.0);
                 ui.add_enabled_ui(self.show_layers, |ui| {
-                    eye(ui, &mut view.shown)
-                        .on_hover_text("Show the layers of the volume mesh on this part.");
+                    eye(ui, &mut view.shown).on_hover_text("Show the volume layers on this part.");
                     ui.add_enabled_ui(view.shown, |ui| {
                         clip_switch(ui, &mut view.clipped).on_hover_text(
                             "Cut these layers open at their plane, or show them whole.",
@@ -1803,10 +1899,11 @@ impl App {
                 if ui
                     .selectable_label(chosen, &name)
                     .on_hover_text(format!(
-                        "{prisms} prisms, {hexahedra} hexahedra. Click to select these \
-                         layers, as a click on them in the 3D view does: the plane they are \
-                         cut open at is shown in the view and set under Clip in the Volume \
-                         step, and Fit view turns to them."
+                        "{}, {}. Click to select these layers, as a click on them in the 3D \
+                         view does: the plane they are cut open at is shown in the view and \
+                         set under Clip in the Volume step, and Fit view turns to them.",
+                        count(prisms, "prism"),
+                        count(hexahedra, "hexahedron")
                     ))
                     .clicked()
                 {
@@ -1820,18 +1917,15 @@ impl App {
             }
         }
         // The volume mesh.
-        let state = match (&document.volume, document.is_filling()) {
-            (_, true) => MeshState::Generating,
-            (None, false) => MeshState::None,
-            (Some(_), false) if document.volume_is_stale() => MeshState::OutOfDate,
-            (Some(_), false) => MeshState::UpToDate,
-        };
+        let state = volume_state(document);
         let note = match (&document.volume, state) {
             (_, MeshState::Generating) => "being generated…".to_string(),
             (Some(_), MeshState::OutOfDate) => "out of date".to_string(),
-            (Some(volume), _) => {
-                format!("{} cells", volume.check.cells)
-            }
+            (Some(volume), MeshState::Fails) => format!(
+                "{}; required properties do not hold",
+                count(volume.check.cells, "cell")
+            ),
+            (Some(volume), _) => count(volume.check.cells, "cell"),
             (None, _) => "none yet".to_string(),
         };
         ui.horizontal(|ui| {
@@ -1858,19 +1952,13 @@ impl App {
                 volume_row = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                state_dot(ui, state);
+                state_dot(ui, state).on_hover_text(state.hint());
             });
         });
-        ui.horizontal(|ui| {
-            // Under the name, past the eye and the icon.
-            ui.add_space(50.0);
-            ui.weak(egui::RichText::new(note).small());
-        });
+        outliner_note(ui, &note);
         if let Some(patch) = clicked_patch {
-            // The settings of patches are in the Surface step.
-            if matches!(self.mode, Mode::Geometry | Mode::Ridges) {
-                go_to = Some(Mode::Surface);
-            }
+            // The step stays: the patch is selected for the steps that
+            // set patches, and shown in the view while it is pointed at.
             let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
             let anchor = self
                 .patch_anchor
@@ -1889,9 +1977,6 @@ impl App {
                 .filter_map(|&p| triangle_of(&document.graph, p))
                 .collect();
             self.patch_anchor = self.patch_triangles.first().copied();
-            if matches!(self.mode, Mode::Geometry | Mode::Ridges) {
-                go_to = Some(Mode::Surface);
-            }
         }
         if let Some((part, patches, shown)) = patches_shown {
             document.show_surface_patches_of(part, &patches, shown);
@@ -1963,11 +2048,11 @@ impl App {
             let shapes = [
                 (
                     "Box",
-                    "A box around the parts, as the outer boundary of the flow.",
+                    "A box around the parts, as the outer boundary of the region to mesh.",
                 ),
                 (
                     "Sphere",
-                    "A sphere around the parts, as the outer boundary of the flow.",
+                    "A sphere around the parts, as the outer boundary of the region to mesh.",
                 ),
             ];
             for (name, hint) in shapes {
@@ -1978,11 +2063,10 @@ impl App {
                     } else {
                         document.default_sphere()
                     };
-                    self.message = match document.add_shape(shape) {
-                        Ok(part) => {
-                            self.part = Some(part);
+                    self.message = match add_shape(document, shape, &mut self.part) {
+                        Ok(name) => {
                             self.part_name = None;
-                            format!("Added {}", document.project().parts[part].name)
+                            format!("Added {name}")
                         }
                         Err(e) => self.messages.fail("Could not add the shape", e),
                     };
@@ -2009,7 +2093,7 @@ impl App {
         if self.part.is_none_or(|i| i >= parts.len()) {
             // Nothing is selected: the settings are shown all the same, to
             // keep their place.
-            ui.weak("No part selected. Click one in the outliner.");
+            ui.weak("No part selected. Click one in the 3D view or in the outliner.");
             ui.add_enabled_ui(false, |ui| {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
@@ -2021,13 +2105,17 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut off, "Mesh size");
                         let mut size = document.segment_size();
-                        ui.add(egui::DragValue::new(&mut size).max_decimals(6));
+                        ui.add(number_field(&mut size));
                     });
                     ui.horizontal(|ui| {
                         ui.label("Opacity");
                         let mut opacity = 1.0;
-                        ui.add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).max_decimals(2));
+                        ui.add(
+                            egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0)
+                                .custom_formatter(|x, _| number(x)),
+                        );
                     });
+                    ui.weak("triangles, points");
                     ui.horizontal(|ui| {
                         let _ = ui.button("Duplicate");
                         let _ = ui.button("Remove");
@@ -2072,10 +2160,9 @@ impl App {
                         let dragged = ui
                             .add_enabled(
                                 own,
-                                egui::DragValue::new(&mut size)
+                                number_field(&mut size)
                                     .speed(speed)
-                                    .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
-                                    .max_decimals(6),
+                                    .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY),
                             )
                             .changed();
                         if toggled || dragged {
@@ -2088,7 +2175,10 @@ impl App {
                     ui.label("Opacity");
                     let mut opacity = part.opacity;
                     if ui
-                        .add(egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0).max_decimals(2))
+                        .add(
+                            egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0)
+                                .custom_formatter(|x, _| number(x)),
+                        )
                         .on_hover_text(
                             "Let the parts behind show through. See-through parts \
                              do not keep you from picking what lies behind them.",
@@ -2099,6 +2189,14 @@ impl App {
                     }
                 });
                 if let Source::Imported { from, .. } = &part.source {
+                    // The file name first: the folder is shortened in its
+                    // middle where it is long.
+                    ui.add(egui::Label::new(format!("From {}", short_path(from, 42))).truncate())
+                        .on_hover_text(format!(
+                            "{}\nThe project keeps the surface; the file is read again only \
+                             by Restore.",
+                            from.display()
+                        ));
                     ui.horizontal(|ui| {
                         // Boxes and spheres that were cut, and faces that
                         // close a border, were read from no file.
@@ -2120,22 +2218,16 @@ impl App {
                         {
                             restore = Some(i);
                         }
-                        ui.add(
-                            egui::Label::new(format!("Imported from: {}", from.display()))
-                                .truncate(),
-                        )
-                        .on_hover_text(format!(
-                            "{}\nThe project keeps the surface; the file is read again only \
-                             by Restore.",
-                            from.display()
-                        ));
                     });
                 }
+                // What the part is, on a line of its own; what can be done
+                // with it, on the next.
+                ui.weak(format!(
+                    "{}, {}",
+                    count(part.geometry.triangles, "triangle"),
+                    count(part.geometry.points, "point")
+                ));
                 ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{} triangles, {} points",
-                        part.geometry.triangles, part.geometry.points
-                    ));
                     if ui
                         .button("Duplicate")
                         .on_hover_text(
@@ -2163,9 +2255,9 @@ impl App {
                     let mut coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
                         ui.horizontal(|ui| {
                             ui.label(label);
-                            for x in v.iter_mut() {
-                                let field =
-                                    ui.add(egui::DragValue::new(x).speed(speed).max_decimals(6));
+                            for (x, axis) in v.iter_mut().zip(["x", "y", "z"]) {
+                                ui.weak(axis);
+                                let field = ui.add(number_field(x).speed(speed));
                                 settled |= field.drag_stopped() || field.lost_focus();
                             }
                         });
@@ -2184,10 +2276,9 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label("Radius");
                                 let field = ui.add(
-                                    egui::DragValue::new(radius)
+                                    number_field(radius)
                                         .speed(speed)
-                                        .range(1.0e-9..=f64::INFINITY)
-                                        .max_decimals(6),
+                                        .range(1.0e-9..=f64::INFINITY),
                                 );
                                 settled |= field.drag_stopped() || field.lost_focus();
                             });
@@ -2234,8 +2325,8 @@ impl App {
                 let speed = f64::from(document.scene.radius) * 0.005;
                 transform_rows(ui, &mut t, self.uniform_scale, speed);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.uniform_scale, "One factor")
-                        .on_hover_text("Scale by the same factor along x, y and z.");
+                    ui.checkbox(&mut self.uniform_scale, "Same factor for x, y and z")
+                        .on_hover_text("Scale by one factor along x, y and z.");
                     let mut reset = false;
                     ui.add_enabled_ui(!t.is_identity(), |ui| {
                         reset = ui
@@ -2356,7 +2447,7 @@ impl App {
             .on_hover_text(
                 "Cut the line into all of the part under it: into the faces behind \
                  those that are seen as well, so that a line across a body goes all \
-                 round it. Without this, only the faces that are seen are cut. Key C \
+                 around it. Without this, only the faces that are seen are cut. Key C \
                  in the view switches it on and off.",
             );
     }
@@ -2470,6 +2561,7 @@ impl App {
     /// Geometry step: cutting the parts at a plane, and closing borders.
     /// Returns whether the parts changed.
     fn shape_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::words::noun;
         let Some(document) = &mut self.document else {
             return false;
         };
@@ -2540,7 +2632,7 @@ impl App {
                     ui.weak("The surface of all parts has no border: it is closed.");
                     return;
                 }
-                ui.weak("Edges with one triangle, as round a hole.");
+                ui.weak("Edges with one triangle, as around a hole.");
                 let flat = document.borders().iter().filter(|b| b.plane.is_some());
                 let flat = flat.count();
                 egui::ScrollArea::vertical()
@@ -2550,10 +2642,19 @@ impl App {
                         const MOST: usize = 200;
                         for (number, border) in document.borders().iter().enumerate().take(MOST) {
                             let plane = match border.plane {
-                                Some((axis, at)) => format!("{} = {at}", ["x", "y", "z"][axis]),
+                                Some((axis, at)) => {
+                                    format!(
+                                        "in the plane {} = {}",
+                                        ["x", "y", "z"][axis],
+                                        crate::words::number(at)
+                                    )
+                                }
                                 None => "not in a plane".into(),
                             };
-                            let row = format!("{number}   {} edges   {plane}", border.edges.len());
+                            let row = format!(
+                                "Border {number}: {}, {plane}",
+                                crate::words::count(border.edges.len(), "edge")
+                            );
                             let on = chosen.contains(&number);
                             if ui
                                 .selectable_label(on, row)
@@ -2586,15 +2687,20 @@ impl App {
                         let numbers: Vec<usize> = chosen.iter().copied().collect();
                         done = Some(document.fill_borders(&numbers));
                     }
+                    let label = match flat {
+                        1 => "Close the 1 border that lies in a plane".to_string(),
+                        n => format!("Close all {n} {} that lie in planes", noun(n, "border")),
+                    };
                     if ui
-                        .add_enabled(
-                            flat > 0,
-                            egui::Button::new(format!("Close all {flat} in planes")),
-                        )
+                        .add_enabled(flat > 0, egui::Button::new(label).wrap())
                         .on_hover_text(
                             "Close every border that lies in a plane across an axis with \
                              faces, added as a part. Faces of a part that face the other way \
                              than the outermost border asks are turned over.",
+                        )
+                        .on_disabled_hover_text(
+                            "No border lies in a plane across an axis. Only such borders can \
+                             be closed here, as Cut leaves them.",
                         )
                         .clicked()
                     {
@@ -2642,6 +2748,8 @@ impl App {
         let mut changed = false;
         let mut delete = false;
         let mut rename = None;
+        // The places a Show of a Result asks to mark, and on what.
+        let mut show_places = None;
 
         if mode == Mode::Geometry {
             ui.collapsing("Surface of all parts", |ui| {
@@ -2701,30 +2809,41 @@ impl App {
              After deleting a ridge, two ridges left end to end are joined \
              if they turn by less.",
             );
-            ui.horizontal(|ui| {
+            let there = document.graph.ridges.len();
+            ui.horizontal_wrapped(|ui| {
+                let label = match there {
+                    0 => "Detect".to_string(),
+                    n => format!("Detect again (replaces {})", count(n, "ridge")),
+                };
                 if ui
-                    .button("Detect")
-                    .on_hover_text("Replace all ridges by automatic detection.")
+                    .button(label)
+                    .on_hover_text(
+                        "Find the ridges of all parts from the feature angle, in place of all \
+                         the ridges there are: ridges drawn by hand go too, and with them the \
+                         segments, layers and fans set on them. Undo brings them back.",
+                    )
                     .clicked()
                 {
                     changed |= document.detect();
                     self.message = format!(
-                        "Detected {} ridges at {:.0}°",
-                        document.graph.ridges.len(),
-                        document.feature_angle
+                        "Detected {} at {}°",
+                        count(document.graph.ridges.len(), "ridge"),
+                        number(document.feature_angle)
                     );
                 }
                 if ui
-                    .button("Clear")
+                    .add_enabled(there > 0, egui::Button::new("Remove all ridges"))
                     .on_hover_text(
                         "Remove all ridges, to draw them by hand. The ridges along the \
-                         border of a part stay: it always has a ridge.",
+                         border of a part stay: it always has a ridge. Undo brings them back.",
                     )
+                    .on_disabled_hover_text("There are no ridges.")
                     .clicked()
                 {
                     changed |= document.clear_ridges();
                     self.message = match document.graph.ridges.len() {
                         0 => "Removed all ridges".into(),
+                        1 => "Removed the ridges; 1 along the border of a part stays".into(),
                         left => {
                             format!("Removed the ridges; {left} along the borders of parts stay")
                         }
@@ -2742,10 +2861,9 @@ impl App {
                 .horizontal(|ui| {
                     ui.label("Size for all ridges");
                     ui.add(
-                        egui::DragValue::new(&mut size)
+                        number_field(&mut size)
                             .speed(speed)
-                            .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY)
-                            .max_decimals(6),
+                            .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY),
                     )
                 })
                 .inner
@@ -2759,13 +2877,13 @@ impl App {
             }
             settled = field.drag_stopped() || field.lost_focus();
             ui.label(format!(
-                "{} points, {} segments, deviation {:.4}",
-                document.grid_info.points,
-                document.grid_info.segments,
-                document.grid_info.max_deviation
+                "{}, {}, max deviation {}",
+                count(document.grid_info.points, "point"),
+                count(document.grid_info.segments, "segment"),
+                number(document.grid_info.max_deviation)
             ))
             .on_hover_text(
-                "Deviation: the largest distance of a ridge from the straight \
+                "Max deviation: the largest distance of a ridge from the straight \
              segments between its grid points.",
             );
         }
@@ -2777,10 +2895,14 @@ impl App {
                 let stale = document.surface_is_stale();
                 if primary_button(ui, "Generate", !generating, stale)
                     .on_hover_text(
-                        "Fill the patches with triangles that keep the grid points on the ridges.",
+                        "Fill the patches with triangles, or quadrilaterals as they are set, \
+                         that keep the grid points on the ridges.",
                     )
                     .clicked()
                 {
+                    // An error of an earlier try is told again if this
+                    // one fails too.
+                    self.messages.settle("Surface mesh failed");
                     document.start_surface();
                     self.message = "Generating the surface mesh…".into();
                 }
@@ -2801,62 +2923,115 @@ impl App {
                     );
                 }
             });
+            // Why generating will fail, where that is known before.
+            let obstacles = crate::messages::grid_obstacles(document);
+            if !obstacles.is_empty() {
+                let patches: Vec<usize> = obstacles.iter().map(|(patch, _)| *patch).collect();
+                ui.horizontal(|ui| {
+                    crate::icons::warning(ui);
+                    let text = format!(
+                        "Will fail: {} cannot be {}; see Messages.",
+                        numbered("patch", &patches, 3),
+                        if patches.len() == 1 {
+                            "a quad grid"
+                        } else {
+                            "quad grids"
+                        }
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text).color(ui.visuals().warn_fg_color),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
             if let Some(progress) = document.surface_progress() {
                 let done = progress.patches_done as f32 / progress.patches.max(1) as f32;
                 ui.add(egui::ProgressBar::new(done).text(format!(
-                    "{} of {} patches done",
-                    progress.patches_done, progress.patches
+                    "{} of {} done",
+                    progress.patches_done,
+                    count(progress.patches, "patch")
                 )));
-                ui.label(format!("{} triangles so far", progress.triangles));
+                ui.label(format!("{} so far", count(progress.triangles, "triangle")));
             }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.strong("Sizes");
                 ui.weak("of the whole surface mesh");
             });
-            ui.horizontal(|ui| {
-                ui.label("Max size");
-                let speed = document.surface_max_size * 0.01;
-                ui.add(
-                    egui::DragValue::new(&mut document.surface_max_size)
-                        .speed(speed)
-                        .range(smallest..=f64::INFINITY)
-                        .max_decimals(6),
-                )
-                .on_hover_text(
-                    "Largest edge length inside the patches. Near the ridges the edges \
-                 follow the spacing of the grid points.",
-                );
-                ui.label("Growth");
-                ui.add(
-                    egui::DragValue::new(&mut document.surface_growth)
-                        .speed(0.005)
-                        .range(0.0..=2.0)
-                        .max_decimals(3),
-                )
-                .on_hover_text(
-                    "How fast the edge length may grow away from the ridges: \
-                 the increase in length per unit of distance.",
-                );
-            });
-            // Only patches made quad dominant use it.
-            if document.has_quad_dominant() {
-                ui.horizontal(|ui| {
-                    ui.label("Quad quality");
+            egui::Grid::new("surface sizes")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Max edge length");
+                    let speed = document.surface_max_size * 0.01;
                     ui.add(
-                        egui::DragValue::new(&mut document.quad_threshold)
+                        number_field(&mut document.surface_max_size)
+                            .speed(speed)
+                            .range(smallest..=f64::INFINITY),
+                    )
+                    .on_hover_text(
+                        "The largest edge length inside the patches, of the parts without a mesh \
+                     size of their own (set in the Geometry step). Near the ridges the edges \
+                     follow the spacing of the grid points, set in the Ridges step.",
+                    );
+                    ui.end_row();
+                    ui.label("Size gradient");
+                    ui.add(
+                        number_field(&mut document.surface_growth)
                             .speed(0.005)
-                            .range(0.0..=1.0)
-                            .max_decimals(3),
+                            .range(0.0..=2.0),
+                    )
+                    .on_hover_text(
+                        "How fast the edge length may grow away from the ridges: the increase in \
+                     length per unit of distance.",
+                    );
+                    ui.end_row();
+                    // Only patches made quad dominant use it; it is shown all
+                    // the same, to keep its place.
+                    let used = document.has_quad_dominant();
+                    ui.add_enabled(used, egui::Label::new("Quad quality"));
+                    ui.add_enabled(
+                        used,
+                        number_field(&mut document.quad_threshold)
+                            .speed(0.005)
+                            .range(0.0..=1.0),
                     )
                     .on_hover_text(
                         "For patches set to quad dominant: two triangles are merged into a \
-                 quadrilateral only if none of its angles is further from a right angle \
-                 than (1 - this) times 90 degrees. 0.5 allows 45 to 135 degrees; higher \
-                 leaves more triangles.",
+                     quadrilateral only if none of its angles is further from a right angle \
+                     than (1 - this) times 90 degrees. 0.5 allows 45 to 135 degrees; higher \
+                     leaves more triangles.",
+                    )
+                    .on_disabled_hover_text(
+                        "Used by patches set to Quad dominant only, and none is: set one in the \
+                     outliner, or under Selected patches.",
                     );
+                    ui.end_row();
                 });
+            // What the edge length near the ridges follows (S8).
+            let mut sizes = vec![format!(
+                "ridges {} apart (Ridges step)",
+                number(document.segment_size())
+            )];
+            let own: Vec<String> = (document.project().parts.iter())
+                .filter_map(|part| Some(format!("'{}' {}", part.name, number(part.mesh_size?))))
+                .collect();
+            if !own.is_empty() {
+                sizes.push(format!("mesh size of {}", own.join(", ")));
             }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Grid points: {}", sizes.join("; "))).weak(),
+                )
+                .wrap(),
+            )
+            .on_hover_text(
+                "The spacing of the grid points on the ridges: Size for all ridges in the \
+                 Ridges step, or the segments set for single ridges there. A part with a mesh \
+                 size of its own (Geometry step) has it on its ridges and as the largest edge \
+                 length in its patches, in place of Max edge length.",
+            );
             ui.separator();
             ui.strong("Selected patches");
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
@@ -2870,129 +3045,188 @@ impl App {
             }
             if let Some(generated) = &document.generated {
                 let c = &generated.check;
+                let p = &c.places;
                 let yes = |ok: bool| if ok { "yes" } else { "NO" }.to_string();
+                let degrees = |x: f64| format!("{}°", number(x));
+                let percent = |x: f64| format!("{} %", number(100.0 * x));
                 // What the mesh is made of, then what must hold, then the
                 // quality of each kind of face, then size and shape.
                 // The faces, then how many of them are triangles and how
                 // many quadrilaterals, those of the layers among them.
                 let faces = c.faces();
                 let mut counts = vec![
-                    ("points", c.points.to_string()),
-                    ("faces", faces.total().to_string()),
-                    ("  triangles", faces.triangles.to_string()),
+                    measured("points", c.points.to_string()),
+                    measured("faces", faces.total().to_string()),
+                    measured("  triangles", faces.triangles.to_string()),
                 ];
                 if faces.quads > 0 {
-                    counts.push(("  quads", faces.quads.to_string()));
+                    counts.push(measured("  quadrilaterals", faces.quads.to_string()));
                 }
-                let mut required = vec![
-                    ("ridges kept", yes(c.ridge_points_kept)),
-                    ("manifold", yes(c.manifold)),
-                    ("oriented", yes(c.oriented)),
-                    ("intersections", c.self_intersections.to_string()),
-                    ("folds", c.folds.to_string()),
+                let mut needed = vec![
+                    required(
+                        "ridges kept",
+                        yes(c.ridge_points_kept),
+                        c.ridge_points_kept,
+                        vec![],
+                    ),
+                    required("manifold", yes(c.manifold), c.manifold, vec![]),
+                    required("oriented", yes(c.oriented), c.oriented, vec![]),
+                    required(
+                        "self-intersections",
+                        c.self_intersections.to_string(),
+                        c.self_intersections == 0,
+                        p.self_intersections.clone(),
+                    ),
+                    required("folds", c.folds.to_string(), c.folds == 0, p.folds.clone()),
                 ];
                 let triangles = vec![
-                    ("min angle", format!("{:.2} deg", c.min_angle_deg)),
-                    ("mean angle", format!("{:.2} deg", c.mean_min_angle_deg)),
-                    ("min shape", format!("{:.3}", c.min_shape)),
-                    ("six-edge", format!("{:.1} %", 100.0 * c.regular_points)),
+                    measured("min angle", degrees(c.min_angle_deg)),
+                    measured("mean min angle", degrees(c.mean_min_angle_deg)),
+                    measured("min shape quality", number(c.min_shape)),
+                    measured("inner points with 6 edges", percent(c.regular_points)),
                 ];
                 let mut quads = Vec::new();
                 if let Some(q) = &c.quads {
-                    required.push(("quads convex", yes(q.not_convex == 0)));
+                    needed.push(required(
+                        "quadrilaterals convex",
+                        yes(q.not_convex == 0),
+                        q.not_convex == 0,
+                        p.not_convex.clone(),
+                    ));
                     quads = vec![
-                        ("min scaled J", format!("{:.3}", q.min_scaled_jacobian)),
-                        ("mean scaled J", format!("{:.3}", q.mean_scaled_jacobian)),
-                        ("max angle", format!("{:.2} deg", q.max_angle_deg)),
-                        ("max warp", format!("{:.2} deg", q.max_warp_deg)),
-                        ("four-quad", format!("{:.1} %", 100.0 * q.regular_points)),
+                        measured("min scaled Jacobian", number(q.min_scaled_jacobian)),
+                        measured("mean scaled Jacobian", number(q.mean_scaled_jacobian)),
+                        measured("max angle", degrees(q.max_angle_deg)),
+                        measured("max warp", degrees(q.max_warp_deg)),
+                        measured(
+                            "inner points with 4 quadrilaterals",
+                            percent(q.regular_points),
+                        ),
                     ];
                     // Their share where they are wanted (P11): of the faces
                     // of the patches made quad dominant.
                     if let Some(d) = &q.dominant {
-                        quads.push((
-                            "in quad dominant",
-                            format!("{:.1} % of the faces", 100.0 * d.quad_share),
+                        quads.push(measured(
+                            "in quad dominant patches",
+                            format!("{} of the faces", percent(d.quad_share)),
                         ));
                     }
                 }
                 let size = vec![
-                    (
-                        "edge/size",
-                        format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                    measured(
+                        "edge length / target size",
+                        format!(
+                            "{} - {}",
+                            number(c.min_size_ratio),
+                            number(c.max_size_ratio)
+                        ),
                     ),
-                    ("deviation", format!("{:.3e}", c.deviation)),
+                    measured("max deviation", number(c.deviation)),
                 ];
                 // The layers along ridges (theory: layers 5.2).
                 let mut layers = Vec::new();
                 if let Some(l) = &c.layers {
-                    required.push(("layers convex", yes(l.not_convex == 0)));
-                    required.push(("layer steps", yes(l.max_step <= 1)));
+                    needed.push(required(
+                        "layers convex",
+                        yes(l.not_convex == 0),
+                        l.not_convex == 0,
+                        p.not_convex.clone(),
+                    ));
+                    needed.push(required(
+                        "rows differ by 1 layer at most",
+                        yes(l.max_step <= 1),
+                        l.max_step <= 1,
+                        vec![],
+                    ));
                     let least = l.sides.iter().map(|side| side.least).min().unwrap_or(0);
                     let most = l.sides.iter().map(|side| side.most).max().unwrap_or(0);
                     let wanted = l.sides.iter().map(|side| side.wanted).max().unwrap_or(0);
                     let fewer: usize = l.sides.iter().map(|side| side.fewer.len()).sum();
                     layers = vec![
-                        ("sides", l.sides.len().to_string()),
-                        ("made", format!("{least} - {most} of {wanted}")),
-                        (
-                            "fewer",
+                        measured("sides of ridges", l.sides.len().to_string()),
+                        measured("layers made", format!("{least} - {most} of {wanted}")),
+                        measured(
+                            "fewer than set",
                             if fewer == 0 {
                                 "nowhere".to_string()
                             } else {
-                                format!("at {fewer} places")
+                                format!("at {}", count(fewer, "place"))
                             },
                         ),
-                        ("min scaled J", format!("{:.3}", l.min_scaled_jacobian)),
-                        (
-                            "last h/edge",
-                            format!("{:.2} - {:.2}", l.min_height_ratio, l.max_height_ratio),
+                        measured("min scaled Jacobian", number(l.min_scaled_jacobian)),
+                        measured(
+                            "last layer height / edge",
+                            format!(
+                                "{} - {}",
+                                number(l.min_height_ratio),
+                                number(l.max_height_ratio)
+                            ),
                         ),
                     ];
                 }
                 let rows = [
                     ("Mesh", counts),
-                    ("Required", required),
+                    ("Required", needed),
                     ("Triangles", triangles),
                     ("Quadrilaterals", quads),
-                    ("Layers", layers),
+                    ("Layers along ridges", layers),
                     ("Size and shape", size),
                 ];
-                let summary = format!("min angle {:.1}°", c.min_angle_deg);
-                let state = result_state(c.required_hold(), document.surface_is_stale());
-                result_box(ui, "surface result", &rows, &summary, state);
+                let summary = format!("min angle {}", degrees(c.min_angle_deg));
+                let state = mesh_state(c.required_hold(), document.surface_is_stale());
+                if let Some(places) = result_box(
+                    ui,
+                    "surface result",
+                    &rows,
+                    &summary,
+                    state,
+                    self.marked.as_ref(),
+                ) {
+                    show_places = Some((places, crate::messages::Seen::SurfaceMesh));
+                }
             } else if !document.is_generating() {
                 ui.weak("Not generated yet.");
             }
         }
         if mode == Mode::Volume {
+            let filling = document.is_filling();
+            let ready = document.generated.is_some()
+                && !document.is_generating()
+                && !document.surface_is_stale();
+            // Layers that cannot be made as they are set are put right
+            // first.
+            let layers_fit = document.layers_problem.is_none()
+                && document
+                    .layers
+                    .as_ref()
+                    .is_none_or(|layers| layers.defects.is_empty());
+            let why_not = if document.is_generating() {
+                Some("The surface mesh is being generated.")
+            } else if document.generated.is_none() {
+                Some("Generate the surface mesh first, in the Surface step.")
+            } else if document.surface_is_stale() {
+                Some(
+                    "The surface mesh is out of date: generate it again first, in the Surface step.",
+                )
+            } else if !layers_fit {
+                Some("The volume layers cannot be made as they are set: see Messages.")
+            } else {
+                None
+            };
             // Generate keeps its place at the top, whatever is set below.
             ui.horizontal(|ui| {
-                let filling = document.is_filling();
-                let ready = document.generated.is_some()
-                    && !document.is_generating()
-                    && !document.surface_is_stale();
-                // Layers that cannot be made as they are set are put right
-                // first.
-                let layers_fit = document.layers_problem.is_none()
-                    && document
-                        .layers
-                        .as_ref()
-                        .is_none_or(|layers| layers.defects.is_empty());
-                let why_not = if !ready {
-                    "Generate the surface mesh first."
-                } else {
-                    "The layers cannot be made as they are set: see Messages."
-                };
                 let stale = document.volume_is_stale();
                 if primary_button(ui, "Generate", ready && layers_fit && !filling, stale)
                     .on_hover_text(
-                        "Fill the region enclosed by the surface mesh, outside the layers, \
-                         with tetrahedra, and with a pyramid on every quadrilateral.",
+                        "Fill the region enclosed by the surface mesh with cells: the layers \
+                         of the volume mesh first, then the rest, with Cubes inside a core of \
+                         cubes, and tetrahedra, with a pyramid on every quadrilateral. The \
+                         surface mesh must be closed: every edge of it has two faces.",
                     )
-                    .on_disabled_hover_text(why_not)
+                    .on_disabled_hover_text(why_not.unwrap_or("It is being generated."))
                     .clicked()
                 {
+                    self.messages.settle("Volume mesh failed");
                     self.message = match document.start_volume() {
                         Ok(()) => "Generating the volume mesh…".into(),
                         Err(e) => self.messages.fail("Volume mesh failed", e),
@@ -3015,6 +3249,18 @@ impl App {
                     );
                 }
             });
+            // Why it cannot be generated now, where it is seen at once.
+            if let Some(why) = why_not.filter(|_| !filling) {
+                ui.horizontal(|ui| {
+                    crate::icons::warning(ui);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(why).color(ui.visuals().warn_fg_color),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
             if let Some(progress) = document.volume_progress() {
                 use penguinmesh_core::volume::VolumeStage;
                 let stage = match progress.stage {
@@ -3029,8 +3275,9 @@ impl App {
                          will be needed is not known beforehand.",
                     );
                 ui.label(format!(
-                    "{} tetrahedra, {} points so far",
-                    progress.tetrahedra, progress.points
+                    "{}, {} so far",
+                    count(progress.tetrahedra, "tetrahedron"),
+                    count(progress.points, "point")
                 ));
             }
             ui.separator();
@@ -3049,6 +3296,12 @@ impl App {
                 self.patch_triangles.clear();
                 self.patch_anchor = None;
             }
+            if let Some(patch) = done.select
+                && let Some(triangle) = triangle_of(&document.graph, patch)
+            {
+                self.patch_triangles = BTreeSet::from([triangle]);
+                self.patch_anchor = Some(triangle);
+            }
             if done.changed {
                 // What is being worked on is shown: the layers, on the
                 // surface mesh.
@@ -3066,38 +3319,39 @@ impl App {
                 ui.strong("Fill");
                 ui.weak("the rest of the region");
             });
-            ui.horizontal(|ui| {
-            let mut limited = document.volume_max_size.is_some();
-            ui.checkbox(&mut limited, "Largest edge").on_hover_text(
-                "Limit the edge length inside. Without a limit the inside is as coarse                  as the coarsest part of the surface mesh.",
-            );
-            match (limited, document.volume_max_size) {
-                (true, None) => document.volume_max_size = Some(document.surface_max_size),
-                (false, Some(_)) => document.volume_max_size = None,
-                _ => {}
-            }
-            if let Some(size) = &mut document.volume_max_size {
-                let step = (*size * 0.01).max(1e-9);
-                ui.add(
-                    egui::DragValue::new(size)
-                        .speed(step)
-                        .range(1e-9..=f64::MAX)
-                        .max_decimals(4),
+            egui::Grid::new("fill sizes").num_columns(2).show(ui, |ui| {
+                let mut limited = document.volume_max_size.is_some();
+                ui.checkbox(&mut limited, "Max edge length").on_hover_text(
+                    "Limit the edge length inside, as Max edge length does in the Surface \
+                     step. Without a limit the inside is as coarse as the coarsest part of \
+                     the surface mesh.",
                 );
-            }
-        });
-            ui.horizontal(|ui| {
-                ui.label("Growth");
+                match (limited, document.volume_max_size) {
+                    (true, None) => document.volume_max_size = Some(document.surface_max_size),
+                    (false, Some(_)) => document.volume_max_size = None,
+                    _ => {}
+                }
+                match &mut document.volume_max_size {
+                    Some(size) => {
+                        let step = (*size * 0.01).max(1e-9);
+                        ui.add(number_field(size).speed(step).range(1e-9..=f64::MAX));
+                    }
+                    None => {
+                        ui.weak("no limit");
+                    }
+                }
+                ui.end_row();
+                ui.label("Size gradient");
                 ui.add(
-                    egui::DragValue::new(&mut document.volume_growth)
+                    number_field(&mut document.volume_growth)
                         .speed(0.01)
-                        .range(0.0..=2.0)
-                        .max_decimals(3),
+                        .range(0.0..=2.0),
                 )
                 .on_hover_text(
-                    "How fast the edge length may grow away from the surface: \
-                 the increase in length per unit of distance.",
+                    "How fast the edge length may grow away from the surface: the increase \
+                     in length per unit of distance.",
                 );
+                ui.end_row();
             });
             ui.checkbox(&mut document.volume_cubes, "Cubes inside")
                 .on_hover_text(
@@ -3109,44 +3363,53 @@ impl App {
                 );
             if let Some(volume) = &document.volume {
                 let c = &volume.check;
+                let degrees = |x: f64| format!("{}°", number(x));
+                let percent = |x: f64| format!("{} %", number(100.0 * x));
+                let none = |name: &'static str, n: usize, places: Vec<[f64; 3]>| {
+                    required(name, n.to_string(), n == 0, places)
+                };
                 // The cells, then how many of them are of each kind, those
                 // of the layers and of the cubes among them.
                 let k = &c.kinds;
                 let mut counts = vec![
-                    ("points", c.points.to_string()),
-                    ("cells", c.cells.to_string()),
+                    measured("points", c.points.to_string()),
+                    measured("cells", c.cells.to_string()),
                 ];
-                for (name, count) in [
+                for (name, n) in [
                     ("  tetrahedra", k.tetrahedra),
                     ("  pyramids", k.pyramids),
                     ("  prisms", k.prisms),
                     ("  hexahedra", k.hexahedra),
                 ] {
-                    if count > 0 {
-                        counts.push((name, count.to_string()));
+                    if n > 0 {
+                        counts.push(measured(name, n.to_string()));
                     }
                 }
-                let mut required = vec![
-                    ("lost triangles", c.surface_triangles_missing.to_string()),
-                    ("inverted", c.inverted.to_string()),
-                    ("open faces", c.open_faces.to_string()),
-                    ("volume", format!("{:.6e}", c.volume)),
+                let mut needed = vec![
+                    none("lost triangles", c.surface_triangles_missing, vec![]),
+                    none("inverted", c.inverted, c.places.inverted.clone()),
+                    none("open faces", c.open_faces, vec![]),
+                    measured("volume", number(c.volume)),
                 ];
                 let tetrahedra = vec![
-                    ("min dihedral", format!("{:.2} deg", c.min_dihedral_deg)),
-                    ("max dihedral", format!("{:.2} deg", c.max_dihedral_deg)),
-                    ("mean ratio", format!("{:.3}", c.min_mean_ratio)),
+                    measured("min dihedral angle", degrees(c.min_dihedral_deg)),
+                    measured("max dihedral angle", degrees(c.max_dihedral_deg)),
+                    measured("min mean ratio", number(c.min_mean_ratio)),
                 ];
                 let mut pyramids = Vec::new();
                 if let Some(p) = &c.pyramids {
-                    required.extend([
-                        ("quads lost", p.quads_without.to_string()),
-                        ("sides lost", p.sides_missing.to_string()),
-                        ("pyramids inverted", p.inverted.to_string()),
+                    needed.extend([
+                        none("quadrilaterals lost", p.quads_without, vec![]),
+                        none("sides lost", p.sides_missing, vec![]),
+                        none("pyramids inverted", p.inverted, vec![]),
                     ]);
-                    pyramids.push((
+                    pyramids.push(measured(
                         "angles",
-                        format!("{:.2} - {:.2} deg", p.min_angle_deg, p.max_angle_deg),
+                        format!(
+                            "{} - {}",
+                            degrees(p.min_angle_deg),
+                            degrees(p.max_angle_deg)
+                        ),
                     ));
                 }
                 let mut layers = Vec::new();
@@ -3155,10 +3418,10 @@ impl App {
                     // hexahedra of layers.
                     let layered = l.prisms + l.hexahedra > 0;
                     if layered {
-                        required.push(("layers inverted", l.inverted.to_string()));
-                        layers.push((
-                            "scaled Jacobian",
-                            format!("at least {:.3}", l.min_scaled_jacobian),
+                        needed.push(none("layers inverted", l.inverted, vec![]));
+                        layers.push(measured(
+                            "min scaled Jacobian",
+                            number(l.min_scaled_jacobian),
                         ));
                     }
                     let faces = if layered {
@@ -3166,49 +3429,61 @@ impl App {
                     } else {
                         "cube faces wrong"
                     };
-                    required.push((faces, l.faces_wrong.to_string()));
+                    needed.push(none(faces, l.faces_wrong, vec![]));
                 }
                 let mut cubes = Vec::new();
                 if let Some(k) = &c.cubes {
-                    required.extend([
-                        ("cubes inverted", k.inverted.to_string()),
-                        ("cubes off the lattice", k.not_on_lattice.to_string()),
-                        ("joining angles out", k.angles_outside.to_string()),
+                    needed.extend([
+                        none("cubes inverted", k.inverted, vec![]),
+                        none("cubes off the lattice", k.not_on_lattice, vec![]),
+                        none("joining angles out", k.angles_outside, vec![]),
                     ]);
                     cubes.extend([
-                        (
-                            "share of cells",
-                            format!("{:.1} %", 100.0 * k.share_of_cells),
-                        ),
-                        (
-                            "share of volume",
-                            format!("{:.1} %", 100.0 * k.share_of_volume),
-                        ),
-                        (
+                        measured("share of cells", percent(k.share_of_cells)),
+                        measured("share of volume", percent(k.share_of_volume)),
+                        measured(
                             "joining angles",
-                            format!("{:.2} - {:.2} deg", k.min_angle_deg, k.max_angle_deg),
+                            format!(
+                                "{} - {}",
+                                degrees(k.min_angle_deg),
+                                degrees(k.max_angle_deg)
+                            ),
                         ),
                     ]);
                 }
-                let size = vec![(
-                    "edge/size",
-                    format!("{:.3} - {:.3}", c.min_size_ratio, c.max_size_ratio),
+                let size = vec![measured(
+                    "edge length / target size",
+                    format!(
+                        "{} - {}",
+                        number(c.min_size_ratio),
+                        number(c.max_size_ratio)
+                    ),
                 )];
                 let rows = [
                     ("Mesh", counts),
-                    ("Required", required),
+                    ("Required", needed),
                     ("Tetrahedra", tetrahedra),
                     ("Pyramids", pyramids),
-                    ("Layers", layers),
+                    ("Volume layers", layers),
                     ("Cubes", cubes),
                     ("Size", size),
                 ];
                 let summary = format!(
-                    "{} cells · min dihedral {:.1}°",
-                    c.cells, c.min_dihedral_deg
+                    "{} · min dihedral angle {}",
+                    count(c.cells, "cell"),
+                    degrees(c.min_dihedral_deg)
                 );
-                let state = result_state(c.required_hold(), document.volume_is_stale());
-                result_box(ui, "volume result", &rows, &summary, state);
+                let state = mesh_state(c.required_hold(), document.volume_is_stale());
+                if let Some(places) = result_box(
+                    ui,
+                    "volume result",
+                    &rows,
+                    &summary,
+                    state,
+                    self.marked.as_ref(),
+                ) {
+                    show_places = Some((places, crate::messages::Seen::VolumeMesh));
+                }
             } else if !document.is_filling() {
                 ui.weak("Not generated yet.");
             }
@@ -3217,7 +3492,8 @@ impl App {
             ui.separator();
             ui.strong("Selected");
             // The ridges may just have been replaced by a button above (Detect,
-            // Clear): the selection then refers to ridges that no longer exist.
+            // Remove all ridges): the selection then refers to ridges that no
+            // longer exist.
             let chosen = if changed {
                 Vec::new()
             } else {
@@ -3226,6 +3502,21 @@ impl App {
             let first = chosen.first().copied();
             // What is selected, in two lines whatever it is.
             match chosen.as_slice() {
+                // With no ridges at all, where they come from.
+                [] if document.graph.ridges.is_empty() => {
+                    let parts = &document.project().parts;
+                    let who = match parts.as_slice() {
+                        [one] => format!("{} has", one.name),
+                        _ => "The parts have".to_string(),
+                    };
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{who} no ridges yet: Detect them above, or draw them with the \
+                             Draw tool."
+                        ))
+                        .wrap(),
+                    );
+                }
                 [] => {
                     ui.weak("No ridge selected.");
                     ui.weak("Click one in the 3D view or in the outliner.");
@@ -3240,22 +3531,29 @@ impl App {
                             None => "Closed: it has no corners.".to_string(),
                         });
                     let spacing = if grid.max_spacing - grid.min_spacing > 1e-9 * grid.max_spacing {
-                        format!("{:.4} to {:.4}", grid.min_spacing, grid.max_spacing)
+                        format!(
+                            "{} to {}",
+                            number(grid.min_spacing),
+                            number(grid.max_spacing)
+                        )
                     } else {
-                        format!("{:.4}", grid.min_spacing)
+                        number(grid.min_spacing)
                     };
-                    ui.weak(format!("length {:.4} · spacing {spacing}", ridge.length))
-                        .on_hover_text(
-                            "The length of the ridge, and how far its grid points are apart.",
-                        );
+                    ui.weak(format!(
+                        "length {} · spacing {spacing}",
+                        number(ridge.length)
+                    ))
+                    .on_hover_text(
+                        "The length of the ridge, and how far its grid points are apart.",
+                    );
                 }
                 many => {
                     let segments: usize = many
                         .iter()
                         .map(|&id| document.grid_info.ridges[id].segments)
                         .sum();
-                    ui.label(format!("{} ridges selected", many.len()));
-                    ui.label(format!("{segments} grid segments in all"));
+                    ui.label(format!("{} selected", count(many.len(), "ridge")));
+                    ui.label(format!("{} in all", count(segments, "grid segment")));
                 }
             }
             // The name, for one ridge. The field keeps what is typed until
@@ -3368,10 +3666,9 @@ impl App {
                     ui.label("Size");
                     let field = ui
                         .add(dash(
-                            egui::DragValue::new(&mut size)
+                            number_field(&mut size)
                                 .speed(shown_size * 0.01)
-                                .range(smallest..=f64::INFINITY)
-                                .max_decimals(6),
+                                .range(smallest..=f64::INFINITY),
                             mixed_size,
                         ))
                         .on_hover_text(
@@ -3382,23 +3679,24 @@ impl App {
                     settled |= field.drag_stopped() || field.lost_focus();
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Growth");
+                    ui.label("Last / first");
                     let field = ui
                         .add(dash(
-                            egui::DragValue::new(&mut ratio)
-                                .speed(0.01)
-                                .range(RATIO_RANGE)
-                                .max_decimals(3),
+                            number_field(&mut ratio).speed(0.01).range(RATIO_RANGE),
                             mixed_ratio,
                         ))
                         .on_hover_text(
-                            "Length of the last segment divided by the first. \
-                             1 gives equal segments.",
+                            "Length of the last segment divided by the first: the segments \
+                             grow from one end of the ridge to the other. 1 gives equal \
+                             segments.",
                         );
                     settled |= field.drag_stopped() || field.lost_focus();
                     if ui
-                        .button("Flip")
-                        .on_hover_text("Grow the other way.")
+                        .button("Reverse")
+                        .on_hover_text(
+                            "Grow the other way along the ridge: the first and the last \
+                             segment change places.",
+                        )
                         .clicked()
                     {
                         ratio = 1.0 / ratio;
@@ -3440,7 +3738,7 @@ impl App {
                 delete = ui.button(label).clicked();
             });
             ui.separator();
-            if let Some(message) = layers_ui(
+            let (message, hovered) = layers_ui(
                 ui,
                 document,
                 &chosen,
@@ -3448,7 +3746,11 @@ impl App {
                 &mut self.layers_apart,
                 &mut self.layer_kept,
                 &mut settled,
-            ) {
+            );
+            if hovered.is_some() {
+                self.hover_patch = hovered;
+            }
+            if let Some(message) = message {
                 self.message = match message {
                     Ok(done) => done,
                     Err(e) => self.messages.fail("Could not set the layers", e),
@@ -3491,6 +3793,9 @@ impl App {
         }
         if delete {
             self.delete_selected();
+        }
+        if let Some((places, seen)) = show_places {
+            self.show_places(places, seen);
         }
     }
 
@@ -3561,10 +3866,11 @@ impl App {
                                 && mode != Mode::Geometry
                                 && !document.layer_preview.faces.is_empty()
                             {
-                                ui.checkbox(&mut self.style.layers, "Layers").on_hover_text(
-                                    "The layers as the surface mesh will make them. Where layers \
-                                 meet other layers, it makes fewer.",
-                                );
+                                ui.checkbox(&mut self.style.layers, "Layers along ridges")
+                                    .on_hover_text(
+                                        "The layers along ridges, as the surface mesh will make \
+                                         them. Where layers meet other layers, it makes fewer.",
+                                    );
                             }
                         }
                         if let Some(target) = clip_of.as_ref().filter(|_| self.view_clip) {
@@ -3635,16 +3941,40 @@ impl App {
                 let chosen = existing(&self.selected, document.graph.ridges.len());
                 document.align_layers(&chosen).map(|n| match n {
                     0 => "No layers meet the layers of the selected ridges".to_string(),
+                    1 => "Aligned the layers of 1 side of a ridge".to_string(),
                     n => format!("Aligned the layers of {n} sides of ridges"),
                 })
             }
             Fix::SetMissingBands(_) => document.set_missing_bands().map(|sides| {
                 document.start_surface();
-                format!("Set layers along {sides} sides of ridges; generating the surface mesh…")
+                format!(
+                    "Set layers along {}; generating the surface mesh…",
+                    if sides == 1 {
+                        "1 side of a ridge".to_string()
+                    } else {
+                        format!("{sides} sides of ridges")
+                    }
+                )
             }),
             Fix::SetNeededFans(_) => document
                 .set_offered_fans(true)
-                .map(|ridges| format!("Set fans along {ridges} ridges")),
+                .map(|ridges| format!("Set fans along {}", count(ridges, "ridge"))),
+            Fix::RidgeSegments { ridge, segments } => {
+                match document.graph.ridges.iter().position(|r| r.id == ridge) {
+                    Some(at) => {
+                        document.set_ridge_segments(&[at], segments);
+                        document.end_drag();
+                        Ok(format!(
+                            "Gave ridge {ridge} {}",
+                            count(segments as usize, "segment")
+                        ))
+                    }
+                    None => Err(format!("there is no ridge {ridge}")),
+                }
+            }
+            Fix::PatchTriangles(patch) => document
+                .set_patch_method(patch, PatchMethod::Triangles)
+                .map(|()| format!("Set patch {patch} to triangles")),
         };
         if matches!(fix, Fix::SetMissingBands(_) | Fix::SetNeededFans(_)) && done.is_ok() {
             // What is being worked on is shown: the layers, on the
@@ -3653,10 +3983,48 @@ impl App {
             self.show_layers = true;
             self.show_surface = document.generated.is_some() && !self.surface_hidden;
         }
+        let failed = match fix {
+            Fix::RidgeSegments { .. } => "Could not set the segments",
+            Fix::PatchTriangles(_) => "Could not set the patch",
+            _ => "Could not set the layers",
+        };
         self.message = match done {
             Ok(done) => done,
-            Err(e) => self.messages.fail("Could not set the layers", e),
+            Err(e) => self.messages.fail(failed, e),
         };
+    }
+
+    /// Mark places in the view and turn the view to them, showing what
+    /// they are seen on: as a Show of Messages or of a Result asks. The
+    /// same places again take the marks away.
+    fn show_places(&mut self, places: Vec<[f64; 3]>, seen: crate::messages::Seen) {
+        use crate::messages::Seen;
+        self.marks_version += 1;
+        if self.marked.as_ref() == Some(&places) || places.is_empty() {
+            self.marked = None;
+            return;
+        }
+        let Some(document) = &self.document else {
+            return;
+        };
+        let camera = turned_to(&self.camera, &document.scene, &places);
+        match seen {
+            Seen::SurfaceMesh => self.set_mode(Mode::Surface),
+            Seen::Layers | Seen::VolumeMesh => self.set_mode(Mode::Volume),
+        }
+        match seen {
+            Seen::SurfaceMesh => {
+                self.show_surface = true;
+                self.surface_hidden = false;
+            }
+            Seen::Layers => {
+                self.show_volume = false;
+                self.show_layers = true;
+            }
+            Seen::VolumeMesh => self.show_volume = true,
+        }
+        self.camera = camera;
+        self.marked = Some(places);
     }
 
     /// Select a patch, as a click on its row in the outliner does.
@@ -3685,6 +4053,8 @@ impl App {
                 // the rest, and how the view is turned, is told by the
                 // question mark.
                 let (hint, more) = match (self.mode, self.tool) {
+                    // With nothing open, nothing can be clicked in the view.
+                    _ if self.document.is_none() => ("", ""),
                     (Mode::Ridges, Tool::Select) => {
                         ("Click / drag: select · Shift: add · Delete: remove", "")
                     }
@@ -3713,15 +4083,17 @@ impl App {
                         "Alt: straight, whatever the creases\n",
                     ),
                 };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(" ? ").strong())
-                        .sense(egui::Sense::hover()),
-                )
-                .on_hover_text(format!(
-                    "{more}Right-drag, or Ctrl and drag: turn the view\nWheel-drag: move the \
-                     view\nScroll: zoom"
-                ));
-                ui.weak(hint);
+                if self.document.is_some() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(" ? ").strong())
+                            .sense(egui::Sense::hover()),
+                    )
+                    .on_hover_text(format!(
+                        "{more}Right-drag, or Ctrl and drag: turn the view\nWheel-drag: move \
+                         the view\nScroll: zoom"
+                    ));
+                    ui.weak(hint);
+                }
                 // The message takes the space that is left and is cut short if needed.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(&self.message).truncate());
@@ -3743,12 +4115,20 @@ impl App {
         self.view_rect = Some(rect);
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if self.document.is_none() {
+            // As dark as the 3D view, which is not there yet, with the
+            // text bright on it.
+            ui.painter()
+                .rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Nothing is open.\n\nOpen a project (.pmesh.json), or another file as a new project,\nwith File › Open…, or drop it here.",
+                format!(
+                    "Nothing is open.\n\nOpen a project (.pmesh.json), or a surface ({})\nas a \
+                     new project, with File › Open…, or drop it here.",
+                    names(&SURFACE_EXTENSIONS)
+                ),
                 egui::FontId::proportional(16.0),
-                ui.visuals().weak_text_color(),
+                ui.visuals().strong_text_color(),
             );
             return;
         }
@@ -3777,7 +4157,7 @@ impl App {
         let pickable = self.patches_pickable();
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
-        // The layers of the volume mesh can be picked where they are
+        // The volume layers can be picked where they are
         // drawn: in the Volume step, before the volume mesh is shown.
         let layers_drawn =
             self.mode == Mode::Volume && self.show_layers && self.picture() == Picture::SurfaceMesh;
@@ -3960,7 +4340,7 @@ impl App {
                             Some((document.scene_version, patches_of_faces(document, &faces)));
                         self.message = match faces.len() {
                             0 => "No faces selected".into(),
-                            n => format!("Selected {n} faces"),
+                            n => format!("Selected {}", count(n, "face")),
                         };
                     }
                     // Otherwise, a click selects the part under the pointer,
@@ -4106,7 +4486,7 @@ impl App {
                             if !(shift || ctrl) {
                                 self.selected.clear();
                             }
-                            self.message = format!("Selected {} ridges", picked.len());
+                            self.message = format!("Selected {}", count(picked.len(), "ridge"));
                             self.selected.extend(picked);
                         }
                     }
@@ -4175,7 +4555,7 @@ impl App {
                     if response.clicked() && self.hovered_target.is_some() {
                         let line = std::mem::take(&mut self.preview);
                         self.message = if line.len() >= 2 && document.add_ridge(&line) {
-                            format!("Added a ridge along {} edges", line.len() - 1)
+                            format!("Added a ridge along {}", count(line.len() - 1, "edge"))
                         } else {
                             "That edge is part of a ridge already; nothing was added.".into()
                         };
@@ -4220,7 +4600,7 @@ impl App {
             // their faces lie on each other too.
             let both =
                 picture == Picture::VolumeMesh && self.show_surface && document.generated.is_some();
-            // In the Volume step, the layers of the volume mesh are drawn
+            // In the Volume step, the volume layers are drawn
             // on the surface mesh they stand on.
             let layered = layers_shown(self.mode, picture, document).filter(|_| self.show_layers);
             let cut = (self.mode == Mode::Volume && picture == Picture::SurfaceMesh)
@@ -4262,12 +4642,14 @@ impl App {
                 *version == self.marks_version && *selected == marked
             });
             if !shown {
-                let fewer = match &document.generated {
+                let mut fewer = match &document.generated {
                     Some(generated) if self.show_fewer && picture == Picture::SurfaceMesh => {
                         fewer_places(generated)
                     }
                     _ => Vec::new(),
                 };
+                // The places a Show of Messages or of a Result marks.
+                fewer.extend(self.marked.iter().flatten());
                 let (lines, points) = draw_marks(
                     document,
                     &marked,
@@ -4293,6 +4675,10 @@ impl App {
                 self.face_patches
                     .as_ref()
                     .map_or(BTreeSet::new(), |(_, patches)| patches.clone())
+            } else if let Some(patch) = self.hover_patch.filter(|_| picture != Picture::VolumeMesh)
+            {
+                // The patch whose row is pointed at, alone.
+                BTreeSet::from([patch])
             } else if self.mode == Mode::Geometry {
                 self.part
                     .map_or(BTreeSet::new(), |part| document.patches_of_part(part))
@@ -4315,9 +4701,8 @@ impl App {
             mesh_points: (self.mode == Mode::Ridges && self.tool == Tool::Add)
                 || (self.mode == Mode::Geometry && self.knife.on),
             hovered: self.hovered,
-            patch_selection: (picks_patches
-                && !self.patch_triangles.is_empty()
-                && patches_pickable)
+            patch_selection: (self.hover_patch.is_some() && picture != Picture::VolumeMesh)
+                || (picks_patches && !self.patch_triangles.is_empty() && patches_pickable)
                 || (self.mode == Mode::Geometry
                     && if self.pick_faces {
                         !self.faces.is_empty()
@@ -4640,20 +5025,23 @@ impl eframe::App for App {
                         let faces = (document.generated.as_ref()).map(|g| g.check.faces());
                         self.message = match faces {
                             Some(f) if f.quads > 0 => format!(
-                                "Generated a surface mesh of {} faces: {} triangles and {} \
-                                 quadrilaterals",
-                                f.total(),
-                                f.triangles,
-                                f.quads
+                                "Generated a surface mesh of {}: {} and {}",
+                                count(f.total(), "face"),
+                                count(f.triangles, "triangle"),
+                                count(f.quads, "quadrilateral")
                             ),
-                            Some(f) => {
-                                format!("Generated a surface mesh of {} triangles", f.triangles)
-                            }
+                            Some(f) => format!(
+                                "Generated a surface mesh of {}",
+                                count(f.triangles, "triangle")
+                            ),
                             None => "Generated a surface mesh".to_string(),
                         };
                         self.messages.settle("Surface mesh failed");
                     }
-                    Err(e) => self.message = self.messages.fail("Surface mesh failed", e),
+                    Err(e) => {
+                        let known = !crate::messages::grid_obstacles(document).is_empty();
+                        self.message = surface_failed(&mut self.messages, e, known);
+                    }
                 }
             }
             if self.volume_wanted && document.generated.is_some() && !document.is_generating() {
@@ -4672,7 +5060,8 @@ impl eframe::App for App {
                         // patches are picked with the volume mesh too.
                         self.show_volume = true;
                         let cells = document.volume.as_ref().map_or(0, |v| v.check.cells);
-                        self.message = format!("Generated a volume mesh of {cells} cells");
+                        self.message =
+                            format!("Generated a volume mesh of {}", count(cells, "cell"));
                         self.messages.settle("Volume mesh failed");
                     }
                     Err(e) => self.message = self.messages.fail("Volume mesh failed", e),
@@ -4709,47 +5098,58 @@ impl eframe::App for App {
         });
         // The warnings are found again every frame, so that each goes when
         // what it tells of is put right.
-        let warnings = self
-            .document
-            .as_ref()
-            .map_or_else(Vec::new, crate::messages::warnings);
+        let meshing = matches!(self.mode, Mode::Surface | Mode::Volume);
+        let warnings = self.document.as_ref().map_or_else(Vec::new, |document| {
+            crate::messages::warnings(document, meshing)
+        });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut asked = None;
+        // The rows that point at a patch say so again while they are drawn.
+        self.hover_patch = None;
+        // The panels are as wide as the user drags them, whatever they hold:
+        // the 3D view does not change its size as notes come and go.
         egui::Panel::left("outliner")
-            .default_size(240.0)
+            .default_size(OUTLINER_WIDTH)
+            .size_range(OUTLINER_WIDTH..=3.0 * OUTLINER_WIDTH)
             .show(ui, |ui| {
-                // The errors and warnings in full, under the outliner, up to
-                // almost half its height.
-                let most = 0.45 * ui.available_height();
-                egui::Panel::bottom("messages")
-                    .resizable(false)
-                    .show(ui, |ui| {
-                        asked = crate::messages::section(
-                            ui,
-                            &mut self.messages,
-                            &warnings,
-                            most,
-                            self.show_fewer,
-                        );
-                    });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if self.document.is_none() {
-                        ui.label("Nothing is open.");
-                        if ui.button("Open…").clicked() {
-                            self.open_dialog();
+                within_width(ui, |ui| {
+                    // The errors and warnings in full, under the outliner, up to
+                    // almost half its height.
+                    let most = 0.45 * ui.available_height();
+                    egui::Panel::bottom("messages")
+                        .resizable(false)
+                        .show(ui, |ui| {
+                            asked = crate::messages::section(
+                                ui,
+                                &mut self.messages,
+                                &warnings,
+                                most,
+                                self.show_fewer,
+                                self.marked.as_ref(),
+                            );
+                        });
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if self.document.is_none() {
+                            ui.label("Nothing is open.");
+                            if ui.button("Open…").clicked() {
+                                self.open_dialog();
+                            }
+                        } else {
+                            self.outliner(ui);
                         }
-                    } else {
-                        self.outliner(ui);
-                    }
+                    });
                 });
             });
         // The settings scroll when they are longer than the window.
         egui::Panel::right("step")
-            .default_size(290.0)
+            .default_size(STEP_WIDTH)
+            .size_range(STEP_WIDTH..=3.0 * STEP_WIDTH)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| self.mode_panel(ui));
+                within_width(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| self.mode_panel(ui));
+                });
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -4757,11 +5157,12 @@ impl eframe::App for App {
         match asked {
             Some(Asked::Select(patch)) => self.select_patch(patch),
             Some(Asked::Fix(fix)) => self.fix(fix),
+            Some(Asked::Show(places, seen)) => self.show_places(places, seen),
             None => {}
         }
         // A file that could not be opened: said where it cannot be
         // overlooked, as nothing else happened.
-        if let Some(problem) = &self.problem {
+        if let Some((title, problem)) = &self.problem {
             let mut dismissed = false;
             egui::Area::new(egui::Id::unique("problem"))
                 .order(egui::Order::Foreground)
@@ -4769,7 +5170,7 @@ impl eframe::App for App {
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_max_width(560.0);
-                        ui.label(egui::RichText::new("This did not work").strong().size(16.0));
+                        ui.label(egui::RichText::new(title).strong().size(16.0));
                         ui.add_space(4.0);
                         ui.colored_label(
                             ui.visuals().error_fg_color,
@@ -4878,6 +5279,14 @@ impl ExportTarget {
     }
 }
 
+/// A field of a length or a ratio, which shows its value as every number
+/// of the window is written (see [`crate::words::number`]).
+fn number_field(value: &mut f64) -> egui::DragValue<'_> {
+    egui::DragValue::new(value)
+        .custom_formatter(|x, _| number(x))
+        .max_decimals(6)
+}
+
 /// A number field that shows a dash instead of its value when `mixed`:
 /// the things it stands for differ in it. Dragging or typing still sets
 /// the value, for all of them.
@@ -4889,63 +5298,198 @@ fn dash(field: egui::DragValue<'_>, mixed: bool) -> egui::DragValue<'_> {
     }
 }
 
-/// Whether a generated mesh is as it has to be.
-#[derive(Clone, Copy, PartialEq)]
-enum ResultState {
-    /// It has the required properties and is up to date.
-    Holds,
-    /// What it was made from has changed since.
-    OutOfDate,
-    /// It does not have the required properties.
-    Fails,
+/// Tell that generating the surface mesh failed, and return the line for
+/// the status bar. Where the reason was `known` before, as a patch set to
+/// a quad grid that cannot be one, the warning of Messages tells it and
+/// goes once it is put right: no error is kept besides it, which would
+/// stay after that.
+fn surface_failed(messages: &mut Messages, error: String, known: bool) -> String {
+    const FAILED: &str = "Surface mesh failed";
+    if known {
+        messages.settle(FAILED);
+        "Surface mesh failed: a patch set to a quad grid cannot be one (see Messages)".into()
+    } else {
+        messages.fail(FAILED, error)
+    }
 }
 
-fn result_state(required_hold: bool, stale: bool) -> ResultState {
+/// The state of the surface mesh, as its dots tell it: in the bar of the
+/// steps, in the outliner and beside its Result.
+fn surface_state(document: &Document) -> MeshState {
+    match (&document.generated, document.is_generating()) {
+        (_, true) => MeshState::Generating,
+        (None, false) => MeshState::None,
+        (Some(generated), false) => {
+            mesh_state(generated.check.required_hold(), document.surface_is_stale())
+        }
+    }
+}
+
+/// The state of the volume mesh, as [`surface_state`] tells it.
+fn volume_state(document: &Document) -> MeshState {
+    match (&document.volume, document.is_filling()) {
+        (_, true) => MeshState::Generating,
+        (None, false) => MeshState::None,
+        (Some(volume), false) => {
+            mesh_state(volume.check.required_hold(), document.volume_is_stale())
+        }
+    }
+}
+
+/// The state of a mesh that is there: red where the required properties
+/// do not hold, even while it is out of date, as its Result tells.
+fn mesh_state(required_hold: bool, stale: bool) -> MeshState {
     match (required_hold, stale) {
-        (false, _) => ResultState::Fails,
-        (true, true) => ResultState::OutOfDate,
-        (true, false) => ResultState::Holds,
+        (false, _) => MeshState::Fails,
+        (true, true) => MeshState::OutOfDate,
+        (true, false) => MeshState::UpToDate,
+    }
+}
+
+/// The state of the volume layers, as the dot of their row in
+/// the outliner tells it, and the note under the row.
+fn layers_state(document: &Document) -> (MeshState, String) {
+    let set = (0..document.graph.patches.len())
+        .filter(|&patch| document.patch_layers(patch).is_some())
+        .count();
+    if set == 0 {
+        return (MeshState::None, "none set".into());
+    }
+    if document.is_layering() {
+        return (MeshState::Generating, "being made…".into());
+    }
+    let waiting = format!(
+        "set on {}; made once the surface mesh is up to date",
+        count(set, "patch")
+    );
+    if document.generated.is_none() {
+        return (MeshState::None, waiting);
+    }
+    if document.surface_is_stale() {
+        return (MeshState::OutOfDate, waiting);
+    }
+    match &document.layers {
+        _ if document.layers_problem.is_some() => {
+            (MeshState::Fails, "cannot be made: see Messages".into())
+        }
+        Some(layers) => {
+            let made = format!(
+                "{}, {}",
+                count(layers.layers.prisms.len(), "prism"),
+                count(layers.layers.hexahedra.len(), "hexahedron")
+            );
+            if layers.defects.is_empty() {
+                (MeshState::UpToDate, made)
+            } else {
+                (MeshState::Fails, format!("{made}; cannot be made as set"))
+            }
+        }
+        None => (MeshState::Generating, "being made…".into()),
+    }
+}
+
+/// What the dot of the volume layers tells, when pointed at.
+fn layers_hint(state: MeshState) -> &'static str {
+    match state {
+        MeshState::None => {
+            "No layers yet: none are set, or the surface mesh they stand on is not \
+             generated yet."
+        }
+        MeshState::Generating => "Being made.",
+        MeshState::UpToDate => {
+            "Green: made as they are set, on the surface mesh as it is now. Their quality \
+             is told by the numbers in the Volume step."
+        }
+        MeshState::OutOfDate => {
+            "The surface mesh they stand on is out of date: they are made again once it is \
+             generated."
+        }
+        MeshState::Fails => {
+            "Red: they cannot be made as they are set; Messages tells where, and what can \
+             be done about it."
+        }
+    }
+}
+
+/// The note under a row of the outliner, past its eye and its icon: cut
+/// short where it does not fit.
+fn outliner_note(ui: &mut egui::Ui, note: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(50.0);
+        ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap())
+            .on_hover_text(note);
+    });
+}
+
+/// A row of a Result: what is measured, its value and, for a required
+/// property, whether it holds and where to look where it does not.
+struct ResultRow {
+    name: &'static str,
+    value: String,
+    fails: bool,
+    /// Where the property does not hold, where that is known.
+    places: Vec<[f64; 3]>,
+}
+
+/// A row of a measurement.
+fn measured(name: &'static str, value: String) -> ResultRow {
+    ResultRow {
+        name,
+        value,
+        fails: false,
+        places: Vec::new(),
+    }
+}
+
+/// A row of a required property, which fails unless `holds`.
+fn required(name: &'static str, value: String, holds: bool, places: Vec<[f64; 3]>) -> ResultRow {
+    ResultRow {
+        name,
+        value,
+        fails: !holds,
+        places,
     }
 }
 
 /// The result of a generation. It is folded to one line, which tells in a
 /// dot whether the mesh is as it has to be, and `summary`; unfolded, it
-/// has the measurements in groups of rows under a heading each, as text
-/// that can be selected and copied. Groups without rows are left out. A
-/// mesh without the required properties is shown unfolded.
+/// has the measurements in groups of rows under a heading each. Groups
+/// without rows are left out. A required property that does not hold is
+/// red, with Show where it is known where; a mesh without the required
+/// properties is shown unfolded. Copy copies the whole as text. Returns
+/// the places that a Show asks to mark.
 fn result_box(
     ui: &mut egui::Ui,
     id: &str,
-    groups: &[(&str, Vec<(&str, String)>)],
+    groups: &[(&str, Vec<ResultRow>)],
     summary: &str,
-    state: ResultState,
-) {
+    state: MeshState,
+    marked: Option<&Vec<[f64; 3]>>,
+) -> Option<Vec<[f64; 3]>> {
     let width = groups
         .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(name, _)| name.len()))
+        .flat_map(|(_, rows)| rows.iter().map(|row| row.name.len()))
         .max()
         .unwrap_or(0);
     let mut text = String::new();
-    let mut lines = 0;
     for (heading, rows) in groups.iter().filter(|(_, rows)| !rows.is_empty()) {
-        if lines > 0 {
+        if !text.is_empty() {
             text.push('\n');
-            lines += 1;
         }
         text.push_str(&format!("{heading}\n"));
-        for (name, value) in rows {
-            text.push_str(&format!("  {name:<width$}  {value}\n"));
+        for row in rows {
+            text.push_str(&format!("  {:<width$}  {}\n", row.name, row.value));
         }
-        lines += 1 + rows.len();
     }
     let text = text.trim_end().to_string();
     ui.separator();
     let folded = ui.make_persistent_id((id, "unfolded"));
     let mut fold =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), folded, false);
-    if state == ResultState::Fails {
+    if state == MeshState::Fails {
         fold.set_open(true);
     }
+    let red = ui.visuals().error_fg_color;
     ui.horizontal(|ui| {
         fold.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
         let title = ui
@@ -4968,50 +5512,79 @@ fn result_box(
             // The summary takes the space that is left and is cut short
             // if needed.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let (color, told) = match state {
-                    ResultState::Holds => (
-                        egui::Color32::from_rgb(89, 179, 106),
-                        "The mesh has the required properties.",
-                    ),
-                    ResultState::OutOfDate => (
-                        egui::Color32::from_rgb(217, 151, 58),
-                        "Out of date: what the mesh was made from has changed since.",
-                    ),
-                    ResultState::Fails => (
-                        ui.visuals().error_fg_color,
-                        "The mesh does not have the required properties: Messages tells \
-                         which.",
-                    ),
-                };
-                let (rect, dot) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, color);
-                dot.on_hover_text(told);
+                state_dot(ui, state).on_hover_text(state.hint());
                 let summary = match state {
-                    ResultState::Holds => egui::RichText::new(summary).weak(),
-                    ResultState::OutOfDate => {
+                    MeshState::OutOfDate => {
                         egui::RichText::new(format!("out of date · {summary}")).weak()
                     }
-                    ResultState::Fails => {
-                        egui::RichText::new("required properties do not hold").color(color)
+                    MeshState::Fails => {
+                        egui::RichText::new("required properties do not hold").color(red)
                     }
+                    _ => egui::RichText::new(summary).weak(),
                 };
                 ui.add(egui::Label::new(summary).truncate());
             });
         });
     });
+    let mut show = None;
     fold.show_body_unindented(ui, |ui| {
-        // Text that is not changed, only read: it can be selected and
-        // copied.
-        let mut shown = text.as_str();
-        ui.add(
-            egui::TextEdit::multiline(&mut shown)
-                .id_salt(id)
-                .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY)
-                .desired_rows(lines),
-        );
+        let mono = egui::TextStyle::Monospace;
+        for (k, (heading, rows)) in groups
+            .iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .enumerate()
+        {
+            ui.label(egui::RichText::new(*heading).strong());
+            egui::Grid::new((id, "rows", k))
+                .num_columns(3)
+                .spacing([10.0, 2.0])
+                .show(ui, |ui| {
+                    for row in rows {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(row.name)
+                                .text_style(mono.clone())
+                                .weak(),
+                        );
+                        let value = egui::RichText::new(&row.value).text_style(mono.clone());
+                        if row.fails {
+                            ui.label(value.color(red).strong());
+                        } else {
+                            ui.label(value);
+                        }
+                        if row.fails && !row.places.is_empty() {
+                            let shown = marked == Some(&row.places);
+                            if ui
+                                .small_button(if shown { "Hide" } else { "Show" })
+                                .on_hover_text(format!(
+                                    "Mark where this does not hold in the view, and turn the \
+                                     view to it: {}.",
+                                    places_told(&row.places)
+                                ))
+                                .clicked()
+                            {
+                                show = Some(row.places.clone());
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
     });
+    show
+}
+
+/// Places in words: the first of them, and how many there are.
+fn places_told(places: &[[f64; 3]]) -> String {
+    match places {
+        [] => "nowhere".into(),
+        [one] => format!("at {}", crate::words::position(*one)),
+        [first, ..] => format!(
+            "{} places, the first at {}",
+            places.len(),
+            crate::words::position(*first)
+        ),
+    }
 }
 
 /// A checkbox of a setting that matters much, its name in strong letters.
@@ -5045,10 +5618,9 @@ fn both_cases(extensions: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The names of the formats of these extensions, for the file dialogs:
-/// "STL, OBJ, VTK".
+/// These extensions as the file dialogs list them: ".stl, .obj, .vtk".
 fn names(extensions: &[&str]) -> String {
-    let names: Vec<String> = extensions.iter().map(|e| e.to_uppercase()).collect();
+    let names: Vec<String> = extensions.iter().map(|e| format!(".{e}")).collect();
     names.join(", ")
 }
 
@@ -5193,7 +5765,7 @@ fn draw_marks(
                 .chain(edge.as_ref().map(|edge| edge.as_slice()))
                 .map(|segment| line(segment, LineInstance::PREVIEW)),
         )
-        // Where the layers of the volume mesh cannot be made as set.
+        // Where the volume layers cannot be made as set.
         .chain(
             layers
                 .iter()
@@ -5208,7 +5780,7 @@ fn draw_marks(
     (lines, points)
 }
 
-/// The layers of the volume mesh, if the 3D view shows them: in the
+/// The volume layers, if the 3D view shows them: in the
 /// Volume step, on the surface mesh.
 fn layers_shown(mode: Mode, picture: Picture, document: &Document) -> Option<&GeneratedLayers> {
     (mode == Mode::Volume && picture == Picture::SurfaceMesh)
@@ -5248,9 +5820,31 @@ fn turned_to(camera: &Camera, scene: &crate::scene::Scene, places: &[[f64; 3]]) 
     turned
 }
 
-/// The name of a way to make the faces of a patch, in the outliner.
 /// The selected patches, in increasing order, of the triangles that stand
 /// for them.
+/// The width the outliner opens with, and the least it can be dragged to:
+/// every row in it fits, wrapped where it is long.
+const OUTLINER_WIDTH: f32 = 250.0;
+
+/// The same for the panel of the step, on the right.
+const STEP_WIDTH: f32 = 320.0;
+
+/// Lays out what a side panel holds within the width the panel has now,
+/// so that nothing in it makes the panel wider: the panel is as wide as
+/// the user drags it, and a row too long for it is cut at its edge.
+fn within_width<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let rect = ui.available_rect_before_wrap();
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+    inner.shrink_clip_rect(rect);
+    let out = add_contents(&mut inner);
+    let bottom = inner.min_rect().max.y.clamp(rect.min.y, rect.max.y);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.max.x, bottom),
+    ));
+    out
+}
+
 fn patches_of(graph: &RidgeGraph, triangles: &BTreeSet<u32>) -> BTreeSet<usize> {
     triangles
         .iter()
@@ -5357,62 +5951,121 @@ fn click_select(
 }
 
 /// The rows that place a part: scale, mirror, rotate and move, in the
-/// order they are applied.
+/// order they are applied, each value after the name of its axis.
 fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f64) {
     fn value<'a>(v: &'a mut f64, speed: f64, suffix: &'static str) -> egui::DragValue<'a> {
         egui::DragValue::new(v)
             .speed(speed)
             .max_decimals(6)
-            .suffix(suffix)
+            .custom_formatter(move |x, _| format!("{}{suffix}", number(x)))
             .update_while_editing(false)
     }
-    ui.horizontal(|ui| {
-        ui.label("Scale").on_hover_text(
-            "Factors along x, y and z, about the origin. The part is scaled, then \
-             rotated, then moved. Mesh sizes are not scaled.",
-        );
-        if uniform {
-            let mut factor = t.scale[0].abs();
-            if ui
-                .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
-                .changed()
-            {
-                t.scale = t.scale.map(|s| factor.copysign(s));
-            }
-        } else {
-            for s in &mut t.scale {
-                let mut factor = s.abs();
-                if ui
-                    .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
-                    .changed()
-                {
-                    *s = factor.copysign(*s);
+    const AXES: [&str; 3] = ["x", "y", "z"];
+    egui::Grid::new("place the part")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Scale").on_hover_text(
+                "Factors along x, y and z, about the origin. The part is scaled, then \
+                 rotated, then moved. Mesh sizes are not scaled.",
+            );
+            ui.horizontal(|ui| {
+                if uniform {
+                    let mut factor = t.scale[0].abs();
+                    if ui
+                        .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
+                        .changed()
+                    {
+                        t.scale = t.scale.map(|s| factor.copysign(s));
+                    }
+                } else {
+                    for (s, axis) in t.scale.iter_mut().zip(AXES) {
+                        ui.weak(axis);
+                        let mut factor = s.abs();
+                        if ui
+                            .add(value(&mut factor, 0.005, "").range(1e-9..=f64::INFINITY))
+                            .changed()
+                        {
+                            *s = factor.copysign(*s);
+                        }
+                    }
                 }
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Mirror")
-            .on_hover_text("Mirror the part along these axes, through the origin.");
-        for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-            if ui.selectable_label(t.scale[k] < 0.0, axis).clicked() {
-                t.scale[k] = -t.scale[k];
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Rotate")
-            .on_hover_text("Degrees about the x, y and z axes through the origin, in this order.");
-        for a in &mut t.rotate {
-            ui.add(value(a, 0.5, "°"));
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Move");
-        for x in &mut t.translate {
-            ui.add(value(x, speed, ""));
-        }
-    });
+            });
+            ui.end_row();
+            ui.label("Mirror").on_hover_text(
+                "Mirror the part through the origin: a ticked axis turns the coordinates \
+                 along it the other way.",
+            );
+            ui.horizontal(|ui| {
+                for (k, axis) in AXES.into_iter().enumerate() {
+                    let mut on = t.scale[k] < 0.0;
+                    if ui
+                        .checkbox(&mut on, axis)
+                        .on_hover_text(format!("Mirror the part along {axis}."))
+                        .changed()
+                    {
+                        t.scale[k] = -t.scale[k];
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("Rotate").on_hover_text(
+                "Degrees about the x, y and z axes through the origin, in this order.",
+            );
+            ui.horizontal(|ui| {
+                for (a, axis) in t.rotate.iter_mut().zip(AXES) {
+                    ui.weak(axis);
+                    ui.add(value(a, 0.5, "°"));
+                }
+            });
+            ui.end_row();
+            ui.label("Move").on_hover_text(
+                "Distances along x, y and z by which the part is moved, after it is scaled \
+                 and rotated.",
+            );
+            ui.horizontal(|ui| {
+                for (x, axis) in t.translate.iter_mut().zip(AXES) {
+                    ui.weak(axis);
+                    ui.add(value(x, speed, ""));
+                }
+            });
+            ui.end_row();
+        });
+}
+
+/// Add a box or a sphere as a part. It is left unselected: drawn in the
+/// color of selections, it would hide what lies inside it. Returns its
+/// name.
+fn add_shape(
+    document: &mut Document,
+    shape: Source,
+    part: &mut Option<usize>,
+) -> Result<String, String> {
+    let added = document.add_shape(shape)?;
+    *part = None;
+    Ok(document.project().parts[added].name.clone())
+}
+
+/// A path as "name.stl in /media/…/samples": the name of the file first,
+/// then its folder, shortened in its middle so that the whole is about
+/// `most` characters.
+fn short_path(path: &Path, most: usize) -> String {
+    let name = file_name(path);
+    let folder = path.parent().map(|folder| folder.display().to_string());
+    let Some(folder) = folder.filter(|folder| !folder.is_empty()) else {
+        return name;
+    };
+    let room = most.saturating_sub(name.chars().count() + 4).max(9);
+    let chars: Vec<char> = folder.chars().collect();
+    let folder = if chars.len() <= room {
+        folder
+    } else {
+        let head = (room - 1) / 2;
+        let tail = room - 1 - head;
+        let start: String = chars[..head].iter().collect();
+        let end: String = chars[chars.len() - tail..].iter().collect();
+        format!("{start}…{end}")
+    };
+    format!("{name} in {folder}")
 }
 
 /// What was asked for in the panel of the selected patches.
@@ -5433,7 +6086,7 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
     if patches.is_empty() {
         // The same lines as with a selection, as for ridges, so that the
         // panel does not jump.
-        ui.weak("No patch selected: click one in the 3D view.");
+        ui.weak("No patch selected: click one in the 3D view or in the outliner.");
         key_checkbox(ui, &mut false, false, FIT_SURFACE, false);
         ui.weak(FIT_SURFACE_NOTE);
         ui.add_enabled_ui(false, |ui| {
@@ -5454,15 +6107,17 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
             1 => format!("Patch {}", names[0]),
             n => format!("{n} patches: {}", names.join(", ")),
         };
-        ui.add(egui::Label::new(what).truncate());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("Clear")
+                .small_button("Deselect")
                 .on_hover_text("Take the selection away (Esc).")
                 .clicked()
             {
                 clear = true;
             }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(what).truncate());
+            });
         });
     });
     let some = patches.iter().any(|&p| document.patch_curved(p));
@@ -5523,12 +6178,12 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
             })
             .response
             .on_hover_text(
-                "How the faces of all the selected patches are made: triangles, a \
-                 structured grid of quadrilaterals, mostly quadrilaterals (quad \
-                 dominant), or the faces of the surface as they are (keep), for a \
-                 surface that is a mesh already. A grid can be chosen only if every \
-                 selected patch can be one. The ridges around a kept patch have their \
-                 own points as grid points.",
+                "How the faces of all the selected patches are made: triangles; a quad \
+                 grid, a structured grid of quadrilaterals in rows and columns; mostly \
+                 quadrilaterals (quad dominant); or the faces of the surface as they are \
+                 (keep), for a surface that is a mesh already. A quad grid can be chosen \
+                 only if every selected patch can be one. The ridges around a kept patch \
+                 have their own points as grid points.",
             );
     });
     PatchChoice {
@@ -5642,30 +6297,23 @@ fn patch_message(graph: &RidgeGraph, selected: &BTreeSet<u32>) -> String {
     }
 }
 
-fn method_label(method: PatchMethod) -> &'static str {
-    match method {
-        PatchMethod::Triangles => "Triangles",
-        PatchMethod::StructuredQuads => "Quad grid",
-        PatchMethod::QuadDominant => "Quad dominant",
-        PatchMethod::Keep => "Keep",
-    }
-}
-
-/// The layers of the volume mesh on the selected patches (theory: layers
+/// The volume layers on the selected patches (theory: layers
 /// 7.1): ticked to have them, with values that apply to all the selected
 /// patches that do. Returns what went wrong, if anything did.
-/// What the panel of the layers of the volume mesh did.
+/// What the panel of the volume layers did.
 #[derive(Default)]
 struct LayersDone {
     /// The selection of patches is to be taken away.
     clear: bool,
+    /// This patch alone is to be selected.
+    select: Option<usize>,
     /// The layers were set, or what they stand on was.
     changed: bool,
     /// What to tell in the status bar: what was done, or why it was not.
     message: Option<Result<String, String>>,
 }
 
-/// The layers of the volume mesh in the Volume step (theory: layers 8.1):
+/// The volume layers in the Volume step (theory: layers 8.1):
 /// the selected patches and their settings, the layers as they are made
 /// from them, and where they cannot be made as they are set.
 fn volume_layers_ui(
@@ -5676,14 +6324,12 @@ fn volume_layers_ui(
     settled: &mut bool,
 ) -> LayersDone {
     let mut done = LayersDone::default();
-    ui.horizontal(|ui| {
-        ui.strong("Layers");
-        ui.weak("prisms and hexahedra on patches");
-    });
+    ui.strong("Volume layers");
+    ui.weak("prisms and hexahedra stacked on patches");
     // What is selected, in one line whatever it is.
     ui.horizontal(|ui| {
         let what = match patches {
-            [] => "No patch selected: click one in the 3D view.".to_string(),
+            [] => "No patch selected: click one in the 3D view or in the outliner.".to_string(),
             [one] => document.patch_name(*one),
             many => format!(
                 "{} patches: {}",
@@ -5694,19 +6340,44 @@ fn volume_layers_ui(
                     .join(", ")
             ),
         };
-        ui.add(egui::Label::new(what).truncate());
-        if !patches.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("Clear")
-                    .on_hover_text("Take the selection away (Esc).")
-                    .clicked()
-                {
-                    done.clear = true;
+        if patches.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(what).weak()).wrap());
+            return;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Deselect")
+                .on_hover_text("Take the selection away (Esc).")
+                .clicked()
+            {
+                done.clear = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(what).truncate());
+            });
+        });
+    });
+    // With none selected, the patches that have layers, to be selected
+    // from here.
+    if patches.is_empty() {
+        let layered: Vec<usize> = (0..document.graph.patches.len())
+            .filter(|&patch| document.patch_layers(patch).is_some())
+            .collect();
+        if !layered.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("With layers:");
+                for patch in layered {
+                    if ui
+                        .small_button(format!("patch {patch}"))
+                        .on_hover_text("Select the patch, to see and change its layers.")
+                        .clicked()
+                    {
+                        done.select = Some(patch);
+                    }
                 }
             });
         }
-    });
+    }
     let before: Vec<Option<LayerSetting>> =
         patches.iter().map(|&p| document.patch_layers(p)).collect();
     if let Some(e) = patch_layers_ui(ui, document, patches, fresh, settled) {
@@ -5756,14 +6427,14 @@ fn volume_layers_ui(
         });
         return done;
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(format!(
-            "{} prisms, {} hexahedra",
-            layers.layers.prisms.len(),
-            layers.layers.hexahedra.len()
+            "{}, {}",
+            count(layers.layers.prisms.len(), "prism"),
+            count(layers.layers.hexahedra.len(), "hexahedron")
         ));
         if let Some(least) = layers.min_scaled_jacobian {
-            ui.label(format!("· scaled Jacobian ≥ {least:.3}"))
+            ui.label(format!("· min scaled Jacobian {}", number(least)))
                 .on_hover_text(
                     "The least scaled Jacobian of the prisms and hexahedra: 1 for a cell \
                      with right angles, 0 or less for one that is flat or turned inside out.",
@@ -5793,9 +6464,13 @@ fn volume_layers_ui(
         // warning in Messages.
         if fit
             && ui
-                .button(format!(
-                    "Set fans along the {needed} ridges that the fans need to end"
-                ))
+                .add(
+                    egui::Button::new(format!(
+                        "Set fans along the {} that the fans need to end",
+                        count(needed, "ridge")
+                    ))
+                    .wrap(),
+                )
                 .on_hover_text(
                     "A fan ends only where it goes on into other fans. This gives a fan to \
                  the fewest ridges with which the fans that are set can end, of as many \
@@ -5807,21 +6482,26 @@ fn volume_layers_ui(
             done.message = Some(
                 document
                     .set_offered_fans(true)
-                    .map(|ridges| format!("Set fans along {ridges} ridges")),
+                    .map(|ridges| format!("Set fans along {}", count(ridges, "ridge"))),
             );
             done.changed = true;
         }
     } else if offered > 0
         && ui
-            .button(format!(
-                "Set fans along all {offered} ridges that fold outwards"
-            ))
+            .add(
+                egui::Button::new(if offered == 1 {
+                    "Set a fan along the 1 ridge that folds outwards".to_string()
+                } else {
+                    format!("Set fans along all {offered} ridges that fold outwards")
+                })
+                .wrap(),
+            )
             .on_hover_text(
                 "Where the surface folds outwards between two patches with layers, their \
                  layers share one curve at the points of the ridge, halfway between them, \
                  and the cells beside the ridge are skewed. With a fan the layers go \
                  straight out of both patches, and prisms and hexahedra fill the space \
-                 between them round the ridge. This gives every such ridge a fan, of as \
+                 between them around the ridge. This gives every such ridge a fan, of as \
                  many parts as make its outer faces about as wide as the grid points of \
                  the ridge are apart (no more than one for every 30 degrees it folds by), \
                  or of as many as the fans it meets have. Undo takes them away. The fan \
@@ -5832,14 +6512,31 @@ fn volume_layers_ui(
         done.message = Some(
             document
                 .set_offered_fans(false)
-                .map(|ridges| format!("Set fans along {ridges} ridges")),
+                .map(|ridges| format!("Set fans along {}", count(ridges, "ridge"))),
         );
         done.changed = true;
     }
     done
 }
 
-/// The settings of the layers of the volume mesh on the selected patches.
+/// The volume layers the selected patches get when their box is ticked
+/// (`on`) or unticked. `before` are the values the form shows. Unticked,
+/// the form keeps them, as the values a patch gets next (`fresh`), so
+/// that ticking the box again gives the patches back the layers they had.
+fn tick_layers(
+    on: bool,
+    before: LayerSetting,
+    fresh: &mut Option<LayerSetting>,
+) -> Option<LayerSetting> {
+    if on {
+        Some(before)
+    } else {
+        *fresh = Some(before);
+        None
+    }
+}
+
+/// The settings of the volume layers on the selected patches.
 fn patch_layers_ui(
     ui: &mut egui::Ui,
     document: &mut Document,
@@ -5870,8 +6567,8 @@ fn patch_layers_ui(
     let response = key_checkbox(ui, &mut on, mixed, name, !patches.is_empty());
     ui.add_enabled_ui(!patches.is_empty(), |ui| {
         let response = response.on_hover_text(
-            "Layers of the volume mesh that grow from the faces of the patch into \
-                 the region: prisms on triangles, hexahedra on quadrilaterals. Where \
+            "Volume layers: layers that grow from the faces of the patch into the \
+                 region: prisms on triangles, hexahedra on quadrilaterals. Where \
                  they end at a ridge, the patch across it needs layers of its own along \
                  the ridge, with the same first height and growth and as many layers: \
                  their quadrilaterals are the side of these. Patches \
@@ -5879,44 +6576,47 @@ fn patch_layers_ui(
                  along the ridge on both of them, a block of hexahedra is made there.",
         );
         if response.changed() {
-            if let Err(e) = document.set_patch_layers(patches, on.then_some(before)) {
+            if let Err(e) = document.set_patch_layers(patches, tick_layers(on, before, fresh)) {
                 error = Some(e);
             }
             *settled = true;
         }
         let mut setting = before;
+        // With no patch selected, the values are of none: dashes.
+        let none = patches.is_empty();
         egui::Grid::new("patch layer values")
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("First height");
                 let field = ui
-                    .add(
-                        egui::DragValue::new(&mut setting.first_height)
+                    .add(dash(
+                        number_field(&mut setting.first_height)
                             .speed(before.first_height * 0.01)
-                            .range(1e-12..=f64::MAX)
-                            .max_decimals(6),
-                    )
+                            .range(1e-12..=f64::MAX),
+                        none,
+                    ))
                     .on_hover_text("The height of the first layer, next to the patch.");
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
-                ui.label("Growth");
+                ui.label("Growth ratio");
                 let field = ui
-                    .add(
-                        egui::DragValue::new(&mut setting.growth)
+                    .add(dash(
+                        number_field(&mut setting.growth)
                             .speed(0.005)
-                            .range(0.5..=3.0)
-                            .max_decimals(3),
-                    )
+                            .range(0.5..=3.0),
+                        none,
+                    ))
                     .on_hover_text("The height of a layer divided by that of the one below it.");
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
                 ui.label("Layers");
                 let field = ui
-                    .add(
+                    .add(dash(
                         egui::DragValue::new(&mut setting.layers)
                             .speed(0.1)
                             .range(1..=200),
-                    )
+                        none,
+                    ))
                     .on_hover_text(
                         "The number of layers. All of them are made everywhere on the \
                          patch; where they do not fit, the view marks where, and the \
@@ -5925,7 +6625,11 @@ fn patch_layers_ui(
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
                 ui.label("Thickness");
-                ui.label(format!("{:.5}", setting.total()));
+                ui.label(if none {
+                    "—".to_string()
+                } else {
+                    number(setting.total())
+                });
                 ui.end_row();
             });
         if setting != before {
@@ -5996,7 +6700,7 @@ fn clip_ui(ui: &mut egui::Ui, document: &mut Document, target: &ClipTarget, in_v
                 }
             }
             if ui
-                .button("Flip")
+                .button("Other side")
                 .on_hover_text("Keep the cells on the other side of the plane.")
                 .clicked()
             {
@@ -6154,16 +6858,17 @@ fn plane_text(clip: &Clip, bounds: &crate::clip::Bounds) -> String {
             } else {
                 -plane.offset
             };
-            format!("{} = {at:.4}", ["x", "y", "z"][axis])
+            format!("{} = {}", ["x", "y", "z"][axis], number(at))
         }
-        None => {
-            let [x, y, z] = plane.normal;
-            format!("normal ({x:.3}, {y:.3}, {z:.3}) · at {:.4}", plane.offset)
-        }
+        None => format!(
+            "normal {} · at {}",
+            crate::words::position(plane.normal),
+            number(plane.offset)
+        ),
     }
 }
 
-/// The fan along the selected ridges, for the layers of the volume mesh
+/// The fan along the selected ridges, for the volume layers
 /// (theory: layers 5.1, input 6).
 fn fan_ui(
     ui: &mut egui::Ui,
@@ -6171,10 +6876,8 @@ fn fan_ui(
     chosen: &[usize],
     settled: &mut bool,
 ) -> Result<(), String> {
-    ui.horizontal(|ui| {
-        ui.strong("Fan");
-        ui.weak("of the layers of the volume mesh round the ridge");
-    });
+    ui.strong("Fan");
+    ui.weak("of the volume layers, around the ridge");
     let fans: Vec<Option<u32>> = chosen.iter().map(|&r| document.ridge_fan(r)).collect();
     let first = fans.iter().flatten().next().copied();
     let mut on = first.is_some();
@@ -6185,8 +6888,8 @@ fn fan_ui(
             .checkbox(&mut on, "Fan along the ridge")
             .on_hover_text(
                 "Where the surface folds outwards along the ridge, between two patches \
-                 with layers of the volume mesh: the layers go straight out of both \
-                 patches, and a fan of so many parts fills the space between them round \
+                 with volume layers: the layers go straight out of both \
+                 patches, and a fan of so many parts fills the space between them around \
                  the ridge. Fans that meet at a point must fit: two must have as many \
                  parts, of three two must, and of four those across from each other. The \
                  Volume step tells which fans cannot be made.",
@@ -6211,7 +6914,8 @@ fn fan_ui(
 /// The layers along the selected ridges (theory: layers 5.1): a patch
 /// beside them is ticked to have layers along every selected ridge it
 /// lies beside, and the values apply to all sides of the selected
-/// ridges that have layers. Returns a message for the status bar.
+/// ridges that have layers. Returns a message for the status bar, and
+/// the patch whose line the pointer is on.
 fn layers_ui(
     ui: &mut egui::Ui,
     document: &mut Document,
@@ -6220,12 +6924,11 @@ fn layers_ui(
     apart: &mut bool,
     kept: &mut Option<LayerSetting>,
     settled: &mut bool,
-) -> Option<Result<String, String>> {
+) -> (Option<Result<String, String>>, Option<usize>) {
     let mut message = None;
-    ui.horizontal(|ui| {
-        ui.strong("Layers");
-        ui.weak("rows of thin quadrilaterals along the ridge");
-    });
+    let mut hovered = None;
+    ui.strong("Layers along ridges");
+    ui.weak("rows of thin quadrilaterals on the surface, along the ridge");
     // The sides of the selected ridges, by the patch they face.
     let mut by_patch: std::collections::BTreeMap<u32, Vec<(usize, RidgeSide)>> =
         std::collections::BTreeMap::new();
@@ -6273,7 +6976,7 @@ fn layers_ui(
     if by_patch.len() > 1 {
         let mut each = *apart || differing;
         ui.add_enabled_ui(!differing, |ui| {
-            ui.checkbox(&mut each, "Each patch its own values")
+            ui.checkbox(&mut each, "Separate values for each patch")
                 .on_hover_text(
                     "Set the layers in every patch beside the selected ridges by \
                      themselves. Without this, one set of values is for all of them.",
@@ -6297,21 +7000,29 @@ fn layers_ui(
             .collect();
         let mut on = with.len() == sides.len();
         let some = !with.is_empty() && !on;
-        let response = ui
-            .horizontal(|ui| {
-                let checkbox = ui.add(egui::Checkbox::new(&mut on, "").indeterminate(some));
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 2.0, crate::scene::patch_swatch(patch));
-                ui.label(format!("Layers in patch {patch}"));
-                checkbox
-            })
-            .inner
-            .on_hover_text(
-                "Layers in this patch, along every selected ridge it lies beside. The \
-                 patches are colored so in the view with Color by patch.",
-            );
+        // The whole line switches the layers, not the box alone.
+        let line = ui.horizontal(|ui| {
+            let checkbox = ui.add(egui::Checkbox::new(&mut on, "").indeterminate(some));
+            let click = egui::Sense::click();
+            let square = swatch(ui, crate::scene::patch_swatch(patch), click);
+            let label = ui.add(egui::Label::new(format!("Layers in patch {patch}")).sense(click));
+            let height = ui.spacing().interact_size.y;
+            let (_, rest) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), click);
+            let clicked = square.clicked() || label.clicked() || rest.clicked();
+            if clicked {
+                on = !on;
+            }
+            checkbox.changed() || clicked
+        });
+        let toggled = line.inner;
+        let line = line.response.on_hover_text(
+            "Layers in this patch, along every selected ridge it lies beside: click the line \
+             to set them or take them away. While the pointer is on it, the view shows the \
+             patch alone.",
+        );
+        if line.contains_pointer() {
+            hovered = Some(patch as usize);
+        }
         // How the layers end at the corners of the patch at the ends of
         // the selected ridges (layers 6.2; 5.1, input 7).
         if !with.is_empty()
@@ -6332,7 +7043,7 @@ fn layers_ui(
             *settled = true;
         }
         let of_patch = with.first().and_then(|&key| has(document, key));
-        if response.changed() {
+        if toggled {
             // New layers start with the values of the layers of the patch,
             // else, where the patches are set together, of the layers
             // here; else of those they would meet at the ends of ridges,
@@ -6397,9 +7108,9 @@ fn layers_ui(
         let most = drawn.iter().map(|side| side.most).max().unwrap_or(0);
         let wanted = drawn.iter().map(|side| side.wanted).max().unwrap_or(0);
         let made = if least == most {
-            format!("{most} of {wanted} layers")
+            format!("{most} of {}", count(wanted as usize, "layer"))
         } else {
-            format!("{least} - {most} of {wanted} layers")
+            format!("{least} - {most} of {}", count(wanted as usize, "layer"))
         };
         ui.horizontal(|ui| {
             ui.label("Drawn");
@@ -6485,15 +7196,16 @@ fn layers_ui(
             ui.weak("The layers do not fit: see Messages.");
         });
     }
-    message
+    (message, hovered)
 }
 
 /// The corners of `patch` at the ends of the `chosen` ridges where layers
-/// end, one row each: the corner, the angle of the patch there, and a box
-/// that tells whether the layers end along the ridge beside them, which a
-/// click sets for the corner (layers 5.1, input 7); where it is set, Auto
-/// lets the angle decide again. Returns the corner, a point of the mesh,
-/// and what is to be set there.
+/// end, as a table that is folded until it is opened: a row for each
+/// corner, with the angle of the patch there, and a box that tells whether
+/// the layers end along the ridge beside them, which a click sets for the
+/// corner (layers 5.1, input 7); where it is set, Auto lets the angle
+/// decide again. Returns the corner, a point of the mesh, and what is to
+/// be set there.
 fn corner_ends_ui(
     ui: &mut egui::Ui,
     document: &Document,
@@ -6501,52 +7213,72 @@ fn corner_ends_ui(
     chosen: &[usize],
 ) -> Option<(u32, Option<bool>)> {
     let mut change = None;
-    let corners = document
+    let corners: Vec<_> = document
         .patch_corners
         .iter()
-        .filter(|corner| corner.patch == patch && corner.ridges.iter().any(|r| chosen.contains(r)));
-    for corner in corners {
-        let number = document
-            .graph
-            .corners
-            .iter()
-            .position(|c| c.point == corner.point)
-            .unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            let mut along = corner.along;
-            let label = format!(
-                "Corner {number} ({:.1}°): end along the ridge beside",
-                corner.angle
-            );
-            let response = ui.checkbox(&mut along, label).on_hover_text(
-                "Ticked, the layers end along the ridge beside them at this corner: \
-                     their side lies on it, and with layers on it too they meet in a \
-                     block. Not ticked, they go down to none at the corner, or round it \
-                     if the ridge beside has layers too. Unless it is set here, the angle \
-                     of the patch at the corner decides: up to 135 degrees along the \
-                     ridge beside.",
-            );
-            if response.changed() {
-                change = Some((corner.point, Some(along)));
-            }
-            match corner.set {
-                Some(_) => {
-                    if ui
-                        .small_button("Auto")
-                        .on_hover_text("Let the angle at the corner decide again.")
-                        .clicked()
-                    {
-                        change = Some((corner.point, None));
-                    }
-                }
-                None => {
-                    ui.weak("auto")
-                        .on_hover_text("Decided by the angle at the corner, as nothing is set.");
-                }
-            }
-        });
+        .filter(|corner| corner.patch == patch && corner.ridges.iter().any(|r| chosen.contains(r)))
+        .collect();
+    if corners.is_empty() {
+        return None;
     }
+    let along_hint = "Ticked, the layers end along the ridge beside them at this corner: \
+                      their side lies on it, and with layers on it too they meet in a \
+                      block. Not ticked, they go down to none at the corner, or around it \
+                      if the ridge beside has layers too. Unless it is set here, the angle \
+                      of the patch at the corner decides: up to 135 degrees along the \
+                      ridge beside.";
+    ui.indent(("corners where layers end", patch), |ui| {
+        egui::CollapsingHeader::new(format!("Corners where the layers end ({})", corners.len()))
+            .id_salt(("corners where layers end", patch))
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::Grid::new(("corner ends", patch))
+                    .num_columns(4)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.weak("Corner");
+                        ui.weak("Angle");
+                        ui.weak("Along the ridge beside").on_hover_text(along_hint);
+                        ui.weak("");
+                        ui.end_row();
+                        for corner in corners {
+                            let at = document
+                                .graph
+                                .corners
+                                .iter()
+                                .position(|c| c.point == corner.point)
+                                .unwrap_or(0);
+                            ui.label(at.to_string());
+                            ui.label(format!("{}°", number(corner.angle)));
+                            let mut along = corner.along;
+                            if ui
+                                .checkbox(&mut along, "")
+                                .on_hover_text(along_hint)
+                                .changed()
+                            {
+                                change = Some((corner.point, Some(along)));
+                            }
+                            match corner.set {
+                                Some(_) => {
+                                    if ui
+                                        .small_button("Auto")
+                                        .on_hover_text("Let the angle at the corner decide again.")
+                                        .clicked()
+                                    {
+                                        change = Some((corner.point, None));
+                                    }
+                                }
+                                None => {
+                                    ui.weak("auto").on_hover_text(
+                                        "Decided by the angle at the corner, as nothing is set.",
+                                    );
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    });
     change
 }
 
@@ -6587,22 +7319,20 @@ fn layer_values_ui(
                 ui.label("First height");
                 let field = ui
                     .add(dash(
-                        egui::DragValue::new(&mut setting.first_height)
+                        number_field(&mut setting.first_height)
                             .speed(before.first_height * 0.01)
-                            .range(1e-12..=f64::MAX)
-                            .max_decimals(6),
+                            .range(1e-12..=f64::MAX),
                         mixed[0],
                     ))
                     .on_hover_text("The height of the first layer, next to the ridge.");
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
-                ui.label("Growth");
+                ui.label("Growth ratio");
                 let field = ui
                     .add(dash(
-                        egui::DragValue::new(&mut setting.growth)
+                        number_field(&mut setting.growth)
                             .speed(0.005)
-                            .range(0.5..=3.0)
-                            .max_decimals(3),
+                            .range(0.5..=3.0),
                         mixed[1],
                     ))
                     .on_hover_text("The height of a layer divided by that of the one below it.");
@@ -6624,28 +7354,28 @@ fn layer_values_ui(
                 *settled |= field.drag_stopped() || field.lost_focus();
                 ui.end_row();
                 ui.label("Thickness");
-                ui.label(format!("{:.5}", setting.total()));
+                ui.label(number(setting.total()));
                 ui.end_row();
             });
         stack_figure(ui, &setting, spacing);
     });
+    stack_numbers(ui, &setting, spacing);
     ui.horizontal(|ui| {
-        stack_numbers(ui, &setting, spacing);
         // As many layers as bring the outermost cell nearest to a
         // square, with the first height and the growth as they are.
         let fitting = layers_to_fit(&setting, spacing);
         let differs = fitting.is_some_and(|layers| layers != f64::from(setting.layers));
         if ui
-            .add_enabled(differs, egui::Button::new("Fit"))
+            .add_enabled(differs, egui::Button::new("Match spacing"))
             .on_hover_text(
                 "Set the number of layers so that the last layer is as nearly as \
                  tall as the grid points of the ridge are apart: the triangles \
                  beyond the layers then follow them evenly. The first height and \
-                 the growth stay.",
+                 the growth ratio stay.",
             )
             .on_disabled_hover_text(
                 "The last layer is as near to the spacing as the number of layers \
-                 can bring it; with a growth of 1 or less, layers do not get taller.",
+                 can bring it; with a growth ratio of 1 or less, layers do not get taller.",
             )
             .clicked()
             && let Some(layers) = fitting
@@ -6718,28 +7448,41 @@ fn stack_figure(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
     );
     response.on_hover_text(format!(
         "The cells of the layers on one segment of the ridge, in their shape as they are \
-         set: as wide as the shortest spacing of the grid points of the ridge ({spacing:.5}), \
-         and as tall as each layer. The outermost cell, framed, meets the triangles beyond \
-         the layers, which are about as long as it is wide: with a height near its width \
-         they follow it evenly. Layers taller than that are made all the same."
+         set: as wide as the shortest spacing of the grid points of the ridge ({}), and \
+         as tall as each layer. The outermost cell, framed, meets the triangles beyond the \
+         layers, which are about as long as it is wide: with a height near its width they \
+         follow it evenly. Layers taller than that are made all the same.",
+        number(spacing)
     ));
 }
 
-/// The shape of the outermost cell of the figure in numbers: its height,
-/// and its height divided by its width.
+/// The shape of the outermost cell of the figure in numbers, on a line of
+/// its own: its height, and its height divided by its width, the spacing
+/// of the grid points.
 fn stack_numbers(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
     let last = setting.height(setting.layers as usize);
     let ratio = last / spacing;
-    let (swatch, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(swatch, 0.0, LAYER_COLOR.gamma_multiply(0.95));
     let (taller, warn) = (ratio > 1.0, ui.visuals().warn_fg_color);
     let color = if taller {
         warn
     } else {
         ui.visuals().text_color()
     };
-    ui.colored_label(color, format!("last {last:.5} · h / w {ratio:.2}"))
+    ui.horizontal(|ui| {
+        let (square, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(square, 0.0, LAYER_COLOR.gamma_multiply(0.95));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Last layer: height {}, height / spacing {}",
+                    number(last),
+                    number(ratio)
+                ))
+                .color(color),
+            )
+            .wrap(),
+        )
         .on_hover_text(if taller {
             "The outermost cell: the height of the last layer, and that divided by the \
              spacing of the grid points of the ridge. The last layer is taller than the \
@@ -6748,6 +7491,7 @@ fn stack_numbers(ui: &mut egui::Ui, setting: &LayerSetting, spacing: f64) {
             "The outermost cell: the height of the last layer, and that divided by the \
              spacing of the grid points of the ridge."
         });
+    });
 }
 
 /// The number of layers, from 1 to 200, with which the last layer of
@@ -6775,12 +7519,34 @@ fn two_digits(x: f64) -> f64 {
 mod tests {
     use super::*;
 
-    // Pressing Clear with ridges selected used to index ridges that were gone.
+    // Pressing Remove all ridges with ridges selected used to index ridges
+    // that were gone.
     #[test]
     fn selection_of_ridges_that_are_gone_is_ignored() {
         let selected: BTreeSet<usize> = [2, 7, 9].into_iter().collect();
         assert_eq!(existing(&selected, 8), [2, 7]);
         assert!(existing(&selected, 0).is_empty());
+    }
+
+    // Unticked, the layers of the patches stay in the form, and ticking
+    // the box again gives them back, not the values a new patch gets.
+    #[test]
+    fn layers_unticked_and_ticked_again_are_as_they_were() {
+        let had = LayerSetting {
+            first_height: 0.0045,
+            growth: 1.2,
+            layers: 5,
+        };
+        let mut fresh = Some(LayerSetting {
+            first_height: 0.0021,
+            growth: 1.2,
+            layers: 10,
+        });
+        assert_eq!(tick_layers(false, had, &mut fresh), None);
+        assert_eq!(fresh, Some(had));
+        // The form shows the values a new patch gets: those it had.
+        let shown = fresh.expect("kept");
+        assert_eq!(tick_layers(true, shown, &mut fresh), Some(had));
     }
 
     #[test]
@@ -6817,5 +7583,91 @@ mod tests {
         assert!(patch_bits([]).is_empty());
         assert_eq!(patch_bits([0, 3]), [0b1001]);
         assert_eq!(patch_bits([31, 32, 70]), [1 << 31, 1, 1 << 6]);
+    }
+
+    fn sample() -> Document {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../samples/box_cylinder.stl"
+        );
+        Document::open(Path::new(path)).unwrap()
+    }
+
+    // A box or sphere added around the parts is not selected: drawn in the
+    // color of selections, it would hide them (G2).
+    #[test]
+    fn a_box_or_sphere_that_is_added_is_not_selected() {
+        let mut doc = sample();
+        let mut part = Some(0);
+        let shape = doc.default_box();
+        let name = add_shape(&mut doc, shape, &mut part).unwrap();
+        assert_eq!(part, None);
+        assert_eq!(doc.project().parts.len(), 2);
+        assert_eq!(doc.project().parts[1].name, name);
+        let shape = doc.default_sphere();
+        add_shape(&mut doc, shape, &mut part).unwrap();
+        assert_eq!(part, None);
+    }
+
+    // The file a part came from is told by its name first; a long folder
+    // is shortened in its middle.
+    #[test]
+    fn a_path_is_told_by_the_name_of_its_file_first() {
+        assert_eq!(short_path(Path::new("/tmp/a.stl"), 42), "a.stl in /tmp");
+        let path = Path::new("/media/someone/a/very/long/folder/of/many/parts/samples/body.stl");
+        let short = short_path(path, 42);
+        assert!(short.starts_with("body.stl in /media/"), "{short}");
+        assert!(short.ends_with("/samples"), "{short}");
+        assert!(short.contains('…'), "{short}");
+        assert_eq!(short.chars().count(), 42 - 4 + 4, "{short}");
+    }
+
+    // The dots of the meshes tell what their Result tells: red where the
+    // required properties do not hold, also while out of date.
+    #[test]
+    fn the_dot_of_a_mesh_is_red_where_it_lacks_the_required_properties() {
+        assert_eq!(mesh_state(false, false), MeshState::Fails);
+        assert_eq!(mesh_state(false, true), MeshState::Fails);
+        assert_eq!(mesh_state(true, true), MeshState::OutOfDate);
+        assert_eq!(mesh_state(true, false), MeshState::UpToDate);
+    }
+
+    // The row of the volume layers tells that they are set,
+    // and when they are made.
+    #[test]
+    fn layers_that_are_set_are_told_before_they_are_made() {
+        let mut doc = sample();
+        assert_eq!(
+            layers_state(&doc),
+            (MeshState::None, "none set".to_string())
+        );
+        let setting = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        doc.set_patch_layers(&[0], Some(setting)).unwrap();
+        assert_eq!(
+            layers_state(&doc),
+            (
+                MeshState::None,
+                "set on 1 patch; made once the surface mesh is up to date".to_string()
+            )
+        );
+    }
+
+    // A failure whose reason the warnings tell already is not kept as an
+    // error besides them, which would stay once the reason is gone (S4).
+    #[test]
+    fn a_failure_told_by_a_warning_is_not_kept_twice() {
+        let mut messages = Messages::default();
+        let line = surface_failed(&mut messages, "patch 0 cannot be a grid".into(), true);
+        assert_eq!(messages.kept().count(), 0);
+        assert!(line.contains("see Messages"), "{line}");
+        surface_failed(&mut messages, "something else".into(), false);
+        assert_eq!(messages.kept().count(), 1);
+        // A later failure of the known kind leaves no error of the earlier.
+        surface_failed(&mut messages, "patch 0 cannot be a grid".into(), true);
+        assert_eq!(messages.kept().count(), 0);
     }
 }

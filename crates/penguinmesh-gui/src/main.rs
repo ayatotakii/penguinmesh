@@ -18,6 +18,7 @@ mod replay;
 mod scene;
 mod stroke;
 mod tell;
+mod words;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

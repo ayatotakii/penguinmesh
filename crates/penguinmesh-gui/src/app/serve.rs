@@ -401,7 +401,7 @@ impl App {
             })
             .collect();
         let mut messages: Vec<Value> = self.messages.kept().collect();
-        messages.extend(crate::messages::warnings(document).iter().map(
+        messages.extend(crate::messages::warnings(document, matches!(self.mode, Mode::Surface | Mode::Volume)).iter().map(
             |entry| json!({ "kind": "warning", "about": entry.title(), "text": entry.text() }),
         ));
         let eye = self.camera.origin + self.camera.eye().as_dvec3();
@@ -455,7 +455,7 @@ impl App {
                 told["cut_open"] = true.into();
             }
             ClipTarget::Layers(name) => {
-                told["of"] = "the layers of the volume mesh on a part".into();
+                told["of"] = "the volume layers on a part".into();
                 told["part"] = json!(part_named(document, name));
                 told["cut_open"] = document.layer_view(name).clipped.into();
             }
@@ -463,7 +463,7 @@ impl App {
         told
     }
 
-    /// For every part with layers of the volume mesh, how they are shown.
+    /// For every part with volume layers, how they are shown.
     fn layers_told(&self, document: &Document) -> Vec<Value> {
         let parts = document.layer_parts().iter();
         parts
@@ -689,7 +689,7 @@ impl App {
         Ok(())
     }
 
-    /// Show the layers of the volume mesh on a part or not, cut open or
+    /// Show the volume layers on a part or not, cut open or
     /// whole, as their row in the outliner does: the plane in the view is
     /// theirs after it.
     fn show_layers_of(&mut self, with: &Value) -> Result<(), String> {
@@ -701,7 +701,7 @@ impl App {
             .ok_or("`layers` takes `part`, the position of a part")?;
         if !document.layer_parts().iter().any(|p| p.name == name) {
             return Err(format!(
-                "part {} has no layers of the volume mesh; `state` lists the parts that have \
+                "part {} has no volume layers; `state` lists the parts that have \
                  (layers_of_parts)",
                 part.unwrap_or_default()
             ));
@@ -730,8 +730,8 @@ impl App {
             return Err("`clip` is an object".into());
         }
         let target = self.clip_target().ok_or(
-            "nothing is cut open: the plane is of the volume mesh, or of the layers of the \
-             volume mesh on a part, where they are shown in the Volume step",
+            "nothing is cut open: the plane is of the volume mesh, or of the volume layers on a \
+             part, where they are shown in the Volume step",
         )?;
         let document = self.document.as_mut().ok_or(NOTHING_OPEN)?;
         let before = document.clip(&target);
@@ -1178,7 +1178,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("nothing is cut open"), "{error}");
         let error = app.show(&json!({ "layers": { "part": 0 } })).unwrap_err();
-        assert!(error.contains("has no layers"), "{error}");
+        assert!(error.contains("has no volume layers"), "{error}");
     }
 
     // 4.5: the plane of the volume mesh goes where `show` puts it: the

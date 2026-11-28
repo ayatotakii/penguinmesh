@@ -53,8 +53,8 @@ pub fn write_vtk_faces(
 ) -> Result<(), Error> {
     if let Some(face) = faces.iter().find(|f| !matches!(f.len(), 3 | 4)) {
         return Err(Error::InvalidInput(format!(
-            "a face of {} points is neither a triangle nor a quadrilateral",
-            face.len()
+            "a face of {} is neither a triangle nor a quadrilateral",
+            crate::words::count(face.len(), "point")
         )));
     }
     let cells = faces.len();
@@ -452,8 +452,8 @@ pub fn read_vtk_cells(bytes: &[u8]) -> Result<VtkCells, Error> {
         };
         if cell.len() != kind.corners() {
             return Err(bad(format!(
-                "a cell of type {code} has {} corners, not {}",
-                cell.len(),
+                "a cell of type {code} has {}, not {}",
+                crate::words::count(cell.len(), "corner"),
                 kind.corners()
             )));
         }
@@ -601,10 +601,10 @@ fn check_cell_data(cell_data: &[CellData], cells: usize) -> Result<(), Error> {
     for data in cell_data {
         if data.values.len() != cells {
             return Err(Error::InvalidInput(format!(
-                "cell data '{}' has {} values for {} cells",
+                "cell data '{}' has {} for {}",
                 data.name,
-                data.values.len(),
-                cells
+                crate::words::count(data.values.len(), "value"),
+                crate::words::count(cells, "cell")
             )));
         }
         if data.name.is_empty() || data.name.contains(char::is_whitespace) {
