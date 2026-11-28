@@ -952,7 +952,9 @@ impl Document {
                 generated.surface.clone()
             }
             _ => {
+                // The pictures of the layers go with them.
                 if self.layers.take().is_some() {
+                    self.redraw_layers();
                     self.scene_version += 1;
                 }
                 self.layers_problem = None;
@@ -1057,6 +1059,7 @@ impl Document {
                 self.journal.note(&format!("layers failed: {e}"));
                 self.layers = None;
                 self.layers_problem = Some(e);
+                self.redraw_layers();
             }
         }
         self.scene_version += 1;
@@ -5098,6 +5101,39 @@ mod tests {
         // A change of the ridges does make it out of date.
         doc.set_segment_size(0.25);
         assert!(doc.surface_is_stale());
+    }
+
+    // Taken off the last patch that had them, the layers were gone but
+    // their pictures stayed, and the view went on drawing them.
+    #[test]
+    fn the_layers_taken_off_the_last_patch_are_not_drawn_any_more() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        doc.set_patch_layers(&[0], Some(setting)).unwrap();
+        doc.end_drag();
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while !doc.poll_layers() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let whole = doc.cut_surface(true, false).unwrap().surface.len();
+        assert!(doc.cut_surface(false, true).is_some());
+        assert!(doc.cut_surface(true, true).unwrap().surface.len() > whole);
+        doc.set_patch_layers(&[0], None).unwrap();
+        doc.end_drag();
+        assert!(doc.layers.is_none() && !doc.is_layering());
+        assert!(doc.cut_surface(false, true).is_none());
+        assert_eq!(doc.cut_surface(true, true).unwrap().surface.len(), whole);
+        let above = glam::Vec3::Z * 100.0;
+        assert!(doc.pick_layers(above, -glam::Vec3::Z, false).is_none());
     }
 
     // The volume layers are made whenever they are set, with
