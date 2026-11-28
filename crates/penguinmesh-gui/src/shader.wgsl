@@ -101,7 +101,13 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     let v = normalize(g.eye.xyz - in.world);
     let diffuse = abs(dot(n, v));
 
-    var base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
+    // Color by patch switches the colors of the faces of patches only: a
+    // cell of the volume mesh or of the layers (no patch) keeps its own,
+    // which tells its quality or that it is of the layers.
+    var base = in.color.rgb;
+    if (in.patch_id >= 0.0) {
+        base = mix(g.surface_color.rgb, in.color.rgb, g.style.y);
+    }
     // While patches are selected, they are drawn in the color of
     // selections and the others in plain gray, so that the selection
     // stands out from the colors of the patches.

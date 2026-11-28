@@ -3853,7 +3853,12 @@ impl App {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             // Only what the picture in the 3D view has.
                             ui.checkbox(&mut self.style.triangle_edges, "Triangle edges");
-                            if picture != Picture::VolumeMesh {
+                            // The faces of patches: of the parts, or of the
+                            // surface mesh, also where it is drawn with the
+                            // volume mesh.
+                            if picture != Picture::VolumeMesh
+                                || (self.show_surface && document.generated.is_some())
+                            {
                                 ui.checkbox(&mut self.style.patch_colors, "Color by patch");
                             }
                             if ridges_drawn(mode) {
@@ -4716,9 +4721,7 @@ impl App {
                 (Some(document), Picture::Parts) => cuts_in_scene(&view_cuts, &document.scene),
                 _ => [[0.0; 4]; 3],
             },
-            // The colors of the volume mesh tell its quality: they are
-            // not the colors of faces, which can be switched off.
-            patch_colors: self.style.patch_colors || picture == Picture::VolumeMesh,
+            patch_colors: self.style.patch_colors,
             ridges: self.style.ridges && ridges_drawn(self.mode),
             corners: self.style.corners && grid_points_drawn(self.mode),
             grid_points: self.style.grid_points && grid_points_drawn(self.mode),
