@@ -12,7 +12,7 @@ use penguinmesh_core::score::Place;
 use penguinmesh_mcp::link;
 use serde_json::{Value, json};
 
-use super::{App, Mode, Picture, fewer_places, patches_of, triangle_of, turned_to};
+use super::{App, Mode, Picture, fewer_places, layers_under, patches_of, triangle_of, turned_to};
 use crate::act::Act;
 use crate::action;
 use crate::clip::Clip;
@@ -911,6 +911,9 @@ impl App {
         };
         let pickable = self.patches_pickable();
         let parts_shown = self.picture() == Picture::Parts;
+        // Where the volume layers can be picked: whether the surface mesh
+        // is drawn with them.
+        let layers = self.layers_pickable().then_some(self.show_surface);
         let cuts = self.view_cuts();
         let document = self.document.as_ref().ok_or(NOTHING_OPEN)?;
         if !pickable {
@@ -944,7 +947,13 @@ impl App {
                 cuts: &cuts,
                 hidden: &hidden,
             };
-            seen_at(document, &pointer, parts_shown, ridges)
+            let mut told = seen_at(document, &pointer, parts_shown, ridges);
+            if let Some(on_surface) = layers
+                && let Some(part) = layers_under(document, &pointer, on_surface, pickable)
+            {
+                told["layers"] = json!({ "part": part });
+            }
+            told
         });
         Ok(match with.get("positions") {
             Some(_) => json!({ "at": seen.collect::<Vec<_>>() }),

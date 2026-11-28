@@ -1038,6 +1038,12 @@ impl App {
         }
     }
 
+    /// Whether the volume layers can be picked in the 3D view: where they
+    /// are drawn, in the Volume step before the volume mesh is shown.
+    fn layers_pickable(&self) -> bool {
+        self.mode == Mode::Volume && self.show_layers && self.picture() == Picture::SurfaceMesh
+    }
+
     /// Turn the view to what is selected: in the step shown, the ridges,
     /// patches or connected faces; else the part selected in the outliner;
     /// else what the view draws now, without what is hidden. The direction
@@ -4163,10 +4169,8 @@ impl App {
         let pickable = self.patches_pickable();
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
-        // The volume layers can be picked where they are
-        // drawn: in the Volume step, before the volume mesh is shown.
-        let layers_drawn =
-            self.mode == Mode::Volume && self.show_layers && self.picture() == Picture::SurfaceMesh;
+        let layers_drawn = self.layers_pickable();
+        let on_surface = self.show_surface;
         // In the Surface and Volume steps, and with the Select tool of the
         // Ridges step, a left drag draws a selection rectangle.
         let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
@@ -4369,8 +4373,15 @@ impl App {
                             None => "No part selected".into(),
                         };
                     }
+                    // A click on the volume layers selects the layers of
+                    // that part, as its row in the outliner does, and not
+                    // the patch under them.
+                    let on_layers = (layers_drawn && response.clicked() && !on_handle)
+                        .then_some(pointer.as_ref())
+                        .flatten()
+                        .and_then(|pointer| layers_under(document, pointer, on_surface, pickable));
                     if matches!(self.mode, Mode::Surface | Mode::Volume) && pickable {
-                        if response.clicked() && !on_handle {
+                        if response.clicked() && !on_handle && on_layers.is_none() {
                             let triangle = pointer
                                 .as_ref()
                                 .and_then(|pointer| pick_triangle(document.mesh(), pointer))
@@ -4417,29 +4428,10 @@ impl App {
                             }
                         }
                     }
-                    // A click on the layers of a part selects them, as its
-                    // row in the outliner does: where their cells are the
-                    // first thing under the pointer. The patch under them
-                    // is selected all the same, as it is without them.
-                    if layers_drawn
-                        && response.clicked()
-                        && !on_handle
-                        && let Some(pointer) = &pointer
-                    {
-                        let on_surface = self.show_surface;
-                        let surface = (on_surface && pickable)
-                            .then(|| pick_distance(document.mesh(), pointer))
-                            .flatten();
-                        let ray = pointer.camera.ray(pointer.position, pointer.view_size);
-                        let picked = document
-                            .pick_layers(pointer.camera.eye(), ray, on_surface)
-                            .filter(|&(_, along)| surface.is_none_or(|s| f64::from(along) < s))
-                            .map(|(name, _)| name.to_string());
-                        if let Some(name) = picked {
-                            self.message = format!("Selected the layers on {name}");
-                            self.layers_part = Some(name);
-                            self.layers_with = Some(self.patch_triangles.clone());
-                        }
+                    if let Some(name) = on_layers {
+                        self.message = format!("Selected the layers on {name}");
+                        self.layers_part = Some(name);
+                        self.layers_with = Some(self.patch_triangles.clone());
                     }
                 }
                 Some(Tool::Select) => {
@@ -5912,6 +5904,27 @@ fn patches_of_faces(document: &Document, faces: &[u32]) -> BTreeSet<usize> {
         .filter_map(|&t| document.graph.triangle_patch.get(t as usize))
         .map(|&p| p as usize)
         .collect()
+}
+
+/// The part whose volume layers are the first thing seen under the
+/// pointer, where the layers can be picked: a click there selects them,
+/// and not the patch under them. `on_surface`: the surface mesh is drawn
+/// with them; `pickable`: its patches can be picked, and are in front of
+/// the layers where they are nearer.
+fn layers_under(
+    document: &Document,
+    pointer: &Pointer,
+    on_surface: bool,
+    pickable: bool,
+) -> Option<String> {
+    let surface = (on_surface && pickable)
+        .then(|| pick_distance(document.mesh(), pointer))
+        .flatten();
+    let ray = pointer.camera.ray(pointer.position, pointer.view_size);
+    document
+        .pick_layers(pointer.camera.eye(), ray, on_surface)
+        .filter(|&(_, along)| surface.is_none_or(|s| f64::from(along) < s))
+        .map(|(name, _)| name.to_string())
 }
 
 /// The triangle that stands for a patch: its first one.
@@ -7635,6 +7648,72 @@ mod tests {
             "/../../samples/box_cylinder.stl"
         );
         Document::open(Path::new(path)).unwrap()
+    }
+
+    // A click on the volume layers selected the patch under them too, as
+    // the patch was picked as if the layers were not there. A click where
+    // the layers are the first thing seen picks the layers alone; where the
+    // surface is in front of them, the patch.
+    #[test]
+    fn a_click_on_the_volume_layers_picks_them_and_not_the_patch_under_them() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        doc.set_patch_layers(&[0], Some(setting)).unwrap();
+        doc.end_drag();
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while !doc.poll_layers() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let name = doc.layer_parts()[0].name.clone();
+        let view = doc.layer_view(&name);
+        doc.set_layer_view(
+            &name,
+            crate::document::LayerView {
+                clipped: false,
+                ..view
+            },
+        );
+        // Seen along the normal of a triangle of the patch, from either
+        // side: from the side the layers are on, they are in front of the
+        // patch, and from the other, the patch is in front of them.
+        let t = doc.graph.patches[0].triangles[0] as usize;
+        let [a, b, c] = doc.mesh().corners(t).map(glam::DVec3::from);
+        let at = (a + b + c) / 3.0;
+        let normal = (b - a).cross(c - a).normalize().as_vec3();
+        let size = Vec2::new(800.0, 600.0);
+        let picked = [1.0, -1.0].map(|side| {
+            let d = side * normal;
+            let mut camera = Camera::fit_to(doc.scene.radius, doc.scene.origin, at, 0.3);
+            camera.distance = 0.3;
+            camera.yaw = d.y.atan2(d.x);
+            camera.pitch = d.z.asin().clamp(-1.5, 1.5);
+            let pointer = Pointer {
+                camera: &camera,
+                scene: &doc.scene,
+                position: 0.5 * size,
+                view_size: size,
+                cuts: &[],
+                hidden: &[],
+            };
+            // The patch is under the pointer either way.
+            let triangle = pick_triangle(doc.mesh(), &pointer).unwrap();
+            assert_eq!(doc.graph.triangle_patch[triangle], 0);
+            layers_under(&doc, &pointer, true, true)
+        });
+        let ours = Some(name);
+        assert!(
+            picked == [ours.clone(), None] || picked == [None, ours],
+            "{picked:?}"
+        );
     }
 
     // A box or sphere added around the parts is not selected: selected, it
