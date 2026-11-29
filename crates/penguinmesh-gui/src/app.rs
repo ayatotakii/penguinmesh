@@ -2235,36 +2235,35 @@ impl App {
         if self.part.is_none_or(|i| i >= parts.len()) {
             // Nothing is selected: the settings are shown all the same, to
             // keep their place.
-            ui.weak("No part selected. Click one in the 3D view or in the outliner.");
+            ui.weak("No part selected");
             ui.add_enabled_ui(false, |ui| {
                 ui.group(|ui| {
-                    ui.horizontal(|ui| {
+                    part_rows().show(ui, |ui| {
                         ui.label("Name");
                         let mut none = String::new();
                         ui.add(egui::TextEdit::singleline(&mut none).desired_width(140.0));
-                    });
-                    let mut off = false;
-                    ui.horizontal(|ui| {
+                        ui.end_row();
+                        let mut off = false;
                         ui.checkbox(&mut off, "Mesh size");
                         let mut size = document.segment_size();
                         ui.add(number_field(&mut size));
-                    });
-                    ui.horizontal(|ui| {
+                        ui.end_row();
                         ui.label("Opacity");
                         let mut opacity = 1.0;
                         ui.add(
                             egui::Slider::new(&mut opacity, MIN_OPACITY..=1.0)
                                 .custom_formatter(|x, _| number(x)),
                         );
-                    });
-                    ui.weak("triangles, points");
-                    ui.horizontal(|ui| {
-                        let _ = ui.button("Duplicate");
-                        let _ = ui.button("Remove");
+                        ui.end_row();
                     });
                     ui.separator();
                     let mut none = Transform::IDENTITY;
                     transform_rows(ui, &mut none, true, 1.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Duplicate");
+                        let _ = ui.button("Remove");
+                    });
                 });
             });
         }
@@ -2272,7 +2271,7 @@ impl App {
         if let Some(i) = self.part.filter(|&i| i < parts.len() && !changed) {
             let part = &parts[i];
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                part_rows().show(ui, |ui| {
                     ui.label("Name");
                     let (_, typed) = self.part_name.get_or_insert_with(|| (i, part.name.clone()));
                     let field = ui.add(egui::TextEdit::singleline(typed).desired_width(140.0));
@@ -2285,35 +2284,31 @@ impl App {
                         self.part_name = None;
                         changed = true;
                     }
-                });
-                {
-                    ui.horizontal(|ui| {
-                        let mut own = part.mesh_size.is_some();
-                        let toggled = ui
-                            .checkbox(&mut own, "Mesh size")
-                            .on_hover_text(
-                                "Give the part a target edge length of its own: the spacing of \
+                    ui.end_row();
+                    let mut own = part.mesh_size.is_some();
+                    let toggled = ui
+                        .checkbox(&mut own, "Mesh size")
+                        .on_hover_text(
+                            "Give the part a target edge length of its own: the spacing of \
                              the grid points on its ridges and the largest edge in its patches. \
                              Otherwise it follows the sizes of the whole project.",
-                            )
-                            .changed();
-                        let mut size = part.mesh_size.unwrap_or_else(|| document.segment_size());
-                        let speed = size * 0.01;
-                        let dragged = ui
-                            .add_enabled(
-                                own,
-                                number_field(&mut size)
-                                    .speed(speed)
-                                    .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY),
-                            )
-                            .changed();
-                        if toggled || dragged {
-                            document.set_part_mesh_size(i, own.then_some(size));
-                            changed = true;
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
+                        )
+                        .changed();
+                    let mut size = part.mesh_size.unwrap_or_else(|| document.segment_size());
+                    let speed = size * 0.01;
+                    let dragged = ui
+                        .add_enabled(
+                            own,
+                            number_field(&mut size)
+                                .speed(speed)
+                                .range(f64::from(document.scene.radius) * 1e-4..=f64::INFINITY),
+                        )
+                        .changed();
+                    if toggled || dragged {
+                        document.set_part_mesh_size(i, own.then_some(size));
+                        changed = true;
+                    }
+                    ui.end_row();
                     ui.label("Opacity");
                     let mut opacity = part.opacity;
                     if ui
@@ -2329,103 +2324,66 @@ impl App {
                     {
                         document.set_part_opacity(i, opacity);
                     }
-                });
-                if let Source::Imported { from, .. } = &part.source {
-                    // The file name first: the folder is shortened in its
-                    // middle where it is long.
-                    ui.add(egui::Label::new(format!("From {}", short_path(from, 42))).truncate())
-                        .on_hover_text(format!(
-                            "{}\nThe project keeps the surface; the file is read again only \
-                             by Restore.",
-                            from.display()
-                        ));
-                    ui.horizontal(|ui| {
-                        // Boxes and spheres that were cut, and faces that
-                        // close a border, were read from no file.
-                        if ui
-                            .add_enabled(from.is_file(), egui::Button::new("Restore"))
+                    ui.end_row();
+                    if let Source::Imported { from, .. } = &part.source {
+                        ui.label("From");
+                        // The file name first: the folder is shortened in
+                        // its middle where it is long.
+                        ui.add(egui::Label::new(short_path(from, 42)).truncate())
                             .on_hover_text(format!(
-                                "Read the part again from {}, in place of the surface the \
-                                 project keeps: what was cut off, removed or turned over is \
-                                 back. The part comes without ridges and settings of \
-                                 patches, as when it was imported; its name, sizes and \
-                                 transform stay. Undo brings back what it was.",
+                                "{}\nThe project keeps the surface; the file is read again only \
+                                 by Restore.",
                                 from.display()
-                            ))
-                            .on_disabled_hover_text(format!(
-                                "There is no file {} to read the part from again.",
-                                from.display()
-                            ))
-                            .clicked()
-                        {
-                            restore = Some(i);
-                        }
-                    });
-                }
-                // What the part is, on a line of its own; what can be done
-                // with it, on the next.
-                ui.weak(format!(
-                    "{}, {}",
-                    count(part.geometry.triangles, "triangle"),
-                    count(part.geometry.points, "point")
-                ));
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Duplicate")
-                        .on_hover_text(
-                            "Add a copy of the part with its ridges and settings, at the \
-                             same place. Move it below.",
-                        )
-                        .clicked()
-                    {
-                        duplicate = Some(i);
-                    }
-                    if ui
-                        .button("Remove")
-                        .on_hover_text("Remove the part with its ridges.")
-                        .clicked()
-                    {
-                        remove = Some(i);
+                            ));
+                        ui.end_row();
                     }
                 });
                 // The dimensions of a box or sphere: the part follows a value
                 // while it is dragged, as one step to undo.
                 if matches!(part.source, Source::Box { .. } | Source::Sphere { .. }) {
+                    ui.separator();
                     let mut shape = part.source.clone();
                     let speed = f64::from(document.scene.radius) * 0.005;
                     let mut settled = false;
-                    let mut coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+                    let coordinates = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+                        let mut settled = false;
+                        ui.label(label);
                         ui.horizontal(|ui| {
-                            ui.label(label);
                             for (x, axis) in v.iter_mut().zip(["x", "y", "z"]) {
                                 ui.weak(axis);
                                 let field = ui.add(number_field(x).speed(speed));
                                 settled |= field.drag_stopped() || field.lost_focus();
                             }
                         });
+                        ui.end_row();
+                        settled
                     };
-                    match &mut shape {
+                    let dimensions = egui::Grid::new("dimensions of the part")
+                        .num_columns(2)
+                        .min_col_width(PLACE_LABELS);
+                    dimensions.show(ui, |ui| match &mut shape {
                         Source::Box { min, max } => {
-                            coordinates(ui, "Min", min);
-                            coordinates(ui, "Max", max);
+                            settled |= coordinates(ui, "Min", min);
+                            settled |= coordinates(ui, "Max", max);
                         }
                         Source::Sphere {
                             center,
                             radius,
                             subdivisions,
                         } => {
-                            coordinates(ui, "Center", center);
-                            ui.horizontal(|ui| {
-                                ui.label("Radius");
+                            settled |= coordinates(ui, "Center", center);
+                            ui.label("Radius");
+                            {
                                 let field = ui.add(
                                     number_field(radius)
                                         .speed(speed)
                                         .range(1.0e-9..=f64::INFINITY),
                                 );
                                 settled |= field.drag_stopped() || field.lost_focus();
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Triangles");
+                            }
+                            ui.end_row();
+                            ui.label("Triangles");
+                            {
                                 let count = |n: u32| 20 * 4usize.pow(n);
                                 egui::ComboBox::from_id_salt(("sphere subdivisions", i))
                                     .selected_text(count(*subdivisions).to_string())
@@ -2445,10 +2403,11 @@ impl App {
                                          again and again, with the new points pushed out onto \
                                          the sphere.",
                                     );
-                            });
+                            }
+                            ui.end_row();
                         }
                         Source::Imported { .. } => {}
-                    }
+                    });
                     if shape != part.source {
                         self.message = match document.set_shape(i, shape) {
                             Ok(()) => format!("Changed {}", part.name),
@@ -2485,6 +2444,48 @@ impl App {
                             Err(e) => self.messages.fail("Could not place the part", e),
                         };
                         changed = true;
+                    }
+                });
+                // What can be done with the part as a whole.
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Duplicate")
+                        .on_hover_text(
+                            "Add a copy of the part with its ridges and settings, at the \
+                             same place. Move it above.",
+                        )
+                        .clicked()
+                    {
+                        duplicate = Some(i);
+                    }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Remove the part with its ridges.")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                    // Boxes and spheres that were cut, and faces that close
+                    // a border, were read from no file.
+                    if let Source::Imported { from, .. } = &part.source
+                        && ui
+                            .add_enabled(from.is_file(), egui::Button::new("Restore"))
+                            .on_hover_text(format!(
+                                "Read the part again from {}, in place of the surface the \
+                                 project keeps: what was cut off, removed or turned over is \
+                                 back. The part comes without ridges and settings of \
+                                 patches, as when it was imported; its name, sizes and \
+                                 transform stay. Undo brings back what it was.",
+                                from.display()
+                            ))
+                            .on_disabled_hover_text(format!(
+                                "There is no file {} to read the part from again.",
+                                from.display()
+                            ))
+                            .clicked()
+                    {
+                        restore = Some(i);
                     }
                 });
             });
@@ -2774,7 +2775,6 @@ impl App {
                     ui.weak("The surface of all parts has no border: it is closed.");
                     return;
                 }
-                ui.weak("Edges with one triangle, as around a hole.");
                 let flat = document.borders().iter().filter(|b| b.plane.is_some());
                 let flat = flat.count();
                 egui::ScrollArea::vertical()
@@ -2851,6 +2851,9 @@ impl App {
                 });
             });
         self.borders_open = borders.fully_open();
+        (borders.header_response).on_hover_text(
+            "The borders of the surface: edges with one triangle, as around a hole.",
+        );
         ui.separator();
         match done {
             Some(Ok(message)) => {
@@ -2896,40 +2899,51 @@ impl App {
         let mut show_places = None;
 
         if mode == Mode::Geometry {
-            ui.collapsing("Surface of all parts", |ui| {
-                egui::Grid::new("surface").num_columns(2).show(ui, |ui| {
-                    let report = &document.report;
-                    let row = |ui: &mut egui::Ui, name: &str, value: String| {
-                        ui.label(name);
-                        ui.label(value);
+            // The selected part beside all parts, as far as the numbers are
+            // of a part.
+            let parts = &document.project().parts;
+            let part = self.part.and_then(|i| parts.get(i));
+            ui.collapsing("Surface", |ui| {
+                egui::Grid::new("surface")
+                    .num_columns(3)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        let report = &document.report;
+                        let row = |ui: &mut egui::Ui, name: &str, all: usize, of: Option<usize>| {
+                            ui.label(name);
+                            ui.label(all.to_string());
+                            if let Some(of) = of {
+                                ui.label(of.to_string());
+                            }
+                            ui.end_row();
+                        };
+                        ui.label("");
+                        ui.weak("All parts");
+                        if let Some(part) = part {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&part.name).weak()).truncate(),
+                            );
+                        }
                         ui.end_row();
-                    };
-                    row(ui, "Points", report.points.to_string());
-                    row(ui, "Triangles", report.triangles.to_string());
-                    let topology = &report.topology;
-                    let closed = if topology.watertight { "yes" } else { "no" };
-                    row(ui, "Watertight", closed.to_string());
-                    if document.joined_edges() > 0 {
-                        row(ui, "Joined edges", document.joined_edges().to_string());
-                    }
-                    if topology.boundary_edges > 0 {
-                        row(ui, "Border edges", topology.boundary_edges.to_string());
-                    }
-                    if topology.nonmanifold_edges > 0 {
-                        row(
-                            ui,
-                            "Non-manifold edges",
-                            topology.nonmanifold_edges.to_string(),
-                        );
-                    }
-                    if topology.misoriented_edges > 0 {
-                        row(
-                            ui,
-                            "Misoriented edges",
-                            topology.misoriented_edges.to_string(),
-                        );
-                    }
-                });
+                        let of = part.map(|part| part.geometry.points);
+                        row(ui, "Points", report.points, of);
+                        let of = part.map(|part| part.geometry.triangles);
+                        row(ui, "Triangles", report.triangles, of);
+                        let topology = &report.topology;
+                        ui.label("Watertight");
+                        ui.label(if topology.watertight { "yes" } else { "no" });
+                        ui.end_row();
+                        for (name, edges) in [
+                            ("Joined edges", document.joined_edges()),
+                            ("Border edges", topology.boundary_edges),
+                            ("Non-manifold edges", topology.nonmanifold_edges),
+                            ("Misoriented edges", topology.misoriented_edges),
+                        ] {
+                            if edges > 0 {
+                                row(ui, name, edges, None);
+                            }
+                        }
+                    });
             });
         }
         if mode == Mode::Ridges {
@@ -3100,10 +3114,16 @@ impl App {
                 ui.label(format!("{} so far", count(progress.triangles, "triangle")));
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Sizes");
-                ui.weak("of the whole surface mesh");
-            });
+            ui.strong("Sizes");
+            // What the edge length near the ridges follows (S8).
+            let own: Vec<String> = (document.project().parts.iter())
+                .filter_map(|part| Some(format!("'{}' {}", part.name, number(part.mesh_size?))))
+                .collect();
+            let own = match own.as_slice() {
+                [] => String::new(),
+                own => format!(": {}", own.join(", ")),
+            };
+            let ridge_size = number(document.segment_size());
             egui::Grid::new("surface sizes")
                 .num_columns(2)
                 .show(ui, |ui| {
@@ -3114,11 +3134,14 @@ impl App {
                             .speed(speed)
                             .range(smallest..=f64::INFINITY),
                     )
-                    .on_hover_text(
-                        "The largest edge length inside the patches, of the parts without a mesh \
-                     size of their own (set in the Geometry step). Near the ridges the edges \
-                     follow the spacing of the grid points, set in the Ridges step.",
-                    );
+                    .on_hover_text(format!(
+                        "The largest edge length inside the patches. Near the ridges the \
+                             edges follow the spacing of the grid points: Size for all ridges \
+                             in the Ridges step ({ridge_size}), or the segments set for single \
+                             ridges there. A part with a mesh size of its own (Geometry step) \
+                             has it on its ridges and as the largest edge length in its \
+                             patches, in place of this{own}."
+                    ));
                     ui.end_row();
                     ui.label("Size gradient");
                     ui.add(
@@ -3153,29 +3176,6 @@ impl App {
                     );
                     ui.end_row();
                 });
-            // What the edge length near the ridges follows (S8).
-            let mut sizes = vec![format!(
-                "ridges {} apart (Ridges step)",
-                number(document.segment_size())
-            )];
-            let own: Vec<String> = (document.project().parts.iter())
-                .filter_map(|part| Some(format!("'{}' {}", part.name, number(part.mesh_size?))))
-                .collect();
-            if !own.is_empty() {
-                sizes.push(format!("mesh size of {}", own.join(", ")));
-            }
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("Grid points: {}", sizes.join("; "))).weak(),
-                )
-                .wrap(),
-            )
-            .on_hover_text(
-                "The spacing of the grid points on the ridges: Size for all ridges in the \
-                 Ridges step, or the segments set for single ridges there. A part with a mesh \
-                 size of its own (Geometry step) has it on its ridges and as the largest edge \
-                 length in its patches, in place of Max edge length.",
-            );
             ui.separator();
             ui.strong("Selected patches");
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
@@ -3467,10 +3467,8 @@ impl App {
                 None => {}
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Fill");
-                ui.weak("the rest of the region");
-            });
+            ui.strong("Fill")
+                .on_hover_text("How the rest of the region is filled, beyond the volume layers.");
             egui::Grid::new("fill sizes").num_columns(2).show(ui, |ui| {
                 let mut limited = document.volume_max_size.is_some();
                 ui.checkbox(&mut limited, "Max edge length").on_hover_text(
@@ -3514,13 +3512,10 @@ impl App {
                      tetrahedra, so that all cells fit.",
                 );
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Improvement");
-                ui.weak("of the worst tetrahedra").on_hover_text(
-                    "Done at the end of Generate, and on the volume mesh as it is with \
-                     Improve again. Changing these leaves the volume mesh up to date.",
-                );
-            });
+            ui.strong("Improvement").on_hover_text(
+                "Of the worst tetrahedra: done at the end of Generate, and on the volume mesh \
+                 as it is with Improve again. Changing these leaves the volume mesh up to date.",
+            );
             egui::Grid::new("improvement")
                 .num_columns(2)
                 .show(ui, |ui| {
@@ -3707,7 +3702,7 @@ impl App {
                 existing(&self.selected, document.info.ridges.len())
             };
             let first = chosen.first().copied();
-            // What is selected, in two lines whatever it is.
+            // What is selected, in one line whatever it is.
             match chosen.as_slice() {
                 // With no ridges at all, where they come from.
                 [] if document.graph.ridges.is_empty() => {
@@ -3725,18 +3720,14 @@ impl App {
                     );
                 }
                 [] => {
-                    ui.weak("No ridge selected.");
-                    ui.weak("Click one in the 3D view or in the outliner.");
+                    ui.weak("No ridge selected");
                 }
                 [id] => {
                     let ridge = &document.info.ridges[*id];
                     let grid = &document.grid_info.ridges[*id];
-                    // What the fields below do not tell already.
-                    ui.label(format!("Ridge {}", ridge.id))
-                        .on_hover_text(match ridge.corners {
-                            Some([a, b]) => format!("From corner {a} to corner {b}."),
-                            None => "Closed: it has no corners.".to_string(),
-                        });
+                    // What the fields below do not tell: where it ends, its
+                    // length, and the spacing it gets, as a size rarely
+                    // divides a ridge evenly.
                     let spacing = if grid.max_spacing - grid.min_spacing > 1e-9 * grid.max_spacing {
                         format!(
                             "{} to {}",
@@ -3746,21 +3737,23 @@ impl App {
                     } else {
                         number(grid.min_spacing)
                     };
-                    ui.weak(format!(
-                        "length {} · spacing {spacing}",
-                        number(ridge.length)
-                    ))
-                    .on_hover_text(
-                        "The length of the ridge, and how far its grid points are apart.",
-                    );
+                    let ends = match ridge.corners {
+                        Some([a, b]) => format!("From corner {a} to corner {b}."),
+                        None => "Closed: it has no corners.".to_string(),
+                    };
+                    ui.label(format!("Ridge {}", ridge.id))
+                        .on_hover_text(format!(
+                            "{ends} Length {}, grid points {spacing} apart.",
+                            number(ridge.length)
+                        ));
                 }
                 many => {
                     let segments: usize = many
                         .iter()
                         .map(|&id| document.grid_info.ridges[id].segments)
                         .sum();
-                    ui.label(format!("{} selected", count(many.len(), "ridge")));
-                    ui.label(format!("{} in all", count(segments, "grid segment")));
+                    ui.label(format!("{} selected", count(many.len(), "ridge")))
+                        .on_hover_text(format!("{} in all.", count(segments, "grid segment")));
                 }
             }
             // The name, for one ridge. The field keeps what is typed until
@@ -3810,7 +3803,8 @@ impl App {
             let shown = first.map_or(1, |first| document.grid_info.ridges[first].segments as u32);
             // The size field shows what was asked for if a size is set, and
             // otherwise the size the count gives. The exact spacing is in
-            // the line above: a size rarely divides a ridge evenly.
+            // the hover of the line above: a size rarely divides a ridge
+            // evenly.
             let shown_size = match (first, &before) {
                 (Some(first), Some(before)) => before
                     .size
@@ -5719,9 +5713,8 @@ impl eframe::App for App {
 }
 
 /// The setting of patches that puts the points of the surface mesh on a
-/// smooth surface, as the window names it, and what it is instead of.
+/// smooth surface, as the window names it.
 const FIT_SURFACE: &str = "Fit to a smooth surface";
-const FIT_SURFACE_NOTE: &str = "    instead of the flat triangles of the part";
 
 /// What File › Export writes.
 enum ExportTarget {
@@ -6544,6 +6537,15 @@ fn click_select(
     (chosen, Some(clicked))
 }
 
+/// The width of the labels of the dimensions and the place of a part, so
+/// that their fields stand in line.
+const PLACE_LABELS: f32 = 56.0;
+
+/// The name and the settings of the selected part, a line for each.
+fn part_rows() -> egui::Grid {
+    egui::Grid::new("settings of the part").num_columns(2)
+}
+
 /// The rows that place a part: scale, mirror, rotate and move, in the
 /// order they are applied, each value after the name of its axis.
 fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f64) {
@@ -6557,6 +6559,7 @@ fn transform_rows(ui: &mut egui::Ui, t: &mut Transform, uniform: bool, speed: f6
     const AXES: [&str; 3] = ["x", "y", "z"];
     egui::Grid::new("place the part")
         .num_columns(2)
+        .min_col_width(PLACE_LABELS)
         .show(ui, |ui| {
             ui.label("Scale").on_hover_text(
                 "Factors along x, y and z, about the origin. The part is scaled, then \
@@ -6679,9 +6682,8 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
     if patches.is_empty() {
         // The same lines as with a selection, as for ridges, so that the
         // panel does not jump.
-        ui.weak("No patch selected: click one in the 3D view or in the outliner.");
+        ui.weak("No patch selected");
         key_checkbox(ui, &mut false, false, FIT_SURFACE, false);
-        ui.weak(FIT_SURFACE_NOTE);
         ui.add_enabled_ui(false, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Faces");
@@ -6725,7 +6727,6 @@ fn patch_selection_ui(ui: &mut egui::Ui, document: &Document, patches: &[usize])
              rounded.",
         )
         .changed();
-    ui.weak(FIT_SURFACE_NOTE);
     let mut methods: Vec<PatchMethod> = Vec::new();
     for &p in patches {
         let method = document.patch_method(p);
@@ -6928,9 +6929,7 @@ fn volume_layers_ui(
             .collect();
         let listed = |numbers: Vec<String>| numbers.join(", ");
         let what = match (patches, ids.as_slice()) {
-            ([], []) => {
-                "No patch selected: click one in the 3D view or in the outliner.".to_string()
-            }
+            ([], []) => "No patch selected".to_string(),
             ([], [one]) => format!("Ridge {one}"),
             ([], many) => format!(
                 "{} ridges: {}",
@@ -8178,8 +8177,8 @@ fn layers_ui(
 ) -> (Option<Result<String, String>>, Option<usize>) {
     let mut message = None;
     let mut hovered = None;
-    ui.strong("Layers along ridges");
-    ui.weak("rows of thin quadrilaterals on the surface, along the ridge");
+    ui.strong("Layers along ridges")
+        .on_hover_text("Rows of thin quadrilaterals on the surface, along the ridges.");
     // The sides of the selected ridges, by the patch they face.
     let mut by_patch: std::collections::BTreeMap<u32, Vec<(usize, RidgeSide)>> =
         std::collections::BTreeMap::new();
@@ -8213,9 +8212,6 @@ fn layers_ui(
         .unwrap_or(document.segment_size());
     // The values that "Every side with layers" copies.
     let before = layered.first().and_then(|&key| has(document, key));
-    if chosen.is_empty() {
-        ui.weak("Select ridges to set layers along them.");
-    }
     // The patches beside the selected ridges have their values together,
     // in one set of fields, or each its own: the layers on the two sides
     // of a ridge can differ. They are apart whenever they differ.
