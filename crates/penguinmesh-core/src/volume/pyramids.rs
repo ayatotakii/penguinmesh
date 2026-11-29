@@ -686,6 +686,16 @@ pub(super) mod tests {
         let check = check_volume_with_quads(&surface, &quads, &mesh, &options);
         assert!(check.required_hold(), "{check:?}");
         assert!((check.volume - 1.0).abs() < 1e-12, "{}", check.volume);
+        // A corner of the box is on no side of a pyramid that is left in
+        // S' (step P3): the three pyramids there share their apex. It is
+        // no point of S', gives no size, and has that of the field (step
+        // P4). With a size of 0, the edges at it were measured as twice
+        // as long as their target (V6), and the field around it was too
+        // fine.
+        assert!(
+            check.max_size_ratio.is_finite() && check.max_size_ratio < 1.6,
+            "{check:?}"
+        );
         // At the edges of the box the region turns by a right angle; the
         // pyramids on either side share their apex there, at the middle of
         // the cube the two squares are faces of, and take 45 degrees each

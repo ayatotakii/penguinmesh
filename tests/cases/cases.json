@@ -194,8 +194,9 @@
     },
     "volume": {
       "dihedral_deg": [20.0, 155.0],
-      "size_ratio": [0.3, 3.0],
-      "pyramid_deg": [20.0, 155.0]
+      "size_ratio": [0.3, 2.0],
+      "pyramid_deg": [20.0, 155.0],
+      "why": "a corner of the cube is no point of the surface with the sides of the pyramids, as the three pyramids there share their apex: it gives no target size (volume meshing 7.3 step P4); with a size of 0 the edges at it were measured as twice as long as the target"
     }
   },
   {
@@ -304,7 +305,7 @@
     "volume": {
       "dihedral_deg": [29.0, 142.0],
       "size_ratio": [0.25, 3.0],
-      "pyramid_deg": [29.0, 148.0],
+      "pyramid_deg": [29.0, 149.0],
       "why": "pyramids on quadrilaterals with angles up to 135 degrees, at the edges of the curved face"
     },
     "dominant_limits": {

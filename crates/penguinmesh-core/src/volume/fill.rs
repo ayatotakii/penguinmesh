@@ -167,8 +167,10 @@ impl Default for VolumeOptions {
 }
 
 /// The spacing of the surface at each of its points: the mean length of
-/// the edges of the surface at the point (section 6.2 step 5).
-fn spacing(surface: &TriMesh) -> Vec<f64> {
+/// the edges of the surface at the point (section 6.2 step 5). None for a
+/// point on no edge, which is no point of the surface: one under pyramids
+/// that share their apex all around it (section 7.3 step P3).
+fn spacing(surface: &TriMesh) -> Vec<Option<f64>> {
     let mut edges: Vec<(u32, u32)> = surface
         .triangles
         .iter()
@@ -188,24 +190,27 @@ fn spacing(surface: &TriMesh) -> Vec<f64> {
     total
         .iter()
         .zip(&count)
-        .map(|(&t, &c)| if c > 0 { t / f64::from(c) } else { 0.0 })
+        .map(|(&t, &c)| (c > 0).then(|| t / f64::from(c)))
         .collect()
 }
 
 /// The target size everywhere (section 6.2 step 5): the size field of the
-/// surface, and the spacing at each of its points.
+/// surface, and the target size at each of its points, its spacing there.
+/// A point on no edge of the surface gives the field no size, and has the
+/// size of the field where it is (section 7.3 step P4).
 pub(super) fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeField, Vec<f64>) {
-    let given = spacing(surface);
+    let spacing = spacing(surface);
     let max_size = options
         .max_size
-        .unwrap_or_else(|| given.iter().copied().fold(0.0, f64::max));
-    let border: Vec<(Vec3, f64)> = surface
-        .points
-        .iter()
-        .copied()
-        .zip(given.iter().copied())
+        .unwrap_or_else(|| spacing.iter().flatten().copied().fold(0.0, f64::max));
+    let border: Vec<(Vec3, f64)> = (surface.points.iter().zip(&spacing))
+        .filter_map(|(&p, h)| Some((p, (*h)?)))
         .collect();
-    (SizeField::new(border, options.gradation, max_size), given)
+    let field = SizeField::new(border, options.gradation, max_size);
+    let given = (surface.points.iter().zip(&spacing))
+        .map(|(&p, h)| h.unwrap_or_else(|| field.at(p)))
+        .collect();
+    (field, given)
 }
 
 /// What the generation of a volume mesh is doing.
