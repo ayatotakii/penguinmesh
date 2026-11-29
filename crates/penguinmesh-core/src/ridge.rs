@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::link::RidgeLink;
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::spacing::RidgeRule;
 use crate::surface::{LayerSetting, PatchMethod, RidgeLayers};
@@ -194,6 +195,10 @@ pub struct RidgeLine {
     /// parts fills the space between them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan: Option<u32>,
+    /// The link the ridge is in, if any: the ridges of a link are divided
+    /// alike ([`crate::link`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<RidgeLink>,
 }
 
 fn curved() -> bool {
@@ -214,6 +219,7 @@ impl RidgeLine {
             layers: RidgeLayers::default(),
             curved: true,
             fan: None,
+            link: None,
         }
     }
 
@@ -260,7 +266,8 @@ impl RidgeLine {
     /// number and the name of the ridge, the others take `next_id` and
     /// count it on. Every piece is curved or not as the ridge was, and has
     /// its fan and the layers on its sides: it runs the way the ridge
-    /// does. It is divided as that stretch of the ridge was (see
+    /// does. No piece is in the link of the ridge: it is shorter than the
+    /// ridge was. It is divided as that stretch of the ridge was (see
     /// [`RidgeRule::of_piece`]), which `span` tells: the length of the
     /// ridge, and from where to where along it the piece runs. Without `span`,
     /// a segment length set for the ridge stays, and a division that
@@ -510,9 +517,15 @@ impl RidgeSet {
         }
     }
 
-    /// Set how a ridge is divided into grid segments.
+    /// Set how a ridge is divided into grid segments, and so the ridges
+    /// linked to it, each growing the way it runs ([`crate::link`]).
     pub fn set_rule(&mut self, ridge: usize, rule: RidgeRule) {
         self.0[ridge].rule = rule;
+        self.share_rule(ridge);
+    }
+
+    pub(crate) fn lines_mut(&mut self) -> &mut [RidgeLine] {
+        &mut self.0
     }
 
     /// Set whether a ridge becomes a curve through its points.
@@ -796,6 +809,7 @@ impl RidgeSet {
             }
         }
         self.0 = lines;
+        self.tidy_links();
     }
 
     /// Remove ridges by index.
@@ -848,6 +862,7 @@ impl RidgeSet {
         for point in ends {
             self.join_at(mesh, point, join_angle_deg);
         }
+        self.tidy_links();
         stay
     }
 
@@ -876,6 +891,9 @@ impl RidgeSet {
             incoming.points.reverse();
             incoming.rule.ratio = 1.0 / incoming.rule.ratio;
             incoming.layers = incoming.layers.swapped();
+            if let Some(link) = &mut incoming.link {
+                link.reversed = !link.reversed;
+            }
         }
         let mut outgoing = self.0[second].points.clone();
         if !second_starts {
@@ -1533,6 +1551,9 @@ pub struct RidgeInfo {
     /// The parts of its fan, where it is known and it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fan: Option<u32>,
+    /// The link it is in, where it is known and it is in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<RidgeLink>,
     /// Where the ridge is, to tell ridges apart without a picture.
     pub bounds: BoundingBox,
 }
@@ -1578,6 +1599,7 @@ impl RidgeReport {
             info.layers = line.layers;
             info.curved = line.curved;
             info.fan = line.fan;
+            info.link = line.link;
         }
     }
 
@@ -1628,6 +1650,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
             layers: RidgeLayers::default(),
             curved: true,
             fan: None,
+            link: None,
             bounds,
         }
     });

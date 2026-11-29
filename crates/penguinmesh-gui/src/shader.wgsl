@@ -152,7 +152,8 @@ struct LineIn {
                                // fit each other, -9 for a ridge with a fan
                                // of the volume layers, -10 for one that
                                // could have one, -11 for the one pointed
-                               // at, -12 for a selected one
+                               // at, -12 for a selected one, -13 for a
+                               // ridge linked to a selected one
 }
 
 struct LineOut {
@@ -238,6 +239,14 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         color = g.hovered_color.rgb;
         width = g.sizes.x * 1.2;
         lift = 0.007;
+    }
+    // Ridges linked to a selected one: dashed, in the color of the
+    // selection.
+    if (in.ridge < -12.5) {
+        color = g.selected_color.rgb;
+        width = g.sizes.x;
+        lift = 0.004;
+        period = g.sizes.x * 3.0;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

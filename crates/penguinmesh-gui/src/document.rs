@@ -14,6 +14,7 @@ use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_volume;
 use penguinmesh_core::io::{write_surface, write_surface_mesh};
 use penguinmesh_core::knife::Cut;
+use penguinmesh_core::link::{LinkSame, RidgeLink};
 use penguinmesh_core::project::{
     Assembly, CutPart, PartSurface, Project, SavedView, Source, is_project_path,
 };
@@ -2257,6 +2258,9 @@ impl Document {
             RidgeGrowth(ids, ratio) => self.set_ridge_growth(&self.ridges_at(ids)?, *ratio),
             ResetRidges(ids) => self.reset_ridge_rules(&self.ridges_at(ids)?),
             LockRidges(ids, locked) => self.set_ridges_locked(&self.ridges_at(ids)?, *locked),
+            LinkRidges(ids, same) => self.link_ridges(&self.ridges_at(ids)?, *same)?,
+            UnlinkRidges(ids) => self.unlink_ridges(&self.ridges_at(ids)?),
+            ReverseRidges(ids) => self.reverse_ridges(&self.ridges_at(ids)?),
             CurveRidges(ids, curved) => self.set_ridges_curved(&self.ridges_at(ids)?, *curved),
             NameRidge(id, name) => self.set_ridge_name(self.ridges_at(&[*id])?[0], name)?,
             AlignLayers(ids) => {
@@ -2464,6 +2468,14 @@ impl Document {
             ResetRidges(ids) => format!("Reset the segments of {}", ridges(ids)),
             LockRidges(ids, true) => format!("Lock {}", ridges(ids)),
             LockRidges(ids, false) => format!("Unlock {}", ridges(ids)),
+            LinkRidges(ids, LinkSame::Segments) => {
+                format!("Link {}: the same number of segments", ridges(ids))
+            }
+            LinkRidges(ids, LinkSame::Size) => {
+                format!("Link {}: the same segment length", ridges(ids))
+            }
+            UnlinkRidges(ids) => format!("Unlink {}", ridges(ids)),
+            ReverseRidges(ids) => format!("Reverse the growth of {}", ridges(ids)),
             CurveRidges(ids, true) => format!("Fit {} to a smooth curve", ridges(ids)),
             CurveRidges(ids, false) => format!("Keep {} straight", ridges(ids)),
             NameRidge(id, name) if name.is_empty() => format!("Remove the name of ridge {id}"),
@@ -2531,18 +2543,47 @@ impl Document {
         self.ridges().lines()[ridge].rule
     }
 
-    /// Change the division of the given ridges, leaving locked ones as
-    /// they are.
+    /// Change the division of the given ridges, and of the ridges linked
+    /// to them, leaving locked ones as they are.
     fn change_rules(&mut self, ridges: &[usize], change: impl Fn(&mut RidgeRule)) {
-        self.change_ridges(Some(Setting::Rule), |all| {
-            for &ridge in ridges {
-                let mut rule = all.lines()[ridge].rule;
-                if !rule.locked {
-                    change(&mut rule);
-                    all.set_rule(ridge, rule);
-                }
-            }
-        });
+        let mut changed = self.ridges().clone();
+        changed.change_rules(&self.assembly.mesh, ridges, change);
+        self.change_ridges(Some(Setting::Rule), |all| *all = changed);
+    }
+
+    /// The link of a ridge, if it is in one.
+    pub fn ridge_link(&self, ridge: usize) -> Option<RidgeLink> {
+        self.ridges().lines()[ridge].link
+    }
+
+    /// The ridges (by place) linked to a ridge, itself among them.
+    pub fn linked_ridges(&self, ridge: usize) -> Vec<usize> {
+        self.ridges().linked(ridge)
+    }
+
+    /// Link ridges, so that they are divided alike: they join the link of
+    /// the first and take its rule (core `link`).
+    pub fn link_ridges(&mut self, ridges: &[usize], same: LinkSame) -> Result<(), String> {
+        let mut linked = self.ridges().clone();
+        linked
+            .link(&self.assembly.mesh, ridges, same)
+            .map_err(|e| e.to_string())?;
+        self.log(&Action::LinkRidges(self.ridge_ids(ridges), same));
+        self.change_ridges(None, |all| *all = linked);
+        Ok(())
+    }
+
+    /// Take ridges out of their links.
+    pub fn unlink_ridges(&mut self, ridges: &[usize]) {
+        self.log(&Action::UnlinkRidges(self.ridge_ids(ridges)));
+        self.change_ridges(None, |all| all.unlink(ridges));
+    }
+
+    /// Let ridges grow the other way, each alone: a linked ridge runs the
+    /// other way in its link, and the ridges linked to it stay as they are.
+    pub fn reverse_ridges(&mut self, ridges: &[usize]) {
+        self.log(&Action::ReverseRidges(self.ridge_ids(ridges)));
+        self.change_ridges(None, |all| all.reverse_growth(ridges));
     }
 
     /// Give each of the ridges this number of segments.
@@ -2736,21 +2777,31 @@ impl Document {
         self.change_rules(ridges, |rule| *rule = RidgeRule::default());
     }
 
-    /// Lock or unlock the division of the given ridges. Locking fixes the
-    /// number of segments a ridge has now.
+    /// Lock or unlock the division of the given ridges, and of the ridges
+    /// linked to them. Locking fixes the number of segments a ridge has
+    /// now; in a link of the same size, the segment length.
     pub fn set_ridges_locked(&mut self, ridges: &[usize], locked: bool) {
         self.log(&Action::LockRidges(self.ridge_ids(ridges), locked));
-        let counts: Vec<u32> = ridges
+        let linked = self
+            .ridges()
+            .linked_rules(&self.assembly.mesh, &self.ridge_targets);
+        let rules: Vec<RidgeRule> = ridges
             .iter()
-            .map(|&ridge| self.grid_info.ridges[ridge].segments as u32)
+            .map(|&ridge| match self.ridge_link(ridge) {
+                Some(_) => linked[ridge],
+                None => RidgeRule {
+                    segments: Some(self.grid_info.ridges[ridge].segments as u32),
+                    size: None,
+                    ..linked[ridge]
+                },
+            })
             .collect();
         self.change_ridges(None, |all| {
-            for (&ridge, count) in ridges.iter().zip(counts) {
+            for (&ridge, now) in ridges.iter().zip(rules) {
                 let mut rule = all.lines()[ridge].rule;
                 rule.locked = locked;
                 if locked {
-                    rule.segments = Some(count);
-                    rule.size = None;
+                    (rule.segments, rule.size) = (now.segments, now.size);
                 }
                 all.set_rule(ridge, rule);
             }
@@ -4184,6 +4235,50 @@ mod tests {
         doc.set_ridges_locked(&[1], false);
         doc.set_ridge_segments(&[1], 7);
         assert_eq!(doc.grid_info.ridges[1].segments, 7);
+    }
+
+    #[test]
+    fn linked_ridges_change_together_and_keep_alike_when_the_size_changes() {
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        // Ridge 0 has length 1 and ridge 1 length 2: 5 and 10 segments.
+        doc.link_ridges(&[0, 1], LinkSame::Segments).unwrap();
+        let segments = |doc: &Document| [0, 1].map(|ridge| doc.grid_info.ridges[ridge].segments);
+        assert_eq!(segments(&doc), [8, 8]); // 7.5, rounded
+        doc.set_ridge_segments(&[1], 12);
+        assert_eq!(segments(&doc), [12, 12]);
+        // A new size for the whole model: alike still.
+        doc.set_segment_size(0.1);
+        assert_eq!(segments(&doc), [15, 15]);
+        // Locked, the link keeps its number.
+        doc.set_ridges_locked(&[0], true);
+        assert_eq!(doc.ridge_rule(1).segments, Some(15));
+        assert!(doc.ridge_rule(1).locked);
+        doc.set_ridges_locked(&[1], false);
+        // Reversed alone, a ridge runs the other way in the link and grows
+        // the other way; both reversed, the whole link does.
+        doc.reverse_ridges(&[1]);
+        doc.set_ridge_growth(&[0], 2.0);
+        assert_eq!(doc.ridge_rule(1).ratio, 0.5);
+        doc.reverse_ridges(&[0, 1]);
+        assert_eq!(
+            [doc.ridge_rule(0).ratio, doc.ridge_rule(1).ratio],
+            [0.5, 2.0]
+        );
+        doc.undo();
+        assert_eq!(doc.ridge_rule(0).ratio, 2.0);
+        doc.unlink_ridges(&[1]);
+        assert_eq!(doc.ridge_link(0), None);
+        doc.undo();
+        assert!(doc.ridge_link(0).is_some());
+        // As the log tells it.
+        doc.apply(&"unlink-ridges 0".parse().unwrap()).unwrap();
+        assert_eq!(doc.ridge_link(1), None);
+        doc.apply(&"link-ridges 1,0 size".parse().unwrap()).unwrap();
+        assert_eq!(
+            doc.ridge_link(0).map(|link| link.same),
+            Some(LinkSame::Size)
+        );
     }
 
     #[test]

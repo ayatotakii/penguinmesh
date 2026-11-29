@@ -9,6 +9,7 @@ mod exact;
 pub mod geom;
 pub mod io;
 pub mod knife;
+pub mod link;
 pub mod math;
 pub mod mesh;
 pub mod primitive;

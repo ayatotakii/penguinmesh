@@ -15,6 +15,7 @@ use glam::Vec2;
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::{SURFACE_EXTENSIONS, VOLUME_EXTENSIONS};
 use penguinmesh_core::knife::Cut;
+use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::MAX_SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
@@ -33,8 +34,8 @@ use crate::document::{
 };
 use crate::headless::write_png;
 use crate::icons::{
-    Glyph, Icon, MeshState, clip_switch, eye, glyph_button, icon, padlock, primary_button,
-    ridge_layers_mark, state_dot, step, swatch, turn_button, volume_layers_mark,
+    Glyph, Icon, MeshState, clip_switch, eye, glyph_button, icon, link_mark, padlock,
+    primary_button, ridge_layers_mark, state_dot, step, swatch, turn_button, volume_layers_mark,
 };
 use crate::journal::Journal;
 use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
@@ -148,15 +149,53 @@ struct Marks {
 /// the surface mesh or the fans change. Whether each is seen is found in
 /// every frame.
 struct FanTags {
-    /// What they were found for.
+    /// The scene they were found in.
     scene: u64,
-    hidden: Vec<(usize, u32)>,
-    parts_shown: bool,
-    occluders: Occluders,
     /// The ridges, by their numbers, the parts of their fans, and the
     /// middles of the ridges.
     fans: Vec<(u32, u32)>,
     middles: Vec<glam::DVec3>,
+}
+
+/// What hides points of the surface from the eye in the 3D view, and what
+/// it was found for: tags on ridges are left out where it hides them.
+struct Sight {
+    scene: u64,
+    hidden: Vec<(usize, u32)>,
+    parts_shown: bool,
+    occluders: Occluders,
+}
+
+impl Sight {
+    /// What hides points of the surface drawn now: of the parts, or of the
+    /// surface mesh with the patches hidden in it left out. Found again
+    /// only when that changes.
+    fn of<'a>(
+        sight: &'a mut Option<Sight>,
+        document: &Document,
+        parts_shown: bool,
+    ) -> &'a Occluders {
+        let hidden_patches = document.hidden_surface_patches();
+        let changed = sight.as_ref().is_none_or(|sight| {
+            sight.scene != document.scene_version
+                || sight.hidden != hidden_patches
+                || sight.parts_shown != parts_shown
+        });
+        if changed {
+            let hidden = if parts_shown {
+                Vec::new()
+            } else {
+                document.hidden_surface_triangles()
+            };
+            *sight = Some(Sight {
+                scene: document.scene_version,
+                hidden: hidden_patches,
+                parts_shown,
+                occluders: Occluders::new(document.mesh(), &document.scene, &hidden),
+            });
+        }
+        &sight.as_ref().expect("just found").occluders
+    }
 }
 
 /// A plane across an axis that the view of the parts is cut at in the
@@ -285,6 +324,16 @@ pub struct App {
     fan_hover: Option<u32>,
     /// Volume step: the tags of the fans that are set, as last found.
     fan_tags: Option<FanTags>,
+    /// What hides points of the surface in the view, for the tags on ridges.
+    sight: Option<Sight>,
+    /// The ridge whose menu a right-click opened, in the view or the
+    /// outliner.
+    ridge_menu: Option<usize>,
+    /// Ridges step: the turns of the wheel over a tag on a ridge that have
+    /// not made a whole step yet, and whether a tag was in use in the last
+    /// frame: a change made on it is one undo step until it is left.
+    tag_wheel: f32,
+    tag_busy: bool,
     /// Geometry step: a click picks connected faces instead of a part.
     pick_faces: bool,
     /// The knife of the Geometry step: a line dragged over a part in the
@@ -398,6 +447,10 @@ impl App {
             fan_selection: BTreeSet::new(),
             fan_hover: None,
             fan_tags: None,
+            sight: None,
+            ridge_menu: None,
+            tag_wheel: 0.0,
+            tag_busy: false,
             pick_faces: false,
             knife: KnifeTool::default(),
             cuts: [ViewCut {
@@ -1543,6 +1596,7 @@ impl App {
         let parts = document.project().parts.clone();
         let mut pick_ridge: Option<(usize, bool)> = None;
         let mut lock_ridge: Option<(usize, bool)> = None;
+        let mut link_ask: Option<(Vec<usize>, LinkAsk)> = None;
         let mut patch_method: Option<(usize, PatchMethod)> = None;
         // The patches in the order they are listed, for Shift-click, and
         // the ones selected now.
@@ -1632,17 +1686,40 @@ impl App {
                                         .selectable_label(self.selected.contains(&at), name)
                                         .on_hover_text(
                                             "Select the ridge and go to the Ridges step. \
-                                             Shift or Ctrl adds it to the selection, or takes it out.",
+                                             Shift or Ctrl adds it to the selection, or takes it out. \
+                                             Right-click to link it.",
                                         );
                                     if row.clicked() {
                                         let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
                                         pick_ridge = Some((at, add));
                                     }
+                                    // A right-click on a ridge that is not
+                                    // selected selects it alone.
+                                    if row.secondary_clicked() && !self.selected.contains(&at) {
+                                        pick_ridge = Some((at, false));
+                                    }
+                                    row.context_menu(|ui| {
+                                        let chosen = first_then(at, &self.selected);
+                                        if let Some(asked) = ridge_menu(ui, document, &chosen) {
+                                            link_ask = Some((chosen, asked));
+                                        }
+                                    });
                                     if row.hovered() && self.mode == Mode::Ridges {
                                         self.hovered = Some(at);
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.weak(count(segments, "segment"));
+                                            let mut locked = document.ridge_rule(at).locked;
+                                            if padlock(ui, &mut locked)
+                                                .on_hover_text(if locked {
+                                                    "Locked: the ridge keeps its segments and growth. Click to unlock."
+                                                } else {
+                                                    "Not locked. Click to lock: the ridge then keeps its segments and growth."
+                                                })
+                                                .changed()
+                                            {
+                                                lock_ridge = Some((at, locked));
+                                            }
                                         // Layers along the ridge, and into which patches.
                                         let layers = document.ridge_layers(at);
                                         if !layers.is_empty() {
@@ -1657,17 +1734,20 @@ impl App {
                                                 numbered("patch", &patches, 2)
                                             ));
                                         }
-                                            let mut locked = document.ridge_rule(at).locked;
-                                            if padlock(ui, &mut locked)
-                                                .on_hover_text(if locked {
-                                                    "Locked: the ridge keeps its segments and growth. Click to unlock."
-                                                } else {
-                                                    "Not locked. Click to lock: the ridge then keeps its segments and growth."
-                                                })
-                                                .changed()
-                                            {
-                                                lock_ridge = Some((at, locked));
-                                            }
+                                        if let Some(link) = document.ridge_link(at) {
+                                            let others: Vec<u32> = (document.linked_ridges(at).into_iter())
+                                                .filter(|&r| r != at)
+                                                .map(|r| document.info.ridges[r].id)
+                                                .collect();
+                                            let same = match link.same {
+                                                LinkSame::Segments => "number of segments",
+                                                LinkSame::Size => "segment length",
+                                            };
+                                            link_mark(ui).on_hover_text(format!(
+                                                "Linked: the same {same} as {} (set in the Ridges step).",
+                                                numbered("ridge", &others, 6)
+                                            ));
+                                        }
                                     });
                                 });
                             }
@@ -2066,6 +2146,9 @@ impl App {
             && let Err(e) = document.set_patch_method(patch, method)
         {
             self.message = self.messages.fail("Could not set the patch", e);
+        }
+        if let Some((chosen, asked)) = link_ask {
+            self.ask_links(&chosen, asked);
         }
         if let Some((ridge, add)) = pick_ridge {
             self.set_mode(Mode::Ridges);
@@ -2807,6 +2890,8 @@ impl App {
         let mut changed = false;
         let mut delete = false;
         let mut rename = None;
+        // What is asked of the links of the selected ridges, and of which.
+        let mut link_ask: Option<(Vec<usize>, LinkAsk)> = None;
         // The places a Show of a Result asks to mark, and on what.
         let mut show_places = None;
 
@@ -3766,7 +3851,7 @@ impl App {
             let mixed_ratio = differ(&|ridge| document.ridge_rule(ridge).ratio);
             let (mut count, mut size) = (shown, shown_size);
             let (mut ratio, mut locked) = (was_ratio, was_locked);
-            let mut reset = false;
+            let (mut reset, mut reverse) = (false, false);
             let smallest = f64::from(document.scene.radius) * 1e-4;
             // A change leaves the locked ridges alone, so the settings can
             // be changed as long as one of the selected ridges is not locked.
@@ -3813,22 +3898,22 @@ impl App {
                              segments.",
                         );
                     settled |= field.drag_stopped() || field.lost_focus();
-                    if ui
+                    reverse = ui
                         .button("Reverse")
                         .on_hover_text(
-                            "Grow the other way along the ridge: the first and the last \
-                             segment change places.",
+                            "Grow the other way along each selected ridge: its first and last \
+                             segments change places. Ridges linked to them that are not \
+                             selected stay as they are; to reverse a whole link, select its \
+                             ridges first.",
                         )
-                        .clicked()
-                    {
-                        ratio = 1.0 / ratio;
-                    }
+                        .clicked();
                     reset = ui
                         .button("Reset")
                         .on_hover_text("Equal segments of the size set under Grid points.")
                         .clicked();
                 });
             });
+            let link_asked = link_ui(ui, document, &chosen);
             ui.add_enabled_ui(first.is_some(), |ui| {
                 // Neither ticked nor empty when only some of them are locked;
                 // a click then locks them all.
@@ -3881,6 +3966,8 @@ impl App {
             if first.is_some() {
                 if reset {
                     document.reset_ridge_rules(&chosen);
+                } else if reverse {
+                    document.reverse_ridges(&chosen);
                 } else if count != shown {
                     document.set_ridge_segments(&chosen, count);
                 } else if size != shown_size {
@@ -3895,6 +3982,7 @@ impl App {
                     document.set_ridges_curved(&chosen, curved);
                 }
                 // (With only some locked, a click ticks the box: all are locked.)
+                link_ask = link_asked.map(|asked| (chosen.clone(), asked));
             }
         }
         if settled {
@@ -3912,8 +4000,36 @@ impl App {
         if delete {
             self.delete_selected();
         }
+        if let Some((chosen, asked)) = link_ask {
+            self.ask_links(&chosen, asked);
+        }
         if let Some((places, seen)) = show_places {
             self.show_places(places, seen);
+        }
+    }
+
+    /// Do what is asked of the links of the ridges `chosen`, by place, the
+    /// first the one whose settings the others take.
+    fn ask_links(&mut self, chosen: &[usize], asked: LinkAsk) {
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        let done = match asked {
+            LinkAsk::Link(same) => document.link_ridges(chosen, same),
+            LinkAsk::Unlink => {
+                document.unlink_ridges(chosen);
+                Ok(())
+            }
+            LinkAsk::SelectLinked => {
+                if let Some(&first) = chosen.first() {
+                    self.selected = document.linked_ridges(first).into_iter().collect();
+                    self.message = format!("Selected {}", count(self.selected.len(), "ridge"));
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = done {
+            self.message = self.messages.fail("Could not link the ridges", e);
         }
     }
 
@@ -4082,6 +4198,15 @@ impl App {
             Fix::SetNeededFans(_) => document
                 .set_offered_fans(true)
                 .map(|ridges| format!("Set fans along {}", count(ridges, "ridge"))),
+            Fix::LinkRidges([a, b]) => {
+                let place = |id: u32| document.graph.ridges.iter().position(|r| r.id == id);
+                match (place(a), place(b)) {
+                    (Some(first), Some(second)) => document
+                        .link_ridges(&[first, second], LinkSame::Segments)
+                        .map(|()| format!("Linked ridges {a} and {b}")),
+                    _ => Err(format!("there is no ridge {a} or {b}")),
+                }
+            }
             Fix::RidgeSegments { ridge, segments } => {
                 match document.graph.ridges.iter().position(|r| r.id == ridge) {
                     Some(at) => {
@@ -4108,6 +4233,7 @@ impl App {
         }
         let failed = match fix {
             Fix::RidgeSegments { .. } => "Could not set the segments",
+            Fix::LinkRidges(_) => "Could not link the ridges",
             Fix::PatchTriangles(_) => "Could not set the patch",
             _ => "Could not set the layers",
         };
@@ -4369,6 +4495,7 @@ impl App {
 
         // Tools.
         let mut finish = false;
+        let mut link_ask: Option<(Vec<usize>, LinkAsk)> = None;
         let view_cuts = self.view_cuts();
         // The knife of the Geometry step: a left drag draws the line.
         if self.mode == Mode::Geometry && self.knife.on && parts_shown {
@@ -4632,6 +4759,33 @@ impl App {
                             (None, false) => self.selected.clear(),
                         }
                     }
+                    // A right-click on a ridge opens its menu; a ridge that
+                    // is not selected is selected alone.
+                    if response.secondary_clicked() {
+                        self.ridge_menu = self.hovered;
+                        if let Some(ridge) = self.hovered
+                            && !self.selected.contains(&ridge)
+                        {
+                            self.selected = BTreeSet::from([ridge]);
+                        }
+                    }
+                    let open = if response.secondary_clicked() {
+                        Some(egui::SetOpenCommand::Bool(self.ridge_menu.is_some()))
+                    } else if response.clicked() {
+                        Some(egui::SetOpenCommand::Bool(false))
+                    } else {
+                        None
+                    };
+                    let ridge = (self.ridge_menu).filter(|&r| r < document.info.ridges.len());
+                    egui::Popup::context_menu(&response)
+                        .open_memory(open)
+                        .show(|ui| {
+                            let chosen = ridge.map(|r| first_then(r, &self.selected));
+                            let chosen = chosen.unwrap_or_default();
+                            if let Some(asked) = ridge_menu(ui, document, &chosen) {
+                                link_ask = Some((chosen, asked));
+                            }
+                        });
                     if let Some(start) = self.box_start
                         && response.drag_stopped()
                     {
@@ -4741,6 +4895,9 @@ impl App {
         }
         if finish && !self.stroke.is_empty() {
             self.finish_stroke();
+        }
+        if let Some((chosen, asked)) = link_ask {
+            self.ask_links(&chosen, asked);
         }
 
         // Draw into the off-screen target and show it.
@@ -4936,40 +5093,23 @@ impl App {
                 .filter_map(|row| Some((row.id, row.parts?, row.ridge)))
                 .collect();
             let numbers: Vec<(u32, u32)> = fans.iter().map(|&(id, parts, _)| (id, parts)).collect();
-            let hidden_patches = document.hidden_surface_patches();
-            let surface_changed = self.fan_tags.as_ref().is_none_or(|tags| {
-                tags.scene != document.scene_version
-                    || tags.hidden != hidden_patches
-                    || tags.parts_shown != parts_shown
-            });
-            if surface_changed {
-                let hidden = if parts_shown {
-                    Vec::new()
-                } else {
-                    document.hidden_surface_triangles()
-                };
+            let stale = (self.fan_tags.as_ref())
+                .is_none_or(|tags| tags.scene != document.scene_version || tags.fans != numbers);
+            if stale {
                 self.fan_tags = Some(FanTags {
                     scene: document.scene_version,
-                    hidden: hidden_patches,
-                    parts_shown,
-                    occluders: Occluders::new(document.mesh(), &document.scene, &hidden),
-                    fans: Vec::new(),
-                    middles: Vec::new(),
+                    middles: (fans.iter())
+                        .map(|&(_, _, ridge)| ridge_middle(document, ridge))
+                        .collect(),
+                    fans: numbers,
                 });
             }
-            if let Some(tags) = &mut self.fan_tags
-                && (surface_changed || tags.fans != numbers)
-            {
-                tags.middles = (fans.iter())
-                    .map(|&(_, _, ridge)| ridge_middle(document, ridge))
-                    .collect();
-                tags.fans = numbers;
-            }
+            let occluders = Sight::of(&mut self.sight, document, parts_shown);
             if let Some(tags) = &self.fan_tags {
                 let eye = document.scene.origin + self.camera.eye().as_dvec3();
                 let painter = ui.painter_at(rect);
                 for (&(id, parts), &at) in tags.fans.iter().zip(&tags.middles) {
-                    if !tags.occluders.sees(eye, at) {
+                    if !occluders.sees(eye, at) {
                         continue;
                     }
                     let local = document.scene.to_local(at.to_array());
@@ -4985,6 +5125,84 @@ impl App {
                     );
                 }
             }
+        }
+
+        // Ridges step: tags beside the selected ridges and those linked to
+        // them, with how each is divided, to change there. A tag hidden
+        // behind the surface is left out.
+        if self.mode == Mode::Ridges
+            && self.tool == Tool::Select
+            && self.style.ridges
+            && let Some(document) = &mut self.document
+        {
+            let mut shown = BTreeSet::new();
+            for ridge in existing(&self.selected, document.info.ridges.len()) {
+                shown.extend(document.linked_ridges(ridge));
+            }
+            let occluders = Sight::of(&mut self.sight, document, parts_shown);
+            let eye = document.scene.origin + self.camera.eye().as_dvec3();
+            let on_screen = |point: glam::DVec3| {
+                let local = document.scene.to_local(point.to_array());
+                let (pixel, _) = self.camera.project(local, view_size)?;
+                Some(rect.min + egui::vec2(pixel.x, pixel.y))
+            };
+            let mut tags = Vec::new();
+            for ridge in shown {
+                let (middle, [a, b]) = ridge_middle_along(document, ridge);
+                if !occluders.sees(eye, middle) {
+                    continue;
+                }
+                let Some(at) = on_screen(middle).filter(|&at| rect.contains(at)) else {
+                    continue;
+                };
+                // Off the ridge, to the side that is up on the screen.
+                let along = match (on_screen(a), on_screen(b)) {
+                    (Some(a), Some(b)) => (b - a).normalized(),
+                    _ => egui::Vec2::ZERO,
+                };
+                let across = egui::vec2(along.y, -along.x);
+                let off = match across {
+                    across if across == egui::Vec2::ZERO => egui::vec2(0.0, -1.0),
+                    across if across.y > 0.0 => -across,
+                    across => across,
+                };
+                tags.push(TagPlace {
+                    ridge,
+                    at,
+                    off,
+                    selected: self.selected.contains(&ridge),
+                });
+            }
+            let mut busy = false;
+            let mut asked = None;
+            for place in &tags {
+                let (used, ask) = ridge_tag(ui.ctx(), rect, document, place, &mut self.tag_wheel);
+                busy |= used;
+                if let Some(ask) = ask {
+                    asked = Some((place.ridge, ask));
+                }
+            }
+            match asked {
+                Some((ridge, TagAsk::Segments(count))) => {
+                    document.set_ridge_segments(&[ridge], count);
+                }
+                Some((ridge, TagAsk::Size(size))) => document.set_ridge_size(&[ridge], size),
+                None => {}
+            }
+            // What is done on a tag is one undo step, until it is left.
+            if self.tag_busy && !busy {
+                document.end_drag();
+            }
+            if !busy {
+                self.tag_wheel = 0.0;
+            }
+            self.tag_busy = busy;
+        } else if self.tag_busy {
+            // The tags went away while in use.
+            if let Some(document) = &mut self.document {
+                document.end_drag();
+            }
+            self.tag_busy = false;
         }
 
         // The axes of the model, in the corner: which way x, y and z point.
@@ -5173,7 +5391,8 @@ impl App {
     /// Debug: before the picture of the window is taken, drag with the
     /// left button from one place of the window to another, each given as
     /// `[x0, y0, x1, y1]` in points. With a fifth number that is not 0
-    /// the button stays down.
+    /// the button stays down; with a sixth that is not 0 it is the right
+    /// button.
     pub fn with_drags(mut self, drags: &[Vec<f32>]) -> Self {
         let mut events = Vec::new();
         for drag in drags {
@@ -5181,9 +5400,14 @@ impl App {
                 continue;
             };
             let (from, to) = (egui::pos2(x0, y0), egui::pos2(x1, y1));
+            let which = if drag.get(5).is_some_and(|&right| right != 0.0) {
+                egui::PointerButton::Secondary
+            } else {
+                egui::PointerButton::Primary
+            };
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos,
-                button: egui::PointerButton::Primary,
+                button: which,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
@@ -5205,6 +5429,30 @@ impl App {
             }
         }
         events.reverse();
+        self.pointer_script = events;
+        self
+    }
+
+    /// Debug: after the drags, turn the wheel with the pointer at a place
+    /// of the window, each given as `[x, y, notches]`, away from the user
+    /// positive.
+    pub fn with_wheels(mut self, wheels: &[Vec<f32>]) -> Self {
+        let mut events = Vec::new();
+        for wheel in wheels {
+            let &[x, y, notches, ..] = &wheel[..] else {
+                continue;
+            };
+            events.push(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            events.push(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, notches),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        events.reverse();
+        events.append(&mut self.pointer_script);
         self.pointer_script = events;
         self
     }
@@ -6066,11 +6314,22 @@ fn draw_marks(
         Some(PointOrEdge::Edge { near, far }) => Some([near, far]),
         _ => None,
     };
+    // The ridges linked to the selected ones, which change with them.
+    let linked: BTreeSet<usize> = (selected.iter())
+        .filter(|&&id| id < document.graph.ridges.len())
+        .flat_map(|&id| document.linked_ridges(id))
+        .filter(|id| !selected.contains(id))
+        .collect();
     let lines = selected
         .iter()
         .filter_map(|&id| document.graph.ridges.get(id))
         .flat_map(|ridge| ridge.points.windows(2))
         .map(|segment| line(segment, LineInstance::SELECTED))
+        .chain(
+            (linked.iter())
+                .flat_map(|&id| document.graph.ridges[id].points.windows(2))
+                .map(|segment| line(segment, LineInstance::LINKED)),
+        )
         .chain(
             stroke
                 .points()
@@ -6967,6 +7226,12 @@ fn fan_lines(
 
 /// The point halfway along a ridge, on the surface of the parts.
 fn ridge_middle(document: &Document, ridge: usize) -> glam::DVec3 {
+    ridge_middle_along(document, ridge).0
+}
+
+/// The point halfway along a ridge, as [`ridge_middle`], and the ends of
+/// the edge it lies on.
+fn ridge_middle_along(document: &Document, ridge: usize) -> (glam::DVec3, [glam::DVec3; 2]) {
     let at = |p: u32| glam::DVec3::from(document.mesh().points[p as usize]);
     let points = &document.graph.ridges[ridge].points;
     let length: f64 = points.windows(2).map(|s| at(s[0]).distance(at(s[1]))).sum();
@@ -6975,11 +7240,177 @@ fn ridge_middle(document: &Document, ridge: usize) -> glam::DVec3 {
         let (a, b) = (at(s[0]), at(s[1]));
         let step = a.distance(b);
         if step >= left && step > 0.0 {
-            return a.lerp(b, left / step);
+            return (a.lerp(b, left / step), [a, b]);
         }
         left -= step;
     }
-    points.first().map_or(glam::DVec3::ZERO, |&p| at(p))
+    let first = points.first().map_or(glam::DVec3::ZERO, |&p| at(p));
+    (first, [first, first])
+}
+
+/// How far the wheel was turned in this frame, in notches, away from the
+/// user positive: a wheel turns whole notches, a touchpad points that add
+/// up to them.
+fn wheel_notches(ui: &egui::Ui) -> f32 {
+    ui.input(|i| {
+        (i.events.iter())
+            .map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    // Shift turns the wheel sideways on some systems.
+                    let along = if delta.y != 0.0 { delta.y } else { delta.x };
+                    match unit {
+                        egui::MouseWheelUnit::Point => along / 40.0,
+                        egui::MouseWheelUnit::Line => along,
+                        egui::MouseWheelUnit::Page => 4.0 * along,
+                    }
+                }
+                _ => 0.0,
+            })
+            .sum()
+    })
+}
+
+/// What a tag on a ridge asks for the ridge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TagAsk {
+    Segments(u32),
+    Size(f64),
+}
+
+/// Where a tag on a ridge goes in the 3D view: beside the point `at`
+/// halfway along the ridge, off it on the side `off` points to; with an
+/// edge in the color of selected ridges for a ridge that is selected.
+struct TagPlace {
+    ridge: usize,
+    at: egui::Pos2,
+    off: egui::Vec2,
+    selected: bool,
+}
+
+/// A tag on a ridge in the 3D view, where `place` says: the number of
+/// segments of the ridge and their length, to change by turning the wheel
+/// over them, dragging them sideways or typing. Returns whether it is in
+/// use, and what it asks.
+fn ridge_tag(
+    ctx: &egui::Context,
+    view: egui::Rect,
+    document: &Document,
+    place: &TagPlace,
+    wheel: &mut f32,
+) -> (bool, Option<TagAsk>) {
+    let TagPlace {
+        ridge,
+        at,
+        off,
+        selected,
+    } = *place;
+    let id = document.info.ridges[ridge].id;
+    let rule = document.ridge_rule(ridge);
+    let segments = document.grid_info.ridges[ridge].segments.max(1) as u32;
+    let length = document.info.ridges[ridge].length;
+    let size = rule.size.unwrap_or(length / f64::from(segments));
+    let fixed = rule.locked || document.ridge_kept[ridge];
+    // The corner of the tag nearest the ridge is put at `at` + `off`.
+    let side = |d: f32| match d {
+        d if d > 0.38 => egui::Align::Min,
+        d if d < -0.38 => egui::Align::Max,
+        _ => egui::Align::Center,
+    };
+    let pivot = egui::Align2([side(off.x), side(off.y)]);
+    let mut asked = None;
+    let mut busy = false;
+    let shown = egui::Area::new(egui::Id::unique(("ridge tag", ridge)))
+        .fixed_pos(at + 7.0 * off)
+        .pivot(pivot)
+        .constrain_to(view)
+        .show(ctx, |ui| {
+            let visuals = ui.visuals();
+            let edge = if selected {
+                egui::Color32::from_rgb(0xff, 0xb0, 0x00)
+            } else {
+                visuals.widgets.noninteractive.bg_stroke.color
+            };
+            egui::Frame::new()
+                .fill(visuals.window_fill)
+                .stroke(egui::Stroke::new(1.0, edge))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(3, 1))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.horizontal(|ui| {
+                        if let Some(link) = document.ridge_link(ridge) {
+                            let others: Vec<u32> = (document.linked_ridges(ridge).into_iter())
+                                .filter(|&r| r != ridge)
+                                .map(|r| document.info.ridges[r].id)
+                                .collect();
+                            let same = match link.same {
+                                LinkSame::Segments => "number of segments",
+                                LinkSame::Size => "segment length",
+                            };
+                            link_mark(ui).on_hover_text(format!(
+                                "Ridge {id} has the same {same} as {}.",
+                                numbered("ridge", &others, 6)
+                            ));
+                        }
+                        ui.add_enabled_ui(!fixed, |ui| {
+                            let mut count = segments;
+                            let field = ui
+                                .add(
+                                    egui::DragValue::new(&mut count)
+                                        .speed(0.1)
+                                        .range(1..=100_000),
+                                )
+                                .on_hover_text(format!(
+                                    "Segments of ridge {id}. Turn the wheel over it, drag it \
+                                     sideways or click to type."
+                                ))
+                                .on_disabled_hover_text(format!(
+                                    "Ridge {id} keeps its segments: it is locked, or a patch \
+                                     beside it is kept."
+                                ));
+                            busy |= field.dragged() || field.has_focus();
+                            if field.hovered() {
+                                *wheel += wheel_notches(ui);
+                                let notches = wheel.trunc();
+                                *wheel -= notches;
+                                count =
+                                    (i64::from(count) + notches as i64).clamp(1, 100_000) as u32;
+                            }
+                            if count != segments {
+                                asked = Some(TagAsk::Segments(count));
+                            }
+                            ui.weak("×");
+                            let mut new_size = size;
+                            let smallest = f64::from(document.scene.radius) * 1e-4;
+                            let field = ui
+                                .add(
+                                    number_field(&mut new_size)
+                                        .speed(size * 0.01)
+                                        .range(smallest..=f64::INFINITY),
+                                )
+                                .on_hover_text(format!(
+                                    "Length of a segment of ridge {id}: it gets the number of \
+                                     segments that comes closest. Turn the wheel over it, drag \
+                                     it sideways or click to type."
+                                ));
+                            busy |= field.dragged() || field.has_focus();
+                            if field.hovered() {
+                                *wheel += wheel_notches(ui);
+                                let notches = wheel.trunc();
+                                *wheel -= notches;
+                                new_size *= 1.05f64.powf(f64::from(notches));
+                            }
+                            if new_size != size {
+                                asked = Some(TagAsk::Size(new_size));
+                            }
+                        });
+                    });
+                });
+        });
+    busy |= ctx
+        .pointer_hover_pos()
+        .is_some_and(|pointer| shown.response.rect.contains(pointer));
+    (busy, asked)
 }
 
 /// A tag with the parts of a fan, at a point of the view: in the blue of
@@ -7588,6 +8019,147 @@ fn angle_legend(ui: &mut egui::Ui, view: egui::Rect) {
              prism or a hexahedron of the layers, the angle whose sine is its scaled \
              Jacobian.",
     );
+}
+
+/// What is asked of the links of the selected ridges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LinkAsk {
+    Link(LinkSame),
+    Unlink,
+    /// Select the ridges linked to the first, itself among them.
+    SelectLinked,
+}
+
+/// What linking ridges does, keeping `same` alike, with the settings of
+/// ridge `id`.
+fn link_hover(same: LinkSame, id: u32) -> String {
+    let what = match same {
+        LinkSame::Segments => {
+            "from now on they have the same number of segments, and a change to one of them is \
+             a change to all. Unless a number is set, they get the mean of the numbers they \
+             would have each."
+        }
+        LinkSame::Size => {
+            "from now on their segments are as long, so that longer ridges have more of them, \
+             and a change to one of them is a change to all. Unless a length is set, they get \
+             the least of their target lengths."
+        }
+    };
+    format!(
+        "Link the selected ridges: {what} They take the settings of ridge {id}. The links they \
+         are in become one: the ridges linked to them are linked to all."
+    )
+}
+
+/// The ridges `selected` with `ridge` first, or `ridge` alone if it is not
+/// among them: what the menu of a right-clicked ridge works on.
+fn first_then(ridge: usize, selected: &BTreeSet<usize>) -> Vec<usize> {
+    if !selected.contains(&ridge) {
+        return vec![ridge];
+    }
+    std::iter::once(ridge)
+        .chain(selected.iter().copied().filter(|&r| r != ridge))
+        .collect()
+}
+
+/// The menu of a ridge that was right-clicked, in the 3D view or in the
+/// outliner: the links of the ridges `chosen`, by place, that ridge first,
+/// whose settings the others take.
+fn ridge_menu(ui: &mut egui::Ui, document: &Document, chosen: &[usize]) -> Option<LinkAsk> {
+    let &[first, ..] = chosen else {
+        ui.close();
+        return None;
+    };
+    let id = document.info.ridges[first].id;
+    let linked = chosen.iter().any(|&r| document.ridge_link(r).is_some());
+    let mut asked = None;
+    for (same, label) in [
+        (LinkSame::Segments, "Link: same number of segments"),
+        (LinkSame::Size, "Link: same segment length"),
+    ] {
+        if ui
+            .add_enabled(chosen.len() >= 2, egui::Button::new(label))
+            .on_hover_text(link_hover(same, id))
+            .on_disabled_hover_text("Select two ridges or more to link them: Shift-click adds one.")
+            .clicked()
+        {
+            asked = Some(LinkAsk::Link(same));
+        }
+    }
+    if ui
+        .add_enabled(linked, egui::Button::new("Unlink"))
+        .on_hover_text("Take the selected ridges out of their links. They keep their settings.")
+        .clicked()
+    {
+        asked = Some(LinkAsk::Unlink);
+    }
+    if ui
+        .add_enabled(
+            document.ridge_link(first).is_some(),
+            egui::Button::new("Select the linked ridges"),
+        )
+        .on_hover_text(format!("Select the ridges linked to ridge {id}, and it."))
+        .clicked()
+    {
+        asked = Some(LinkAsk::SelectLinked);
+    }
+    if asked.is_some() {
+        ui.close();
+    }
+    asked
+}
+
+/// The link of the selected ridges: buttons to link them and to take them
+/// out of their links; under them, what the first selected ridge is
+/// linked to.
+fn link_ui(ui: &mut egui::Ui, document: &Document, chosen: &[usize]) -> Option<LinkAsk> {
+    let mut asked = None;
+    let linked = chosen.iter().any(|&r| document.ridge_link(r).is_some());
+    ui.horizontal(|ui| {
+        ui.label("Link");
+        let id = chosen.first().map(|&first| document.info.ridges[first].id);
+        for (same, label) in [(LinkSame::Segments, "Segments"), (LinkSame::Size, "Size")] {
+            let button = ui.add_enabled(chosen.len() >= 2, egui::Button::new(label));
+            let button = match id {
+                Some(id) => button.on_hover_text(link_hover(same, id)),
+                None => button,
+            };
+            if button
+                .on_disabled_hover_text("Select two ridges or more to link them.")
+                .clicked()
+            {
+                asked = Some(LinkAsk::Link(same));
+            }
+        }
+        if ui
+            .add_enabled(linked, egui::Button::new("Unlink"))
+            .on_hover_text("Take the selected ridges out of their links. They keep their settings.")
+            .clicked()
+        {
+            asked = Some(LinkAsk::Unlink);
+        }
+    });
+    if let Some(&first) = chosen.first()
+        && let Some(link) = document.ridge_link(first)
+    {
+        let others: Vec<u32> = (document.linked_ridges(first).into_iter())
+            .filter(|&r| r != first)
+            .map(|r| document.info.ridges[r].id)
+            .collect();
+        let same = match link.same {
+            LinkSame::Segments => "number of segments",
+            LinkSame::Size => "segment length",
+        };
+        let whose = match chosen {
+            [_] => String::new(),
+            _ => format!("Ridge {}: ", document.info.ridges[first].id),
+        };
+        ui.weak(format!(
+            "{whose}the same {same} as {}",
+            numbered("ridge", &others, 6)
+        ));
+    }
+    asked
 }
 
 /// The layers along the selected ridges (theory: layers 5.1): a patch

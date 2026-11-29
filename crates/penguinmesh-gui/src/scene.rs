@@ -86,6 +86,9 @@ impl LineInstance {
     /// at, and of a selected one.
     pub const FAN_HOVERED: f32 = -11.0;
     pub const FAN_SELECTED: f32 = -12.0;
+    /// `ridge` value of a segment of a ridge linked to a selected one,
+    /// drawn dashed.
+    pub const LINKED: f32 = -13.0;
 }
 
 pub struct Scene {

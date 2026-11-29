@@ -13,6 +13,7 @@ use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::cap;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
 use penguinmesh_core::knife::Cut;
+use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
@@ -37,7 +38,7 @@ use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
     VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume, make_layers,
 };
-use penguinmesh_core::words::{self, count};
+use penguinmesh_core::words::{self, count, numbered};
 
 #[derive(Parser)]
 #[command(name = "pmesh", version, about = "PenguinMesh command-line interface")]
@@ -733,6 +734,50 @@ enum ProjectAction {
         /// the point turns by no more than this many degrees.
         #[arg(long, default_value_t = RidgeOptions::default().corner_angle_deg, value_name = "DEGREES")]
         join_angle: f64,
+    },
+    /// Link ridges, so that they are divided alike: from now on they have
+    /// the same number of segments (`--same segments`), or segments of
+    /// the same length, so that longer ridges have more of them (`--same
+    /// size`). A change to the division of one of them is a change to all,
+    /// and `pmesh project set --ridge` takes any of them. The links they
+    /// are in become one with the link of the first ridge given, and take
+    /// its division. With the same number, ridges without one set get
+    /// the mean of the numbers they would have each; with the same size,
+    /// the least of their target lengths unless one is set. A ridge whose
+    /// line from start to end makes an obtuse angle with that of the first
+    /// runs the other way, and its segments grow the other way (see
+    /// `pmesh project reverse`); the other ridges of its link keep the way
+    /// they run with respect to it. A locked ridge can only be the first,
+    /// or in the link of the first.
+    Link {
+        /// Project file to change.
+        project: PathBuf,
+        /// Numbers or names of the ridges, two or more.
+        #[arg(long, value_name = "RIDGES", value_delimiter = ',', required = true)]
+        ridge: Vec<String>,
+        /// What they have the same: segments or size.
+        #[arg(long, value_name = "segments|size")]
+        same: LinkSame,
+    },
+    /// Take ridges out of their links. They keep their division as it is.
+    Unlink {
+        /// Project file to change.
+        project: PathBuf,
+        /// Numbers or names of the ridges.
+        #[arg(long, value_name = "RIDGES", value_delimiter = ',', required = true)]
+        ridge: Vec<String>,
+    },
+    /// Let ridges grow the other way, each alone: the length of the last
+    /// segment divided by the first becomes its inverse. A linked ridge
+    /// runs the other way in its link from now on, and the ridges linked to
+    /// it stay as they are; to reverse a whole link, give all its ridges.
+    /// Locked ridges stay as they are.
+    Reverse {
+        /// Project file to change.
+        project: PathBuf,
+        /// Numbers or names of the ridges.
+        #[arg(long, value_name = "RIDGES", value_delimiter = ',', required = true)]
+        ridge: Vec<String>,
     },
     /// Give a ridge a name to refer to it by, or take the name away.
     /// A ridge keeps its number either way.
@@ -2826,6 +2871,66 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             (path, project, done)
         }
+        ProjectAction::Link {
+            project: path,
+            ridge,
+            same,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(&ridge, &ridges)?;
+            let id = ridges.link(&assembly.mesh, &at, same)?;
+            project.take_ridges(&assembly, &ridges)?;
+            let linked: Vec<u32> = (ridges.linked(at[0]).into_iter())
+                .map(|r| ridges.lines()[r].id)
+                .collect();
+            let same = match same {
+                LinkSame::Segments => "number of segments",
+                LinkSame::Size => "segment length",
+            };
+            let done = format!(
+                "link {id}: {} have the same {same}",
+                numbered("ridge", &linked, usize::MAX)
+            );
+            (path, project, done)
+        }
+        ProjectAction::Unlink {
+            project: path,
+            ridge,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(&ridge, &ridges)?;
+            let ids: Vec<u32> = at.iter().map(|&r| ridges.lines()[r].id).collect();
+            ridges.unlink(&at);
+            project.take_ridges(&assembly, &ridges)?;
+            let done = format!(
+                "{} {} in no link",
+                numbered("ridge", &ids, usize::MAX),
+                if ids.len() == 1 { "is" } else { "are" }
+            );
+            (path, project, done)
+        }
+        ProjectAction::Reverse {
+            project: path,
+            ridge,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let mut ridges = assembly.ridges.clone();
+            let at = find_ridges(&ridge, &ridges)?;
+            ridges.reverse_growth(&at);
+            project.take_ridges(&assembly, &ridges)?;
+            let ids: Vec<u32> = (at.iter())
+                .filter(|&&r| !ridges.lines()[r].rule.locked)
+                .map(|&r| ridges.lines()[r].id)
+                .collect();
+            let done = format!(
+                "{} {} the other way",
+                numbered("ridge", &ids, usize::MAX),
+                if ids.len() == 1 { "grows" } else { "grow" }
+            );
+            (path, project, done)
+        }
         ProjectAction::NameRidge {
             project: path,
             ridge,
@@ -3120,32 +3225,46 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 ridges.follow_size();
             }
             let changes = auto || segments.is_some() || ridge_size.is_some() || growth.is_some();
+            // A change to a ridge is a change to the ridges linked to it,
+            // which set_rule and change_rules make (core link).
             for &i in &ridge {
                 let line = &ridges.lines()[i];
-                let mut rule: RidgeRule = line.rule;
-                if unlock {
-                    rule.locked = false;
-                }
-                if rule.locked && changes {
+                if line.rule.locked && changes && !unlock {
                     return Err(format!("ridge {} is locked; unlock it first", line.id).into());
                 }
-                if auto || ridge_size.is_some() {
-                    rule.segments = None;
-                    rule.size = ridge_size;
+                if unlock {
+                    let rule = RidgeRule {
+                        locked: false,
+                        ..line.rule
+                    };
+                    ridges.set_rule(i, rule);
                 }
-                if segments.is_some() {
-                    rule.segments = segments;
-                    rule.size = None;
-                }
-                if let Some(growth) = growth {
-                    rule.ratio = growth;
-                }
-                if lock {
-                    rule.locked = true;
-                }
-                ridges.set_rule(i, rule);
                 if let Some(curved) = ridge_curved {
                     ridges.set_curved(i, curved);
+                }
+            }
+            if changes {
+                ridges.change_rules(mesh, &ridge, |rule| {
+                    if auto || ridge_size.is_some() {
+                        rule.segments = None;
+                        rule.size = ridge_size;
+                    }
+                    if segments.is_some() {
+                        rule.segments = segments;
+                        rule.size = None;
+                    }
+                    if let Some(growth) = growth {
+                        rule.ratio = growth;
+                    }
+                });
+            }
+            if lock {
+                for &i in &ridge {
+                    let rule = RidgeRule {
+                        locked: true,
+                        ..ridges.lines()[i].rule
+                    };
+                    ridges.set_rule(i, rule);
                 }
             }
             // Report mistakes such as a negative size before writing.
@@ -3153,14 +3272,22 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             if let Some(size) = project.segment_size {
                 let sizes = assembly.ridge_sizes(&ridges, size);
                 let points = distribute_points_by(mesh, &ridges, &sizes)?;
-                // A ridge locked while following the size keeps the count it has.
+                let linked = ridges.linked_rules(mesh, &sizes);
+                // A ridge locked while following the size keeps the count it
+                // has; a linked one, the count or the segment length of its
+                // link.
                 for &i in &ridge {
                     let mut rule = ridges.lines()[i].rule;
-                    if rule.locked && rule.segments.is_none() {
+                    if !rule.locked {
+                        continue;
+                    }
+                    if ridges.lines()[i].link.is_some() {
+                        (rule.segments, rule.size) = (linked[i].segments, linked[i].size);
+                    } else if rule.segments.is_none() {
                         rule.segments = Some(points[i].points.len() as u32 - 1);
                         rule.size = None;
-                        ridges.set_rule(i, rule);
                     }
+                    ridges.set_rule(i, rule);
                 }
             } else if lock {
                 return Err("set a segment size with --size before locking ridges".into());
@@ -3456,6 +3583,40 @@ fn print_ridges(file: &Path, r: &RidgeReport) {
                 patch(ridge.right),
                 ridge.name.as_deref().unwrap_or("")
             );
+        }
+        // The links, with the ridges in each, and those of them that run
+        // the other way.
+        let mut links: BTreeMap<u32, (LinkSame, Vec<u32>, Vec<u32>)> = BTreeMap::new();
+        for ridge in &r.ridges {
+            if let Some(link) = ridge.link {
+                let entry = links
+                    .entry(link.id)
+                    .or_insert((link.same, Vec::new(), Vec::new()));
+                entry.1.push(ridge.id);
+                if link.reversed {
+                    entry.2.push(ridge.id);
+                }
+            }
+        }
+        if !links.is_empty() {
+            let words = |ids: &[u32]| -> String {
+                let words: Vec<String> = ids.iter().map(u32::to_string).collect();
+                if words.is_empty() {
+                    "-".to_string()
+                } else {
+                    words.join(" ")
+                }
+            };
+            println!();
+            println!("link  same      ridges / running the other way");
+            for (id, (same, ridges, other_way)) in &links {
+                println!(
+                    "{id:>4}  {:<8}  {} / {}",
+                    same.word(),
+                    words(ridges),
+                    words(other_way)
+                );
+            }
         }
         let layered: Vec<_> = r
             .ridges

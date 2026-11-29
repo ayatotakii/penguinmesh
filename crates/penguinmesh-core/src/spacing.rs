@@ -202,7 +202,7 @@ impl Division {
 }
 
 /// Fewest segments that keep a closed ridge from collapsing to a line.
-const MIN_CLOSED_SEGMENTS: u32 = 3;
+pub(crate) const MIN_CLOSED_SEGMENTS: u32 = 3;
 
 pub(crate) fn length(mesh: &TriMesh, line: &RidgeLine) -> f64 {
     line.points
@@ -275,18 +275,17 @@ pub fn distribute_points_by(
             "the segment size must be positive, not {size}"
         )));
     }
-    Ok(ridges
-        .lines()
-        .iter()
-        .zip(sizes)
-        .map(|(line, &size)| {
+    // Linked ridges are divided alike (crate::link).
+    let rules = ridges.linked_rules(mesh, sizes);
+    Ok((ridges.lines().iter().zip(&rules).zip(sizes))
+        .map(|((line, rule), &size)| {
             let points: Vec<Vec3> = line
                 .points
                 .iter()
                 .map(|&i| mesh.points[i as usize])
                 .collect();
-            let segments = line.rule.segments.unwrap_or_else(|| {
-                let size = line.rule.size.unwrap_or(size);
+            let segments = rule.segments.unwrap_or_else(|| {
+                let size = rule.size.unwrap_or(size);
                 (length(mesh, line) / size).round().clamp(1.0, 1e9) as u32
             });
             let segments = if line.is_closed() {
@@ -294,14 +293,14 @@ pub fn distribute_points_by(
             } else {
                 segments.max(1)
             };
-            let placed = place(&points, &fractions(segments, line.rule.ratio));
+            let placed = place(&points, &fractions(segments, rule.ratio));
             RidgePoints {
                 points: placed.iter().map(|p| p.0).collect(),
                 segments: placed.iter().map(|p| p.1).collect(),
                 division: Some(Division {
-                    segments: line.rule.segments,
-                    size: line.rule.size.unwrap_or(size),
-                    ratio: line.rule.ratio,
+                    segments: rule.segments,
+                    size: rule.size.unwrap_or(size),
+                    ratio: rule.ratio,
                 }),
             }
         })

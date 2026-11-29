@@ -11,6 +11,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::Source;
 use penguinmesh_core::score::{Glance, Place};
@@ -105,6 +106,12 @@ pub enum Action {
     RidgeGrowth(Vec<u32>, f64),
     ResetRidges(Vec<u32>),
     LockRidges(Vec<u32>, bool),
+    /// Link ridges, so that they are divided alike (core `link`).
+    LinkRidges(Vec<u32>, LinkSame),
+    UnlinkRidges(Vec<u32>),
+    /// Let ridges grow the other way, each alone: linked ones run the
+    /// other way in their links.
+    ReverseRidges(Vec<u32>),
     /// Whether ridges become curves through their points.
     CurveRidges(Vec<u32>, bool),
     /// Name a ridge; an empty name takes the name away.
@@ -325,6 +332,9 @@ impl fmt::Display for Action {
             ResetRidges(ridges) => write!(f, "reset-ridges {}", list(ridges)),
             LockRidges(ridges, true) => write!(f, "lock-ridges {}", list(ridges)),
             LockRidges(ridges, false) => write!(f, "unlock-ridges {}", list(ridges)),
+            LinkRidges(ridges, same) => write!(f, "link-ridges {} {same}", list(ridges)),
+            UnlinkRidges(ridges) => write!(f, "unlink-ridges {}", list(ridges)),
+            ReverseRidges(ridges) => write!(f, "reverse-ridges {}", list(ridges)),
             CurveRidges(ridges, true) => write!(f, "curve-ridges {}", list(ridges)),
             CurveRidges(ridges, false) => write!(f, "straighten-ridges {}", list(ridges)),
             NameRidge(ridge, name) => write!(f, "name-ridge {ridge} {}", quoted(name)),
@@ -622,6 +632,14 @@ pub fn told() -> Vec<Told> {
             "ridge-growth 3 2",
         ),
         told(
+            "reverse-ridges",
+            "RIDGES",
+            "Let ridges grow the other way: the length of the last segment divided by the \
+             first becomes its inverse, for each of them alone. A linked ridge runs the other \
+             way in its link from now on; the ridges linked to it stay as they are.",
+            "reverse-ridges 5",
+        ),
+        told(
             "reset-ridges",
             "RIDGES",
             "Take the rules of ridges away: they follow the size of the project or of their \
@@ -639,6 +657,26 @@ pub fn told() -> Vec<Told> {
             "RIDGES",
             "Let it follow again.",
             "unlock-ridges 3",
+        ),
+        told(
+            "link-ridges",
+            "RIDGES segments|size",
+            "Link ridges, so that they have the same number of segments, or segments of the \
+             same length. The links they are in become one with that of the first, and take \
+             its rule; a change to one of them is a change to all. With the same number, \
+             ridges without one set get the mean of the numbers they would have each. With \
+             the same length, they get the least of their target lengths unless one is set. \
+             A ridge whose line from start to end makes an obtuse angle with that of the \
+             first runs the other way, and grows the other way; the other ridges of its link \
+             keep the way they run with respect to it. A locked ridge can only be the first, \
+             or in the link of the first.",
+            "link-ridges 3,5,9 segments",
+        ),
+        told(
+            "unlink-ridges",
+            "RIDGES",
+            "Take ridges out of their links; they keep their rules.",
+            "unlink-ridges 5",
         ),
         told(
             "curve-ridges",
@@ -1049,6 +1087,9 @@ impl std::str::FromStr for Action {
             "align-layers" => AlignLayers(a.list()?),
             "lock-ridges" => LockRidges(a.list()?, true),
             "unlock-ridges" => LockRidges(a.list()?, false),
+            "link-ridges" => LinkRidges(a.list()?, a.value()?),
+            "unlink-ridges" => UnlinkRidges(a.list()?),
+            "reverse-ridges" => ReverseRidges(a.list()?),
             "curve-ridges" => CurveRidges(a.list()?, true),
             "straighten-ridges" => CurveRidges(a.list()?, false),
             "name-ridge" => NameRidge(a.value()?, a.text()?),
@@ -1330,6 +1371,10 @@ mod tests {
             LockRidges(vec![0], false),
             CurveRidges(vec![4, 6], false),
             CurveRidges(vec![4], true),
+            LinkRidges(vec![3, 5, 9], LinkSame::Segments),
+            LinkRidges(vec![3, 5], LinkSame::Size),
+            UnlinkRidges(vec![5]),
+            ReverseRidges(vec![5, 9]),
             NameRidge(5, "inlet rim".into()),
             NameRidge(5, String::new()),
             RidgeLayers(

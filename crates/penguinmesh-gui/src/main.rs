@@ -87,6 +87,15 @@ struct Args {
         requires = "capture_window"
     )]
     drag: Vec<String>,
+    /// After the drags, turn the wheel with the pointer at a place of the
+    /// window: X,Y,NOTCHES, away from the user positive.
+    #[arg(
+        long,
+        value_name = "X,Y,NOTCHES",
+        hide = true,
+        requires = "capture_window"
+    )]
+    wheel: Vec<String>,
     /// Cut the view of the parts at a plane from the start, as Cut in the
     /// Geometry step does: AXIS,AT,SIDE with x, y or z, a coordinate, and
     /// above or below for the side that stays.
@@ -234,6 +243,17 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or(format!("--drag {drag}: expected X0,Y0,X1,Y1"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let wheels = args
+        .wheel
+        .iter()
+        .map(|wheel| {
+            let numbers: Result<Vec<f32>, _> = wheel.split(',').map(str::parse).collect();
+            numbers
+                .ok()
+                .filter(|numbers| numbers.len() == 3)
+                .ok_or(format!("--wheel {wheel}: expected X,Y,NOTCHES"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
@@ -255,6 +275,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     args.select,
                 )
                 .with_drags(&drags)
+                .with_wheels(&wheels)
                 .with_view_cuts(&args.view_cut)
                 .with_knife(args.knife.as_deref())
                 .with_ai(args.mcp),

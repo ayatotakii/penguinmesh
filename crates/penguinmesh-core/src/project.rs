@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cap::{Border, Filled, fill};
 use crate::knife::{Cut, cut};
+use crate::link::RidgeLink;
 use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
@@ -1079,6 +1080,14 @@ impl Project {
             .flat_map(|part| part.ridges.lines())
             .filter_map(|line| line.name.clone())
             .collect();
+        // The ridges of the copy are linked among themselves as those of
+        // the part are, in links of their own.
+        let free_link = (self.parts.iter())
+            .flat_map(|part| part.ridges.lines())
+            .filter_map(|line| line.link.map(|link| link.id + 1))
+            .max()
+            .unwrap_or(0);
+        let links: Vec<u32> = copy.ridges.links().into_keys().collect();
         let lines = copy
             .ridges
             .lines()
@@ -1094,14 +1103,20 @@ impl Project {
                     taken.push(free.clone());
                     free
                 });
+                let link = line.link.map(|link| RidgeLink {
+                    id: free_link + links.binary_search(&link.id).expect("a link") as u32,
+                    ..link
+                });
                 RidgeLine {
                     id,
                     name,
+                    link,
                     ..line.clone()
                 }
             })
             .collect();
         copy.ridges = RidgeSet::from_lines(lines);
+        copy.ridges.tidy_links();
         self.parts.push(copy);
         Ok(self.parts.len() - 1)
     }
@@ -1954,8 +1969,14 @@ impl Project {
                 });
             }
         }
-        for (part, lines) in self.parts.iter_mut().zip(parts) {
-            part.ridges = RidgeSet::from_lines(lines);
+        // A ridge cut where it leaves a part is in no link any more; nor
+        // is a ridge left alone in its link.
+        let counts: Vec<usize> = parts.iter().map(Vec::len).collect();
+        let mut all = RidgeSet::from_lines(parts.into_iter().flatten().collect());
+        all.tidy_links();
+        let mut lines = all.into_lines().into_iter();
+        for (part, count) in self.parts.iter_mut().zip(counts) {
+            part.ridges = RidgeSet::from_lines(lines.by_ref().take(count).collect());
         }
         Ok(())
     }
@@ -3093,6 +3114,44 @@ mod tests {
         assert!(Project::from_json(&project.to_json()).is_ok());
         assert!(project.duplicate(0, Some("box")).is_err());
         assert_eq!(project.duplicate(0, Some("fin")).unwrap(), 4);
+    }
+
+    #[test]
+    fn links_are_kept_by_the_parts_and_a_duplicate_has_links_of_its_own() {
+        use crate::link::LinkSame;
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let mut ridges = assembly.ridges.clone();
+        let of =
+            |part: usize, k: usize| assembly.part_of_line(&ridges.lines()[k].points) == Some(part);
+        let small: Vec<usize> = (0..ridges.len()).filter(|&k| of(0, k)).collect();
+        let large = (0..ridges.len()).find(|&k| of(1, k)).unwrap();
+        let mesh = &assembly.mesh;
+        let inside = ridges.link(mesh, &small[..2], LinkSame::Segments).unwrap();
+        let across = ridges
+            .link(mesh, &[small[2], large], LinkSame::Size)
+            .unwrap();
+        project.take_ridges(&assembly, &ridges).unwrap();
+        let again = Project::from_json(&project.to_json()).unwrap();
+        let ids = |project: &Project, part: usize| -> Vec<Option<u32>> {
+            let lines = project.parts[part].ridges.lines();
+            lines
+                .iter()
+                .map(|line| line.link.map(|link| link.id))
+                .collect()
+        };
+        assert_eq!(
+            &ids(&again, 0)[..3],
+            [Some(inside), Some(inside), Some(across)]
+        );
+        assert!(ids(&again, 1).contains(&Some(across)));
+        let copy = project.duplicate(0, None).unwrap();
+        // The two linked in the part are linked in the copy, by another
+        // link; the one linked to the other part is in none.
+        let copied = ids(&project, copy);
+        assert!(copied[0].is_some_and(|id| id != inside && id != across));
+        assert_eq!(copied[1], copied[0]);
+        assert!(copied[2..].iter().all(Option::is_none));
     }
 
     #[test]

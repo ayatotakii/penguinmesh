@@ -64,6 +64,9 @@ pub enum Fix {
     /// Set fans along the ridges that the fans need to end; there are this
     /// many.
     SetNeededFans(usize),
+    /// Link two ridges, by their numbers, to have the same number of
+    /// segments: ridges across a patch that is to be a quad grid.
+    LinkRidges([u32; 2]),
     /// Give a ridge, by its number, so many segments: the number of the
     /// ridge across a patch that is to be a quad grid.
     RidgeSegments { ridge: u32, segments: u32 },
@@ -126,6 +129,16 @@ impl Fix {
                  as fit them. Undo takes them away. Other ridges that fold outwards are \
                  offered fans once these are made."
                     .into(),
+            ),
+            Fix::LinkRidges([a, b]) => (
+                format!("Link ridges {a} and {b}"),
+                format!(
+                    "Link the two ridges, so that they have the same number of segments from \
+                     now on, as Link in the Ridges step does: a change to one of them is a \
+                     change to both. They take the settings of ridge {a}, and get the mean of \
+                     the numbers they would have each unless ridge {a} has one set. Undo takes \
+                     it back."
+                ),
             ),
             Fix::RidgeSegments { ridge, segments } => (
                 format!("Give ridge {ridge} {}", count(segments as usize, "segment")),
@@ -238,23 +251,36 @@ pub fn grid_obstacles(document: &Document) -> Vec<(usize, String)> {
 
 /// What puts right that opposite ridges of a patch that is to be a quad
 /// grid differ in their numbers of segments (quad-surface-meshing 6.1,
-/// condition 3): for every such pair, either ridge given the number of
-/// the other, as far as it is not locked. Read from the reason the
-/// patch cannot be a grid.
+/// condition 3): for every such pair, the two linked, as far as one of
+/// them is not locked (an unlocked one cannot join a locked one first),
+/// and either ridge given the number of the other, as far as it is not
+/// locked. Read from the reason the patch cannot be a grid.
 fn segment_fixes(document: &Document, reason: &str) -> Vec<Fix> {
     let mut fixes = Vec::new();
-    let locked = |id: u32| {
+    let place = |id: u32| {
         document
             .graph
             .ridges
             .iter()
             .position(|ridge| ridge.id == id)
-            .is_none_or(|at| document.ridge_rule(at).locked)
     };
+    let locked = |id: u32| place(id).is_none_or(|at| document.ridge_rule(at).locked);
     for (at, _) in reason.match_indices("ridge ") {
         let Some([a, m, b, n]) = segment_pair(&reason[at..]) else {
             continue;
         };
+        let link = match (locked(a), locked(b)) {
+            (_, false) => Some(Fix::LinkRidges([a, b])),
+            (false, true) => Some(Fix::LinkRidges([b, a])),
+            (true, true) => None,
+        };
+        if let Some(fix) = link
+            && place(a).is_some()
+            && place(b).is_some()
+            && !fixes.contains(&fix)
+        {
+            fixes.push(fix);
+        }
         for (ridge, segments) in [(a, n), (b, m)] {
             let fix = Fix::RidgeSegments { ridge, segments };
             if !locked(ridge) && !fixes.contains(&fix) {
@@ -981,6 +1007,7 @@ fn entry_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use penguinmesh_core::link::LinkSame;
     use std::path::Path;
 
     fn sample() -> Document {
@@ -1012,8 +1039,8 @@ mod tests {
         assert!(now[0].text.starts_with(start), "{}", now[0].text);
         // The part is named once.
         assert_eq!(now[0].text.matches("of part").count(), 1, "{}", now[0].text);
-        // Either ridge can be given the number of the other, or the patch
-        // made of triangles.
+        // The two ridges can be linked, either can be given the number of
+        // the other, or the patch made of triangles.
         let id = doc.graph.ridges[ridge].id;
         assert!(
             now[0].fixes.contains(&Fix::RidgeSegments {
@@ -1023,8 +1050,27 @@ mod tests {
             "{:?}",
             now[0].fixes
         );
-        assert_eq!(now[0].fixes.len(), 3, "{:?}", now[0].fixes);
+        assert!(
+            matches!(now[0].fixes[0], Fix::LinkRidges(pair) if pair.contains(&id)),
+            "{:?}",
+            now[0].fixes
+        );
+        assert_eq!(now[0].fixes.len(), 4, "{:?}", now[0].fixes);
         assert_eq!(now[0].fixes.last(), Some(&Fix::PatchTriangles(0)));
+        // Linked, the two have the same number, and the warning goes.
+        let Fix::LinkRidges(pair) = now[0].fixes[0] else {
+            unreachable!()
+        };
+        let at = |id: u32| doc.graph.ridges.iter().position(|r| r.id == id).unwrap();
+        let pair = pair.map(at);
+        doc.link_ridges(&pair, LinkSame::Segments).unwrap();
+        assert_eq!(
+            doc.grid_info.ridges[pair[0]].segments,
+            doc.grid_info.ridges[pair[1]].segments
+        );
+        assert!(warnings(&doc, true).is_empty());
+        doc.undo();
+        assert_eq!(warnings(&doc, true).len(), 1);
         // Put right, the warning goes.
         doc.undo();
         assert!(warnings(&doc, true).is_empty());
@@ -1127,7 +1173,13 @@ mod tests {
             fix,
             Fix::RidgeSegments { ridge, .. } if *ridge == id
         )));
-        assert_eq!(now[0].fixes.len(), 2, "{:?}", now[0].fixes);
+        // It can be linked, as the first: the other takes its number.
+        assert!(
+            matches!(now[0].fixes[0], Fix::LinkRidges([first, _]) if first == id),
+            "{:?}",
+            now[0].fixes
+        );
+        assert_eq!(now[0].fixes.len(), 3, "{:?}", now[0].fixes);
     }
 
     // A part without ridges is warned of where the meshes are made: its

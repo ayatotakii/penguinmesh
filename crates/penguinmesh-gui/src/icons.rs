@@ -552,6 +552,33 @@ pub fn ridge_layers_mark(ui: &mut Ui, color: Color32) -> Response {
     response
 }
 
+/// The mark of a ridge in a link: two links of a chain, one through the
+/// other.
+pub fn link_mark(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let stroke = Stroke::new(1.3, ui.visuals().text_color());
+    let painter = ui.painter();
+    // Each link a rounded slot along the diagonal, the two overlapping.
+    for shift in [-2.6_f32, 2.6] {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let (u, v) = (egui::vec2(h, -h), egui::vec2(h, h));
+        let center = c + u * shift;
+        let ring: Vec<Pos2> = (0..=24)
+            .map(|k| {
+                let t = std::f32::consts::TAU * k as f32 / 24.0;
+                // A stadium: half circles of radius 2.4 joined by straight
+                // sides 2.4 long.
+                let (s, w) = (t.sin(), t.cos());
+                let along = 2.4 * w + 1.2 * w.signum();
+                center + u * along + v * 2.4 * s
+            })
+            .collect();
+        painter.add(Shape::line(ring, stroke));
+    }
+    response
+}
+
 /// The mark of a patch with volume layers on it: a stack of
 /// slabs, as prisms stand on its faces.
 pub fn volume_layers_mark(ui: &mut Ui, color: Color32) -> Response {
