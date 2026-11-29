@@ -89,6 +89,9 @@ impl LineInstance {
     /// `ridge` value of a segment of a ridge linked to a selected one,
     /// drawn dashed.
     pub const LINKED: f32 = -13.0;
+    /// `ridge` value of an edge of the line round selected patches, drawn
+    /// over the grid points.
+    pub const PATCH_BORDER: f32 = -14.0;
 }
 
 pub struct Scene {

@@ -144,8 +144,7 @@ struct LineIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
     @location(2) ridge: f32,   // ridge index, -2 for a path being drawn,
-                               // -3 for a selected ridge or the line round
-                               // selected patches, -4 for an edge of
+                               // -3 for a selected ridge, -4 for an edge of
                                // layers, -5 for an edge where layers end,
                                // -6 for a mark of where something is wrong,
                                // -7 and -8 for edges of layers that do not
@@ -153,7 +152,8 @@ struct LineIn {
                                // of the volume layers, -10 for one that
                                // could have one, -11 for the one pointed
                                // at, -12 for a selected one, -13 for a
-                               // ridge linked to a selected one
+                               // ridge linked to a selected one, -14 for
+                               // the line round selected patches
 }
 
 struct LineOut {
@@ -247,6 +247,12 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         width = g.sizes.x;
         lift = 0.004;
         period = g.sizes.x * 3.0;
+    }
+    // The line round selected patches: over the grid points, which are
+    // wider and show on both sides of it, and under the corners.
+    if (in.ridge < -13.5) {
+        lift = 0.0055;
+        period = 0.0;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

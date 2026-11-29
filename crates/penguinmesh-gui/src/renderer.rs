@@ -535,10 +535,13 @@ impl Renderer {
             instanced(&self.point_pipeline, &self.mesh_points, style.mesh_points);
             instanced(&self.line_pipeline, &self.layers, style.layers);
             instanced(&self.line_pipeline, &self.ridges, style.ridges);
+            // Where ridges are drawn, they mark the borders of the patches,
+            // and the line would look like selected ridges. It lies over the
+            // grid points, which are wider and show on both sides of it.
             instanced(
                 &self.line_pipeline,
                 &self.selection_border,
-                style.patch_selection && !style.ridges && !style.grid_points,
+                style.patch_selection && !style.ridges,
             );
             instanced(&self.point_pipeline, &self.grid_points, style.grid_points);
             instanced(&self.point_pipeline, &self.corners, style.corners);
@@ -646,7 +649,7 @@ fn selection_border(borders: &[Border], bits: &[u32]) -> Vec<LineInstance> {
         .map(|border| LineInstance {
             a: border.ends[0],
             b: border.ends[1],
-            ridge: -3.0,
+            ridge: LineInstance::PATCH_BORDER,
         })
         .collect()
 }
