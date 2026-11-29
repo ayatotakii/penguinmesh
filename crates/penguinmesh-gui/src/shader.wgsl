@@ -149,13 +149,20 @@ struct LineIn {
                                // layers, -5 for an edge where layers end,
                                // -6 for a mark of where something is wrong,
                                // -7 and -8 for edges of layers that do not
-                               // fit each other
+                               // fit each other, -9 for a ridge with a fan
+                               // of the volume layers, -10 for one that
+                               // could have one, -11 for the one pointed
+                               // at, -12 for a selected one
 }
 
 struct LineOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec3<f32>,
     @location(1) world: vec3<f32>,
+    // Pixels along the segment from its start, and the length of a dash
+    // and the gap after it: 0 for a line drawn whole.
+    @location(2) @interpolate(linear) dash: f32,
+    @location(3) @interpolate(flat) period: f32,
 }
 
 @vertex
@@ -209,12 +216,37 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         width = g.sizes.x * 0.8;
     }
 
+    // Ridges of fans of the volume layers, thinner than ridges, as they
+    // lie on the cells that are looked at: in the blue of ridges, those
+    // with a fan whole and those that could have one dashed, the one
+    // pointed at whole and wider. The selected ones are amber, as the
+    // reds are where the layers cannot be made, and lie over those.
+    var period = 0.0;
+    if (in.ridge < -8.5) {
+        color = g.ridge_color.rgb;
+        width = g.sizes.x * 0.6;
+        lift = 0.004;
+    }
+    if (in.ridge < -9.5) {
+        period = g.sizes.x * 3.0;
+    }
+    if (in.ridge < -10.5) {
+        width = g.sizes.x * 1.4;
+        period = 0.0;
+    }
+    if (in.ridge < -11.5) {
+        color = g.hovered_color.rgb;
+        width = g.sizes.x * 1.2;
+        lift = 0.007;
+    }
+
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);
     var cb = g.view_proj * vec4<f32>(towards_eye(in.b, lift), 1.0);
 
     var out: LineOut;
     out.color = color;
     out.world = mix(in.a, in.b, along);
+    out.period = period;
 
     // Clip against the near plane; w is the distance in front of the camera.
     let near = g.viewport.z;
@@ -246,12 +278,16 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         + normal * side * 0.5 * width
         + dir * (along * 2.0 - 1.0) * 0.5 * width;
     out.clip = vec4<f32>(pixel / half_viewport * c.w, c.z, c.w);
+    out.dash = along * len;
     return out;
 }
 
 @fragment
 fn line_fs(in: LineOut) -> @location(0) vec4<f32> {
     if (cut_away(in.world)) {
+        discard;
+    }
+    if (in.period > 0.0 && fract(in.dash / in.period) > 0.6) {
         discard;
     }
     return encode(in.color);

@@ -149,6 +149,41 @@ impl Bvh {
     }
 }
 
+impl Bvh {
+    /// Visit the triangles in the boxes that `enter` lets in (it is given
+    /// the least and the largest corner of a box), with their places in
+    /// the list the tree was built from, until `visit` returns true. The
+    /// boxes are visited in the order of the tree, so the answer depends
+    /// only on the triangles. Returns whether `visit` returned true.
+    pub fn any(
+        &self,
+        enter: impl Fn(Vec3, Vec3) -> bool,
+        mut visit: impl FnMut(u32, &[Vec3; 3]) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let node = &self.nodes[i];
+            if !enter(node.min, node.max) {
+                continue;
+            }
+            if node.count == 0 {
+                stack.extend([node.start + 1, node.start]);
+                continue;
+            }
+            let range = node.start..node.start + node.count;
+            for (triangle, &id) in self.triangles[range.clone()].iter().zip(&self.ids[range]) {
+                if visit(id, triangle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 fn box_distance2(p: Vec3, node: &Node) -> f64 {
     (0..3)
         .map(|k| {
@@ -234,6 +269,38 @@ mod tests {
         assert_eq!(nearest_on_triangle([1.0, -1.0, 0.0], &t), [1.0, 0.0, 0.0]); // edge
         assert_eq!(nearest_on_triangle([-1.0, -1.0, 5.0], &t), [0.0, 0.0, 0.0]); // vertex
         assert_eq!(nearest_on_triangle([2.0, 2.0, 0.0], &t), [1.0, 1.0, 0.0]); // long edge
+    }
+
+    // The triangles visited in the boxes that are let in are those of the
+    // whole list that can lie in them: none is missed, and the search
+    // stops at the first that is wanted.
+    #[test]
+    fn triangles_are_found_in_the_boxes_let_in() {
+        let mesh = cube();
+        let triangles: Vec<[Vec3; 3]> =
+            (0..mesh.triangles.len()).map(|t| mesh.corners(t)).collect();
+        let bvh = Bvh::new(triangles.clone());
+        // The boxes that reach below z = 0.25 hold the bottom face.
+        let low = |min: Vec3, _: Vec3| min[2] < 0.25;
+        let mut seen = Vec::new();
+        assert!(!bvh.any(low, |id, _| {
+            seen.push(id);
+            false
+        }));
+        let bottom: Vec<u32> = (0..triangles.len() as u32)
+            .filter(|&t| triangles[t as usize].iter().all(|p| p[2] == 0.0))
+            .collect();
+        assert!(bottom.iter().all(|t| seen.contains(t)), "{seen:?}");
+        let mut visited = 0;
+        assert!(bvh.any(
+            |_, _| true,
+            |_, triangle| {
+                visited += 1;
+                triangle.iter().all(|p| p[2] == 1.0)
+            }
+        ));
+        assert!(visited <= triangles.len());
+        assert!(!Bvh::new(Vec::new()).any(|_, _| true, |_, _| true));
     }
 
     #[test]

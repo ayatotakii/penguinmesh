@@ -76,6 +76,16 @@ impl LineInstance {
     /// drawn each as they would be alone: an edge, and one where they end.
     pub const LAYER_UNFIT: f32 = -7.0;
     pub const LAYER_UNFIT_EDGE: f32 = -8.0;
+    /// `ridge` value of a segment of a ridge with a fan of the volume
+    /// layers, drawn in the Volume step.
+    pub const FAN: f32 = -9.0;
+    /// `ridge` value of a segment of a ridge that could have a fan, drawn
+    /// dashed.
+    pub const FAN_OFFERED: f32 = -10.0;
+    /// `ridge` values of a segment of the ridge of a fan that is pointed
+    /// at, and of a selected one.
+    pub const FAN_HOVERED: f32 = -11.0;
+    pub const FAN_SELECTED: f32 = -12.0;
 }
 
 pub struct Scene {
@@ -911,19 +921,27 @@ fn diagonal_corners(mesh: &TriMesh, quads: &Quads) -> Vec<Option<usize>> {
 /// The color for a tetrahedron whose smallest dihedral angle is `degrees`:
 /// red at 0, yellow at 30, green from 70 on. Linear RGB.
 pub fn angle_color(degrees: f32) -> [f32; 3] {
+    angle_srgb(degrees).map(srgb_to_linear)
+}
+
+/// The angle at which the colors of [`angle_color`] stop changing.
+pub const GREEN_FROM: f32 = 70.0;
+
+/// The same color in sRGB from 0 to 1, as the legend of the view draws it.
+pub fn angle_srgb(degrees: f32) -> [f32; 3] {
     const STOPS: [(f32, [f32; 3]); 3] = [
         (0.0, [0.80, 0.15, 0.12]),
         (30.0, [0.93, 0.80, 0.30]),
-        (70.0, [0.35, 0.72, 0.55]),
+        (GREEN_FROM, [0.35, 0.72, 0.55]),
     ];
-    let d = degrees.clamp(0.0, 70.0);
+    let d = degrees.clamp(0.0, GREEN_FROM);
     let (low, high) = if d < STOPS[1].0 {
         (STOPS[0], STOPS[1])
     } else {
         (STOPS[1], STOPS[2])
     };
     let t = (d - low.0) / (high.0 - low.0);
-    std::array::from_fn(|k| srgb_to_linear(low.1[k] + t * (high.1[k] - low.1[k])))
+    std::array::from_fn(|k| low.1[k] + t * (high.1[k] - low.1[k]))
 }
 
 /// A light, distinct color per patch. Neighboring indices get hues far

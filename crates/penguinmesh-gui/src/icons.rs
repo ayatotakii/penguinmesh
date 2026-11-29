@@ -16,6 +16,8 @@ pub enum Icon {
     SurfaceMesh,
     /// The volume mesh.
     VolumeMesh,
+    /// The volume layers: a stack of slabs, in the color of the text.
+    VolumeLayers,
 }
 
 /// Whether a mesh is there, whether it still belongs to what it was made
@@ -112,6 +114,17 @@ pub fn icon(ui: &mut Ui, icon: Icon) -> Response {
             let outline = vec![at(-8.0, 4.5), at(1.0, -7.0), at(8.0, 3.0), at(1.0, 7.0)];
             painter.add(Shape::closed_line(outline, stroke));
             painter.line_segment([at(1.0, -7.0), at(1.0, 7.0)], thin);
+        }
+        Icon::VolumeLayers => {
+            // Three slabs stacked on a face, as the prisms of the layers
+            // are; the lower ones darker.
+            let color = ui.visuals().text_color();
+            for (k, y) in [6.0, 2.0, -2.0].into_iter().enumerate() {
+                let slab = vec![at(-8.0, y), at(3.0, y), at(8.0, y - 4.0), at(-3.0, y - 4.0)];
+                let fill = color.gamma_multiply(0.35 - 0.1 * k as f32);
+                painter.add(Shape::convex_polygon(slab.clone(), fill, Stroke::NONE));
+                painter.add(Shape::closed_line(slab, thin));
+            }
         }
     }
     response
@@ -356,7 +369,12 @@ pub fn eye(ui: &mut Ui, on: &mut bool) -> Response {
         response.mark_changed();
     }
     let c = rect.center();
-    let color = if *on {
+    // With nothing to show (the eye cannot be clicked), the lids alone,
+    // faint: neither open nor shut.
+    let there = ui.is_enabled();
+    let color = if !there {
+        ui.visuals().weak_text_color().gamma_multiply(0.45)
+    } else if *on {
         ui.visuals().text_color()
     } else {
         ui.visuals().weak_text_color().gamma_multiply(0.6)
@@ -380,6 +398,9 @@ pub fn eye(ui: &mut Ui, on: &mut bool) -> Response {
     let painter = ui.painter();
     painter.add(Shape::line(lid(-1.0), stroke));
     painter.add(Shape::line(lid(1.0), stroke));
+    if !there {
+        return response;
+    }
     if *on {
         painter.circle_filled(c, 2.2, color);
     } else {

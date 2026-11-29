@@ -12,7 +12,10 @@ use penguinmesh_core::score::Place;
 use penguinmesh_mcp::link;
 use serde_json::{Value, json};
 
-use super::{App, Mode, Picture, fewer_places, layers_under, patches_of, triangle_of, turned_to};
+use super::{
+    App, Mode, Picture, fan_ridge_under, fewer_places, layers_under, patches_of, ridges_for_fans,
+    triangle_of, turned_to,
+};
 use crate::act::Act;
 use crate::action;
 use crate::clip::Clip;
@@ -396,6 +399,11 @@ impl App {
         let ridges: Vec<u32> = (self.selected.iter())
             .filter_map(|&ridge| Some(document.graph.ridges.get(ridge)?.id))
             .collect();
+        // The ridges selected for their fans in the Volume step, that are
+        // there still.
+        let fan_ridges: Vec<u32> = (self.fan_selection.iter().copied())
+            .filter(|&id| document.graph.ridges.iter().any(|r| r.id == id))
+            .collect();
         let patches: Vec<Value> = patches_of(&document.graph, &self.patch_triangles)
             .into_iter()
             .map(|patch| {
@@ -415,7 +423,12 @@ impl App {
                 Picture::SurfaceMesh => "the surface mesh",
                 Picture::VolumeMesh => "the volume mesh, cut open",
             },
-            "selected": { "ridges": ridges, "part": self.part, "patches": patches },
+            "selected": {
+                "ridges": ridges,
+                "part": self.part,
+                "patches": patches,
+                "fan_ridges": fan_ridges,
+            },
             "display": self.display(),
             "view": { "eye": eye.to_array(), "target": self.camera.target.to_array() },
             "status": self.message,
@@ -610,22 +623,18 @@ impl App {
             self.selected.clear();
             self.part = None;
             self.clear_patches();
+            self.fan_selection.clear();
             return Ok(());
         }
+        let ridge_at = |id: &Value| {
+            id.as_u64()
+                .and_then(|id| (document.graph.ridges.iter()).position(|r| u64::from(r.id) == id))
+                .ok_or_else(|| format!("there is no ridge {id}"))
+        };
         if let Some(ridges) = fields.get("ridges").and_then(Value::as_array) {
             let mut selected = std::collections::BTreeSet::new();
             for id in ridges {
-                let at = id
-                    .as_u64()
-                    .and_then(|id| {
-                        document
-                            .graph
-                            .ridges
-                            .iter()
-                            .position(|r| u64::from(r.id) == id)
-                    })
-                    .ok_or_else(|| format!("there is no ridge {id}"))?;
-                selected.insert(at);
+                selected.insert(ridge_at(id)?);
             }
             self.selected = selected;
         }
@@ -646,6 +655,17 @@ impl App {
             }
             self.patch_triangles = triangles;
             self.patch_anchor = None;
+            self.fan_selection.clear();
+        }
+        // The ridges selected for their fans in the Volume step, as a
+        // click on them there selects them, in place of the patches.
+        if let Some(ridges) = fields.get("fan_ridges").and_then(Value::as_array) {
+            let mut selected = std::collections::BTreeSet::new();
+            for id in ridges {
+                selected.insert(document.graph.ridges[ridge_at(id)?].id);
+            }
+            self.fan_selection = selected;
+            self.clear_patches();
         }
         Ok(())
     }
@@ -917,8 +937,15 @@ impl App {
         // Where the volume layers can be picked: whether the surface mesh
         // is drawn with them.
         let layers = self.layers_pickable().then_some(self.show_surface);
+        let fans_drawn = self.fans_drawn();
         let cuts = self.view_cuts();
         let document = self.document.as_ref().ok_or(NOTHING_OPEN)?;
+        // The ridges drawn for their fans in the Volume step.
+        let fans = if fans_drawn {
+            ridges_for_fans(document)
+        } else {
+            Vec::new()
+        };
         if !pickable {
             return Ok(json!({
                 "nothing": "what is drawn there cannot be picked: the volume mesh, or the \
@@ -951,6 +978,9 @@ impl App {
                 hidden: &hidden,
             };
             let mut told = seen_at(document, &pointer, parts_shown, ridges);
+            if let Some(ridge) = fan_ridge_under(document, &pointer, &fans) {
+                told["ridge"] = document.graph.ridges[ridge].id.into();
+            }
             if let Some(on_surface) = layers
                 && let Some(part) = layers_under(document, &pointer, on_surface, pickable)
             {
@@ -1191,6 +1221,38 @@ mod tests {
         assert!(error.contains("nothing is cut open"), "{error}");
         let error = app.show(&json!({ "layers": { "part": 0 } })).unwrap_err();
         assert!(error.contains("has no volume layers"), "{error}");
+    }
+
+    // 4.5: ridges are selected for their fans as a click on them in the
+    // Volume step selects them, in place of the patches, and `state`
+    // tells them apart from the ridges selected in the Ridges step.
+    #[test]
+    fn ridges_are_selected_for_their_fans_in_place_of_patches() {
+        let mut app = window_on("../../tests/cases/cube.stl");
+        let ids: Vec<u32> = app.document.as_ref().unwrap().graph.ridges[..2]
+            .iter()
+            .map(|ridge| ridge.id)
+            .collect();
+        app.show(&json!({ "select": { "patches": ["0:0"] } }))
+            .unwrap();
+        let window = app
+            .show(&json!({ "step": "volume", "select": { "fan_ridges": ids } }))
+            .unwrap();
+        assert_eq!(window["selected"]["fan_ridges"], json!(ids));
+        assert_eq!(window["selected"]["patches"], json!([]));
+        assert_eq!(window["selected"]["ridges"], json!([]));
+        let window = app
+            .show(&json!({ "select": { "patches": ["0:0"] } }))
+            .unwrap();
+        assert_eq!(window["selected"]["fan_ridges"], json!([]));
+        assert!(
+            app.show(&json!({ "select": { "fan_ridges": [9999] } }))
+                .is_err()
+        );
+        app.show(&json!({ "select": { "fan_ridges": [ids[0]] } }))
+            .unwrap();
+        let window = app.show(&json!({ "select": {} })).unwrap();
+        assert_eq!(window["selected"]["fan_ridges"], json!([]));
     }
 
     // 4.5: the plane of the volume mesh goes where `show` puts it: the

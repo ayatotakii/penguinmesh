@@ -5,6 +5,7 @@
 
 use glam::{DVec3, Vec2};
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::knife::Cut;
 use penguinmesh_core::ridge::{Edge, RidgeGraph};
 use penguinmesh_core::score::Place;
@@ -76,9 +77,20 @@ fn nearest_on_segment(position: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
 
 /// The visible ridge nearest to the pointer, within reach.
 pub fn pick_ridge(mesh: &TriMesh, graph: &RidgeGraph, pointer: &Pointer) -> Option<usize> {
+    pick_ridge_among(mesh, graph, pointer, |_| true)
+}
+
+/// The visible ridge nearest to the pointer, within reach, of those that
+/// `among` keeps.
+pub fn pick_ridge_among(
+    mesh: &TriMesh,
+    graph: &RidgeGraph,
+    pointer: &Pointer,
+    among: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let mut candidates = Vec::new();
     for (id, ridge) in graph.ridges.iter().enumerate() {
-        if !pointer.scene.ridge_is_shown(graph, id) {
+        if !among(id) || !pointer.scene.ridge_is_shown(graph, id) {
             continue;
         }
         for segment in ridge.points.windows(2) {
@@ -426,22 +438,10 @@ fn first_hit(
         if !counts(t) {
             continue;
         }
-        let [a, b, c] = mesh.corners(t).map(DVec3::from);
-        let (edge1, edge2) = (b - a, c - a);
-        let p = direction.cross(edge2);
-        let determinant = edge1.dot(p);
-        if determinant == 0.0 {
-            continue; // the ray is parallel to the triangle, or the triangle has no area
-        }
-        let s = origin - a;
-        let u = s.dot(p) / determinant;
-        let q = s.cross(edge1);
-        let v = direction.dot(q) / determinant;
-        if u < 0.0 || v < 0.0 || u + v > 1.0 {
+        let Some(distance) = ray_meets(origin, direction, mesh.corners(t)) else {
             continue;
-        }
-        let distance = edge2.dot(q) / determinant;
-        if distance > 0.0 && nearest.is_none_or(|(n, _)| distance < n) {
+        };
+        if nearest.is_none_or(|(n, _)| distance < n) {
             let at = (origin + distance * direction).to_array();
             if cuts.iter().any(|cut| cut.cuts_away(at)) {
                 continue;
@@ -450,6 +450,82 @@ fn first_hit(
         }
     }
     nearest
+}
+
+/// How far along a ray, in units of `direction`, it meets a triangle in
+/// front of its origin (Moeller and Trumbore). None if it passes by, is
+/// parallel to it, or meets it behind.
+fn ray_meets(origin: DVec3, direction: DVec3, corners: [[f64; 3]; 3]) -> Option<f64> {
+    let [a, b, c] = corners.map(DVec3::from);
+    let (edge1, edge2) = (b - a, c - a);
+    let p = direction.cross(edge2);
+    let determinant = edge1.dot(p);
+    if determinant == 0.0 {
+        return None; // the ray is parallel to the triangle, or the triangle has no area
+    }
+    let s = origin - a;
+    let u = s.dot(p) / determinant;
+    let q = s.cross(edge1);
+    let v = direction.dot(q) / determinant;
+    if u < 0.0 || v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let distance = edge2.dot(q) / determinant;
+    (distance > 0.0).then_some(distance)
+}
+
+/// The triangles of the surface that hide what lies behind them, those of
+/// opaque parts that are drawn, in a tree of boxes: whether a point is
+/// seen is then told without going through every triangle, quickly
+/// enough for many points in every frame.
+pub struct Occluders {
+    tree: Bvh,
+}
+
+impl Occluders {
+    /// `hidden` as in [`Pointer::hidden`].
+    pub fn new(mesh: &TriMesh, scene: &Scene, hidden: &[bool]) -> Self {
+        let triangles = (0..mesh.triangles.len())
+            .filter(|&t| hidden.get(t) != Some(&true) && scene.face_opacity(mesh, t) >= 1.0)
+            .map(|t| mesh.corners(t))
+            .collect();
+        Occluders {
+            tree: Bvh::new(triangles),
+        }
+    }
+
+    /// Whether `point`, on the surface, is seen from `eye`, both in the
+    /// coordinates of the model: nothing of the surface that is drawn lies
+    /// clearly nearer on the way, as a click finds it.
+    pub fn sees(&self, eye: DVec3, point: DVec3) -> bool {
+        let distance = eye.distance(point);
+        if distance == 0.0 {
+            return true;
+        }
+        let direction = (point - eye) / distance;
+        // Anything clearly nearer than the point hides it.
+        let reach = distance * (1.0 - 2e-3);
+        let crosses = |min: [f64; 3], max: [f64; 3]| {
+            // The part of the ray in the box, by its three slabs.
+            let (mut near, mut far) = (0.0f64, reach);
+            for k in 0..3 {
+                let (o, d) = (eye[k], direction[k]);
+                if d == 0.0 {
+                    if o < min[k] || o > max[k] {
+                        return false;
+                    }
+                    continue;
+                }
+                let (a, b) = ((min[k] - o) / d, (max[k] - o) / d);
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+            near <= far
+        };
+        !self.tree.any(crosses, |_, corners| {
+            ray_meets(eye, direction, *corners).is_some_and(|hit| hit < reach)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +630,40 @@ mod tests {
         );
         assert_eq!(glass.transparent.len(), 12 * 3);
         assert!(glass.surface.is_empty());
+    }
+
+    // Whether a point on the surface is seen is told by the tree of the
+    // triangles that hide as by going through all of them, from eyes all
+    // around the cube; the hidden and see-through parts hide nothing.
+    #[test]
+    fn the_tree_tells_what_is_seen_as_every_triangle_does() {
+        let f = Fixture::new();
+        let tree = Occluders::new(&f.mesh, &f.scene, &[]);
+        let points: Vec<DVec3> = (0..f.mesh.triangles.len())
+            .map(|t| {
+                let [a, b, c] = f.mesh.corners(t).map(DVec3::from);
+                (a + b + c) / 3.0
+            })
+            .collect();
+        let mut seen = 0;
+        for i in 0..40 {
+            let w = |m: f64| (f64::from(i) * m).sin();
+            let eye = DVec3::new(0.5, 0.5, 0.5) + 4.0 * DVec3::new(w(0.37), w(1.13), w(2.71));
+            for &point in &points {
+                let distance = eye.distance(point);
+                let all = nearest_hit(&f.mesh, &f.scene, &[], eye, (point - eye) / distance)
+                    .is_none_or(|hit| hit > distance * (1.0 - 2e-3));
+                assert_eq!(tree.sees(eye, point), all, "{eye} {point}");
+                seen += usize::from(all);
+            }
+        }
+        // Some faces are seen and some are not.
+        assert!(seen > 0 && seen < 40 * points.len());
+        let glass = Scene::new(&f.mesh, &f.graph, vec![0.3; 8]);
+        let tree = Occluders::new(&f.mesh, &glass, &[]);
+        assert!(tree.sees(DVec3::new(0.5, 0.5, 9.0), DVec3::new(0.5, 0.5, 0.0)));
+        let tree = Occluders::new(&f.mesh, &f.scene, &[true; 12]);
+        assert!(tree.sees(DVec3::new(0.5, 0.5, 9.0), DVec3::new(0.5, 0.5, 0.0)));
     }
 
     // The faces of a patch that is hidden in the surface mesh are not

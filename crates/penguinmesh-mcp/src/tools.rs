@@ -110,8 +110,10 @@ fn table() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
             "What is at a pixel",
             "What is seen at a pixel of a picture that `screenshot` gave: the part, the patch \
              (number and key), the triangle, the position on the surface, the point and the \
-             mesh edge within 9 pixels (the edge as its two points, the nearer one first), and \
-             in the Ridges step the ridge within 9 pixels. Give `x` and `y`, or `positions` \
+             mesh edge near it that Knife and Extend take there (the edge as its two points, \
+             the nearer one first), and the ridge that a click there selects: in the Ridges \
+             step any ridge, in the Volume step one of the ridges drawn for their fans, in \
+             place of the layers and the patch. Give `x` and `y`, or `positions` \
              for several pixels at once, which are answered in their order under `at`: the \
              positions found along a line in the picture can be given to `line` as `through`. \
              Give `area` and `max_width` as they were given to `screenshot`.",
@@ -148,12 +150,15 @@ fn table() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
                     "select": {
                         "type": "object",
                         "description": "One of {\"ridges\": [numbers]}, {\"part\": position}, \
-                                        {\"patches\": [\"PART:TRIANGLE\", ...]}, or {} for \
-                                        nothing.",
+                                        {\"patches\": [\"PART:TRIANGLE\", ...]}, \
+                                        {\"fan_ridges\": [numbers]} (ridges selected in the \
+                                        Volume step to set their fans, in place of the \
+                                        patches), or {} for nothing.",
                         "properties": {
                             "ridges": { "type": "array", "items": { "type": "integer" } },
                             "part": { "type": "integer" },
                             "patches": { "type": "array", "items": { "type": "string" } },
+                            "fan_ridges": { "type": "array", "items": { "type": "integer" } },
                         },
                         "additionalProperties": false,
                     },

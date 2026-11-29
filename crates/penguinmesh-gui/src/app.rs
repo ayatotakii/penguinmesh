@@ -40,8 +40,8 @@ use crate::journal::Journal;
 use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
 use crate::messages::{Asked, Fix, Messages};
 use crate::pick::{
-    Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge, pick_ridge,
-    pick_ridges_in_rect, pick_triangle,
+    Occluders, Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge,
+    pick_ridge, pick_ridge_among, pick_ridges_in_rect, pick_triangle,
 };
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
@@ -125,10 +125,38 @@ struct View {
     /// pictures it is (the parts, the surface mesh or the volume mesh), and
     /// which of the meshes are drawn in it.
     scene_version: Option<(u64, Picture, u8)>,
-    /// `App::marks_version` and the selection of the uploaded marks.
-    marks: Option<(u64, BTreeSet<usize>)>,
+    /// What the uploaded marks were drawn from.
+    marks: Option<Marks>,
     /// The selected patches as uploaded, one bit each.
     patch_bits: Option<Vec<u32>>,
+}
+
+/// What the marks in the view are drawn from, to draw them again when
+/// it changes.
+#[derive(PartialEq)]
+struct Marks {
+    /// `App::marks_version`.
+    version: u64,
+    /// The selected ridges, in the Ridges step.
+    selected: BTreeSet<usize>,
+    /// The ridges of fans, by their numbers, and how they look.
+    fans: Vec<(u32, FanLook)>,
+}
+
+/// The tags of the fans that are set, in the middle of their ridges, and
+/// what hides them: found again when the scene, the patches hidden in
+/// the surface mesh or the fans change. Whether each is seen is found in
+/// every frame.
+struct FanTags {
+    /// What they were found for.
+    scene: u64,
+    hidden: Vec<(usize, u32)>,
+    parts_shown: bool,
+    occluders: Occluders,
+    /// The ridges, by their numbers, the parts of their fans, and the
+    /// middles of the ridges.
+    fans: Vec<(u32, u32)>,
+    middles: Vec<glam::DVec3>,
 }
 
 /// A plane across an axis that the view of the parts is cut at in the
@@ -248,6 +276,15 @@ pub struct App {
     patch_triangles: BTreeSet<u32>,
     /// The patch a Shift-click in the outliner selects from, given so too.
     patch_anchor: Option<u32>,
+    /// Volume step: the ridges selected in the view for their fans, by
+    /// their numbers. Selecting patches takes them away, and selecting
+    /// them takes the patches away.
+    fan_selection: BTreeSet<u32>,
+    /// Volume step: the ridge of a fan the pointer is on in the view, by
+    /// its number. Found again as the pointer moves.
+    fan_hover: Option<u32>,
+    /// Volume step: the tags of the fans that are set, as last found.
+    fan_tags: Option<FanTags>,
     /// Geometry step: a click picks connected faces instead of a part.
     pick_faces: bool,
     /// The knife of the Geometry step: a line dragged over a part in the
@@ -358,6 +395,9 @@ impl App {
             part: None,
             patch_triangles: BTreeSet::new(),
             patch_anchor: None,
+            fan_selection: BTreeSet::new(),
+            fan_hover: None,
+            fan_tags: None,
             pick_faces: false,
             knife: KnifeTool::default(),
             cuts: [ViewCut {
@@ -843,6 +883,7 @@ impl App {
             self.patch_triangles = (0..document.graph.patches.len())
                 .filter_map(|p| triangle_of(&document.graph, p))
                 .collect();
+            self.fan_selection.clear();
         }
         let (delete, enter, select_all) = (
             delete && ridges,
@@ -862,6 +903,7 @@ impl App {
             self.cancel_stroke();
             self.selected.clear();
             self.clear_patches();
+            self.fan_selection.clear();
         }
         if select_all
             && self.tool == Tool::Select
@@ -1042,6 +1084,15 @@ impl App {
     /// are drawn, in the Volume step before the volume mesh is shown.
     fn layers_pickable(&self) -> bool {
         self.mode == Mode::Volume && self.show_layers && self.picture() == Picture::SurfaceMesh
+    }
+
+    /// Whether the ridges with a fan of the volume layers, and those that
+    /// could have one, are drawn and picked in the 3D view: in the Volume
+    /// step, on the surface they lie on, before the volume mesh is shown.
+    fn fans_drawn(&self) -> bool {
+        self.mode == Mode::Volume
+            && self.picture() != Picture::VolumeMesh
+            && self.patches_pickable()
     }
 
     /// Turn the view to what is selected: in the step shown, the ridges,
@@ -1864,7 +1915,7 @@ impl App {
                      mesh or without it. The volume mesh has them in it when it is shown.",
                 );
             });
-            icon(ui, Icon::VolumeMesh);
+            icon(ui, Icon::VolumeLayers);
             if ui
                 .selectable_label(false, "Volume layers")
                 .on_hover_text(
@@ -1976,6 +2027,7 @@ impl App {
                 .filter_map(|&p| triangle_of(&document.graph, p))
                 .collect();
             self.patch_anchor = anchor.and_then(|p| triangle_of(&document.graph, p));
+            self.fan_selection.clear();
         }
         if let Some(patches) = clicked_part {
             self.patch_triangles = patches
@@ -1983,6 +2035,7 @@ impl App {
                 .filter_map(|&p| triangle_of(&document.graph, p))
                 .collect();
             self.patch_anchor = self.patch_triangles.first().copied();
+            self.fan_selection.clear();
         }
         if let Some((part, patches, shown)) = patches_shown {
             document.show_surface_patches_of(part, &patches, shown);
@@ -3184,8 +3237,7 @@ impl App {
                     ui,
                     "surface result",
                     &rows,
-                    &summary,
-                    state,
+                    &ResultHead::of_mesh(summary, state),
                     self.marked.as_ref(),
                 ) {
                     show_places = Some((places, crate::messages::Seen::SurfaceMesh));
@@ -3298,10 +3350,16 @@ impl App {
             let patches: Vec<usize> = patches_of(&document.graph, &self.patch_triangles)
                 .into_iter()
                 .collect();
+            // The ridges selected for their fans that are there still.
+            let fans: Vec<usize> = (document.graph.ridges.iter().enumerate())
+                .filter(|(_, ridge)| self.fan_selection.contains(&ridge.id))
+                .map(|(at, _)| at)
+                .collect();
             let done = volume_layers_ui(
                 ui,
                 document,
                 &patches,
+                &fans,
                 &mut self.patch_layer_setting,
                 &mut self.layer_kept,
                 &mut settled,
@@ -3309,12 +3367,7 @@ impl App {
             if done.clear {
                 self.patch_triangles.clear();
                 self.patch_anchor = None;
-            }
-            if let Some(patch) = done.select
-                && let Some(triangle) = triangle_of(&document.graph, patch)
-            {
-                self.patch_triangles = BTreeSet::from([triangle]);
-                self.patch_anchor = Some(triangle);
+                self.fan_selection.clear();
             }
             if done.changed {
                 // What is being worked on is shown: the layers, on the
@@ -3548,8 +3601,7 @@ impl App {
                     ui,
                     "volume result",
                     &rows,
-                    &summary,
-                    state,
+                    &ResultHead::of_mesh(summary, state),
                     self.marked.as_ref(),
                 ) {
                     show_places = Some((places, crate::messages::Seen::VolumeMesh));
@@ -3825,10 +3877,6 @@ impl App {
                     Ok(done) => done,
                     Err(e) => self.messages.fail("Could not set the layers", e),
                 };
-            }
-            ui.separator();
-            if let Err(e) = fan_ui(ui, document, &chosen, &mut settled) {
-                self.message = self.messages.fail("Could not set the fan", e);
             }
             if first.is_some() {
                 if reset {
@@ -4116,6 +4164,7 @@ impl App {
         }
         self.patch_triangles = BTreeSet::from([triangle]);
         self.patch_anchor = Some(triangle);
+        self.fan_selection.clear();
     }
 
     /// The line at the bottom: the outcome of the last action, cut short
@@ -4127,9 +4176,20 @@ impl App {
                 // The two or three things done most with the tool at hand;
                 // the rest, and how the view is turned, is told by the
                 // question mark.
+                // Ridges of fans drawn in the Volume step are selected too.
+                let fans = self.fans_drawn()
+                    && (self.document.as_ref()).is_some_and(|d| !ridges_for_fans(d).is_empty());
                 let (hint, more) = match (self.mode, self.tool) {
                     // With nothing open, nothing can be clicked in the view.
                     _ if self.document.is_none() => ("", ""),
+                    (Mode::Volume, _) if fans && self.plane_in_view() => (
+                        "Click / drag: select patches · Click a ridge: set its fan · Drag the plane: move it",
+                        "Shift: add to the selection\nDrag the knob of the plane: tilt it\n",
+                    ),
+                    (Mode::Volume, _) if fans => (
+                        "Click / drag: select patches · Click a ridge: set its fan · Shift: add",
+                        "",
+                    ),
                     (Mode::Ridges, Tool::Select) => {
                         ("Click / drag: select · Shift: add · Delete: remove", "")
                     }
@@ -4150,11 +4210,11 @@ impl App {
                     ),
                     (Mode::Geometry, _) => ("Click: select a part · Delete: remove it", ""),
                     (Mode::Ridges, Tool::Add) => (
-                        "Click points or edges: lay line · Double-click / Enter: add ridge",
+                        "Click points or edges to lay a line through them · Double-click or Enter: make it a ridge",
                         "Alt: shortest path\nBackspace: back\nEsc: cancel\n",
                     ),
                     (Mode::Ridges, Tool::Extend) => (
-                        "Point at an edge: line run on from it · Click: add ridge",
+                        "Point at an edge to see the line that runs on from it · Click: make it a ridge",
                         "Alt: straight, whatever the creases\n",
                     ),
                 };
@@ -4233,6 +4293,7 @@ impl App {
         // Parts can be picked where they are drawn.
         let parts_shown = self.picture() == Picture::Parts;
         let layers_drawn = self.layers_pickable();
+        let fans_drawn = self.fans_drawn();
         let on_surface = self.show_surface;
         // In the Surface and Volume steps, and with the Select tool of the
         // Ridges step, a left drag draws a selection rectangle.
@@ -4436,15 +4497,64 @@ impl App {
                             None => "No part selected".into(),
                         };
                     }
+                    // In the Volume step, a ridge drawn for its fan is
+                    // pointed at and selected where it is drawn, before
+                    // the layers or the patch under it.
+                    let fans = if fans_drawn {
+                        ridges_for_fans(document)
+                    } else {
+                        Vec::new()
+                    };
+                    let on_fan = (pointer.as_ref())
+                        .filter(|_| !on_handle)
+                        .and_then(|pointer| fan_ridge_under(document, pointer, &fans));
+                    self.fan_hover = on_fan.map(|r| document.graph.ridges[r].id);
+                    if let Some(row) = on_fan.and_then(|r| fans.iter().find(|row| row.ridge == r)) {
+                        response.clone().on_hover_text_at_pointer(format!(
+                            "Ridge {}: {}",
+                            row.id,
+                            fan_about(row)
+                        ));
+                    }
+                    if response.clicked()
+                        && let Some(ridge) = on_fan
+                    {
+                        let id = document.graph.ridges[ridge].id;
+                        if shift || ctrl {
+                            if !self.fan_selection.remove(&id) {
+                                self.fan_selection.insert(id);
+                            }
+                        } else {
+                            self.fan_selection = BTreeSet::from([id]);
+                        }
+                        self.patch_triangles.clear();
+                        self.patch_anchor = None;
+                        self.message = match self.fan_selection.len() {
+                            0 => "No ridge selected".to_string(),
+                            1 => format!(
+                                "Selected ridge {}",
+                                self.fan_selection.first().expect("one")
+                            ),
+                            n => format!("Selected {n} ridges"),
+                        };
+                    }
                     // A click on the volume layers selects the layers of
                     // that part, as its row in the outliner does, and not
                     // the patch under them.
-                    let on_layers = (layers_drawn && response.clicked() && !on_handle)
-                        .then_some(pointer.as_ref())
-                        .flatten()
-                        .and_then(|pointer| layers_under(document, pointer, on_surface, pickable));
+                    let on_layers = (layers_drawn
+                        && response.clicked()
+                        && !on_handle
+                        && on_fan.is_none())
+                    .then_some(pointer.as_ref())
+                    .flatten()
+                    .and_then(|pointer| layers_under(document, pointer, on_surface, pickable));
                     if matches!(self.mode, Mode::Surface | Mode::Volume) && pickable {
-                        if response.clicked() && !on_handle && on_layers.is_none() {
+                        if response.clicked()
+                            && !on_handle
+                            && on_layers.is_none()
+                            && on_fan.is_none()
+                        {
+                            self.fan_selection.clear();
                             let triangle = pointer
                                 .as_ref()
                                 .and_then(|pointer| pick_triangle(document.mesh(), pointer))
@@ -4486,12 +4596,14 @@ impl App {
                                     &seen,
                                     shift || ctrl,
                                 );
+                                self.fan_selection.clear();
                                 self.message =
                                     patch_message(&document.graph, &self.patch_triangles);
                             }
                         }
                     }
                     if let Some(name) = on_layers {
+                        self.fan_selection.clear();
                         self.message = format!("Selected the layers on {name}");
                         self.layers_part = Some(name);
                         self.layers_with = Some(self.patch_triangles.clone());
@@ -4699,9 +4811,24 @@ impl App {
             } else {
                 BTreeSet::new()
             };
-            let shown = view.marks.as_ref().is_some_and(|(version, selected)| {
-                *version == self.marks_version && *selected == marked
-            });
+            // The ridges of fans, as they look now.
+            let fan_rows = if fans_drawn {
+                ridges_for_fans(document)
+            } else {
+                Vec::new()
+            };
+            let fan_looks: Vec<(u32, FanLook)> = (fan_rows.iter())
+                .map(|row| {
+                    let look = FanLook::of(row, self.fan_hover, &self.fan_selection);
+                    (row.id, look)
+                })
+                .collect();
+            let now = Marks {
+                version: self.marks_version,
+                selected: marked,
+                fans: fan_looks,
+            };
+            let shown = view.marks.as_ref() == Some(&now);
             if !shown {
                 let mut fewer = match &document.generated {
                     Some(generated) if self.show_fewer && picture == Picture::SurfaceMesh => {
@@ -4711,18 +4838,19 @@ impl App {
                 };
                 // The places a Show of Messages or of a Result marks.
                 fewer.extend(self.marked.iter().flatten());
-                let (lines, points) = draw_marks(
+                let (mut lines, points) = draw_marks(
                     document,
-                    &marked,
+                    &now.selected,
                     &self.stroke,
                     &self.preview,
                     self.hovered_target.map(|(target, _)| target),
                     &fewer,
                     layered,
                 );
+                lines.extend(fan_lines(document, &fan_rows, &now.fans));
                 view.renderer
                     .set_overlay(&render_state.device, &lines, &points);
-                view.marks = Some((self.marks_version, marked));
+                view.marks = Some(now);
             }
             // The selected faces or part in the Geometry step are drawn as
             // selected patches are. The patches of the faces are found again
@@ -4799,6 +4927,66 @@ impl App {
         ui.painter()
             .image(texture, rect, whole, egui::Color32::WHITE);
 
+        // The fans that are set, on tags in the middle of their ridges:
+        // which ridges have one, and of how many parts, at a glance. A
+        // tag hidden behind the surface is left out, also while the view
+        // is turned.
+        if fans_drawn && let Some(document) = &self.document {
+            let fans: Vec<(u32, u32, usize)> = (ridges_for_fans(document).iter())
+                .filter_map(|row| Some((row.id, row.parts?, row.ridge)))
+                .collect();
+            let numbers: Vec<(u32, u32)> = fans.iter().map(|&(id, parts, _)| (id, parts)).collect();
+            let hidden_patches = document.hidden_surface_patches();
+            let surface_changed = self.fan_tags.as_ref().is_none_or(|tags| {
+                tags.scene != document.scene_version
+                    || tags.hidden != hidden_patches
+                    || tags.parts_shown != parts_shown
+            });
+            if surface_changed {
+                let hidden = if parts_shown {
+                    Vec::new()
+                } else {
+                    document.hidden_surface_triangles()
+                };
+                self.fan_tags = Some(FanTags {
+                    scene: document.scene_version,
+                    hidden: hidden_patches,
+                    parts_shown,
+                    occluders: Occluders::new(document.mesh(), &document.scene, &hidden),
+                    fans: Vec::new(),
+                    middles: Vec::new(),
+                });
+            }
+            if let Some(tags) = &mut self.fan_tags
+                && (surface_changed || tags.fans != numbers)
+            {
+                tags.middles = (fans.iter())
+                    .map(|&(_, _, ridge)| ridge_middle(document, ridge))
+                    .collect();
+                tags.fans = numbers;
+            }
+            if let Some(tags) = &self.fan_tags {
+                let eye = document.scene.origin + self.camera.eye().as_dvec3();
+                let painter = ui.painter_at(rect);
+                for (&(id, parts), &at) in tags.fans.iter().zip(&tags.middles) {
+                    if !tags.occluders.sees(eye, at) {
+                        continue;
+                    }
+                    let local = document.scene.to_local(at.to_array());
+                    let Some((pixel, _)) = self.camera.project(local, view_size) else {
+                        continue;
+                    };
+                    let selected = self.fan_selection.contains(&id);
+                    fan_tag(
+                        &painter,
+                        rect.min + egui::vec2(pixel.x, pixel.y),
+                        parts,
+                        selected,
+                    );
+                }
+            }
+        }
+
         // The axes of the model, in the corner: which way x, y and z point.
         {
             let center = egui::pos2(rect.left() + 46.0, rect.bottom() - 46.0);
@@ -4828,6 +5016,16 @@ impl App {
                     colors[axis],
                 );
             }
+        }
+
+        // What the colors of the cells tell, in the other corner, while
+        // cells are drawn: the volume mesh, or the volume layers alone.
+        let layers_drawn = self.mode == Mode::Volume
+            && self.show_layers
+            && picture == Picture::SurfaceMesh
+            && self.document.as_ref().is_some_and(|d| d.layers.is_some());
+        if picture == Picture::VolumeMesh || layers_drawn {
+            angle_legend(ui, rect);
         }
 
         // The plane something is cut open at, where it is now, with its
@@ -5495,7 +5693,8 @@ fn layers_hint(state: MeshState) -> &'static str {
 fn outliner_note(ui: &mut egui::Ui, note: &str) {
     ui.horizontal(|ui| {
         ui.add_space(50.0);
-        ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap())
+        let color = ui.visuals().text_color().gamma_multiply(0.7);
+        ui.add(egui::Label::new(egui::RichText::new(note).size(12.0).color(color)).wrap())
             .on_hover_text(note);
     });
 }
@@ -5508,6 +5707,39 @@ struct ResultRow {
     fails: bool,
     /// Where the property does not hold, where that is known.
     places: Vec<[f64; 3]>,
+    /// What the row tells, when its name is pointed at.
+    about: Option<&'static str>,
+}
+
+impl ResultRow {
+    fn about(self, about: &'static str) -> Self {
+        ResultRow {
+            about: Some(about),
+            ..self
+        }
+    }
+}
+
+/// The line a Result is folded to: the dot of its state, what it tells
+/// when pointed at, and the summary, or `failing` in red when the state
+/// is that it fails.
+struct ResultHead {
+    summary: String,
+    state: MeshState,
+    failing: &'static str,
+    hint: &'static str,
+}
+
+impl ResultHead {
+    /// The line of the Result of a mesh.
+    fn of_mesh(summary: String, state: MeshState) -> Self {
+        ResultHead {
+            summary,
+            state,
+            failing: "required properties do not hold",
+            hint: state.hint(),
+        }
+    }
 }
 
 /// A row of a measurement.
@@ -5517,6 +5749,7 @@ fn measured(name: &'static str, value: String) -> ResultRow {
         value,
         fails: false,
         places: Vec::new(),
+        about: None,
     }
 }
 
@@ -5527,6 +5760,7 @@ fn required(name: &'static str, value: String, holds: bool, places: Vec<[f64; 3]
         value,
         fails: !holds,
         places,
+        about: None,
     }
 }
 
@@ -5541,10 +5775,10 @@ fn result_box(
     ui: &mut egui::Ui,
     id: &str,
     groups: &[(&str, Vec<ResultRow>)],
-    summary: &str,
-    state: MeshState,
+    head: &ResultHead,
     marked: Option<&Vec<[f64; 3]>>,
 ) -> Option<Vec<[f64; 3]>> {
+    let (summary, state) = (&head.summary, head.state);
     let width = groups
         .iter()
         .flat_map(|(_, rows)| rows.iter().map(|row| row.name.len()))
@@ -5576,7 +5810,7 @@ fn result_box(
                 egui::Label::new(egui::RichText::new("Result").strong())
                     .sense(egui::Sense::click()),
             )
-            .on_hover_text("Show the measurements of the mesh, or fold them away.");
+            .on_hover_text("Show the measurements, or fold them away.");
         if title.clicked() {
             fold.toggle(ui);
         }
@@ -5591,14 +5825,12 @@ fn result_box(
             // The summary takes the space that is left and is cut short
             // if needed.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                state_dot(ui, state).on_hover_text(state.hint());
+                state_dot(ui, state).on_hover_text(head.hint);
                 let summary = match state {
                     MeshState::OutOfDate => {
                         egui::RichText::new(format!("out of date · {summary}")).weak()
                     }
-                    MeshState::Fails => {
-                        egui::RichText::new("required properties do not hold").color(red)
-                    }
+                    MeshState::Fails => egui::RichText::new(head.failing).color(red),
                     _ => egui::RichText::new(summary).weak(),
                 };
                 ui.add(egui::Label::new(summary).truncate());
@@ -5620,11 +5852,14 @@ fn result_box(
                 .show(ui, |ui| {
                     for row in rows {
                         ui.add_space(4.0);
-                        ui.label(
+                        let name = ui.label(
                             egui::RichText::new(row.name)
                                 .text_style(mono.clone())
                                 .weak(),
                         );
+                        if let Some(about) = row.about {
+                            name.on_hover_text(about);
+                        }
                         let value = egui::RichText::new(&row.value).text_style(mono.clone());
                         if row.fails {
                             ui.label(value.color(red).strong());
@@ -6402,10 +6637,8 @@ fn patch_message(graph: &RidgeGraph, selected: &BTreeSet<u32>) -> String {
 /// What the panel of the volume layers did.
 #[derive(Default)]
 struct LayersDone {
-    /// The selection of patches is to be taken away.
+    /// The selection of patches or of ridges is to be taken away.
     clear: bool,
-    /// This patch alone is to be selected.
-    select: Option<usize>,
     /// The layers were set, or what they stand on was.
     changed: bool,
     /// What to tell in the status bar: what was done, or why it was not.
@@ -6413,34 +6646,46 @@ struct LayersDone {
 }
 
 /// The volume layers in the Volume step (theory: layers 8.1):
-/// the selected patches and their settings, the layers as they are made
-/// from them, and where they cannot be made as they are set.
+/// the selected patches and their settings, or the fan along the
+/// selected ridges, the layers as they are made, and where they cannot be
+/// made as they are set.
+#[allow(clippy::too_many_arguments)]
 fn volume_layers_ui(
     ui: &mut egui::Ui,
     document: &mut Document,
     patches: &[usize],
+    ridges: &[usize],
     fresh: &mut Option<LayerSetting>,
     kept: &mut Option<LayerSetting>,
     settled: &mut bool,
 ) -> LayersDone {
     let mut done = LayersDone::default();
     ui.strong("Volume layers");
-    ui.weak("prisms and hexahedra stacked on patches");
     // What is selected, in one line whatever it is.
     ui.horizontal(|ui| {
-        let what = match patches {
-            [] => "No patch selected: click one in the 3D view or in the outliner.".to_string(),
-            [one] => document.patch_name(*one),
-            many => format!(
+        let ids: Vec<u32> = ridges
+            .iter()
+            .map(|&r| document.graph.ridges[r].id)
+            .collect();
+        let listed = |numbers: Vec<String>| numbers.join(", ");
+        let what = match (patches, ids.as_slice()) {
+            ([], []) => {
+                "No patch selected: click one in the 3D view or in the outliner.".to_string()
+            }
+            ([], [one]) => format!("Ridge {one}"),
+            ([], many) => format!(
+                "{} ridges: {}",
+                many.len(),
+                listed(many.iter().map(|id| id.to_string()).collect())
+            ),
+            ([one], _) => document.patch_name(*one),
+            (many, _) => format!(
                 "{} patches: {}",
                 many.len(),
-                many.iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                listed(many.iter().map(|p| p.to_string()).collect())
             ),
         };
-        if patches.is_empty() {
+        if patches.is_empty() && ridges.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(what).weak()).wrap());
             return;
         }
@@ -6457,27 +6702,9 @@ fn volume_layers_ui(
             });
         });
     });
-    // With none selected, the patches that have layers, to be selected
-    // from here.
-    if patches.is_empty() {
-        let layered: Vec<usize> = (0..document.graph.patches.len())
-            .filter(|&patch| document.patch_layers(patch).is_some())
-            .collect();
-        if !layered.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("With layers:");
-                for patch in layered {
-                    if ui
-                        .small_button(format!("patch {patch}"))
-                        .on_hover_text("Select the patch, to see and change its layers.")
-                        .clicked()
-                    {
-                        done.select = Some(patch);
-                    }
-                }
-            });
-        }
-    }
+    // The settings of the selected patches and the fan along the selected
+    // ridges stand where they are, whatever is selected: those of what is
+    // not selected cannot be changed.
     let before: Vec<Option<LayerSetting>> =
         patches.iter().map(|&p| document.patch_layers(p)).collect();
     if let Some(e) = patch_layers_ui(ui, document, patches, fresh, kept, settled) {
@@ -6486,6 +6713,10 @@ fn volume_layers_ui(
     let after: Vec<Option<LayerSetting>> =
         patches.iter().map(|&p| document.patch_layers(p)).collect();
     done.changed = before != after;
+    if let Some(message) = fan_ui(ui, document, ridges, settled) {
+        done.changed |= message.is_ok();
+        done.message = Some(message);
+    }
     // The layers as they are made now.
     let any = (0..document.graph.patches.len()).any(|p| document.patch_layers(p).is_some());
     if !any {
@@ -6513,55 +6744,10 @@ fn volume_layers_ui(
         });
         return done;
     }
-    if document.layers_problem.is_some() {
-        ui.horizontal(|ui| {
-            crate::icons::warning(ui);
-            ui.weak("Not made: see Messages.");
-        });
-        return done;
-    }
-    let Some(layers) = &document.layers else {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.weak("Making the layers…");
-        });
-        return done;
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!(
-            "{}, {}",
-            count(layers.layers.prisms.len(), "prism"),
-            count(layers.layers.hexahedra.len(), "hexahedron")
-        ));
-        if let Some(least) = layers.min_scaled_jacobian {
-            ui.label(format!("· min scaled Jacobian {}", number(least)))
-                .on_hover_text(
-                    "The least scaled Jacobian of the prisms and hexahedra: 1 for a cell \
-                     with right angles, 0 or less for one that is flat or turned inside out.",
-                );
-        }
-        let open = layers.layers.left_open.len();
-        if open > 0 {
-            ui.label(format!("· {} left open", count(open, "side")))
-                .on_hover_text(
-                    "Sides of the layers beside patches without layers, on ridges that do \
-                     not fold into the region: the rest of the region is filled up to \
-                     them. They are as high as the layers, so the tetrahedra on them are \
-                     smaller.",
-                );
-        }
-        if document.is_layering() {
-            ui.spinner();
-        }
-        if !layers.defects.is_empty() {
-            crate::icons::warning(ui).on_hover_text(
-                "The layers cannot be made as they are set: Messages tells where, and \
-                 what can be done about it.",
-            );
-        }
-    });
+    // The fans offered all at once, where the layers are made.
     let offered = document.fan_candidates().len();
-    let fit = layers.defects.is_empty();
+    let fit = document.layers_problem.is_none()
+        && (document.layers.as_ref()).is_some_and(|layers| layers.defects.is_empty());
     // Where a fan that is set cannot end, the ridges it needs fans along
     // are offered alone: the others are no part of putting that right.
     let needed = document
@@ -6614,8 +6800,8 @@ fn volume_layers_ui(
                  between them around the ridge. This gives every such ridge a fan, of as \
                  many parts as make its outer faces about as wide as the grid points of \
                  the ridge are apart (no more than one for every 30 degrees it folds by), \
-                 or of as many as the fans it meets have. Undo takes them away. The fan \
-                 of a single ridge is set in the Ridges step.",
+                 or of as many as the fans it meets have. Undo takes them away. The view \
+                 draws these ridges on the surface: a click on one sets its fan alone.",
             )
             .clicked()
     {
@@ -6626,7 +6812,352 @@ fn volume_layers_ui(
         );
         done.changed = true;
     }
+    layers_result(ui, document);
     done
+}
+
+/// The volume layers as they are made, folded in a Result as the meshes
+/// have theirs: their cells, the sides left open, and their least scaled
+/// Jacobian; or that they are being made, or cannot be made as set.
+fn layers_result(ui: &mut egui::Ui, document: &Document) {
+    let (state, _) = layers_state(document);
+    let failing = "cannot be made as they are set: see Messages";
+    let head = |summary: &str| ResultHead {
+        summary: summary.to_string(),
+        state,
+        failing,
+        hint: layers_hint(state),
+    };
+    let made = document
+        .layers
+        .as_ref()
+        .filter(|_| document.layers_problem.is_none());
+    let Some(layers) = made else {
+        let summary = if document.layers_problem.is_some() {
+            failing
+        } else {
+            "being made…"
+        };
+        result_box(ui, "layers result", &[], &head(summary), None);
+        return;
+    };
+    let (prisms, hexahedra) = (layers.layers.prisms.len(), layers.layers.hexahedra.len());
+    let cells = vec![
+        measured("prisms", prisms.to_string()),
+        measured("hexahedra", hexahedra.to_string()),
+        measured("sides left open", layers.layers.left_open.len().to_string()).about(
+            "Sides of the layers beside patches without layers, on ridges that do not \
+             fold into the region: the rest of the region is filled up to them. They are \
+             as high as the layers, so the tetrahedra on them are smaller.",
+        ),
+    ];
+    let quality: Vec<ResultRow> = (layers.min_scaled_jacobian.iter())
+        .map(|&least| {
+            measured("min scaled Jacobian", number(least)).about(
+                "The least scaled Jacobian of the prisms and hexahedra: 1 for a cell with \
+                 right angles, 0 or less for one that is flat or turned inside out.",
+            )
+        })
+        .collect();
+    // The numbers of cells are in the note of the outliner: the line
+    // tells their quality, as that of the surface mesh does.
+    let summary = match layers.min_scaled_jacobian {
+        Some(least) => format!("min scaled Jacobian {}", number(least)),
+        None => format!(
+            "{}, {}",
+            count(prisms, "prism"),
+            count(hexahedra, "hexahedron")
+        ),
+    };
+    result_box(
+        ui,
+        "layers result",
+        &[("Cells", cells), ("Quality", quality)],
+        &head(&summary),
+        None,
+    );
+}
+
+/// A ridge drawn for its fan in the Volume step: one with a fan of the
+/// volume layers, or one without that could have one (theory: layers
+/// 5.1, input 6; 8.5).
+struct FanRidge {
+    /// Its place among the ridges, and its number.
+    ridge: usize,
+    id: u32,
+    /// The parts of its fan, if it has one.
+    parts: Option<u32>,
+    /// Without a fan: the largest angle the surface folds by along it, in
+    /// degrees, and the parts of a fan that would fit it.
+    offered: Option<(f64, u32)>,
+}
+
+/// How a ridge of a fan is drawn in the 3D view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanLook {
+    /// It could have a fan, and has none.
+    Offered,
+    /// It has a fan.
+    Fan,
+    Selected,
+    /// The pointer is on it.
+    Hovered,
+}
+
+impl FanLook {
+    fn of(row: &FanRidge, hovered: Option<u32>, selected: &BTreeSet<u32>) -> FanLook {
+        if selected.contains(&row.id) {
+            FanLook::Selected
+        } else if hovered == Some(row.id) {
+            FanLook::Hovered
+        } else if row.parts.is_some() {
+            FanLook::Fan
+        } else {
+            FanLook::Offered
+        }
+    }
+
+    /// The `ridge` value of its segments for the renderer.
+    fn code(self) -> f32 {
+        match self {
+            FanLook::Offered => LineInstance::FAN_OFFERED,
+            FanLook::Fan => LineInstance::FAN,
+            FanLook::Selected => LineInstance::FAN_SELECTED,
+            FanLook::Hovered => LineInstance::FAN_HOVERED,
+        }
+    }
+}
+
+/// The segments of the ridges of fans, each drawn as it looks: along the
+/// edges of the surface mesh where it has the ridge, as it is drawn
+/// there, else along the ridge on the parts.
+fn fan_lines(
+    document: &Document,
+    rows: &[FanRidge],
+    looks: &[(u32, FanLook)],
+) -> Vec<LineInstance> {
+    let local = |point: [f64; 3]| document.scene.to_local(point).to_array();
+    let mut lines = Vec::new();
+    for (row, &(_, look)) in rows.iter().zip(looks) {
+        let on_surface = document.generated.as_ref().and_then(|generated| {
+            let surface = &generated.surface;
+            let k = surface.ridge_ids.iter().position(|&id| id == row.id)?;
+            Some(
+                surface.ridge_points[k]
+                    .iter()
+                    .map(|&p| local(surface.mesh.points[p as usize]))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let points = on_surface.unwrap_or_else(|| {
+            document.graph.ridges[row.ridge]
+                .points
+                .iter()
+                .map(|&p| local(document.mesh().points[p as usize]))
+                .collect()
+        });
+        lines.extend(points.windows(2).map(|segment| LineInstance {
+            a: segment[0],
+            b: segment[1],
+            ridge: look.code(),
+        }));
+    }
+    lines
+}
+
+/// The point halfway along a ridge, on the surface of the parts.
+fn ridge_middle(document: &Document, ridge: usize) -> glam::DVec3 {
+    let at = |p: u32| glam::DVec3::from(document.mesh().points[p as usize]);
+    let points = &document.graph.ridges[ridge].points;
+    let length: f64 = points.windows(2).map(|s| at(s[0]).distance(at(s[1]))).sum();
+    let mut left = 0.5 * length;
+    for s in points.windows(2) {
+        let (a, b) = (at(s[0]), at(s[1]));
+        let step = a.distance(b);
+        if step >= left && step > 0.0 {
+            return a.lerp(b, left / step);
+        }
+        left -= step;
+    }
+    points.first().map_or(glam::DVec3::ZERO, |&p| at(p))
+}
+
+/// A tag with the parts of a fan, at a point of the view: in the blue of
+/// ridges, or amber for a selected ridge, as their lines are drawn.
+fn fan_tag(painter: &egui::Painter, at: egui::Pos2, parts: u32, selected: bool) {
+    let (fill, text) = if selected {
+        (
+            egui::Color32::from_rgb(0xff, 0xb0, 0x00),
+            egui::Color32::from_rgb(0x1c, 0x21, 0x28),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0x14, 0x63, 0xd8),
+            egui::Color32::WHITE,
+        )
+    };
+    let galley = painter.layout_no_wrap(parts.to_string(), egui::FontId::proportional(11.0), text);
+    let high = galley.size().y + 2.0;
+    let wide = (galley.size().x + 8.0).max(high);
+    let tag = egui::Rect::from_center_size(at, egui::vec2(wide, high));
+    painter.rect(
+        tag,
+        0.5 * high,
+        fill,
+        egui::Stroke::new(1.0, egui::Color32::from_black_alpha(110)),
+        egui::StrokeKind::Outside,
+    );
+    painter.galley(tag.center() - 0.5 * galley.size(), galley, text);
+}
+
+/// The ridges that have a fan, and those that could have one, by their
+/// numbers.
+fn ridges_for_fans(document: &Document) -> Vec<FanRidge> {
+    let mut rows: Vec<FanRidge> = (0..document.graph.ridges.len())
+        .filter_map(|ridge| {
+            let parts = document.ridge_fan(ridge)?;
+            Some(FanRidge {
+                ridge,
+                id: document.graph.ridges[ridge].id,
+                parts: Some(parts),
+                offered: None,
+            })
+        })
+        .collect();
+    for offer in document.fan_candidates() {
+        let Some(id) = offer.ridge_id else { continue };
+        let Some(ridge) = (document.graph.ridges.iter()).position(|ridge| ridge.id == id) else {
+            continue;
+        };
+        if rows.iter().all(|row| row.ridge != ridge) {
+            rows.push(FanRidge {
+                ridge,
+                id,
+                parts: None,
+                offered: Some((offer.fold_deg, offer.parts)),
+            });
+        }
+    }
+    rows.sort_by_key(|row| row.id);
+    rows
+}
+
+/// The ridge of a fan that a click in the Volume step selects: the one
+/// drawn nearest to the pointer, within reach, that is not hidden.
+fn fan_ridge_under(document: &Document, pointer: &Pointer, rows: &[FanRidge]) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    pick_ridge_among(document.mesh(), &document.graph, pointer, |r| {
+        rows.iter().any(|row| row.ridge == r)
+    })
+}
+
+/// What a ridge of a fan is, in a few words, after its number: its fan,
+/// or the fold of the surface along it and the fan that would fit.
+fn fan_about(row: &FanRidge) -> String {
+    match (row.parts, row.offered) {
+        (Some(parts), _) => format!("a fan of {}", count(parts as usize, "part")),
+        (None, Some((fold, parts))) => format!(
+            "folds outwards by up to {}°, between patches with layers; a fan of {} \
+             would fit",
+            number(fold),
+            count(parts as usize, "part")
+        ),
+        (None, None) => "no fan".to_string(),
+    }
+}
+
+/// The fan of the volume layers along the selected ridges (theory:
+/// layers 5.1, input 6): what was done, or why it was not, if anything
+/// was changed.
+fn fan_ui(
+    ui: &mut egui::Ui,
+    document: &mut Document,
+    ridges: &[usize],
+    settled: &mut bool,
+) -> Option<Result<String, String>> {
+    let rows = ridges_for_fans(document);
+    let fans: Vec<Option<u32>> = ridges.iter().map(|&r| document.ridge_fan(r)).collect();
+    let first = fans.iter().flatten().next().copied();
+    let offered = ridges.iter().find_map(|&r| {
+        let row = rows.iter().find(|row| row.ridge == r)?;
+        row.offered.map(|(_, parts)| parts)
+    });
+    let chosen = !ridges.is_empty();
+    let mut on = chosen && fans.iter().all(Option::is_some);
+    let mixed = first.is_some() && !on;
+    let mut parts = first.or(offered).unwrap_or(3);
+    let mut change = None;
+    // Why the box cannot be ticked, with no ridge selected.
+    let why = if rows.is_empty() {
+        "No ridge can have a fan: the surface folds outwards between two patches with \
+         layers along none."
+    } else {
+        "Select a ridge in the view: those with a fan are drawn solid, those that could \
+         have one dashed."
+    };
+    ui.horizontal(|ui| {
+        let ticked = key_checkbox(ui, &mut on, mixed, "Fan along the selected ridges", chosen)
+            .on_hover_text(
+                "Where the surface folds outwards along the ridge, between two patches \
+                 with volume layers: the layers go straight out of both patches, and a \
+                 fan of so many parts fills the space between them around the ridge. \
+                 Fans that meet at a point must fit: two must have as many parts, of \
+                 three two must, and of four those across from each other. Messages \
+                 tells which fans cannot be made.",
+            )
+            .on_disabled_hover_text(why)
+            .changed();
+        if ticked {
+            change = Some(on.then_some(parts));
+            *settled = true;
+        }
+        let suffix = if parts == 1 { " part" } else { " parts" };
+        let field = ui.add_enabled(
+            on,
+            dash(
+                egui::DragValue::new(&mut parts)
+                    .range(1..=24)
+                    .suffix(suffix),
+                !chosen,
+            ),
+        );
+        if field.changed() && on {
+            change = Some(Some(parts));
+        }
+        // A drag of the number is one step to undo.
+        *settled |= field.drag_stopped() || field.lost_focus();
+    });
+    if let [one] = ridges
+        && let Some(row) = rows.iter().find(|row| row.ridge == *one)
+        && row.parts.is_none()
+    {
+        let about = fan_about(row);
+        let about = about[..1].to_uppercase() + &about[1..];
+        ui.add(egui::Label::new(egui::RichText::new(about).weak()).wrap());
+    }
+    let parts = change?;
+    let ids: Vec<u32> = ridges
+        .iter()
+        .map(|&r| document.graph.ridges[r].id)
+        .collect();
+    let along = match ids.as_slice() {
+        [one] => format!("ridge {one}"),
+        many => count(many.len(), "ridge"),
+    };
+    Some(document.set_fans(ridges, parts).map(|()| match parts {
+        Some(parts) if ids.len() == 1 => format!(
+            "Set a fan of {} along {along}",
+            count(parts as usize, "part")
+        ),
+        Some(parts) => format!(
+            "Set fans of {} along {along}",
+            count(parts as usize, "part")
+        ),
+        None if ids.len() == 1 => format!("Took the fan off {along}"),
+        None => format!("Took the fans off {along}"),
+    }))
 }
 
 /// The volume layers the selected patches get when their box is ticked
@@ -6837,10 +7368,8 @@ fn clip_ui(ui: &mut egui::Ui, document: &mut Document, target: &ClipTarget, in_v
             ui.spacing_mut().slider_width = ui.available_width();
             ui.add(egui::Slider::new(&mut clip.position, 0.0..=1.0).show_value(false))
                 .on_hover_text(
-                    "Where the plane is, along its normal. Cells are shown whole; the color \
-                     tells the smallest dihedral angle of a tetrahedron: red near 0°, \
-                     yellow at 30°, green from 70°. For a prism or a hexahedron of the \
-                     layers it tells the angle whose sine is the scaled Jacobian.",
+                    "Where the plane is, along its normal. Cells are shown whole; their \
+                     colors are told in the corner of the view.",
                 );
         });
         if let Some(bounds) = &bounds {
@@ -6993,47 +7522,72 @@ fn plane_text(clip: &Clip, bounds: &crate::clip::Bounds) -> String {
     }
 }
 
-/// The fan along the selected ridges, for the volume layers
-/// (theory: layers 5.1, input 6).
-fn fan_ui(
-    ui: &mut egui::Ui,
-    document: &mut Document,
-    chosen: &[usize],
-    settled: &mut bool,
-) -> Result<(), String> {
-    ui.strong("Fan");
-    ui.weak("of the volume layers, around the ridge");
-    let fans: Vec<Option<u32>> = chosen.iter().map(|&r| document.ridge_fan(r)).collect();
-    let first = fans.iter().flatten().next().copied();
-    let mut on = first.is_some();
-    let mut parts = first.unwrap_or(3);
-    let mut result = Ok(());
-    ui.horizontal(|ui| {
-        let ticked = ui
-            .checkbox(&mut on, "Fan along the ridge")
-            .on_hover_text(
-                "Where the surface folds outwards along the ridge, between two patches \
-                 with volume layers: the layers go straight out of both \
-                 patches, and a fan of so many parts fills the space between them around \
-                 the ridge. Fans that meet at a point must fit: two must have as many \
-                 parts, of three two must, and of four those across from each other. The \
-                 Volume step tells which fans cannot be made.",
-            )
-            .changed();
-        let dragged = ui
-            .add_enabled(
-                on,
-                egui::DragValue::new(&mut parts)
-                    .range(1..=24)
-                    .suffix(" parts"),
-            )
-            .changed();
-        if ticked || (dragged && on) {
-            result = document.set_fans(chosen, on.then_some(parts));
-            *settled = false;
-        }
-    });
-    result
+/// The scale of the colors of the cells, in the lower right corner of the
+/// 3D view.
+fn angle_legend(ui: &mut egui::Ui, view: egui::Rect) {
+    use crate::scene::{GREEN_FROM, angle_srgb};
+    let (width, height, pad) = (190.0, 10.0, 8.0);
+    let font = egui::FontId::proportional(11.5);
+    let text = ui.visuals().text_color();
+    let frame = egui::Rect::from_min_size(
+        egui::pos2(
+            view.right() - 16.0 - width - 2.0 * pad,
+            view.bottom() - 16.0 - height - 2.0 * pad - 32.0,
+        ),
+        egui::vec2(width + 2.0 * pad, height + 2.0 * pad + 32.0),
+    );
+    let bar = egui::Rect::from_min_size(
+        frame.min + egui::vec2(pad, pad + 16.0),
+        egui::vec2(width, height),
+    );
+    let painter = ui.painter().with_clip_rect(view);
+    painter.rect_filled(frame, 4.0, ui.visuals().window_fill.gamma_multiply(0.85));
+    painter.text(
+        frame.min + egui::vec2(pad, pad - 2.0),
+        egui::Align2::LEFT_TOP,
+        "Smallest angle of a cell",
+        font.clone(),
+        text,
+    );
+    // The bar, a slice for every degree.
+    let slices = GREEN_FROM as usize;
+    for k in 0..slices {
+        let at = |k: usize| bar.left() + width * k as f32 / slices as f32;
+        let [r, g, b] = angle_srgb(k as f32 + 0.5).map(|c| (255.0 * c).round() as u8);
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(at(k), bar.top()),
+                egui::pos2(at(k + 1) + 0.5, bar.bottom()),
+            ),
+            0.0,
+            egui::Color32::from_rgb(r, g, b),
+        );
+    }
+    for (degrees, label, align) in [
+        (0.0, "0°", egui::Align2::LEFT_TOP),
+        (30.0, "30°", egui::Align2::CENTER_TOP),
+        (GREEN_FROM, "70° and more", egui::Align2::RIGHT_TOP),
+    ] {
+        let x = bar.left() + width * degrees / GREEN_FROM;
+        painter.text(
+            egui::pos2(x, bar.bottom() + 3.0),
+            align,
+            label,
+            font.clone(),
+            text,
+        );
+    }
+    ui.interact(
+        frame,
+        egui::Id::unique("angle legend"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(
+        "The color of a cell tells its smallest angle: for a tetrahedron, the smallest \
+             dihedral angle; for a pyramid, the smallest angle between its faces; for a \
+             prism or a hexahedron of the layers, the angle whose sine is its scaled \
+             Jacobian.",
+    );
 }
 
 /// The layers along the selected ridges (theory: layers 5.1): a patch
@@ -7811,6 +8365,101 @@ mod tests {
             picked == [ours.clone(), None] || picked == [None, ours],
             "{picked:?}"
         );
+    }
+
+    // The fans along ridges were set in a table that named the ridges by
+    // their numbers alone, which the view did not show. The ridges that
+    // could have a fan are drawn in the view, and a click on one, there
+    // where it is drawn, selects it, before the patch under it; with its
+    // fan set, it is the same ridge, drawn as one that has a fan.
+    #[test]
+    fn a_ridge_that_could_have_a_fan_is_picked_where_it_is_drawn() {
+        let mut doc = sample();
+        doc.detect();
+        doc.set_segment_size(0.25);
+        doc.surface_max_size = 0.25;
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        doc.set_patch_layers(&all, Some(setting)).unwrap();
+        doc.end_drag();
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while !doc.poll_layers() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rows = ridges_for_fans(&doc);
+        let row = rows
+            .iter()
+            .find(|row| row.offered.is_some())
+            .expect("a ridge that folds outwards between patches with layers");
+        assert!(row.parts.is_none());
+        let (ridge, id) = (row.ridge, row.id);
+        // Seen from outside, with the pointer on a point in its middle.
+        let points = &doc.graph.ridges[ridge].points;
+        let at = glam::DVec3::from(doc.mesh().points[points[points.len() / 2] as usize]);
+        let d = (at - doc.scene.origin).normalize().as_vec3();
+        let mut camera = Camera::fit_to(doc.scene.radius, doc.scene.origin, at, 0.3);
+        camera.distance = 0.3;
+        camera.yaw = d.y.atan2(d.x);
+        camera.pitch = d.z.asin().clamp(-1.5, 1.5);
+        let size = Vec2::new(800.0, 600.0);
+        let pointer = Pointer {
+            camera: &camera,
+            scene: &doc.scene,
+            position: 0.5 * size,
+            view_size: size,
+            cuts: &[],
+            hidden: &[],
+        };
+        assert_eq!(fan_ridge_under(&doc, &pointer, &rows), Some(ridge));
+        assert!(fan_about(row).contains("would fit"), "{}", fan_about(row));
+        // Away from the ridges, nothing of them is picked.
+        let away = Pointer {
+            position: Vec2::new(5.0, 5.0),
+            ..pointer
+        };
+        assert_eq!(fan_ridge_under(&doc, &away, &rows), None);
+        // With its fan set, it is the ridge that is picked still.
+        doc.set_fans(&[ridge], Some(2)).unwrap();
+        let rows = ridges_for_fans(&doc);
+        let row = rows.iter().find(|row| row.id == id).expect("with its fan");
+        assert_eq!(row.parts, Some(2));
+        assert_eq!(FanLook::of(row, None, &BTreeSet::new()), FanLook::Fan);
+        assert_eq!(
+            FanLook::of(row, None, &BTreeSet::from([id])),
+            FanLook::Selected
+        );
+        let pointer = Pointer {
+            camera: &camera,
+            scene: &doc.scene,
+            position: 0.5 * size,
+            view_size: size,
+            cuts: &[],
+            hidden: &[],
+        };
+        assert_eq!(fan_ridge_under(&doc, &pointer, &rows), Some(ridge));
+    }
+
+    // The tag of a fan stands halfway along its ridge, on the surface:
+    // along a straight ridge, in the middle of it, whatever its points.
+    #[test]
+    fn the_tag_of_a_fan_is_halfway_along_its_ridge() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/cases/cube.stl");
+        let mut doc = Document::open(Path::new(path)).unwrap();
+        doc.detect();
+        let at = |p: u32| glam::DVec3::from(doc.mesh().points[p as usize]);
+        for ridge in 0..doc.graph.ridges.len() {
+            let points = &doc.graph.ridges[ridge].points;
+            let (first, last) = (at(points[0]), at(*points.last().unwrap()));
+            let middle = ridge_middle(&doc, ridge);
+            assert!(middle.distance(0.5 * (first + last)) < 1e-12, "{middle}");
+        }
     }
 
     // A box or sphere added around the parts is not selected: selected, it

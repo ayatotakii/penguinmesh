@@ -161,6 +161,9 @@ impl Batch {
 
 pub struct Renderer {
     surface_pipeline: wgpu::RenderPipeline,
+    /// The faces of patches, drawn a little nearer than they are, so that
+    /// a cell face that lies on one does not flicker through it.
+    faces_pipeline: wgpu::RenderPipeline,
     /// See-through surfaces: blended over what is behind, without hiding
     /// what is drawn after them.
     transparent_pipeline: wgpu::RenderPipeline,
@@ -173,6 +176,9 @@ pub struct Renderer {
     /// words of 32 bits the buffer holds.
     selection: wgpu::Buffer,
     selection_words: u64,
+    /// The cells of the volume mesh and of the layers.
+    cells: Option<Batch>,
+    /// The faces of the patches (of the parts or of the surface mesh).
     surface: Option<Batch>,
     transparent: Option<Batch>,
     ridges: Option<Batch>,
@@ -237,45 +243,49 @@ impl Renderer {
             immediate_size: 0,
         });
 
-        let pipeline =
-            |label, vertex, fragment, buffer: wgpu::VertexBufferLayout, see_through: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some(vertex),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(buffer)],
-                    },
-                    // Both sides of every triangle are drawn: the inside of an
-                    // open or inside-out surface must stay visible.
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(!see_through),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: SAMPLES,
-                        ..Default::default()
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(fragment),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: COLOR_FORMAT,
-                            blend: see_through.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
+        let pipeline = |label,
+                        vertex,
+                        fragment,
+                        buffer: wgpu::VertexBufferLayout,
+                        see_through: bool,
+                        bias: wgpu::DepthBiasState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vertex),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(buffer)],
+                },
+                // Both sides of every triangle are drawn: the inside of an
+                // open or inside-out surface must stay visible.
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(!see_through),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias,
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR_FORMAT,
+                        blend: see_through.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let surface_attributes = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x3, 4 => Float32
@@ -288,12 +298,29 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &surface_attributes,
         };
+        let none = wgpu::DepthBiasState::default();
         let surface_pipeline = pipeline(
             "surface",
             "surface_vs",
             "surface_fs",
             surface_layout(),
             false,
+            none,
+        );
+        // Pulled towards the eye by a few steps of depth, more where the
+        // face is seen at a slant, as polygon offset does.
+        let nearer = wgpu::DepthBiasState {
+            constant: -2,
+            slope_scale: -1.0,
+            clamp: 0.0,
+        };
+        let faces_pipeline = pipeline(
+            "faces of patches",
+            "surface_vs",
+            "surface_fs",
+            surface_layout(),
+            false,
+            nearer,
         );
         let transparent_pipeline = pipeline(
             "see-through surface",
@@ -301,6 +328,7 @@ impl Renderer {
             "surface_fs",
             surface_layout(),
             true,
+            none,
         );
         let line_pipeline = pipeline(
             "lines",
@@ -312,6 +340,7 @@ impl Renderer {
                 attributes: &line_attributes,
             },
             false,
+            none,
         );
         let point_pipeline = pipeline(
             "points",
@@ -323,10 +352,12 @@ impl Renderer {
                 attributes: &point_attributes,
             },
             false,
+            none,
         );
 
         Renderer {
             surface_pipeline,
+            faces_pipeline,
             transparent_pipeline,
             line_pipeline,
             point_pipeline,
@@ -335,6 +366,7 @@ impl Renderer {
             bind_group,
             selection,
             selection_words,
+            cells: None,
             surface: None,
             transparent: None,
             ridges: None,
@@ -352,7 +384,15 @@ impl Renderer {
 
     /// Upload a scene, replacing the previous one.
     pub fn set_scene(&mut self, device: &wgpu::Device, scene: &Scene) {
-        self.surface = Batch::new(device, "surface", &scene.surface);
+        // The faces of patches apart from the cells, to draw them nearer.
+        let (faces, cells): (Vec<[SurfaceVertex; 3]>, Vec<[SurfaceVertex; 3]>) = scene
+            .surface
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .partition(|triangle| triangle[0].patch >= 0.0);
+        self.cells = Batch::new(device, "cells", cells.as_flattened());
+        self.surface = Batch::new(device, "surface", faces.as_flattened());
         self.transparent = Batch::new(device, "see-through surface", &scene.transparent);
         self.ridges = Batch::new(device, "ridges", &scene.lines);
         self.corners = Batch::new(device, "corners", &scene.corners);
@@ -474,8 +514,13 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
 
-            if let Some(batch) = &self.surface {
+            if let Some(batch) = &self.cells {
                 pass.set_pipeline(&self.surface_pipeline);
+                pass.set_vertex_buffer(0, batch.buffer.slice(..));
+                pass.draw(0..batch.count, 0..1);
+            }
+            if let Some(batch) = &self.surface {
+                pass.set_pipeline(&self.faces_pipeline);
                 pass.set_vertex_buffer(0, batch.buffer.slice(..));
                 pass.draw(0..batch.count, 0..1);
             }
