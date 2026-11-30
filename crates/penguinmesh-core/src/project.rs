@@ -115,6 +115,14 @@ pub struct SavedView {
     /// axis, from the x axis, and the angle above the xy plane, in degrees.
     pub yaw_deg: f64,
     pub pitch_deg: f64,
+    /// How far the picture is turned about the direction of view, in
+    /// degrees: at 0 the z axis is up.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roll_deg: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

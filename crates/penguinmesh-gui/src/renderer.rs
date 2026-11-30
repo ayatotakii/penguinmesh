@@ -461,7 +461,7 @@ impl Renderer {
         let scale = style.pixels_per_point;
         let globals = Globals {
             view_proj: camera.view_proj(size).to_cols_array_2d(),
-            eye: camera.eye().extend(1.0).to_array(),
+            eye: camera.eye_or_direction().to_array(),
             viewport: [size.x, size.y, camera.near(), 0.0],
             style: [
                 flag(style.triangle_edges),

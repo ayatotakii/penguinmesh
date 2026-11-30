@@ -221,7 +221,7 @@ AI のクライアント ──(A)── pmesh-mcp ──(B)── pmesh-gui
 |---|---|
 | `step` | `geometry`、`ridges`、`surface`、`volume` |
 | `select` | `{ "ridges": [3, 4] }`、`{ "part": 0 }`、`{ "patches": ["0:74"] }`、`{ "fan_ridges": [3] }`、`{}`(選択を外す)。`fan_ridges` は、Volume の工程で扇形を設定するために選ぶ稜線で、Volume の工程で稜線をクリックしたときと同じく、面パッチの選択に代わる。`state` の `selected` にも、`ridges` と別に出る |
-| `view` | `{ "fit": true }`(選んだもの、なければ出ているもの全体を収める。向きは保つ)、`{ "from": [x, y, z] }`(見る先はそのままで、その向きの側から見る)、`{ "eye": [x, y, z], "target": [x, y, z] }`(見る位置と見る先)。`fit` は `from` と併せて書ける |
+| `view` | `{ "fit": true }`(選んだもの、なければ出ているもの全体を収める。向きは保つ)、`{ "from": [x, y, z] }`(見る先はそのままで、その向きの側から見る)、`{ "eye": [x, y, z], "target": [x, y, z] }`(見る位置と見る先)。`fit` は `from` と併せて書ける。画面の上は z 軸の向きになる。`{ "up": [x, y, z] }` を足すか、それだけを書くと、その向きを上にする。画面の上の向きは `state` の `view` の `up` に、透視投影(`perspective`)か平行投影(`orthographic`)かは `projection` に出る |
 | `display` | `{ "triangle_edges": false, "surface_mesh": true, … }`。名前は、`state` の `display` に出るものである。`fewer_layers` は、稜線に沿う層が設定より少なくなった場所の印である(Surface の Result の下の Show と同じ。入れると、表面メッシュを出し、視点をその場所へ向ける) |
 | `surface_mesh_patches` | `{ "patches": ["0:74"], "shown": false }`。表面メッシュの中の、面パッチごとの目。隠してある部品の面パッチを出すと、その部品も出る(アウトライナーの目と同じ) |
 | `layers` | `{ "part": 0, "shown": true, "cut_open": false }`。その部品の上の、体積メッシュの層の目(`shown`)と、切って見せるか全体を見せるか(`cut_open`)。どちらも省ける。切断面は、その部品の層のものになる(アウトライナーでその層をクリックしたときと同じ) |

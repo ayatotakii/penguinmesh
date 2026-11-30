@@ -4,7 +4,9 @@
 
 struct Globals {
     view_proj: mat4x4<f32>,
-    eye: vec4<f32>,            // xyz: camera position
+    eye: vec4<f32>,            // xyz: camera position, w: 1; or, for an
+                               // orthographic view, the direction
+                               // towards the camera, w: 0
     viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
     style: vec4<f32>,          // x: draw triangle edges; y: color by patch;
                                // z: patches are selected (see `selected`);
@@ -43,7 +45,7 @@ fn is_selected(patch_id: f32) -> bool {
 // Lines and points lie exactly on the surface. Pulling them slightly towards
 // the camera keeps them from flickering against it.
 fn towards_eye(p: vec3<f32>, amount: f32) -> vec3<f32> {
-    return p + (g.eye.xyz - p) * amount;
+    return p + (g.eye.xyz - p * g.eye.w) * amount;
 }
 
 // Whether a position lies on the side of a plane of `g.cuts` that is not
@@ -98,7 +100,7 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     }
     // Headlight: the light sits at the camera, so nothing visible is unlit.
     let n = normalize(in.normal);
-    let v = normalize(g.eye.xyz - in.world);
+    let v = normalize(g.eye.xyz - in.world * g.eye.w);
     let diffuse = abs(dot(n, v));
 
     // Color by patch switches the colors of the faces of patches only: a

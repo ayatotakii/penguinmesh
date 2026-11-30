@@ -48,6 +48,7 @@ use crate::pick::{
 };
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
+use crate::settings::Settings;
 use crate::stroke::{PointOrEdge, Stroke, addition};
 use crate::words::{count, number, numbered};
 
@@ -398,6 +399,14 @@ pub struct App {
     /// Debug: write the window to this file once it has settled, then quit.
     capture: Option<Capture>,
     frames: u32,
+    /// What is kept for the user, whatever project is open.
+    settings: Settings,
+    /// The axis in the corner of the view that was clicked last, and where
+    /// the pointer was, as long as it stays there.
+    axis_clicked: Option<(usize, egui::Pos2)>,
+    /// The view on its way to another direction: how it looked, how it is
+    /// to look, and the time it set out.
+    turning: Option<(Camera, Camera, f64)>,
     /// Debug: what the pointer is made to do before the picture of the
     /// window is taken, one event for every frame, the next one first at
     /// the end.
@@ -486,6 +495,9 @@ impl App {
                 done: Arc::default(),
             }),
             frames: 0,
+            settings: Settings::default(),
+            axis_clicked: None,
+            turning: None,
             pointer_script: Vec::new(),
         };
         if opened.is_none() {
@@ -544,6 +556,7 @@ impl App {
     /// Show a document that was opened from `path`.
     fn adopt(&mut self, path: &Path, mut document: Document) {
         document.journal = self.journal.clone();
+        self.turning = None;
         self.camera = document.scene.fitted_camera();
         // A project that was saved with a view opens with that view.
         if let Some(view) = document.view
@@ -553,7 +566,12 @@ impl App {
             self.camera.target = glam::DVec3::from(view.target);
             self.camera.distance = view.distance as f32;
             self.camera.yaw = (view.yaw_deg as f32).to_radians();
-            self.camera.pitch = (view.pitch_deg as f32).to_radians().clamp(-1.55, 1.55);
+            let top = std::f32::consts::FRAC_PI_2;
+            self.camera.pitch = (view.pitch_deg as f32).to_radians().clamp(-top, top);
+            // The turntable has z up.
+            if self.settings.trackball {
+                self.camera.roll = (view.roll_deg as f32).to_radians();
+            }
         }
         self.message = format!(
             "Opened {}: {}, {}",
@@ -742,6 +760,7 @@ impl App {
                 distance: f64::from(self.camera.distance),
                 yaw_deg: f64::from(self.camera.yaw.to_degrees()),
                 pitch_deg: f64::from(self.camera.pitch.to_degrees()),
+                roll_deg: f64::from(self.camera.roll.to_degrees()),
             });
             self.message = match document.save(&path) {
                 Ok(()) => format!("Saved {}", file_name(&path)),
@@ -1062,6 +1081,13 @@ impl App {
         }
     }
 
+    /// Start with the settings of the user, and keep them when they are
+    /// changed.
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+
     /// For pictures of the window: start with the knife of the Geometry
     /// step in hand, for a line along the axis named, or a free one; with
     /// `-through` after it, for a line cut through the part.
@@ -1173,7 +1199,7 @@ impl App {
         let Some(document) = &self.document else {
             return;
         };
-        let (yaw, pitch) = (self.camera.yaw, self.camera.pitch);
+        let before = self.camera;
         // The layers of a part, if they are what is selected.
         let layers = self
             .layers_chosen()
@@ -1211,8 +1237,7 @@ impl App {
             }
             None => document.scene.fitted_camera(),
         };
-        self.camera.yaw = yaw;
-        self.camera.pitch = pitch;
+        self.camera.turn_as(&before);
     }
 
     /// The points of the assembled surface under what the 3D view draws:
@@ -1305,6 +1330,36 @@ impl App {
             Mode::Surface => (surface, false),
             Mode::Volume => (surface, volume),
         };
+    }
+
+    /// The View menu: how a drag turns the view, and how it sees, kept for
+    /// the user.
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        let before = self.settings.clone();
+        ui.menu_button("Rotation", |ui| {
+            let trackball = &mut self.settings.trackball;
+            ui.radio_value(trackball, false, "Turntable")
+                .on_hover_text("The view turns round z, which stays up.");
+            ui.radio_value(trackball, true, "Trackball").on_hover_text(
+                "The view turns any way, and rolls where it is dragged near the edge.",
+            );
+        });
+        ui.menu_button("Projection", |ui| {
+            let orthographic = &mut self.settings.orthographic;
+            ui.radio_value(orthographic, false, "Perspective")
+                .on_hover_text("What is farther away is smaller.");
+            ui.radio_value(orthographic, true, "Orthographic")
+                .on_hover_text("What is farther away is as large: parallel lines stay parallel.");
+        });
+        if self.settings != before {
+            ui.close();
+            if !self.settings.trackball {
+                self.camera.roll = 0.0;
+            }
+            if let Err(e) = self.settings.save() {
+                self.message = self.messages.fail("Could not keep the settings", e);
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -1424,6 +1479,7 @@ impl App {
                     self.open(&path);
                 }
             });
+            ui.menu_button("View", |ui| self.view_menu(ui));
             ui.separator();
 
             ui.add_enabled_ui(has_document, |ui| {
@@ -4380,6 +4436,7 @@ impl App {
             }
             Seen::VolumeMesh => self.show_volume = true,
         }
+        self.turning = None;
         self.camera = camera;
         self.marked = Some(places);
     }
@@ -4479,6 +4536,19 @@ impl App {
         if let Some(document) = &self.document {
             self.camera.scene_radius = document.view_radius();
             self.camera.origin = document.scene.origin;
+        }
+        self.camera.orthographic = self.settings.orthographic;
+        // On the way to another direction: a quarter of a second, slow at
+        // both ends.
+        if let Some((from, to, since)) = self.turning {
+            let part = ((ui.input(|i| i.time) - since) / 0.25).clamp(0.0, 1.0) as f32;
+            self.camera
+                .turn_towards(&from, &to, part * part * (3.0 - 2.0 * part));
+            if part < 1.0 {
+                ui.ctx().request_repaint();
+            } else {
+                self.turning = None;
+            }
         }
         let rect = ui.available_rect_before_wrap();
         self.view_rect = Some(rect);
@@ -4589,7 +4659,14 @@ impl App {
         let left_turns =
             response.dragged_by(egui::PointerButton::Primary) && ctrl && self.box_start.is_none();
         if response.dragged_by(egui::PointerButton::Secondary) || left_turns {
-            self.camera.orbit(drag);
+            self.turning = None;
+            match response.interact_pointer_pos() {
+                Some(now) if self.settings.trackball => {
+                    let now = in_view(now);
+                    self.camera.roll_ball(now - drag, now, view_size);
+                }
+                _ => self.camera.orbit(drag),
+            }
         }
         if response.dragged_by(egui::PointerButton::Middle) {
             self.camera.pan(drag, view_size.y);
@@ -5214,10 +5291,9 @@ impl App {
             }
             let occluders = Sight::of(&mut self.sight, document, parts_shown);
             if let Some(tags) = &self.fan_tags {
-                let eye = document.scene.origin + self.camera.eye().as_dvec3();
                 let painter = ui.painter_at(rect);
                 for (&(id, parts), &at) in tags.fans.iter().zip(&tags.middles) {
-                    if !occluders.sees(eye, at) {
+                    if !occluders.sees(self.camera.line_of_sight(at), at) {
                         continue;
                     }
                     let local = document.scene.to_local(at.to_array());
@@ -5248,7 +5324,6 @@ impl App {
                 shown.extend(document.linked_ridges(ridge));
             }
             let occluders = Sight::of(&mut self.sight, document, parts_shown);
-            let eye = document.scene.origin + self.camera.eye().as_dvec3();
             let on_screen = |point: glam::DVec3| {
                 let local = document.scene.to_local(point.to_array());
                 let (pixel, _) = self.camera.project(local, view_size)?;
@@ -5257,7 +5332,7 @@ impl App {
             let mut tags = Vec::new();
             for ridge in shown {
                 let (middle, [a, b]) = ridge_middle_along(document, ridge);
-                if !occluders.sees(eye, middle) {
+                if !occluders.sees(self.camera.line_of_sight(middle), middle) {
                     continue;
                 }
                 let Some(at) = on_screen(middle).filter(|&at| rect.contains(at)) else {
@@ -5314,6 +5389,8 @@ impl App {
         }
 
         // The axes of the model, in the corner: which way x, y and z point.
+        // A click on the disc of one looks from its side, another from the
+        // other side.
         {
             let center = egui::pos2(rect.left() + 46.0, rect.bottom() - 46.0);
             let length = 30.0;
@@ -5330,17 +5407,67 @@ impl App {
                 .collect();
             // The one pointing away is drawn first, so that the others lie over it.
             axes.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
-            let painter = ui.painter();
+            const DISC: f32 = 8.5;
+            let tip_of =
+                |on_screen: glam::Vec3| center + egui::vec2(on_screen.x, -on_screen.y) * length;
+            for &(axis, on_screen) in &axes {
+                let line = [center, tip_of(on_screen)];
+                (ui.painter()).line_segment(line, egui::Stroke::new(2.0, colors[axis]));
+            }
+            // The view turns under the pointer: a click where the last one
+            // was is for the axis of that one again.
+            let pointer = ui.input(|i| i.pointer.latest_pos());
+            self.axis_clicked = (self.axis_clicked)
+                .filter(|(_, at)| pointer.is_some_and(|now| now.distance(*at) < 4.0));
+            let mut clicked = None;
             for (axis, on_screen) in axes {
-                let tip = center + egui::vec2(on_screen.x, -on_screen.y) * length;
-                painter.line_segment([center, tip], egui::Stroke::new(2.0, colors[axis]));
+                let tip = tip_of(on_screen);
+                let disc = ui
+                    .interact(
+                        egui::Rect::from_center_size(tip, egui::Vec2::splat(2.0 * DISC)),
+                        egui::Id::unique(("axis", axis)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Look along the axis; again: from the other side.");
+                if disc.clicked() {
+                    clicked = Some(axis);
+                }
+                let lit = match self.axis_clicked {
+                    Some((again, _)) => again == axis,
+                    None => disc.hovered(),
+                };
+                let painter = ui.painter();
+                painter.circle_filled(tip, DISC, colors[axis]);
+                if lit {
+                    let ring = egui::Stroke::new(1.5, egui::Color32::WHITE);
+                    painter.circle_stroke(tip, DISC, ring);
+                }
                 painter.text(
-                    center + egui::vec2(on_screen.x, -on_screen.y) * (length + 9.0),
+                    tip,
                     egui::Align2::CENTER_CENTER,
                     ["x", "y", "z"][axis],
-                    egui::FontId::proportional(13.0),
-                    colors[axis],
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_gray(20),
                 );
+            }
+            if let Some((axis, at)) = self.axis_clicked {
+                let here = egui::Rect::from_center_size(at, egui::Vec2::splat(2.0 * DISC));
+                let again = egui::Id::unique("the axis again");
+                if ui.interact(here, again, egui::Sense::click()).clicked() {
+                    clicked = Some(axis);
+                }
+            }
+            if let Some(axis) = clicked {
+                // A click on the way counts from where the view was going.
+                let from = self.camera;
+                if let Some((_, to, _)) = self.turning.take() {
+                    self.camera.turn_as(&to);
+                }
+                self.camera.look_along(axis);
+                let now = ui.input(|i| i.time);
+                self.turning = Some((from, self.camera, now));
+                self.camera.turn_as(&from);
+                self.axis_clicked = pointer.map(|at| (axis, at));
             }
         }
 
@@ -6736,8 +6863,7 @@ fn turned_to(camera: &Camera, scene: &crate::scene::Scene, places: &[[f64; 3]]) 
         scene.origin + (0.5 * (low + high)).as_dvec3(),
         radius,
     );
-    turned.yaw = camera.yaw;
-    turned.pitch = camera.pitch;
+    turned.turn_as(camera);
     turned
 }
 
@@ -6845,9 +6971,9 @@ fn layers_under(
     let surface = (on_surface && pickable)
         .then(|| pick_distance(document.mesh(), pointer))
         .flatten();
-    let ray = pointer.camera.ray(pointer.position, pointer.view_size);
+    let (from, ray) = pointer.camera.ray(pointer.position, pointer.view_size);
     document
-        .pick_layers(pointer.camera.eye(), ray, on_surface)
+        .pick_layers(from, ray, on_surface)
         .filter(|&(_, along)| surface.is_none_or(|s| f64::from(along) < s))
         .map(|(name, _)| name.to_string())
 }

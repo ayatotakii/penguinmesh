@@ -430,7 +430,12 @@ impl App {
                 "fan_ridges": fan_ridges,
             },
             "display": self.display(),
-            "view": { "eye": eye.to_array(), "target": self.camera.target.to_array() },
+            "view": {
+                "eye": eye.to_array(),
+                "target": self.camera.target.to_array(),
+                "up": self.camera.up().to_array(),
+                "projection": if self.camera.orthographic { "orthographic" } else { "perspective" },
+            },
             "status": self.message,
             "messages": messages,
             "clip": self.clip_told(document),
@@ -602,13 +607,18 @@ impl App {
                 if direction == DVec3::ZERO {
                     return Err("the view needs a direction to look from".into());
                 }
-                // The camera turns about the z axis and tilts; straight
-                // up or down, it keeps the turn it has.
-                let most = 89f64.to_radians();
-                self.camera.pitch = direction.z.asin().clamp(-most, most) as f32;
-                if direction.x.hypot(direction.y) > 1e-9 {
-                    self.camera.yaw = direction.y.atan2(direction.x) as f32;
-                }
+                // Level, with the z axis up, unless something else is to be
+                // up; straight above or below, it keeps the turn it has.
+                let up = match view.get("up") {
+                    Some(up) => three(up, "up")?,
+                    None => DVec3::ZERO,
+                };
+                self.turning = None;
+                self.camera.look_from(direction.as_vec3(), up.as_vec3());
+            } else if let Some(up) = view.get("up") {
+                self.turning = None;
+                let direction = self.camera.eye() - self.camera.look();
+                self.camera.look_from(direction, three(up, "up")?.as_vec3());
             }
         }
         Ok(self.state()["window"].clone())
@@ -900,8 +910,11 @@ impl App {
         }
         if self.document.is_some() {
             let eye = self.camera.origin + self.camera.eye().as_dvec3();
-            told["camera"] =
-                json!({ "eye": eye.to_array(), "target": self.camera.target.to_array() });
+            told["camera"] = json!({
+                "eye": eye.to_array(),
+                "target": self.camera.target.to_array(),
+                "up": self.camera.up().to_array(),
+            });
         }
         Ok(told)
     }
@@ -1315,6 +1328,29 @@ mod tests {
             app.show(&json!({ "clip": { "normal": [0, 0, 0] } }))
                 .is_err()
         );
+    }
+
+    // 4.5: the view is level unless something else is to be up, which
+    // `state` tells.
+    #[test]
+    fn the_view_is_set_with_a_direction_up() {
+        let mut app = window_on("../../tests/cases/cube.stl");
+        let up = |window: &Value| three(&window["view"]["up"], "up").unwrap();
+        let window = app.show(&json!({ "view": { "from": [1, 0, 0] } })).unwrap();
+        assert!((up(&window) - DVec3::Z).length() < 1e-6);
+        let window = app
+            .show(&json!({ "view": { "from": [0, 0, 1], "up": [0, 1, 0] } }))
+            .unwrap();
+        assert!((up(&window) - DVec3::Y).length() < 1e-6);
+        let eye = three(&window["view"]["eye"], "eye").unwrap();
+        let target = three(&window["view"]["target"], "target").unwrap();
+        assert!(((eye - target).normalize() - DVec3::Z).length() < 1e-6);
+        // Alone, `up` leaves where it looks from.
+        let window = app.show(&json!({ "view": { "up": [1, 1, 0] } })).unwrap();
+        assert!((up(&window) - DVec3::new(1.0, 1.0, 0.0).normalize()).length() < 1e-6);
+        let same = three(&window["view"]["eye"], "eye").unwrap();
+        assert!((same - eye).length() < 1e-5);
+        assert!(app.show(&json!({ "view": { "up": [1, 1] } })).is_err());
     }
 
     // 4.4: several pixels asked for at once are answered as each is

@@ -169,10 +169,12 @@ fn table() -> Vec<(&'static str, &'static str, &'static str, Value, bool)> {
                                         {\"from\": [x, y, z]} looks from that direction at what \
                                         it looks at now; {\"eye\": [x, y, z], \"target\": [x, y, \
                                         z]} puts the camera there. `fit` may be given with \
-                                        `from`.",
+                                        `from`. The z axis is up, or the direction `up` if it \
+                                        is given, with any of these or alone.",
                         "properties": {
                             "fit": { "type": "boolean" },
                             "from": { "type": "array", "items": { "type": "number" } },
+                            "up": { "type": "array", "items": { "type": "number" } },
                             "eye": { "type": "array", "items": { "type": "number" } },
                             "target": { "type": "array", "items": { "type": "number" } },
                         },

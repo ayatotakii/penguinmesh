@@ -5351,6 +5351,7 @@ mod tests {
             distance: 3.0,
             yaw_deg: -40.0,
             pitch_deg: 15.0,
+            roll_deg: 70.0,
         });
         doc.volume_max_size = Some(0.4);
         doc.volume_growth = 0.1;

@@ -16,6 +16,7 @@ mod pick;
 mod renderer;
 mod replay;
 mod scene;
+mod settings;
 mod stroke;
 mod tell;
 mod words;
@@ -31,6 +32,7 @@ use crate::app::{App, Mode};
 use crate::document::Document;
 use crate::journal::Journal;
 use crate::renderer::ViewStyle;
+use crate::settings::Settings;
 
 #[derive(Parser)]
 #[command(name = "pmesh-gui", version, about = "PenguinMesh graphical interface")]
@@ -260,6 +262,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
+    // A picture of the window is the same for everyone.
+    let settings = match args.capture_window {
+        Some(_) => Settings::default(),
+        None => Settings::load(),
+    };
     eframe::run_native(
         "PenguinMesh",
         options,
@@ -278,7 +285,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .with_wheels(&wheels)
                 .with_view_cuts(&args.view_cut)
                 .with_knife(args.knife.as_deref())
-                .with_ai(args.mcp),
+                .with_ai(args.mcp)
+                .with_settings(settings),
             ))
         }),
     )?;

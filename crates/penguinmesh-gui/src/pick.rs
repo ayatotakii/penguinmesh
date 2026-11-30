@@ -10,7 +10,7 @@ use penguinmesh_core::knife::Cut;
 use penguinmesh_core::ridge::{Edge, RidgeGraph};
 use penguinmesh_core::score::Place;
 
-use crate::camera::Camera;
+use crate::camera::{Camera, LineOfSight};
 use crate::scene::Scene;
 use crate::stroke::PointOrEdge;
 
@@ -53,13 +53,20 @@ impl Pointer<'_> {
 
     /// Whether nothing of the surface lies between the camera and `point`.
     fn sees(&self, mesh: &TriMesh, point: DVec3) -> bool {
-        let eye = self.scene.origin + self.camera.eye().as_dvec3();
-        let distance = eye.distance(point);
-        let direction = (point - eye) / distance;
+        let sight = self.camera.line_of_sight(point);
+        let distance = sight.from.distance(point);
+        let direction = (point - sight.from) / distance;
         // The point lies on the surface, so the ray reaches the surface there
         // at the latest; anything clearly nearer hides it.
-        nearest_hit(mesh, self.scene, self.hidden, eye, direction)
-            .is_none_or(|hit| hit > distance * (1.0 - 2e-3))
+        nearest_hit(mesh, self.scene, self.hidden, sight.from, direction)
+            .is_none_or(|hit| hit > distance - sight.slack)
+    }
+
+    /// The line of sight under the pointer, in the coordinates of the
+    /// model: where it starts, and its direction.
+    fn ray(&self) -> (DVec3, DVec3) {
+        let (from, direction) = self.camera.ray(self.position, self.view_size);
+        (self.scene.origin + from.as_dvec3(), direction.as_dvec3())
     }
 }
 
@@ -265,9 +272,7 @@ pub fn pick_patches_in_rect(
                 if u < 0.0 || v < 0.0 || w < 0.0 {
                     continue;
                 }
-                // The distance in front of the camera: its reciprocal
-                // varies linearly over the view.
-                let distance = 1.0 / (u / wa + v / wb + w / wc);
+                let distance = (pointer.camera).depth_between([wa, wb, wc], [u, v, w]);
                 let at = row * columns + column;
                 if distance < depth[at] {
                     depth[at] = distance;
@@ -341,11 +346,7 @@ fn nearest_hit(
 
 /// The triangle of a shown part under the pointer, the nearest to the eye.
 pub fn pick_triangle(mesh: &TriMesh, pointer: &Pointer) -> Option<usize> {
-    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
-    let direction = pointer
-        .camera
-        .ray(pointer.position, pointer.view_size)
-        .as_dvec3();
+    let (eye, direction) = pointer.ray();
     first_hit(mesh, eye, direction, pointer.cuts, |t| {
         pointer.opacity(mesh, t) > 0.0
     })
@@ -362,11 +363,7 @@ pub fn pick_place(
     pointer: &Pointer,
     snap: bool,
 ) -> Option<(usize, Place, [f64; 3])> {
-    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
-    let direction = pointer
-        .camera
-        .ray(pointer.position, pointer.view_size)
-        .as_dvec3();
+    let (eye, direction) = pointer.ray();
     let (distance, t) = first_hit(mesh, eye, direction, pointer.cuts, |t| {
         pointer.opacity(mesh, t) > 0.0
     })?;
@@ -412,11 +409,7 @@ pub fn pick_place(
 /// How far from the eye the surface of a shown part lies under the
 /// pointer, if one does.
 pub fn pick_distance(mesh: &TriMesh, pointer: &Pointer) -> Option<f64> {
-    let eye = pointer.scene.origin + pointer.camera.eye().as_dvec3();
-    let direction = pointer
-        .camera
-        .ray(pointer.position, pointer.view_size)
-        .as_dvec3();
+    let (eye, direction) = pointer.ray();
     first_hit(mesh, eye, direction, pointer.cuts, |t| {
         pointer.opacity(mesh, t) > 0.0
     })
@@ -494,17 +487,18 @@ impl Occluders {
         }
     }
 
-    /// Whether `point`, on the surface, is seen from `eye`, both in the
-    /// coordinates of the model: nothing of the surface that is drawn lies
-    /// clearly nearer on the way, as a click finds it.
-    pub fn sees(&self, eye: DVec3, point: DVec3) -> bool {
+    /// Whether `point`, on the surface, is seen by this line of sight:
+    /// nothing of the surface that is drawn lies clearly nearer on the way,
+    /// as a click finds it.
+    pub fn sees(&self, sight: LineOfSight, point: DVec3) -> bool {
+        let eye = sight.from;
         let distance = eye.distance(point);
         if distance == 0.0 {
             return true;
         }
         let direction = (point - eye) / distance;
         // Anything clearly nearer than the point hides it.
-        let reach = distance * (1.0 - 2e-3);
+        let reach = distance - sight.slack;
         let crosses = |min: [f64; 3], max: [f64; 3]| {
             // The part of the ray in the box, by its three slabs.
             let (mut near, mut far) = (0.0f64, reach);
@@ -566,10 +560,15 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::seen(false)
+        }
+
+        fn seen(orthographic: bool) -> Self {
             let mesh = cube();
             let graph = extract_ridges(&mesh, &RidgeOptions::default());
             let scene = Scene::new(&mesh, &graph, Vec::new());
-            let camera = Camera::fit(scene.radius);
+            let mut camera = Camera::fit(scene.radius);
+            camera.orthographic = orthographic;
             Fixture {
                 mesh,
                 graph,
@@ -653,17 +652,50 @@ mod tests {
                 let distance = eye.distance(point);
                 let all = nearest_hit(&f.mesh, &f.scene, &[], eye, (point - eye) / distance)
                     .is_none_or(|hit| hit > distance * (1.0 - 2e-3));
-                assert_eq!(tree.sees(eye, point), all, "{eye} {point}");
+                let sight = LineOfSight {
+                    from: eye,
+                    slack: 2e-3 * distance,
+                };
+                assert_eq!(tree.sees(sight, point), all, "{eye} {point}");
                 seen += usize::from(all);
             }
         }
         // Some faces are seen and some are not.
         assert!(seen > 0 && seen < 40 * points.len());
+        let from_above = LineOfSight {
+            from: DVec3::new(0.5, 0.5, 9.0),
+            slack: 0.02,
+        };
         let glass = Scene::new(&f.mesh, &f.graph, vec![0.3; 8]);
         let tree = Occluders::new(&f.mesh, &glass, &[]);
-        assert!(tree.sees(DVec3::new(0.5, 0.5, 9.0), DVec3::new(0.5, 0.5, 0.0)));
+        assert!(tree.sees(from_above, DVec3::new(0.5, 0.5, 0.0)));
         let tree = Occluders::new(&f.mesh, &f.scene, &[true; 12]);
-        assert!(tree.sees(DVec3::new(0.5, 0.5, 9.0), DVec3::new(0.5, 0.5, 0.0)));
+        assert!(tree.sees(from_above, DVec3::new(0.5, 0.5, 0.0)));
+    }
+
+    // The same is seen along the lines of sight of the camera, in
+    // perspective and orthographically, also where the eye of an
+    // orthographic view would be inside the cube.
+    #[test]
+    fn the_tree_tells_what_the_camera_sees() {
+        for (orthographic, distance) in [(false, 4.0), (true, 4.0), (true, 0.2)] {
+            let mut f = Fixture::seen(orthographic);
+            f.camera.distance = distance;
+            let tree = Occluders::new(&f.mesh, &f.scene, &[]);
+            let mut seen = Vec::new();
+            for t in 0..f.mesh.triangles.len() {
+                let [a, b, c] = f.mesh.corners(t).map(DVec3::from);
+                let point = (a + b + c) / 3.0;
+                let told = tree.sees(f.camera.line_of_sight(point), point);
+                assert_eq!(told, f.pointer_at(point.to_array()).sees(&f.mesh, point));
+                if told {
+                    seen.push(f.graph.triangle_patch[t]);
+                }
+            }
+            // Two triangles of each of the three faces that face it.
+            seen.dedup();
+            assert_eq!(seen.len(), 3, "{orthographic} {distance}");
+        }
     }
 
     // The faces of a patch that is hidden in the surface mesh are not
@@ -671,133 +703,145 @@ mod tests {
     // and a rectangle does not take the patch.
     #[test]
     fn a_patch_that_is_not_drawn_is_not_picked() {
-        let f = Fixture::new();
-        // The face x = 1 is seen from the default view.
-        let middle = [1.0, 0.5, 0.5];
-        let seen = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
-        let patch = f.graph.triangle_patch[seen];
-        assert!(f.mesh.corners(seen).iter().all(|c| c[0] == 1.0));
-        let hidden: Vec<bool> = f.graph.triangle_patch.iter().map(|&p| p == patch).collect();
-        let pointer = Pointer {
-            hidden: &hidden,
-            ..f.pointer_at(middle)
-        };
-        let behind = pick_triangle(&f.mesh, &pointer).expect("the face behind");
-        assert_ne!(f.graph.triangle_patch[behind], patch);
-        assert!(pick_distance(&f.mesh, &pointer) > pick_distance(&f.mesh, &f.pointer_at(middle)));
-        let all = pick_patches_in_rect(&f.mesh, &f.graph, &pointer, Vec2::ZERO, SIZE);
-        assert!(!all.contains(&(patch as usize)), "{all:?}");
-        // The face behind it is seen now.
-        assert!(all.contains(&(f.graph.triangle_patch[behind] as usize)));
+        for orthographic in [false, true] {
+            let f = Fixture::seen(orthographic);
+            // The face x = 1 is seen from the default view.
+            let middle = [1.0, 0.5, 0.5];
+            let seen = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
+            let patch = f.graph.triangle_patch[seen];
+            assert!(f.mesh.corners(seen).iter().all(|c| c[0] == 1.0));
+            let hidden: Vec<bool> = f.graph.triangle_patch.iter().map(|&p| p == patch).collect();
+            let pointer = Pointer {
+                hidden: &hidden,
+                ..f.pointer_at(middle)
+            };
+            let behind = pick_triangle(&f.mesh, &pointer).expect("the face behind");
+            assert_ne!(f.graph.triangle_patch[behind], patch);
+            assert!(
+                pick_distance(&f.mesh, &pointer) > pick_distance(&f.mesh, &f.pointer_at(middle))
+            );
+            let all = pick_patches_in_rect(&f.mesh, &f.graph, &pointer, Vec2::ZERO, SIZE);
+            assert!(!all.contains(&(patch as usize)), "{all:?}");
+            // The face behind it is seen now.
+            assert!(all.contains(&(f.graph.triangle_patch[behind] as usize)));
+        }
     }
 
     #[test]
     fn a_rectangle_picks_the_patches_seen_in_it() {
-        let f = Fixture::new();
-        // The faces of the cube are its six patches. The default view looks
-        // from +x, -y, +z: three faces are seen, three are behind them.
-        let patch_at = |middle: [f64; 3]| {
-            let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).unwrap();
-            f.graph.triangle_patch[t] as usize
-        };
-        let seen: std::collections::BTreeSet<usize> = [
-            patch_at([1.0, 0.5, 0.5]),
-            patch_at([0.5, 0.0, 0.5]),
-            patch_at([0.5, 0.5, 1.0]),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(seen.len(), 3);
-        let whole = pick_patches_in_rect(
-            &f.mesh,
-            &f.graph,
-            &f.pointer_at([0.5, 0.5, 0.5]),
-            Vec2::ZERO,
-            SIZE,
-        );
-        assert_eq!(whole, seen);
-        // A small rectangle about the middle of the top face: that one
-        // only.
-        let top = f.pointer_at([0.5, 0.5, 1.0]).position;
-        let small = pick_patches_in_rect(
-            &f.mesh,
-            &f.graph,
-            &f.pointer_at([0.5, 0.5, 1.0]),
-            top - Vec2::splat(3.0),
-            top + Vec2::splat(3.0),
-        );
-        assert_eq!(
-            small.into_iter().collect::<Vec<_>>(),
-            [patch_at([0.5, 0.5, 1.0])]
-        );
-        // Off the cube, nothing.
-        assert!(
-            pick_patches_in_rect(
+        for orthographic in [false, true] {
+            let f = Fixture::seen(orthographic);
+            // The faces of the cube are its six patches. The default view looks
+            // from +x, -y, +z: three faces are seen, three are behind them.
+            let patch_at = |middle: [f64; 3]| {
+                let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).unwrap();
+                f.graph.triangle_patch[t] as usize
+            };
+            let seen: std::collections::BTreeSet<usize> = [
+                patch_at([1.0, 0.5, 0.5]),
+                patch_at([0.5, 0.0, 0.5]),
+                patch_at([0.5, 0.5, 1.0]),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(seen.len(), 3);
+            let whole = pick_patches_in_rect(
                 &f.mesh,
                 &f.graph,
                 &f.pointer_at([0.5, 0.5, 0.5]),
                 Vec2::ZERO,
-                Vec2::splat(4.0),
-            )
-            .is_empty()
-        );
+                SIZE,
+            );
+            assert_eq!(whole, seen);
+            // A small rectangle about the middle of the top face: that one
+            // only.
+            let top = f.pointer_at([0.5, 0.5, 1.0]).position;
+            let small = pick_patches_in_rect(
+                &f.mesh,
+                &f.graph,
+                &f.pointer_at([0.5, 0.5, 1.0]),
+                top - Vec2::splat(3.0),
+                top + Vec2::splat(3.0),
+            );
+            assert_eq!(
+                small.into_iter().collect::<Vec<_>>(),
+                [patch_at([0.5, 0.5, 1.0])]
+            );
+            // Off the cube, nothing.
+            assert!(
+                pick_patches_in_rect(
+                    &f.mesh,
+                    &f.graph,
+                    &f.pointer_at([0.5, 0.5, 0.5]),
+                    Vec2::ZERO,
+                    Vec2::splat(4.0),
+                )
+                .is_empty()
+            );
+        }
     }
 
     #[test]
     fn the_triangle_under_the_pointer_is_picked_on_the_near_face() {
-        let f = Fixture::new();
-        // The default view looks from +x, -y, +z, so the faces x = 1, y = 0
-        // and z = 1 face the camera. Each face is picked at its middle.
-        for (middle, axis, value) in [
-            ([1.0, 0.5, 0.5], 0, 1.0),
-            ([0.5, 0.0, 0.5], 1, 0.0),
-            ([0.5, 0.5, 1.0], 2, 1.0),
-        ] {
-            let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
-            let corners = f.mesh.corners(t);
-            assert!(
-                corners.iter().all(|c| c[axis] == value),
-                "{middle:?}: {corners:?}"
-            );
+        for orthographic in [false, true] {
+            let f = Fixture::seen(orthographic);
+            // The default view looks from +x, -y, +z, so the faces x = 1, y = 0
+            // and z = 1 face the camera. Each face is picked at its middle.
+            for (middle, axis, value) in [
+                ([1.0, 0.5, 0.5], 0, 1.0),
+                ([0.5, 0.0, 0.5], 1, 0.0),
+                ([0.5, 0.5, 1.0], 2, 1.0),
+            ] {
+                let t = pick_triangle(&f.mesh, &f.pointer_at(middle)).expect("a triangle");
+                let corners = f.mesh.corners(t);
+                assert!(
+                    corners.iter().all(|c| c[axis] == value),
+                    "{middle:?}: {corners:?}"
+                );
+            }
+            // Off the cube, nothing.
+            let mut away = f.pointer_at([1.0, 0.0, 1.0]);
+            away.position = Vec2::new(1.0, 1.0);
+            assert_eq!(pick_triangle(&f.mesh, &away), None);
         }
-        // Off the cube, nothing.
-        let mut away = f.pointer_at([1.0, 0.0, 1.0]);
-        away.position = Vec2::new(1.0, 1.0);
-        assert_eq!(pick_triangle(&f.mesh, &away), None);
     }
 
     // Where the view is cut at a plane, what lies on the side that goes is
     // not under the pointer: the face behind it is.
     #[test]
     fn what_the_view_cuts_away_is_not_picked() {
-        let f = Fixture::new();
-        // The face x = 1 at its middle, with a thin slice at that face cut
-        // away: the ray goes on to the face through which it leaves the
-        // cube.
-        let cuts = [Cut {
-            axis: 0,
-            at: 0.999,
-            keep_above: false,
-        }];
-        let pointer = Pointer {
-            cuts: &cuts,
-            ..f.pointer_at([1.0, 0.5, 0.5])
-        };
-        let t = pick_triangle(&f.mesh, &pointer).expect("a triangle");
-        let corners = f.mesh.corners(t);
-        assert!(corners.iter().any(|c| c[0] < 1.0), "{corners:?}");
-        let whole = pick_distance(&f.mesh, &f.pointer_at([1.0, 0.5, 0.5])).unwrap();
-        assert!(pick_distance(&f.mesh, &pointer).unwrap() > whole);
+        for orthographic in [false, true] {
+            let f = Fixture::seen(orthographic);
+            // The face x = 1 at its middle, with a thin slice at that face cut
+            // away: the ray goes on to the face through which it leaves the
+            // cube.
+            let cuts = [Cut {
+                axis: 0,
+                at: 0.999,
+                keep_above: false,
+            }];
+            let pointer = Pointer {
+                cuts: &cuts,
+                ..f.pointer_at([1.0, 0.5, 0.5])
+            };
+            let t = pick_triangle(&f.mesh, &pointer).expect("a triangle");
+            let corners = f.mesh.corners(t);
+            assert!(corners.iter().any(|c| c[0] < 1.0), "{corners:?}");
+            let whole = pick_distance(&f.mesh, &f.pointer_at([1.0, 0.5, 0.5])).unwrap();
+            assert!(pick_distance(&f.mesh, &pointer).unwrap() > whole);
+        }
     }
 
     #[test]
     fn visible_point_is_picked_and_hidden_point_is_not() {
-        let f = Fixture::new();
-        // The default view looks from +x, -y, +z: point 5 = (1, 0, 1) faces
-        // the camera and point 2 = (0, 1, 0) is behind the cube.
-        let point = |p| nearest_point(&f.mesh, &f.pointer_at(p)).map(|(_, id)| id);
-        assert_eq!(point([1.0, 0.0, 1.0]), Some(5));
-        assert_eq!(point([0.0, 1.0, 0.0]), None);
+        for orthographic in [false, true] {
+            let f = Fixture::seen(orthographic);
+            // The default view looks from +x, -y, +z: point 5 = (1, 0, 1) faces
+            // the camera and point 2 = (0, 1, 0) is behind the cube.
+            let point = |p| nearest_point(&f.mesh, &f.pointer_at(p)).map(|(_, id)| id);
+            assert_eq!(point([1.0, 0.0, 1.0]), Some(5));
+            assert_eq!(point([0.0, 1.0, 0.0]), None);
+        }
     }
 
     #[test]

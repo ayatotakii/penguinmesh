@@ -251,10 +251,7 @@ impl Handle {
         }
         // What lies in front of the camera, a little beyond its near
         // plane.
-        let eye = camera.eye();
-        let forward = (camera.look() - eye).normalize_or_zero();
-        let near = 1.05 * camera.near();
-        let depth = |p: Vec3| (p - eye).dot(forward) - near;
+        let depth = |p: Vec3| camera.in_front(p);
         let mut front: Vec<Vec3> = Vec::new();
         for (k, &p) in outline.iter().enumerate() {
             let q = outline[(k + 1) % outline.len()];
@@ -295,12 +292,12 @@ impl Handle {
                     return None;
                 }
                 let pixel = seen.iter().copied().sum::<Vec2>() / seen.len() as f32;
-                let ray = camera.ray(pixel, view_size);
+                let (from, ray) = camera.ray(pixel, view_size);
                 let across = ray.dot(normal);
                 if across.abs() < 1e-6 {
                     return None;
                 }
-                eye + ray * ((middle - eye).dot(normal) / across)
+                from + ray * ((middle - from).dot(normal) / across)
             }
         };
         let (anchor_at, depth) = camera.project(anchor, view_size)?;
@@ -426,7 +423,6 @@ impl Drag {
         camera: &Camera,
         view_size: Vec2,
     ) -> Option<Drag> {
-        let eye = camera.eye();
         let normal = handle.normal;
         let to_model = |p: Vec3| camera.origin + p.as_dvec3();
         match grip {
@@ -434,23 +430,27 @@ impl Drag {
                 // The ray to the knob meets the sphere twice: the knob is
                 // the nearer of the two where it lies on this side of
                 // the rim that the camera sees.
-                let to_knob = handle.anchor + handle.stem * normal - eye;
-                let rim = (handle.anchor - eye).length_squared() - handle.stem * handle.stem;
+                let to_eye = camera.towards_eye(handle.anchor);
+                let front = if camera.orthographic {
+                    normal.dot(to_eye) >= 0.0
+                } else {
+                    handle.stem <= normal.dot(to_eye)
+                };
                 Some(Drag::Tilt {
                     pivot: handle.anchor,
                     pivot_model: to_model(handle.anchor),
                     radius: handle.stem,
                     hold: pointer - handle.knob_at,
-                    front: to_knob.length_squared() <= rim,
+                    front,
                 })
             }
             Grip::Stem | Grip::Sheet => {
                 // The point of the plane under the pointer; for the stem,
                 // its foot.
-                let ray = camera.ray(pointer, view_size);
+                let (from, ray) = camera.ray(pointer, view_size);
                 let across = ray.dot(normal);
                 let point = if grip == Grip::Sheet && across.abs() > 1e-6 {
-                    eye + ray * ((handle.anchor - eye).dot(normal) / across)
+                    from + ray * ((handle.anchor - from).dot(normal) / across)
                 } else {
                     handle.anchor
                 };
@@ -464,7 +464,7 @@ impl Drag {
                 // to go along it: up then pushes the plane away, down
                 // pulls it nearer.
                 let on_screen = if on_screen.length() * per_pixel < 0.25 {
-                    let away = if normal.dot(eye - point) < 0.0 {
+                    let away = if normal.dot(camera.towards_eye(point)) < 0.0 {
                         1.0
                     } else {
                         -1.0
@@ -503,23 +503,20 @@ impl Drag {
                 hold,
                 front,
             } => {
-                let eye = camera.eye();
-                let ray = camera.ray(pointer - *hold, view_size);
-                let to_eye = eye - *pivot;
-                let b = ray.dot(to_eye);
-                let inside = b * b - (to_eye.length_squared() - radius * radius);
+                let (from, ray) = camera.ray(pointer - *hold, view_size);
+                // From the point the plane turns about to where the ray
+                // passes it most closely.
+                let to_pivot = *pivot - from;
+                let off = ray.dot(to_pivot) * ray - to_pivot;
+                let inside = radius * radius - off.length_squared();
                 // Where the ray meets the sphere, on the side the knob is
                 // on; past its rim, the point of the rim nearest the ray.
-                let along = if inside >= 0.0 {
-                    -b + if *front {
-                        -inside.sqrt()
-                    } else {
-                        inside.sqrt()
-                    }
-                } else {
-                    -b
+                let along = match (inside >= 0.0, front) {
+                    (true, true) => -inside.sqrt(),
+                    (true, false) => inside.sqrt(),
+                    (false, _) => 0.0,
                 };
-                let normal = (eye + along * ray - *pivot)
+                let normal = (off + along * ray)
                     .as_dvec3()
                     .try_normalize()
                     .unwrap_or(DVec3::X);
@@ -601,10 +598,11 @@ mod tests {
 
     /// A camera that looks at the middle of the box from the side: along
     /// y, with x to the right... as the orbit camera has it.
-    fn camera() -> Camera {
+    fn camera(orthographic: bool) -> Camera {
         let mut camera = Camera::fit_to(2.0, DVec3::ZERO, DVec3::new(1.0, 0.5, 0.5), 1.5);
         camera.yaw = -std::f32::consts::FRAC_PI_2;
         camera.pitch = 0.0;
+        camera.orthographic = orthographic;
         camera
     }
 
@@ -627,73 +625,79 @@ mod tests {
 
     #[test]
     fn the_stem_moves_the_plane_along_its_normal() {
-        let (camera, size) = (camera(), Vec2::new(800.0, 600.0));
-        let clip = Clip::across(0, 0.5);
-        let handle = handle_of(clip, &camera, size);
-        // The stem lies along x on the screen, as long as it is made.
-        let along = handle.knob_at - handle.anchor_at;
-        assert!((along.length() - STEM).abs() < 1.0, "{along:?}");
-        assert!(along.y.abs() < 1e-2);
-        assert_eq!(handle.grip_at(handle.knob_at), Some(Grip::Knob));
-        let on_stem = handle.anchor_at + 0.4 * along;
-        assert_eq!(handle.grip_at(on_stem), Some(Grip::Stem));
-        // Dragged as far as the stem is long, the plane goes as far as
-        // the stem is long in the scene.
-        let drag = Drag::start(&handle, Grip::Stem, on_stem, &camera, size).unwrap();
-        let (normal, point) = drag.plane_at(on_stem + along, &camera, size);
-        assert_eq!(normal, DVec3::X);
-        assert!(
-            (point.x - 1.0 - f64::from(handle.stem)).abs() < 2e-3,
-            "{point:?}"
-        );
-        // Back where it was taken hold of, it is where it was.
-        let (_, point) = drag.plane_at(on_stem, &camera, size);
-        assert!((point.x - 1.0).abs() < 1e-6);
+        for orthographic in [false, true] {
+            let (camera, size) = (camera(orthographic), Vec2::new(800.0, 600.0));
+            let clip = Clip::across(0, 0.5);
+            let handle = handle_of(clip, &camera, size);
+            // The stem lies along x on the screen, as long as it is made.
+            let along = handle.knob_at - handle.anchor_at;
+            assert!((along.length() - STEM).abs() < 1.0, "{along:?}");
+            assert!(along.y.abs() < 1e-2);
+            assert_eq!(handle.grip_at(handle.knob_at), Some(Grip::Knob));
+            let on_stem = handle.anchor_at + 0.4 * along;
+            assert_eq!(handle.grip_at(on_stem), Some(Grip::Stem));
+            // Dragged as far as the stem is long, the plane goes as far as
+            // the stem is long in the scene.
+            let drag = Drag::start(&handle, Grip::Stem, on_stem, &camera, size).unwrap();
+            let (normal, point) = drag.plane_at(on_stem + along, &camera, size);
+            assert_eq!(normal, DVec3::X);
+            assert!(
+                (point.x - 1.0 - f64::from(handle.stem)).abs() < 2e-3,
+                "{point:?}"
+            );
+            // Back where it was taken hold of, it is where it was.
+            let (_, point) = drag.plane_at(on_stem, &camera, size);
+            assert!((point.x - 1.0).abs() < 1e-6);
+        }
     }
 
     #[test]
     fn seen_along_the_normal_the_plane_is_pushed_and_pulled() {
-        let (camera, size) = (camera(), Vec2::new(800.0, 600.0));
-        // The camera looks along +y from the side of -y: a normal along
-        // -y points at it.
-        let clip = Clip::through(DVec3::NEG_Y, DVec3::new(1.0, 0.5, 0.5), &BOX);
-        let handle = handle_of(clip, &camera, size);
-        assert!(handle.knob_at.distance(handle.anchor_at) < 2.0);
-        let at = handle.anchor_at + Vec2::new(60.0, 20.0);
-        assert_eq!(handle.grip_at(at), Some(Grip::Sheet));
-        let drag = Drag::start(&handle, Grip::Sheet, at, &camera, size).unwrap();
-        // Up pushes the plane away from the camera: to larger y.
-        let (_, up) = drag.plane_at(at - Vec2::new(0.0, 50.0), &camera, size);
-        let (_, down) = drag.plane_at(at + Vec2::new(0.0, 50.0), &camera, size);
-        assert!(up.y > 0.5 && down.y < 0.5, "{up:?} {down:?}");
+        for orthographic in [false, true] {
+            let (camera, size) = (camera(orthographic), Vec2::new(800.0, 600.0));
+            // The camera looks along +y from the side of -y: a normal along
+            // -y points at it.
+            let clip = Clip::through(DVec3::NEG_Y, DVec3::new(1.0, 0.5, 0.5), &BOX);
+            let handle = handle_of(clip, &camera, size);
+            assert!(handle.knob_at.distance(handle.anchor_at) < 2.0);
+            let at = handle.anchor_at + Vec2::new(60.0, 20.0);
+            assert_eq!(handle.grip_at(at), Some(Grip::Sheet));
+            let drag = Drag::start(&handle, Grip::Sheet, at, &camera, size).unwrap();
+            // Up pushes the plane away from the camera: to larger y.
+            let (_, up) = drag.plane_at(at - Vec2::new(0.0, 50.0), &camera, size);
+            let (_, down) = drag.plane_at(at + Vec2::new(0.0, 50.0), &camera, size);
+            assert!(up.y > 0.5 && down.y < 0.5, "{up:?} {down:?}");
+        }
     }
 
     #[test]
     fn the_knob_tilts_the_plane_about_the_foot_of_the_stem() {
-        let (camera, size) = (camera(), Vec2::new(800.0, 600.0));
-        let handle = handle_of(Clip::across(0, 0.5), &camera, size);
-        let drag = Drag::start(&handle, Grip::Knob, handle.knob_at, &camera, size).unwrap();
-        // Held still, the normal stays.
-        let (normal, pivot) = drag.plane_at(handle.knob_at, &camera, size);
-        assert_eq!(normal, DVec3::X);
-        assert!((pivot - DVec3::new(1.0, 0.5, 0.5)).length() < 1e-6);
-        // Taken straight up above the foot, the normal points up.
-        let up = handle.anchor_at - Vec2::new(0.0, STEM);
-        let (normal, _) = drag.plane_at(up, &camera, size);
-        assert_eq!(normal, DVec3::Z);
-        // Half way round, it lies between the two.
-        let between = handle.anchor_at + Vec2::new(0.6, -0.6) * STEM;
-        let (normal, _) = drag.plane_at(between, &camera, size);
-        assert!(normal.x > 0.5 && normal.z > 0.5, "{normal:?}");
-        // A knob that points at the camera stays on the side of it.
-        let facing = Clip::through(DVec3::new(0.3, -1.0, 0.0), DVec3::new(1.0, 0.5, 0.5), &BOX);
-        let handle = handle_of(facing, &camera, size);
-        let drag = Drag::start(&handle, Grip::Knob, handle.knob_at, &camera, size).unwrap();
-        let (normal, _) = drag.plane_at(handle.knob_at + Vec2::new(10.0, -10.0), &camera, size);
-        assert!(normal.y < -0.5 && normal.z > 0.0, "{normal:?}");
-        // Past the rim of the sphere, it points to where the pointer is.
-        let far = handle.anchor_at + Vec2::new(-400.0, -400.0);
-        let (normal, _) = drag.plane_at(far, &camera, size);
-        assert!(normal.x < -0.5 && normal.z > 0.5, "{normal:?}");
+        for orthographic in [false, true] {
+            let (camera, size) = (camera(orthographic), Vec2::new(800.0, 600.0));
+            let handle = handle_of(Clip::across(0, 0.5), &camera, size);
+            let drag = Drag::start(&handle, Grip::Knob, handle.knob_at, &camera, size).unwrap();
+            // Held still, the normal stays.
+            let (normal, pivot) = drag.plane_at(handle.knob_at, &camera, size);
+            assert_eq!(normal, DVec3::X);
+            assert!((pivot - DVec3::new(1.0, 0.5, 0.5)).length() < 1e-6);
+            // Taken straight up above the foot, the normal points up.
+            let up = handle.anchor_at - Vec2::new(0.0, STEM);
+            let (normal, _) = drag.plane_at(up, &camera, size);
+            assert_eq!(normal, DVec3::Z);
+            // Half way round, it lies between the two.
+            let between = handle.anchor_at + Vec2::new(0.6, -0.6) * STEM;
+            let (normal, _) = drag.plane_at(between, &camera, size);
+            assert!(normal.x > 0.5 && normal.z > 0.5, "{normal:?}");
+            // A knob that points at the camera stays on the side of it.
+            let facing = Clip::through(DVec3::new(0.3, -1.0, 0.0), DVec3::new(1.0, 0.5, 0.5), &BOX);
+            let handle = handle_of(facing, &camera, size);
+            let drag = Drag::start(&handle, Grip::Knob, handle.knob_at, &camera, size).unwrap();
+            let (normal, _) = drag.plane_at(handle.knob_at + Vec2::new(10.0, -10.0), &camera, size);
+            assert!(normal.y < -0.5 && normal.z > 0.0, "{normal:?}");
+            // Past the rim of the sphere, it points to where the pointer is.
+            let far = handle.anchor_at + Vec2::new(-400.0, -400.0);
+            let (normal, _) = drag.plane_at(far, &camera, size);
+            assert!(normal.x < -0.5 && normal.z > 0.5, "{normal:?}");
+        }
     }
 }

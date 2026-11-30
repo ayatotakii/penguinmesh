@@ -121,11 +121,32 @@ impl KnifeTool {
         if let Some(position) = input.pressed {
             self.line = Some(vec![position]);
         }
-        let eye = document.scene.origin + camera.eye().as_dvec3();
+        // In an orthographic view the eye is far away, and a direction to
+        // look in is the way all along from there: only its end is told
+        // well enough by numbers that are rounded.
+        let eye = camera.seen_from();
+        let to = |point: DVec3| {
+            if camera.orthographic {
+                point - eye
+            } else {
+                (point - eye).normalize()
+            }
+        };
         // As far from the eye as the middle of the scene: well in the view.
-        let reach = (document.scene.origin - eye)
+        let middle = (document.scene.origin - eye)
             .length()
             .max(f64::from(document.scene.radius));
+        let reach = if camera.orthographic { 1.0 } else { middle };
+        // A point of the line of sight through a pixel, about there.
+        let under = |document: &Document, pixel: Vec2| {
+            let (from, direction) = camera.ray(pixel, view_size);
+            let far = if camera.orthographic {
+                f64::from(document.scene.radius)
+            } else {
+                middle
+            };
+            document.scene.origin + from.as_dvec3() + direction.as_dvec3() * far
+        };
         let pixel_of = |document: &Document, point: DVec3| {
             let seen = camera.project(document.scene.to_local(point.to_array()), view_size);
             seen.map(|(pixel, _)| pixel)
@@ -138,14 +159,18 @@ impl KnifeTool {
             let start = line[0];
             if let Some(axis) = self.axis {
                 let mut along = DVec3::ZERO;
-                along[axis] = reach;
-                let vanishing =
-                    pixel_of(document, eye + along).or_else(|| pixel_of(document, eye - along));
+                along[axis] = middle.min(1e3 * f64::from(document.scene.radius));
+                // Seen orthographically, they are all parallel.
+                let vanishing = if camera.orthographic {
+                    None
+                } else {
+                    pixel_of(document, eye + along).or_else(|| pixel_of(document, eye - along))
+                };
                 let direction = match vanishing {
                     Some(vanishing) => (vanishing - start).normalize_or_zero(),
                     None => {
-                        let under = eye + camera.ray(start, view_size).as_dvec3() * reach;
-                        let seen = pixel_of(document, under + along * 0.01);
+                        let start_at = under(document, start);
+                        let seen = pixel_of(document, start_at + along * 0.01);
                         seen.map_or(Vec2::ZERO, |to| (to - start).normalize_or_zero())
                     }
                 };
@@ -183,13 +208,10 @@ impl KnifeTool {
                 cuts,
                 hidden: &[],
             };
-            let direction = camera.ray(position, view_size).as_dvec3();
             match pick_place(document.mesh(), &pointer, snap) {
                 // To a point or an edge that the place is taken to.
-                Some((triangle, place, at)) => {
-                    ((DVec3::from(at) - eye).normalize(), Some((triangle, place)))
-                }
-                None => (direction, None),
+                Some((triangle, place, at)) => (to(DVec3::from(at)), Some((triangle, place))),
+                None => (to(under(document, position)), None),
             }
         };
         // The ends of the straight pieces first, then the looks between.
@@ -300,45 +322,48 @@ mod tests {
     // keeps its ridges, and Undo takes the line away.
     #[test]
     fn a_drag_from_beside_a_part_to_beside_it_cuts_a_line() {
-        let mut document = cube();
-        let camera = document.scene.fitted_camera();
-        let before = document.mesh().points.len();
-        let ridges = document.graph.ridges.len();
-        let mut knife = KnifeTool::default();
-        // The corners of the view are beside the cube.
-        let (from, to) = (Vec2::new(5.0, 280.0), Vec2::new(795.0, 330.0));
-        let done = drag(&mut knife, &mut document, &camera, &[from, to], false);
-        let done = done.unwrap().unwrap();
-        assert!(done.contains("Cut a line"), "{done}");
-        assert!(!knife.is_drawing());
-        assert!(document.mesh().points.len() > before);
-        assert_eq!(document.graph.ridges.len(), ridges);
-        // Nearly straight by hand: cut as one straight piece, with points
-        // on edges only. Two faces are seen under the line, each of two
-        // triangles: a point on each of the two edges where the cube
-        // turns away from the eye, on the edge between the faces, and on
-        // the diagonal of each face.
-        assert_eq!(document.mesh().points.len(), before + 5);
-        let mesh = document.mesh();
-        for p in &mesh.points[before..] {
-            let on_edge = p.iter().filter(|&&x| x == 0.0 || x == 1.0).count() >= 2;
-            let on_diagonal = p.iter().any(|&x| x == 0.0 || x == 1.0);
-            assert!(on_edge || on_diagonal, "{p:?} is inside a triangle");
-            // And under the line that was drawn.
-            let seen = camera.project(document.scene.to_local(*p), SIZE).unwrap().0;
-            let along = (to - from).normalize();
-            let off = ((seen - from) - along * (seen - from).dot(along)).length();
-            assert!(off < 1.0, "{p:?} is seen {off} pixels off the line");
+        for orthographic in [false, true] {
+            let mut document = cube();
+            let mut camera = document.scene.fitted_camera();
+            camera.orthographic = orthographic;
+            let before = document.mesh().points.len();
+            let ridges = document.graph.ridges.len();
+            let mut knife = KnifeTool::default();
+            // The corners of the view are beside the cube.
+            let (from, to) = (Vec2::new(5.0, 280.0), Vec2::new(795.0, 330.0));
+            let done = drag(&mut knife, &mut document, &camera, &[from, to], false);
+            let done = done.unwrap().unwrap();
+            assert!(done.contains("Cut a line"), "{done}");
+            assert!(!knife.is_drawing());
+            assert!(document.mesh().points.len() > before);
+            assert_eq!(document.graph.ridges.len(), ridges);
+            // Nearly straight by hand: cut as one straight piece, with points
+            // on edges only. Two faces are seen under the line, each of two
+            // triangles: a point on each of the two edges where the cube
+            // turns away from the eye, on the edge between the faces, and on
+            // the diagonal of each face.
+            assert_eq!(document.mesh().points.len(), before + 5);
+            let mesh = document.mesh();
+            for p in &mesh.points[before..] {
+                let on_edge = p.iter().filter(|&&x| x == 0.0 || x == 1.0).count() >= 2;
+                let on_diagonal = p.iter().any(|&x| x == 0.0 || x == 1.0);
+                assert!(on_edge || on_diagonal, "{p:?} is inside a triangle");
+                // And under the line that was drawn.
+                let seen = camera.project(document.scene.to_local(*p), SIZE).unwrap().0;
+                let along = (to - from).normalize();
+                let off = ((seen - from) - along * (seen - from).dot(along)).length();
+                assert!(off < 1.0, "{p:?} is seen {off} pixels off the line");
+            }
+            document.undo();
+            assert_eq!(document.mesh().points.len(), before);
+            // Beside the cube altogether: nothing is cut, and it is no
+            // failure.
+            let beside = [Vec2::new(5.0, 5.0), Vec2::new(60.0, 20.0)];
+            let done = drag(&mut knife, &mut document, &camera, &beside, false);
+            assert!(done.is_none());
+            assert_eq!(document.mesh().points.len(), before);
+            assert!(!knife.is_drawing());
         }
-        document.undo();
-        assert_eq!(document.mesh().points.len(), before);
-        // Beside the cube altogether: nothing is cut, and it is no
-        // failure.
-        let beside = [Vec2::new(5.0, 5.0), Vec2::new(60.0, 20.0)];
-        let done = drag(&mut knife, &mut document, &camera, &beside, false);
-        assert!(done.is_none());
-        assert_eq!(document.mesh().points.len(), before);
-        assert!(!knife.is_drawing());
     }
 
     // Cut through, the same drag cuts the faces behind as well: the line
@@ -346,41 +371,44 @@ mod tests {
     // line that was drawn.
     #[test]
     fn a_drag_cuts_through_the_part_behind_what_is_seen() {
-        let mut document = cube();
-        let camera = document.scene.fitted_camera();
-        let before = document.mesh().points.len();
-        let (from, to) = (Vec2::new(5.0, 280.0), Vec2::new(795.0, 330.0));
-        let mut knife = KnifeTool::default();
-        drag(&mut knife, &mut document, &camera, &[from, to], false)
-            .unwrap()
-            .unwrap();
-        let seen_only = document.mesh().points.len() - before;
-        document.undo();
-        knife.through = true;
-        let done = drag(&mut knife, &mut document, &camera, &[from, to], false);
-        let done = done.unwrap().unwrap();
-        assert!(done.contains("Cut a line"), "{done}");
-        let mesh = document.mesh();
-        // As many points again behind: round the cube, the line crosses
-        // an edge or a diagonal of every face it passes.
-        assert!(mesh.points.len() - before > seen_only, "{done}");
-        for p in &mesh.points[before..] {
-            let seen = camera.project(document.scene.to_local(*p), SIZE).unwrap().0;
-            let along = (to - from).normalize();
-            let off = ((seen - from) - along * (seen - from).dot(along)).length();
-            assert!(off < 1.0, "{p:?} is seen {off} pixels off the line");
-        }
-        // Every edge of the cube's surface still has two triangles.
-        let mut sides = std::collections::BTreeMap::new();
-        for t in &mesh.triangles {
-            for i in 0..3 {
-                let (a, b) = (t[i], t[(i + 1) % 3]);
-                *sides.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        for orthographic in [false, true] {
+            let mut document = cube();
+            let mut camera = document.scene.fitted_camera();
+            camera.orthographic = orthographic;
+            let before = document.mesh().points.len();
+            let (from, to) = (Vec2::new(5.0, 280.0), Vec2::new(795.0, 330.0));
+            let mut knife = KnifeTool::default();
+            drag(&mut knife, &mut document, &camera, &[from, to], false)
+                .unwrap()
+                .unwrap();
+            let seen_only = document.mesh().points.len() - before;
+            document.undo();
+            knife.through = true;
+            let done = drag(&mut knife, &mut document, &camera, &[from, to], false);
+            let done = done.unwrap().unwrap();
+            assert!(done.contains("Cut a line"), "{done}");
+            let mesh = document.mesh();
+            // As many points again behind: round the cube, the line crosses
+            // an edge or a diagonal of every face it passes.
+            assert!(mesh.points.len() - before > seen_only, "{done}");
+            for p in &mesh.points[before..] {
+                let seen = camera.project(document.scene.to_local(*p), SIZE).unwrap().0;
+                let along = (to - from).normalize();
+                let off = ((seen - from) - along * (seen - from).dot(along)).length();
+                assert!(off < 1.0, "{p:?} is seen {off} pixels off the line");
             }
+            // Every edge of the cube's surface still has two triangles.
+            let mut sides = std::collections::BTreeMap::new();
+            for t in &mesh.triangles {
+                for i in 0..3 {
+                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    *sides.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                }
+            }
+            assert!(sides.values().all(|&n| n == 2));
+            document.undo();
+            assert_eq!(document.mesh().points.len(), before);
         }
-        assert!(sides.values().all(|&n| n == 2));
-        document.undo();
-        assert_eq!(document.mesh().points.len(), before);
     }
 
     // With Shift the line is straight from where the drag began, and with
@@ -437,6 +465,28 @@ mod tests {
         }
         knife.cancel();
         assert!(!knife.is_drawing());
+        // Seen orthographically, every line along an axis is seen the same
+        // way: as the axis is in the corner of the view.
+        let mut camera = camera;
+        camera.orthographic = true;
+        for (axis, seen) in camera.axes_on_screen().into_iter().enumerate() {
+            let mut knife = KnifeTool {
+                axis: Some(axis),
+                ..KnifeTool::default()
+            };
+            for (i, &at) in wander.iter().enumerate() {
+                let held = Input {
+                    pressed: (i == 0).then_some(at),
+                    held: Some(at),
+                    ..Input::default()
+                };
+                knife.follow(&held, &mut document, &camera, SIZE, &[]);
+            }
+            let end = knife.pixels()[1] - from;
+            let direction = Vec2::new(seen.x, -seen.y).normalize();
+            let off = (end - direction * end.dot(direction)).length();
+            assert!(off < 0.5, "axis {axis}: {off} pixels off its line");
+        }
     }
 
     #[test]
