@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::delaunay::{NONE, delaunay_watched};
 use super::predicates::orient;
@@ -60,15 +60,67 @@ pub struct VolumeMesh {
     pub core: Option<CoreCells>,
 }
 
+/// How the leaves between cubes of two sizes are divided, so that all
+/// cells fit (theory: hierarchical grid 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Joining {
+    /// With points added on their faces and in their middles: pyramids and
+    /// tetrahedra with angles between their faces from 45 to 120 degrees
+    /// (theory: hierarchical grid 2.5).
+    #[default]
+    FacePoints,
+    /// By the transition patterns of González & Lobos [2014], one for
+    /// every arrangement of hanging nodes: fewer cells, tetrahedra,
+    /// pyramids, prisms and hexahedra, with angles from 12.6 to 157.8
+    /// degrees, and fewer leaves divided (theory: hierarchical grid 2.4).
+    TransitionPatterns,
+}
+
+impl Joining {
+    pub const ALL: [Joining; 2] = [Joining::FacePoints, Joining::TransitionPatterns];
+
+    /// The name on the command line and in the log of the window.
+    pub fn name(self) -> &'static str {
+        match self {
+            Joining::FacePoints => "face-points",
+            Joining::TransitionPatterns => "transition-patterns",
+        }
+    }
+}
+
+impl std::fmt::Display for Joining {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Joining {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        (Joining::ALL.into_iter())
+            .find(|joining| joining.name() == text)
+            .ok_or_else(|| format!("'{text}' is not face-points or transition-patterns"))
+    }
+}
+
 /// Where the cells of a core of cubes are in a [`VolumeMesh`]: the last of
-/// its `hexahedra` (the cubes), of its `layer_tets` and of its
+/// its `hexahedra` (the cubes, and before them the hexahedra of the leaves
+/// between two levels), of its `prisms`, of its `layer_tets` and of its
 /// `layer_pyramids` (those of the leaves between two levels, then those on
 /// the outer squares), after the cells of the layers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoreCells {
     pub cubes: usize,
+    /// The hexahedra of the leaves between two levels, which are not
+    /// cubes, and their prisms: with [`Joining::TransitionPatterns`] alone.
+    pub hexahedra: usize,
+    pub prisms: usize,
     pub tets: usize,
     pub pyramids: usize,
+    /// How the leaves between two levels were divided.
+    pub joining: Joining,
     /// The lattice of the octree: its points are at `origin + unit * (i,
     /// j, k)` for whole numbers `i`, `j`, `k`, reckoned so.
     pub origin: Vec3,
@@ -136,6 +188,8 @@ pub struct VolumeOptions {
     /// only what is left between them and the surface is filled with
     /// tetrahedra (theory guide "階層直交格子による体積メッシュ生成").
     pub cubes: bool,
+    /// How the leaves between cubes of two sizes are divided.
+    pub joining: Joining,
     /// The quality improvement (section 6.2 step 6) treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less
     /// it (`θ_v`).
@@ -160,6 +214,7 @@ impl Default for VolumeOptions {
             improve: true,
             threads: 0,
             cubes: false,
+            joining: Joining::default(),
             improve_angle: Self::DEFAULT_IMPROVE_ANGLE,
             improve_rounds: Self::DEFAULT_IMPROVE_ROUNDS,
         }
@@ -630,9 +685,13 @@ pub struct CubeCheck {
     pub inverted: usize,
     /// G2: cubes whose corners are not those of a cell of the lattice.
     pub not_on_lattice: usize,
-    /// G9: pyramids and tetrahedra of the core (those of the leaves between
-    /// two levels and those on the outer squares) with an angle between
-    /// two faces below 45 or above 120 degrees, decided exactly.
+    /// How the leaves between two levels were divided.
+    pub joining: Joining,
+    /// G9: cells of the core that are not cubes (those of the leaves between
+    /// two levels and the pyramids on the outer squares) with an angle
+    /// between two faces outside the bounds of the way they were divided,
+    /// decided exactly: 45 to 120 degrees with points on the faces, 12.6
+    /// to 157.8 with the patterns.
     pub angles_outside: usize,
     /// G9: the least and the greatest of those angles.
     pub min_angle_deg: f64,

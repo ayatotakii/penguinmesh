@@ -1350,6 +1350,39 @@ fn a_volume_mesh_can_have_cubes_inside() {
         &dir,
     );
     assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
+    // The cubes joined by transition patterns, asked for at the command or set in
+    // the project: the angles of the cells that join them have the bounds
+    // of the patterns.
+    assert_eq!(asked["cubes"]["joining"], "face-points");
+    let patterns = report(&[
+        "volume",
+        "p.pmesh.json",
+        "--cubes",
+        "--joining",
+        "transition-patterns",
+        "--json",
+    ]);
+    let cubes = &patterns["cubes"];
+    assert_eq!(cubes["joining"], "transition-patterns");
+    assert!(count(&cubes["cubes"]) > 20, "{patterns}");
+    for wrong in ["inverted", "not_on_lattice", "angles_outside"] {
+        assert_eq!(cubes[wrong], 0, "{patterns}");
+    }
+    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 12.6);
+    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 157.8);
+    ok(
+        &[
+            "project",
+            "set",
+            "p.pmesh.json",
+            "--volume-cubes",
+            "true",
+            "--volume-joining",
+            "transition-patterns",
+        ],
+        &dir,
+    );
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), patterns);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

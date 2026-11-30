@@ -9,6 +9,7 @@ mod improve;
 mod layers;
 mod near;
 mod parallel;
+mod patterns;
 pub mod predicates;
 mod pyramids;
 pub mod quality;
@@ -19,7 +20,7 @@ pub mod work;
 pub use again::improve_volume;
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
-    CellKinds, CoreCells, CubeCheck, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh,
+    CellKinds, CoreCells, CubeCheck, Joining, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh,
     VolumeOptions, VolumeProgress, VolumeStage, check_volume, check_volume_with_quads, fill,
     fill_watched,
 };

@@ -22,6 +22,7 @@ use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
+use penguinmesh_core::volume::Joining;
 
 use crate::action::Action;
 
@@ -3503,14 +3504,54 @@ impl App {
                 );
                 ui.end_row();
             });
-            ui.checkbox(&mut document.volume_cubes, "Cubes inside")
-                .on_hover_text(
-                    "Make the inside of cubes of several sizes, along the axes, as large as \
-                     the edge length allows where they are. Only what is left between the \
-                     cubes and the surface (or the layers) is filled with tetrahedra. Where \
-                     two sizes of cubes meet, the larger ones are divided into pyramids and \
-                     tetrahedra, so that all cells fit.",
-                );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut document.volume_cubes, "Cubes inside")
+                    .on_hover_text(
+                        "Make the inside of cubes of several sizes, along the axes, as large \
+                         as the edge length allows where they are. Only what is left between \
+                         the cubes and the surface (or the layers) is filled with tetrahedra. \
+                         Where two sizes of cubes meet, the larger ones are divided, so that \
+                         all cells fit.",
+                    );
+                let label = |joining: Joining| match joining {
+                    Joining::FacePoints => "Points on faces",
+                    Joining::TransitionPatterns => "Transition patterns",
+                };
+                ui.add_enabled_ui(document.volume_cubes, |ui| {
+                    egui::ComboBox::from_id_salt("joining of cubes")
+                        .selected_text(label(document.volume_joining))
+                        .show_ui(ui, |ui| {
+                            for joining in Joining::ALL {
+                                let about = match joining {
+                                    Joining::FacePoints => {
+                                        "Pyramids and tetrahedra about a point in the middle \
+                                         of the cube, with points added on its faces: the \
+                                         angles between their faces are from 45° to 120°. \
+                                         Cubes that touch smaller ones at a corner alone are \
+                                         divided too."
+                                    }
+                                    Joining::TransitionPatterns => {
+                                        "By the transition patterns of González and Lobos: \
+                                         fewer cells, tetrahedra, pyramids, prisms and \
+                                         hexahedra, with angles between their faces from \
+                                         12.6° to 157.8°. More cubes stay."
+                                    }
+                                };
+                                ui.selectable_value(
+                                    &mut document.volume_joining,
+                                    joining,
+                                    label(joining),
+                                )
+                                .on_hover_text(about);
+                            }
+                        })
+                        .response
+                        .on_hover_text("How the cubes beside smaller ones are divided.")
+                        .on_disabled_hover_text(
+                            "How the cubes beside smaller ones are divided: with Cubes inside.",
+                        );
+                });
+            });
             ui.separator();
             ui.strong("Improvement").on_hover_text(
                 "Of the worst tetrahedra: done at the end of Generate, and on the volume mesh \

@@ -44,7 +44,7 @@ use penguinmesh_core::volume::delaunay::neighbors_of;
 /// Faces of layers: the patch each lies on, and its corners.
 pub type LayerFaces = Vec<(u32, Vec<[f64; 3]>)>;
 use penguinmesh_core::volume::{
-    Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
+    Joining, Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
     check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_watched,
 };
 
@@ -84,7 +84,8 @@ struct SurfaceSizes {
 struct FillSizes {
     max_size: Option<f64>,
     growth: f64,
-    cubes: bool,
+    /// With cubes inside, how those beside smaller ones are divided.
+    cubes: Option<Joining>,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -369,6 +370,8 @@ pub struct Document {
     /// Whether the inside of the volume mesh is made of cubes of several
     /// sizes.
     pub volume_cubes: bool,
+    /// How the cubes beside smaller ones are divided.
+    pub volume_joining: Joining,
     /// The quality improvement of the volume mesh treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less it
     /// (theory: volume meshing 6.2).
@@ -441,6 +444,7 @@ struct MeshSizes {
     volume_max_size: Option<f64>,
     volume_growth: f64,
     volume_cubes: bool,
+    volume_joining: Joining,
     volume_improve_angle: f64,
     volume_improve_rounds: usize,
 }
@@ -524,6 +528,7 @@ impl Document {
         let view = project.view.take();
         let volume_max_size = project.volume_max_size;
         let volume_cubes = project.volume_cubes;
+        let volume_joining = project.volume_joining;
         let volume_growth = project
             .volume_growth
             .unwrap_or(SurfaceOptions::DEFAULT_GRADATION);
@@ -581,6 +586,7 @@ impl Document {
             volume_max_size,
             volume_growth,
             volume_cubes,
+            volume_joining,
             volume_improve_angle,
             volume_improve_rounds,
             volume: None,
@@ -614,6 +620,7 @@ impl Document {
                     volume_max_size,
                     volume_growth,
                     volume_cubes,
+                    volume_joining,
                     volume_improve_angle,
                     volume_improve_rounds,
                 },
@@ -1758,7 +1765,7 @@ impl Document {
         self.log(&Action::GenerateVolume {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
-            cubes: self.volume_cubes,
+            cubes: self.volume_cubes.then_some(self.volume_joining),
             improve_angle: self.volume_improve_angle,
             improve_rounds: self.volume_improve_rounds,
         });
@@ -1894,7 +1901,7 @@ impl Document {
         FillSizes {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
-            cubes: self.volume_cubes,
+            cubes: self.volume_cubes.then_some(self.volume_joining),
         }
     }
 
@@ -1913,7 +1920,8 @@ impl Document {
         VolumeOptions {
             max_size: fill.max_size,
             gradation: fill.growth,
-            cubes: fill.cubes,
+            cubes: fill.cubes.is_some(),
+            joining: fill.cubes.unwrap_or_default(),
             improve_angle: self.volume_improve_angle,
             improve_rounds: self.volume_improve_rounds,
             ..VolumeOptions::default()
@@ -2321,7 +2329,10 @@ impl Document {
             } => {
                 self.volume_max_size = *max_size;
                 self.volume_growth = *growth;
-                self.volume_cubes = *cubes;
+                self.volume_cubes = cubes.is_some();
+                if let Some(joining) = cubes {
+                    self.volume_joining = *joining;
+                }
                 self.volume_improve_angle = *improve_angle;
                 self.volume_improve_rounds = *improve_rounds;
                 self.start_volume()?;
@@ -3058,6 +3069,7 @@ impl Document {
             volume_max_size: self.volume_max_size,
             volume_growth: self.volume_growth,
             volume_cubes: self.volume_cubes,
+            volume_joining: self.volume_joining,
             volume_improve_angle: self.volume_improve_angle,
             volume_improve_rounds: self.volume_improve_rounds,
         }
@@ -3121,6 +3133,7 @@ impl Document {
         project.volume_max_size = self.volume_max_size;
         project.volume_growth = Some(self.volume_growth);
         project.volume_cubes = self.volume_cubes;
+        project.volume_joining = self.volume_joining;
         project.volume_improve_angle = Some(self.volume_improve_angle);
         project.volume_improve_rounds = Some(self.volume_improve_rounds);
         project
@@ -5624,7 +5637,12 @@ mod tests {
         doc.volume_cubes = true;
         assert!(doc.volume_is_stale());
         assert!(doc.why_not_improve().is_some());
+        // How the cubes are joined matters while there are cubes alone.
+        doc.volume_joining = Joining::TransitionPatterns;
+        assert!(doc.volume_is_stale());
         doc.volume_cubes = false;
+        assert!(!doc.volume_is_stale());
+        doc.volume_joining = Joining::FacePoints;
         doc.volume_growth = growth + 0.1;
         assert!(doc.volume_is_stale());
         doc.volume_growth = growth;

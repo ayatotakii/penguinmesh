@@ -17,6 +17,7 @@ use penguinmesh_core::project::Source;
 use penguinmesh_core::score::{Glance, Place};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
+use penguinmesh_core::volume::Joining;
 
 use crate::journal::{quoted, quoted_path};
 
@@ -148,8 +149,9 @@ pub enum Action {
     GenerateVolume {
         max_size: Option<f64>,
         growth: f64,
-        /// With cubes of several sizes inside.
-        cubes: bool,
+        /// With cubes of several sizes inside, and how those beside
+        /// smaller ones are divided.
+        cubes: Option<Joining>,
         /// The quality improvement: the tetrahedra with a dihedral angle
         /// below this many degrees, or above 180 less it, are treated.
         improve_angle: f64,
@@ -379,8 +381,10 @@ impl fmt::Display for Action {
                 improve_rounds,
             } => {
                 write!(f, "generate-volume {} {growth}", optional(max_size))?;
-                if *cubes {
-                    write!(f, " cubes")?;
+                match cubes {
+                    Some(Joining::FacePoints) => write!(f, " cubes")?,
+                    Some(Joining::TransitionPatterns) => write!(f, " cubes-transition-patterns")?,
+                    None => {}
                 }
                 write!(f, " {improve_angle} {improve_rounds}")
             }
@@ -754,13 +758,15 @@ pub fn told() -> Vec<Told> {
         ),
         told(
             "generate-volume",
-            "MAX_SIZE|none GROWTH [cubes] [ANGLE ROUNDS]",
+            "MAX_SIZE|none GROWTH [cubes|cubes-transition-patterns] [ANGLE ROUNDS]",
             "Generate the volume mesh in the region enclosed by the surface mesh, which must be \
              there: MAX_SIZE is the largest edge length inside (none: as coarse as the \
              coarsest part of the surface mesh), GROWTH how fast the edge length may grow away \
              from the surface. With `cubes`, the inside is made of cubes of several sizes \
              first, and only what is left between them and the surface is filled with \
-             tetrahedra. The quality improvement at the end treats the tetrahedra with a \
+             tetrahedra; the cubes beside smaller ones are divided with points on their \
+             faces, or, with `cubes-transition-patterns`, by transition patterns. The quality \
+             improvement at the end treats the tetrahedra with a \
              dihedral angle below ANGLE degrees, or above 180 less it, in up to ROUNDS rounds \
              (30 and 30 if not given; 0 rounds leaves the tetrahedra as they are filled). It \
              is waited for. Not a step to undo: `undo` after it takes back the step before it.",
@@ -1165,12 +1171,12 @@ impl std::str::FromStr for Action {
             "generate-volume" => {
                 let max_size = a.optional()?;
                 let growth = a.value()?;
-                let cubes = a
-                    .words
-                    .as_slice()
-                    .first()
-                    .is_some_and(|word| word == "cubes");
-                if cubes {
+                let cubes = match a.words.as_slice().first().map(String::as_str) {
+                    Some("cubes") => Some(Joining::FacePoints),
+                    Some("cubes-transition-patterns") => Some(Joining::TransitionPatterns),
+                    _ => None,
+                };
+                if cubes.is_some() {
                     a.words.next();
                 }
                 // Logs written before the improvement could be set have
@@ -1410,16 +1416,23 @@ mod tests {
             GenerateVolume {
                 max_size: None,
                 growth: 0.3,
-                cubes: false,
+                cubes: None,
                 improve_angle: 30.0,
                 improve_rounds: 30,
             },
             GenerateVolume {
                 max_size: Some(0.5),
                 growth: 0.3,
-                cubes: true,
+                cubes: Some(Joining::FacePoints),
                 improve_angle: 25.5,
                 improve_rounds: 0,
+            },
+            GenerateVolume {
+                max_size: None,
+                growth: 0.25,
+                cubes: Some(Joining::TransitionPatterns),
+                improve_angle: 30.0,
+                improve_rounds: 30,
             },
             ImproveVolume {
                 angle: 20.0,
@@ -1463,8 +1476,8 @@ mod tests {
     fn logs_from_before_the_improvement_was_set_still_read() {
         use penguinmesh_core::volume::VolumeOptions;
         for (line, cubes) in [
-            ("generate-volume none 0.25", false),
-            ("generate-volume 0.5 0.25 cubes", true),
+            ("generate-volume none 0.25", None),
+            ("generate-volume 0.5 0.25 cubes", Some(Joining::FacePoints)),
         ] {
             assert_eq!(
                 line.parse::<Action>(),

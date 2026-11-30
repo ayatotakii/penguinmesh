@@ -36,7 +36,8 @@ use penguinmesh_core::surface::{
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
-    VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume, make_layers,
+    Joining, VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume,
+    make_layers,
 };
 use penguinmesh_core::words::{self, count, numbered};
 
@@ -196,6 +197,16 @@ enum Command {
         /// --volume-cubes`).
         #[arg(long)]
         cubes: bool,
+        /// With `--cubes`, how the cubes beside smaller ones are divided
+        /// so that all cells fit. `face-points`: with points on their
+        /// faces, into pyramids and tetrahedra with angles between their
+        /// faces from 45 to 120 degrees; cubes that touch smaller ones at
+        /// a corner alone are divided too. `transition-patterns`: by those of
+        /// González and Lobos, into fewer cells (tetrahedra, pyramids,
+        /// prisms and hexahedra) with angles from 12.6 to 157.8 degrees;
+        /// more cubes stay. Default: the project's, or face-points.
+        #[arg(long, value_name = "face-points|transition-patterns")]
+        joining: Option<Joining>,
         /// Add no points inside: join the points of the surface alone.
         #[arg(long)]
         no_points: bool,
@@ -987,6 +998,10 @@ enum ProjectAction {
         /// and the GUI.
         #[arg(long, value_name = "true|false")]
         volume_cubes: Option<bool>,
+        /// How the cubes beside smaller ones are divided (see `pmesh
+        /// volume --joining`).
+        #[arg(long, value_name = "face-points|transition-patterns")]
+        volume_joining: Option<Joining>,
         /// The angle below which the quality improvement of the volume
         /// mesh treats tetrahedra (see `pmesh volume --improve-angle`).
         #[arg(long, value_name = "DEGREES")]
@@ -1209,6 +1224,7 @@ fn run(cli: Cli) -> Result<()> {
             max_size,
             growth,
             cubes,
+            joining,
             no_points,
             no_improve,
             improve_angle,
@@ -1239,6 +1255,9 @@ fn run(cli: Cli) -> Result<()> {
                 improve: !no_improve,
                 threads,
                 cubes: cubes || saved.as_ref().is_some_and(|p| p.volume_cubes),
+                joining: joining
+                    .or(saved.as_ref().map(|p| p.volume_joining))
+                    .unwrap_or_default(),
                 improve_angle: improve_angle
                     .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
@@ -1569,8 +1588,12 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
             mark(cubes.not_on_lattice == 0),
             cubes.not_on_lattice
         );
+        let bounds = match cubes.joining {
+            Joining::FacePoints => "45 to 120",
+            Joining::TransitionPatterns => "12.6 to 157.8",
+        };
         println!(
-            "  {:<25}{} ({} with an angle outside 45 to 120 degrees)",
+            "  {:<25}{} ({} with an angle outside {bounds} degrees)",
             "G9 joining cells",
             mark(cubes.angles_outside == 0),
             cubes.angles_outside
@@ -3128,6 +3151,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             no_volume_max_size,
             volume_growth,
             volume_cubes,
+            volume_joining,
             volume_improve_angle,
             volume_improve_rounds,
             ridge,
@@ -3201,6 +3225,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             }
             if let Some(cubes) = volume_cubes {
                 project.volume_cubes = cubes;
+            }
+            if let Some(joining) = volume_joining {
+                project.volume_joining = joining;
             }
             if let Some(angle) = volume_improve_angle {
                 if !(angle > 0.0 && angle < 90.0) {

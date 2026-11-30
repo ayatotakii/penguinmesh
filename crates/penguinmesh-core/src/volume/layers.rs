@@ -3360,7 +3360,9 @@ pub fn fill_layers_watched(
         tets: inner.tets.iter().map(|t| t.map(global)).collect(),
         depth: inner.depth,
         pyramids: inner.pyramids.iter().map(|p| p.map(global)).collect(),
-        prisms: layers.prisms.clone(),
+        prisms: (layers.prisms.iter().copied())
+            .chain(inner.prisms.iter().map(|c| c.map(global)))
+            .collect(),
         hexahedra: (layers.hexahedra.iter().copied())
             .chain(inner.hexahedra.iter().map(|c| c.map(global)))
             .collect(),
@@ -3474,31 +3476,39 @@ pub fn check_volume_with_layers(
     let mut check = check_volume_with_quads(&outer.mesh, &outer.quads, &rest, options);
     // The cells of the layers come first; those of a core of cubes follow
     // them.
-    let (cubes, core_tets, core_pyramids) = mesh
-        .core
-        .map_or((0, 0, 0), |core| (core.cubes, core.tets, core.pyramids));
-    let (hexahedra, cubes) = mesh.hexahedra.split_at(mesh.hexahedra.len() - cubes);
+    let (core_hexahedra, core_prisms, core_tets, core_pyramids) =
+        mesh.core.map_or((0, 0, 0, 0), |core| {
+            (
+                core.cubes + core.hexahedra,
+                core.prisms,
+                core.tets,
+                core.pyramids,
+            )
+        });
+    let (hexahedra, core_hexahedra) =
+        (mesh.hexahedra).split_at(mesh.hexahedra.len() - core_hexahedra);
+    let (prisms, core_prisms) = mesh.prisms.split_at(mesh.prisms.len() - core_prisms);
     let (tets, core_tets) = mesh.layer_tets.split_at(mesh.layer_tets.len() - core_tets);
     let (pyramids, core_pyramids) =
         (mesh.layer_pyramids).split_at(mesh.layer_pyramids.len() - core_pyramids);
-    let inverted = |hexahedra: &[[u32; 8]], tets: &[[u32; 4]], pyramids: &[[u32; 5]]| {
-        (hexahedra.iter())
-            .filter(|h| !hexahedron_positive(&mesh.points, h))
-            .count()
-            + tets
-                .iter()
-                .filter(|t| !tet_positive(&mesh.points, t))
+    let inverted =
+        |prisms: &[[u32; 6]], hexahedra: &[[u32; 8]], tets: &[[u32; 4]], pyramids: &[[u32; 5]]| {
+            (prisms.iter())
+                .filter(|p| !prism_positive(&mesh.points, p))
                 .count()
-            + (pyramids.iter())
-                .filter(|p| !pyramid_positive(&mesh.points, p))
-                .count()
-    };
-    let layers_inverted = (mesh.prisms.iter())
-        .filter(|p| !prism_positive(&mesh.points, p))
-        .count()
-        + inverted(hexahedra, tets, pyramids);
-    let min_scaled_jacobian = mesh
-        .prisms
+                + (hexahedra.iter())
+                    .filter(|h| !hexahedron_positive(&mesh.points, h))
+                    .count()
+                + tets
+                    .iter()
+                    .filter(|t| !tet_positive(&mesh.points, t))
+                    .count()
+                + (pyramids.iter())
+                    .filter(|p| !pyramid_positive(&mesh.points, p))
+                    .count()
+        };
+    let layers_inverted = inverted(prisms, hexahedra, tets, pyramids);
+    let min_scaled_jacobian = prisms
         .iter()
         .map(|p| prism_scaled_jacobian(&mesh.points, p))
         .chain(
@@ -3531,7 +3541,7 @@ pub fn check_volume_with_layers(
     check.volume += layer_volume;
     check.boundary_volume += layer_volume;
     check.layers = Some(LayerCheck {
-        prisms: mesh.prisms.len(),
+        prisms: prisms.len(),
         hexahedra: hexahedra.len(),
         inverted: layers_inverted,
         faces_wrong: outer.wrong + stray,
@@ -3548,8 +3558,9 @@ pub fn check_volume_with_layers(
             cubes: measured.cubes,
             share_of_cells: measured.cubes as f64 / cells as f64,
             share_of_volume: measured.cube_volume / check.volume,
-            inverted: inverted(cubes, core_tets, core_pyramids),
+            inverted: inverted(core_prisms, core_hexahedra, core_tets, core_pyramids),
             not_on_lattice: measured.not_on_lattice.len(),
+            joining: measured.joining,
             angles_outside: measured.angles_outside.len(),
             min_angle_deg: measured.min_angle_deg,
             max_angle_deg: measured.max_angle_deg,

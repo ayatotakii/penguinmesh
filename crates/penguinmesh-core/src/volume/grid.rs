@@ -12,9 +12,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fill::{
-    CoreCells, VolumeMesh, VolumeOptions, VolumeProgress, check_options, target_sizes,
+    CoreCells, Joining, VolumeMesh, VolumeOptions, VolumeProgress, check_options, target_sizes,
 };
-use super::layers::{HEXAHEDRON_FACES, PYRAMID_FACES, TET_FACES};
+use super::layers::{HEXAHEDRON_FACES, PRISM_FACES, PYRAMID_FACES, TET_FACES};
+use super::patterns;
 use super::predicates::orient;
 use super::pyramids::fill_with_quads_watched;
 use super::work::{QuickMap, QuickSet};
@@ -56,6 +57,12 @@ pub struct GridCore {
     pub outer_pyramids: usize,
     /// The tetrahedra of the leaves that join two sizes.
     pub tets: Vec<[u32; 4]>,
+    /// The prisms of the leaves that join two sizes, and their hexahedra
+    /// that are not cubes: with [`Joining::TransitionPatterns`] alone.
+    pub prisms: Vec<[u32; 6]>,
+    pub hexahedra: Vec<[u32; 8]>,
+    /// How the leaves that join two sizes are divided.
+    pub joining: Joining,
     /// The faces that only one cell has, all triangles: the sides of the
     /// outer pyramids and the outer triangles of the joining leaves, each
     /// going round so that it faces out of its cell.
@@ -200,9 +207,14 @@ fn least_size(tree: &Tree, key: Key, field: &SizeField, gradation: f64) -> f64 {
 }
 
 /// Guide 5.2 steps 1 and 2: the octree whose leaves are nowhere larger
-/// than the target size allows, balanced across faces, edges and
-/// vertices.
-fn octree(surface: &TriMesh, field: &SizeField, gradation: f64) -> Result<Tree, Error> {
+/// than the target size allows, balanced as the way the leaves are joined
+/// needs.
+fn octree(
+    surface: &TriMesh,
+    field: &SizeField,
+    gradation: f64,
+    joining: Joining,
+) -> Result<Tree, Error> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     for p in &surface.points {
@@ -236,16 +248,17 @@ fn octree(surface: &TriMesh, field: &SizeField, gradation: f64) -> Result<Tree, 
             open.extend(Tree::children(key));
         }
     }
-    balance(&mut tree);
+    balance(&mut tree, joining);
     Ok(tree)
 }
 
 /// Guide 5.2 step 2: divide leaves until no two that have a point in
-/// common are more than one level apart. The coarsest such tree does not
-/// depend on the order (guide 1.3).
-fn balance(tree: &mut Tree) {
+/// common are more than one level apart; with [`Joining::TransitionPatterns`], no
+/// two that have an edge in common. The coarsest such tree does not depend
+/// on the order (guide 1.3).
+fn balance(tree: &mut Tree, joining: Joining) {
     loop {
-        let coarse = too_coarse(tree);
+        let coarse = too_coarse(tree, joining);
         if coarse.is_empty() {
             return;
         }
@@ -256,13 +269,17 @@ fn balance(tree: &mut Tree) {
 }
 
 /// G7: the leaves that have a point in common with a leaf two or more
-/// levels finer. The finer leaf finds the coarser one in the cell of its
-/// own size beside it, in one of the 26 directions.
-fn too_coarse(tree: &Tree) -> BTreeSet<Key> {
+/// levels finer; with [`Joining::TransitionPatterns`], an edge. The finer leaf finds
+/// the coarser one in the cell of its own size beside it, in one of the 26
+/// directions, or of the 18 that are not towards a corner.
+fn too_coarse(tree: &Tree, joining: Joining) -> BTreeSet<Key> {
     let mut coarse = BTreeSet::new();
     for leaf in tree.leaves() {
         for n in 0..27 {
             let step = [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1];
+            if joining == Joining::TransitionPatterns && step.iter().all(|&by| by != 0) {
+                continue;
+            }
             let Some(beside) = Tree::beside(leaf, step) else {
                 continue;
             };
@@ -395,6 +412,8 @@ impl Lattice {
 struct Cell {
     corners: Vec<u32>,
     leaf: Key,
+    /// Whether it is a leaf that stays a cube.
+    cube: bool,
 }
 
 /// The cells of the kept leaves (guide 5.2 step 4), with the points they
@@ -429,7 +448,26 @@ impl Cells<'_> {
         self.cells.push(Cell {
             corners: base,
             leaf,
+            cube: false,
         });
+    }
+
+    /// Whether four points are the corners of a square across an axis.
+    fn square(&self, corners: &[u32]) -> bool {
+        let places: Vec<Place> = corners.iter().map(|&v| self.places[v as usize]).collect();
+        let span = |k: usize| {
+            let along = places.iter().map(|p| p[k]);
+            (along.clone().min().unwrap_or(0), along.max().unwrap_or(0))
+        };
+        (0..3).any(|axis| {
+            let (u, v) = (span((axis + 1) % 3), span((axis + 2) % 3));
+            span(axis).0 == span(axis).1
+                && u.1 - u.0 == v.1 - v.0
+                && places.iter().all(|p| {
+                    let (i, j) = (p[(axis + 1) % 3], p[(axis + 2) % 3]);
+                    (i == u.0 || i == u.1) && (j == v.0 || j == v.1)
+                })
+        })
     }
 
     /// The faces of the cells that one cell alone has, each with its cell
@@ -440,6 +478,7 @@ impl Cells<'_> {
         for (n, cell) in self.cells.iter().enumerate() {
             let slots: &[&[usize]] = match cell.corners.len() {
                 8 => &HEXAHEDRON_FACES,
+                6 => &PRISM_FACES,
                 5 => &PYRAMID_FACES,
                 _ => &TET_FACES,
             };
@@ -545,7 +584,11 @@ fn joining_pieces(marks: [bool; 8]) -> Vec<Vec<Place>> {
 }
 
 /// Guide 5.2 step 4: the cells of the leaves in `kept`.
-fn cells_of<'a>(lattice: &'a Lattice, kept: &BTreeSet<Key>) -> Cells<'a> {
+fn cells_of<'a>(
+    lattice: &'a Lattice,
+    kept: &BTreeSet<Key>,
+    joining: Joining,
+) -> Result<Cells<'a>, Error> {
     let mut made = Cells {
         lattice,
         places: Vec::new(),
@@ -553,7 +596,8 @@ fn cells_of<'a>(lattice: &'a Lattice, kept: &BTreeSet<Key>) -> Cells<'a> {
         cells: Vec::new(),
     };
     // The corners of the leaves, by the level of the leaf: a point is
-    // marked for a leaf when a leaf one level finer has it as a corner.
+    // marked for a leaf, or a hanging node of it, when a leaf one level
+    // finer has it as a corner.
     let mut corners_of: QuickSet<(u8, Place)> = QuickSet::default();
     for &leaf in kept {
         let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
@@ -562,28 +606,96 @@ fn cells_of<'a>(lattice: &'a Lattice, kept: &BTreeSet<Key>) -> Cells<'a> {
             corners_of.insert((leaf.0, corner));
         }
     }
+    // A point of a leaf, on 0, 1 and 2 along every axis.
+    let at = |leaf: Key, spot: patterns::Spot| {
+        let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
+        [0, 1, 2].map(|k| low[k] + spot[k] * s / 2)
+    };
+    // Step 4, 2, for the patterns: where the middle of a face hangs, the
+    // middles of its four edges hang too, for every leaf of that level.
+    let mut added: QuickSet<(u8, Place)> = QuickSet::default();
+    if joining == Joining::TransitionPatterns {
+        for &leaf in kept {
+            for axis in 0..3 {
+                for side in [0, 2] {
+                    let mut middle = [1; 3];
+                    middle[axis] = side;
+                    if !corners_of.contains(&(leaf.0 + 1, at(leaf, middle))) {
+                        continue;
+                    }
+                    for k in (0..3).filter(|&k| k != axis) {
+                        for end in [0, 2] {
+                            let mut edge = middle;
+                            edge[k] = end;
+                            added.insert((leaf.0, at(leaf, edge)));
+                        }
+                    }
+                }
+            }
+        }
+    }
     for &leaf in kept {
         let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
         let marked = |place: Place| corners_of.contains(&(leaf.0 + 1, place));
         let corner = |n: i64| [0, 1, 2].map(|k| low[k] + s * (n >> k & 1));
-        if !(0..8).any(|n| marked(corner(n))) {
-            // A cube: the lower face going round so that it faces down,
-            // then the upper face above it.
+        let cube = |made: &mut Cells| {
+            // The lower face going round so that it faces down, then the
+            // upper face above it.
             let order = [0, 2, 3, 1, 4, 6, 7, 5];
             let corners = order.iter().map(|&n| made.point(corner(n))).collect();
-            made.cells.push(Cell { corners, leaf });
-            continue;
-        }
-        let tip = made.point(low.map(|x| x + s / 2));
-        let marks = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| marked(corner(n)));
-        for piece in joining_pieces(marks) {
-            let base = (piece.iter())
-                .map(|at| made.point([0, 1, 2].map(|k| low[k] + at[k] * s / 2)))
-                .collect();
-            made.cone(base, tip, leaf);
+            made.cells.push(Cell {
+                corners,
+                leaf,
+                cube: true,
+            });
+        };
+        match joining {
+            Joining::FacePoints => {
+                if !(0..8).any(|n| marked(corner(n))) {
+                    cube(&mut made);
+                    continue;
+                }
+                let tip = made.point(low.map(|x| x + s / 2));
+                let marks = [0, 1, 2, 3, 4, 5, 6, 7].map(|n| marked(corner(n)));
+                for piece in joining_pieces(marks) {
+                    let base = (piece.iter())
+                        .map(|at| made.point([0, 1, 2].map(|k| low[k] + at[k] * s / 2)))
+                        .collect();
+                    made.cone(base, tip, leaf);
+                }
+            }
+            Joining::TransitionPatterns => {
+                // Step 4, 1 and 2: the hanging nodes of the leaf.
+                let spots = (0..27).map(|n| [n % 3, n / 3 % 3, n / 9]);
+                let hanging = patterns::hanging_of(spots.filter(|&spot| {
+                    let place = at(leaf, spot);
+                    marked(place) || added.contains(&(leaf.0, place))
+                }));
+                if hanging == 0 {
+                    cube(&mut made);
+                    continue;
+                }
+                // Step 4, 4.
+                let cells = patterns::cells_for(hanging).ok_or_else(|| {
+                    Error::Failed(format!(
+                        "a cube has hanging nodes that no pattern is for, at {:?}",
+                        lattice.at(low.map(|x| x + s / 2))
+                    ))
+                })?;
+                for cell in cells {
+                    let corners = (cell.iter())
+                        .map(|&spot| made.point(at(leaf, spot)))
+                        .collect();
+                    made.cells.push(Cell {
+                        corners,
+                        leaf,
+                        cube: false,
+                    });
+                }
+            }
         }
     }
-    made
+    Ok(made)
 }
 
 /// The square of an outer face of four corners: the axis it is across,
@@ -614,7 +726,7 @@ fn front_cell(cells: &Cells, owner: usize, corners: &[u32]) -> (usize, Place, i6
 pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore, Error> {
     check_options(options)?;
     let (field, _) = target_sizes(surface, options);
-    let tree = octree(surface, &field, options.gradation)?;
+    let tree = octree(surface, &field, options.gradation, options.joining)?;
     // Step 7, for the tree: G7 and G8. G7 was measured on this tree by
     // the balancing of step 2, which stops only when it finds no leaf.
     let middle = |key: Key| tree.low(key).map(|x| x + 0.5 * tree.size(key.0));
@@ -626,7 +738,7 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
     }
     let lattice = lattice_of(&tree);
     let kept = kept_leaves(&tree, surface);
-    core_of(&tree, &lattice, kept)
+    core_of(&tree, &lattice, kept, options.joining)
 }
 
 /// Guide 5.2 step 3: the leaves to keep, those that are not near the
@@ -704,8 +816,13 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
 /// Guide 5.2 steps 4 and 5: the cells of the leaves in `kept`, less those
 /// that are taken out so that the pyramids on the outer squares fit and
 /// the outer faces are a closed manifold, with those pyramids.
-fn core_of(tree: &Tree, lattice: &Lattice, kept: BTreeSet<Key>) -> Result<GridCore, Error> {
-    core_with_kept(tree, lattice, kept).map(|(core, _)| core)
+fn core_of(
+    tree: &Tree,
+    lattice: &Lattice,
+    kept: BTreeSet<Key>,
+    joining: Joining,
+) -> Result<GridCore, Error> {
+    core_with_kept(tree, lattice, kept, joining).map(|(core, _)| core)
 }
 
 /// As [`core_of`], with the leaves that are kept in the end.
@@ -713,9 +830,10 @@ fn core_with_kept(
     tree: &Tree,
     lattice: &Lattice,
     mut kept: BTreeSet<Key>,
+    joining: Joining,
 ) -> Result<(GridCore, BTreeSet<Key>), Error> {
     let (cells, outer) = loop {
-        let cells = cells_of(lattice, &kept);
+        let cells = cells_of(lattice, &kept, joining)?;
         let (outer, crowded) = cells.outer();
         if crowded {
             return Err(Error::Failed(
@@ -724,6 +842,19 @@ fn core_with_kept(
         }
         let mut out: BTreeSet<Key> = BTreeSet::new();
         let owner = |n: usize| cells.cells[n].leaf;
+        // 5: an outer face of four corners that is no square has no cell
+        // in front of it for the tip of a pyramid. Only leaves divided by
+        // a pattern have such faces.
+        let odd: BTreeSet<Key> = (outer.iter())
+            .filter(|(_, corners)| corners.len() == 4 && !cells.square(corners))
+            .map(|(cell, _)| owner(*cell))
+            .collect();
+        if !odd.is_empty() {
+            for leaf in odd {
+                kept.remove(&leaf);
+            }
+            continue;
+        }
         // 2: the cell in front of an outer square holds no kept leaf.
         let mut fronts: BTreeMap<(Place, i64), Vec<(usize, usize)>> = BTreeMap::new();
         for (cell, corners) in outer.iter().filter(|(_, corners)| corners.len() == 4) {
@@ -810,8 +941,8 @@ fn core_with_kept(
         }
     };
     let mut cells = cells;
-    let joining = cells.cells.len();
-    // Step 5, 5: a pyramid on every outer square, its tip in the middle of
+    let inside = cells.cells.len();
+    // Step 5, 6: a pyramid on every outer square, its tip in the middle of
     // the cell in front.
     for (cell, corners) in outer.iter().filter(|(_, corners)| corners.len() == 4) {
         let (_, front, side) = front_cell(&cells, *cell, corners);
@@ -831,17 +962,20 @@ fn core_with_kept(
             .iter()
             .map(|&place| lattice.at(place))
             .collect(),
-        outer_pyramids: cells.cells.len() - joining,
+        outer_pyramids: cells.cells.len() - inside,
         surface: (open.iter())
             .map(|(_, corners)| [corners[0], corners[1], corners[2]])
             .collect(),
         origin: lattice.origin,
         unit: lattice.unit,
+        joining,
         ..GridCore::default()
     };
     for cell in &cells.cells {
         match cell.corners[..] {
-            [a, b, c, d, e, f, g, h] => core.cubes.push([a, b, c, d, e, f, g, h]),
+            [a, b, c, d, e, f, g, h] if cell.cube => core.cubes.push([a, b, c, d, e, f, g, h]),
+            [a, b, c, d, e, f, g, h] => core.hexahedra.push([a, b, c, d, e, f, g, h]),
+            [a, b, c, d, e, f] => core.prisms.push([a, b, c, d, e, f]),
             [a, b, c, d, e] => core.pyramids.push([a, b, c, d, e]),
             [a, b, c, d] => core.tets.push([a, b, c, d]),
             _ => {}
@@ -857,8 +991,10 @@ fn core_with_kept(
 ///
 /// The points of the result are those of the surface, then those of the
 /// core, then the points added between. The cubes are its `hexahedra`,
-/// the pyramids and tetrahedra of the core its `layer_pyramids` and
-/// `layer_tets`. A region with no room for a cube is filled as without.
+/// after the hexahedra of the leaves that join two sizes; the pyramids,
+/// tetrahedra and prisms of the core are its `layer_pyramids`,
+/// `layer_tets` and `prisms`. A region with no room for a cube is filled
+/// as without.
 pub fn fill_with_grid_watched(
     surface: &TriMesh,
     quads: &Quads,
@@ -879,9 +1015,10 @@ pub fn fill_with_grid_watched(
             )));
         }
         if let Some(at) = measured.angles_outside.first() {
+            let (least, most) = angle_bounds(options.joining).2;
             return Err(Error::Failed(format!(
-                "a cell between cubes has an angle between its faces below 45 or above 120 \
-                 degrees, at {at:?} (G9)"
+                "a cell between cubes has an angle between its faces below {least} or above \
+                 {most} degrees, at {at:?} (G9)"
             )));
         }
     }
@@ -892,6 +1029,7 @@ pub fn fill_with_grid_watched(
 /// 4.2): the cubes and their volume, and where G2 and G9 do not hold, by
 /// the middles of the cells.
 pub(super) struct CoreMeasures {
+    pub joining: Joining,
     pub cubes: usize,
     pub cube_volume: f64,
     pub not_on_lattice: Vec<Vec3>,
@@ -919,6 +1057,7 @@ pub(super) fn measure_core(mesh: &VolumeMesh) -> Option<CoreMeasures> {
         [0, 1, 2].map(|k| corners.iter().map(|&v| at(v)[k]).sum::<f64>() / n)
     };
     let mut measured = CoreMeasures {
+        joining: core.joining,
         cubes: core.cubes,
         cube_volume: 0.0,
         not_on_lattice: Vec::new(),
@@ -939,17 +1078,27 @@ pub(super) fn measure_core(mesh: &VolumeMesh) -> Option<CoreMeasures> {
     }
     let tets = &mesh.layer_tets[mesh.layer_tets.len() - core.tets..];
     let pyramids = &mesh.layer_pyramids[mesh.layer_pyramids.len() - core.pyramids..];
+    let prisms = &mesh.prisms[mesh.prisms.len() - core.prisms..];
+    let before_cubes = mesh.hexahedra.len() - core.cubes;
+    let hexahedra = &mesh.hexahedra[before_cubes - core.hexahedra..before_cubes];
     let cells = (tets.iter().map(|t| (&t[..], &TET_FACES[..])))
-        .chain(pyramids.iter().map(|p| (&p[..], &PYRAMID_FACES[..])));
+        .chain(pyramids.iter().map(|p| (&p[..], &PYRAMID_FACES[..])))
+        .chain(prisms.iter().map(|p| (&p[..], &PRISM_FACES[..])))
+        .chain(hexahedra.iter().map(|h| (&h[..], &HEXAHEDRON_FACES[..])));
+    let (least, most, _) = angle_bounds(core.joining);
     for (corners, faces) in cells {
         let places: Option<Vec<Place>> = corners.iter().map(|&v| place(v)).collect();
-        if !places.is_some_and(|places| angles_within(&places, faces)) {
+        if !places.is_some_and(|places| angles_within(&places, faces, least, most)) {
             measured.angles_outside.push(middle(corners));
         }
         let angles = match *corners {
             [a, b, c, d] => tet_dihedral_angles_deg(&[a, b, c, d].map(at)).to_vec(),
             [a, b, c, d, e] => pyramid_angles_deg(&[a, b, c, d, e].map(at)).to_vec(),
-            _ => Vec::new(),
+            // A prism or a hexahedron of a pattern: its faces are flat.
+            _ => {
+                let corners: Vec<Vec3> = corners.iter().map(|&v| at(v)).collect();
+                flat_face_angles_deg(&corners, faces)
+            }
         };
         for angle in angles {
             measured.min_angle_deg = measured.min_angle_deg.min(angle);
@@ -973,13 +1122,62 @@ fn lattice_cube(places: &[Place]) -> bool {
         && (0..8).all(|n| places.contains(&[0, 1, 2].map(|k| low[k] + side * (n >> k & 1))))
 }
 
+/// The bounds of G9 for the cells of a way to join: the squares of the
+/// cosines of the least and of the greatest angle between two faces, each
+/// as a fraction, and the two angles in degrees as a message tells them.
+/// With points on the faces 45 and 120 degrees; with the patterns the
+/// angles whose cosines are the roots of 20/21 and, below zero, of 6/7
+/// (guide 4.2).
+type CosineSquared = (i128, i128);
+fn angle_bounds(joining: Joining) -> (CosineSquared, CosineSquared, (&'static str, &'static str)) {
+    match joining {
+        Joining::FacePoints => ((1, 2), (1, 4), ("45", "120")),
+        Joining::TransitionPatterns => ((20, 21), (6, 7), ("12.6", "157.8")),
+    }
+}
+
+/// The angles between the faces of a cell that share an edge, in degrees,
+/// for a cell whose faces are flat.
+fn flat_face_angles_deg(corners: &[Vec3], faces: &[&[usize]]) -> Vec<f64> {
+    let normal = |face: &[usize]| {
+        let [a, b, c] = [0, 1, 2].map(|k| corners[face[k]]);
+        let (u, v) = (
+            [0, 1, 2].map(|k| b[k] - a[k]),
+            [0, 1, 2].map(|k| c[k] - a[k]),
+        );
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    };
+    let dot = |a: Vec3, b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut angles = Vec::new();
+    for (i, f) in faces.iter().enumerate() {
+        for g in &faces[i + 1..] {
+            if f.iter().filter(|k| g.contains(k)).count() == 2 {
+                let (m, n) = (normal(f), normal(g));
+                let cosine = -dot(m, n) / (dot(m, m) * dot(n, n)).sqrt();
+                angles.push(cosine.clamp(-1.0, 1.0).acos().to_degrees());
+            }
+        }
+    }
+    angles
+}
+
 /// G9, decided exactly: whether every angle between two faces of a cell
-/// that share an edge is from 45 to 120 degrees. The cell is given by
+/// that share an edge is within the bounds, given as [`angle_bounds`]
+/// gives them. The cell is given by
 /// points of the lattice and its faces as they go round. The points are
 /// first moved to the first and divided by what their coordinates have in
 /// common, so that the numbers stay small; a cell whose numbers would
 /// overflow is not one of the core, and fails.
-fn angles_within(places: &[Place], faces: &[&[usize]]) -> bool {
+fn angles_within(
+    places: &[Place],
+    faces: &[&[usize]],
+    least: CosineSquared,
+    most: CosineSquared,
+) -> bool {
     let first = places[0];
     let mut moved: Vec<[i128; 3]> = (places.iter())
         .map(|p| [0, 1, 2].map(|k| i128::from(p[k] - first[k])))
@@ -1014,18 +1212,16 @@ fn angles_within(places: &[Place], faces: &[&[usize]]) -> bool {
     };
     // The faces go round the same way seen from inside, so the angle θ
     // between two of them has cos θ = -d / (|m| |n|), with d the product
-    // of their normals m and n. θ ≥ 45° when d ≥ 0 or 2 d² ≤ |m|² |n|²;
-    // θ ≤ 120° when d ≤ 0 or 4 d² ≤ |m|² |n|².
+    // of their normals m and n. θ is at least the least angle, whose
+    // cosine squared is p / q, when d ≥ 0 or q d² ≤ p |m|² |n|²; it is at
+    // most the greatest, with p / q, when d ≤ 0 or q d² ≤ p |m|² |n|².
     let within = |f: &[usize], g: &[usize]| -> Option<bool> {
         let (m, n) = (normal(f)?, normal(g)?);
         let d = dot(m, n)?;
         let both = dot(m, m)?.checked_mul(dot(n, n)?)?;
         let square = d.checked_mul(d)?;
-        Some(if d < 0 {
-            square.checked_mul(2)? <= both
-        } else {
-            d == 0 || square.checked_mul(4)? <= both
-        })
+        let (p, q) = if d < 0 { least } else { most };
+        Some(d == 0 || square.checked_mul(q)? <= both.checked_mul(p)?)
     };
     faces.iter().enumerate().all(|(i, f)| {
         faces[i + 1..].iter().all(|g| {
@@ -1089,14 +1285,19 @@ fn fill_around(
         tets: inner.tets.iter().map(|t| t.map(place)).collect(),
         depth: inner.depth,
         pyramids: inner.pyramids.iter().map(|p| p.map(place)).collect(),
-        prisms: Vec::new(),
-        hexahedra: core.cubes.iter().map(|c| c.map(of_core)).collect(),
+        prisms: core.prisms.iter().map(|p| p.map(of_core)).collect(),
+        hexahedra: (core.hexahedra.iter().chain(&core.cubes))
+            .map(|c| c.map(of_core))
+            .collect(),
         layer_tets: core.tets.iter().map(|t| t.map(of_core)).collect(),
         layer_pyramids: core.pyramids.iter().map(|p| p.map(of_core)).collect(),
         core: Some(CoreCells {
             cubes: core.cubes.len(),
+            hexahedra: core.hexahedra.len(),
+            prisms: core.prisms.len(),
             tets: core.tets.len(),
             pyramids: core.pyramids.len(),
+            joining: core.joining,
             origin: core.origin,
             unit: core.unit,
         }),
@@ -1124,11 +1325,12 @@ mod tests {
         let tets = (mesh.tets.iter().chain(&mesh.layer_tets)).map(|c| (c.to_vec(), &TET_FACES[..]));
         let pyramids = (mesh.pyramids.iter().chain(&mesh.layer_pyramids))
             .map(|c| (c.to_vec(), &PYRAMID_FACES[..]));
+        let prisms = mesh.prisms.iter().map(|c| (c.to_vec(), &PRISM_FACES[..]));
         let cubes = mesh
             .hexahedra
             .iter()
             .map(|c| (c.to_vec(), &HEXAHEDRON_FACES[..]));
-        tets.chain(pyramids).chain(cubes).collect()
+        tets.chain(pyramids).chain(prisms).chain(cubes).collect()
     }
 
     /// G1, G3, G4 and G5 of the guide: the faces of the cells are shared by
@@ -1243,21 +1445,35 @@ mod tests {
         (0..3).all(|k| low_a[k] <= low_b[k] + side_b && low_b[k] <= low_a[k] + side_a)
     }
 
-    /// How many of the leaves of `kept` stay cubes: those that have no
-    /// point in common with a kept leaf one level finer (guide 2.5).
-    fn staying_cubes(lattice: &Lattice, kept: &BTreeSet<Key>) -> usize {
+    /// Whether two leaves count as beside each other for a way to join:
+    /// with a point in common, or, for the patterns, an edge.
+    fn beside(lattice: &Lattice, a: Key, b: Key, joining: Joining) -> bool {
+        let (low_a, side_a) = (lattice.low(a), lattice.side(a.0));
+        let (low_b, side_b) = (lattice.low(b), lattice.side(b.0));
+        let along = (0..3)
+            .filter(|&k| low_a[k] < low_b[k] + side_b && low_b[k] < low_a[k] + side_a)
+            .count();
+        touching(lattice, a, b) && (joining == Joining::FacePoints || along >= 1)
+    }
+
+    /// How many of the leaves of `kept` stay cubes when all the leaves of
+    /// a tree are kept: those that have no point in common with a leaf one
+    /// level finer (guide 2.5), or no edge (guide 2.2).
+    fn staying_cubes(lattice: &Lattice, kept: &BTreeSet<Key>, joining: Joining) -> usize {
         let finer_beside = |leaf: Key| {
-            (kept.iter()).any(|&other| other.0 == leaf.0 + 1 && touching(lattice, leaf, other))
+            (kept.iter())
+                .any(|&other| other.0 == leaf.0 + 1 && beside(lattice, leaf, other, joining))
         };
         kept.iter().filter(|&&leaf| !finer_beside(leaf)).count()
     }
 
-    /// G7, leaf by leaf: no two leaves with a point in common are more
-    /// than one level apart.
-    fn balanced(tree: &Tree, lattice: &Lattice) -> bool {
+    /// G7, leaf by leaf: no two leaves beside each other are more than one
+    /// level apart.
+    fn balanced(tree: &Tree, lattice: &Lattice, joining: Joining) -> bool {
         let leaves = tree.leaves();
-        (leaves.iter())
-            .all(|&a| (leaves.iter()).all(|&b| a.0.abs_diff(b.0) <= 1 || !touching(lattice, a, b)))
+        (leaves.iter()).all(|&a| {
+            (leaves.iter()).all(|&b| a.0.abs_diff(b.0) <= 1 || !beside(lattice, a, b, joining))
+        })
     }
 
     /// The cells of a core as a volume mesh of their own.
@@ -1267,12 +1483,17 @@ mod tests {
             tets: Vec::new(),
             depth: Vec::new(),
             pyramids: Vec::new(),
-            prisms: Vec::new(),
-            hexahedra: core.cubes.clone(),
+            prisms: core.prisms.clone(),
+            hexahedra: (core.hexahedra.iter().chain(&core.cubes))
+                .copied()
+                .collect(),
             layer_tets: core.tets.clone(),
             layer_pyramids: core.pyramids.clone(),
             core: Some(CoreCells {
                 cubes: core.cubes.len(),
+                hexahedra: core.hexahedra.len(),
+                prisms: core.prisms.len(),
+                joining: core.joining,
                 tets: core.tets.len(),
                 pyramids: core.pyramids.len(),
                 origin: core.origin,
@@ -1284,8 +1505,8 @@ mod tests {
     /// G3, G4, G5 and G9 within a core: its cells fit together, are
     /// positive and fill what its outer surface encloses; that surface is
     /// closed and does not cut itself; the cubes are cells of the lattice,
-    /// and the pyramids and tetrahedra have their angles from 45 to 120
-    /// degrees.
+    /// and the other cells have their angles within the bounds of the way
+    /// the leaves are joined.
     fn assert_core_sound(core: &GridCore) {
         let mesh = mesh_of(core);
         let outer = TriMesh {
@@ -1305,7 +1526,14 @@ mod tests {
         let measured = measure_core(&mesh).unwrap();
         assert!(measured.not_on_lattice.is_empty());
         assert!(measured.angles_outside.is_empty());
-        assert!(measured.min_angle_deg > 45.0 - 1e-9 && measured.max_angle_deg < 120.0 + 1e-9);
+        let (least, most) = match core.joining {
+            Joining::FacePoints => (45.0, 120.0),
+            Joining::TransitionPatterns => (12.6, 157.8),
+        };
+        assert!(measured.min_angle_deg > least - 1e-9 && measured.max_angle_deg < most + 1e-9);
+        if core.joining == Joining::FacePoints {
+            assert!(core.prisms.is_empty() && core.hexahedra.is_empty());
+        }
     }
 
     // Guide 5.5: a box with cubes of one level. No leaf joins two levels,
@@ -1313,82 +1541,97 @@ mod tests {
     // surface (G1, G3 to G6).
     #[test]
     fn a_box_gets_cubes_of_one_level() {
-        let surface = tiled_box([0.0; 3], [8.0; 3], 1.0);
-        let options = VolumeOptions {
-            max_size: Some(1.0),
-            ..VolumeOptions::default()
-        };
-        let mesh =
-            fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true).unwrap();
-        let core = mesh.core.unwrap();
-        // Leaves of side 1/2 from 1.5 to 6.5 along each axis: those nearer
-        // the faces are within the longest edge of a triangle of them.
-        assert_eq!(core.cubes, 1000);
-        assert_eq!(core.tets, 0);
-        assert_eq!(core.pyramids, 6 * 10 * 10);
-        let sides: BTreeSet<u64> = (mesh.hexahedra.iter())
-            .map(|c| (mesh.points[c[4] as usize][2] - mesh.points[c[0] as usize][2]).to_bits())
-            .collect();
-        assert_eq!(sides.len(), 1);
-        assert_sound(&mesh, &surface, 512.0);
-        let measured = measure_core(&mesh).unwrap();
-        assert!(measured.not_on_lattice.is_empty() && measured.angles_outside.is_empty());
-        assert_eq!(measured.cube_volume, 125.0);
+        for joining in Joining::ALL {
+            let surface = tiled_box([0.0; 3], [8.0; 3], 1.0);
+            let options = VolumeOptions {
+                max_size: Some(1.0),
+                joining,
+                ..VolumeOptions::default()
+            };
+            let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                .unwrap();
+            let core = mesh.core.unwrap();
+            // Leaves of side 1/2 from 1.5 to 6.5 along each axis: those nearer
+            // the faces are within the longest edge of a triangle of them.
+            assert_eq!(core.cubes, 1000);
+            assert_eq!(core.tets, 0);
+            assert_eq!(core.pyramids, 6 * 10 * 10);
+            let sides: BTreeSet<u64> = (mesh.hexahedra.iter())
+                .map(|c| (mesh.points[c[4] as usize][2] - mesh.points[c[0] as usize][2]).to_bits())
+                .collect();
+            assert_eq!(sides.len(), 1);
+            assert_sound(&mesh, &surface, 512.0);
+            let measured = measure_core(&mesh).unwrap();
+            assert!(measured.not_on_lattice.is_empty() && measured.angles_outside.is_empty());
+            assert_eq!(measured.cube_volume, 125.0);
+        }
     }
 
     // Guide 5.5: cubes in a ball. The kept leaves that join no two levels
     // are cubes (G2), and the rest fits them and the surface.
     #[test]
     fn a_ball_gets_a_core_of_cubes() {
-        let surface = sphere_surface([0.3, -0.2, 0.1], 1.0, 3).unwrap();
-        let options = VolumeOptions::default();
-        let mesh =
-            fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true).unwrap();
-        assert!(mesh.hexahedra.len() > 100, "{}", mesh.hexahedra.len());
-        assert_sound(&mesh, &surface, enclosed(&surface));
-        // Cubes: twelve edges of one length, along the axes.
-        for cube in &mesh.hexahedra {
-            let p = cube.map(|v| mesh.points[v as usize]);
-            let side = p[4][2] - p[0][2];
-            assert!(side > 0.0);
-            for (a, b) in [
-                (0, 1),
-                (1, 2),
-                (2, 3),
-                (3, 0),
-                (4, 5),
-                (5, 6),
-                (6, 7),
-                (7, 4),
-            ] {
-                let d = [0, 1, 2].map(|k| (p[a][k] - p[b][k]).abs());
-                assert!(d[2] == 0.0 && (d[0] + d[1] - side).abs() < 1e-12 * side);
-                assert!(d[0] == 0.0 || d[1] == 0.0);
+        for joining in Joining::ALL {
+            let surface = sphere_surface([0.3, -0.2, 0.1], 1.0, 3).unwrap();
+            let options = VolumeOptions {
+                joining,
+                ..VolumeOptions::default()
+            };
+            let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                .unwrap();
+            let cubes = &mesh.hexahedra[mesh.hexahedra.len() - mesh.core.unwrap().cubes..];
+            assert!(cubes.len() > 100, "{}", cubes.len());
+            assert_sound(&mesh, &surface, enclosed(&surface));
+            // Cubes: twelve edges of one length, along the axes.
+            for cube in cubes {
+                let p = cube.map(|v| mesh.points[v as usize]);
+                let side = p[4][2] - p[0][2];
+                assert!(side > 0.0);
+                for (a, b) in [
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (3, 0),
+                    (4, 5),
+                    (5, 6),
+                    (6, 7),
+                    (7, 4),
+                ] {
+                    let d = [0, 1, 2].map(|k| (p[a][k] - p[b][k]).abs());
+                    assert!(d[2] == 0.0 && (d[0] + d[1] - side).abs() < 1e-12 * side);
+                    assert!(d[0] == 0.0 || d[1] == 0.0);
+                }
             }
+            // The same again (G12).
+            let again =
+                fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                    .unwrap();
+            assert_eq!(mesh, again);
         }
-        // The same again (G12).
-        let again =
-            fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true).unwrap();
-        assert_eq!(mesh, again);
     }
 
     // Guide 5.5: cubes of several sizes between a small ball and a large
     // one, with the leaves between two sizes divided.
     #[test]
     fn cubes_of_several_sizes_are_joined() {
-        let outer = sphere_surface([0.0; 3], 2.0, 3).unwrap();
-        let inner = sphere_surface([0.1, 0.0, -0.1], 0.35, 2).unwrap();
-        let surface = together(&outer, &inner);
-        let options = VolumeOptions::default();
-        let core = grid_core(&surface, &options).unwrap();
-        let sides: BTreeSet<u64> = (core.cubes.iter())
-            .map(|c| (core.points[c[4] as usize][2] - core.points[c[0] as usize][2]).to_bits())
-            .collect();
-        assert!(sides.len() >= 2, "{} sizes of cubes", sides.len());
-        assert!(core.pyramids.len() > core.outer_pyramids && !core.tets.is_empty());
-        let mesh =
-            fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true).unwrap();
-        assert_sound(&mesh, &surface, enclosed(&outer) - enclosed(&inner));
+        for joining in Joining::ALL {
+            let outer = sphere_surface([0.0; 3], 2.0, 3).unwrap();
+            let inner = sphere_surface([0.1, 0.0, -0.1], 0.35, 2).unwrap();
+            let surface = together(&outer, &inner);
+            let options = VolumeOptions {
+                joining,
+                ..VolumeOptions::default()
+            };
+            let core = grid_core(&surface, &options).unwrap();
+            let sides: BTreeSet<u64> = (core.cubes.iter())
+                .map(|c| (core.points[c[4] as usize][2] - core.points[c[0] as usize][2]).to_bits())
+                .collect();
+            assert!(sides.len() >= 2, "{} sizes of cubes", sides.len());
+            assert!(core.pyramids.len() > core.outer_pyramids && !core.tets.is_empty());
+            let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                .unwrap();
+            assert_sound(&mesh, &surface, enclosed(&outer) - enclosed(&inner));
+        }
     }
 
     // Guide 5.5: without room for a cube, the result is that of the fill
@@ -1502,31 +1745,33 @@ mod tests {
     // leaf is filled by six pyramids alone.
     #[test]
     fn pyramids_share_their_tips_in_the_cell_in_front() {
-        let (tree, lattice) = four_cubed();
-        let hole = |i, j, k| i < 3 && j < 3 && k < 3 && (i, j, k) != (1, 1, 1);
-        let core = core_of(&tree, &lattice, leaves(hole)).unwrap();
-        assert_eq!(core.cubes.len(), 26);
-        assert!(core.tets.is_empty());
-        assert_eq!(core.outer_pyramids, core.pyramids.len());
-        let middle = [1.5; 3];
-        let in_hole = (core.pyramids.iter())
-            .filter(|p| core.points[p[4] as usize] == middle)
-            .count();
-        assert_eq!(in_hole, 6);
-        // What is left open is the outside of the block: six faces of nine
-        // squares, four triangles each, less the sides that pyramids
-        // share along the edges where the faces of the block meet... none:
-        // the block is convex.
-        assert_eq!(core.surface.len(), 6 * 9 * 4);
-        // A block with a corner cut out: the three squares in the corner
-        // have one cell in front, and their pyramids one tip.
-        let notch = |i, j, k| i < 2 && j < 2 && k < 2 && (i, j, k) != (1, 1, 1);
-        let core = core_of(&tree, &lattice, leaves(notch)).unwrap();
-        assert_eq!(core.cubes.len(), 7);
-        let in_notch = (core.pyramids.iter())
-            .filter(|p| core.points[p[4] as usize] == middle)
-            .count();
-        assert_eq!(in_notch, 3);
+        for joining in Joining::ALL {
+            let (tree, lattice) = four_cubed();
+            let hole = |i, j, k| i < 3 && j < 3 && k < 3 && (i, j, k) != (1, 1, 1);
+            let core = core_of(&tree, &lattice, leaves(hole), joining).unwrap();
+            assert_eq!(core.cubes.len(), 26);
+            assert!(core.tets.is_empty());
+            assert_eq!(core.outer_pyramids, core.pyramids.len());
+            let middle = [1.5; 3];
+            let in_hole = (core.pyramids.iter())
+                .filter(|p| core.points[p[4] as usize] == middle)
+                .count();
+            assert_eq!(in_hole, 6);
+            // What is left open is the outside of the block: six faces of nine
+            // squares, four triangles each, less the sides that pyramids
+            // share along the edges where the faces of the block meet... none:
+            // the block is convex.
+            assert_eq!(core.surface.len(), 6 * 9 * 4);
+            // A block with a corner cut out: the three squares in the corner
+            // have one cell in front, and their pyramids one tip.
+            let notch = |i, j, k| i < 2 && j < 2 && k < 2 && (i, j, k) != (1, 1, 1);
+            let core = core_of(&tree, &lattice, leaves(notch), joining).unwrap();
+            assert_eq!(core.cubes.len(), 7);
+            let in_notch = (core.pyramids.iter())
+                .filter(|p| core.points[p[4] as usize] == middle)
+                .count();
+            assert_eq!(in_notch, 3);
+        }
     }
 
     // Guide 5.2 step 5, 4: leaves that would leave the outer faces no
@@ -1534,27 +1779,32 @@ mod tests {
     // taken out.
     #[test]
     fn leaves_that_do_not_fit_are_taken_out() {
-        let (tree, lattice) = four_cubed();
-        let cubes = |kept: BTreeSet<Key>| core_of(&tree, &lattice, kept).unwrap().cubes.len();
-        // Two slabs a leaf apart: every cell between them has two squares
-        // only, across from each other.
-        assert_eq!(cubes(leaves(|i, _, _| i == 0 || i == 2)), 0);
-        // Two leaves apart, they stay.
-        assert_eq!(cubes(leaves(|i, _, _| i == 0 || i == 3)), 32);
-        // Leaves that touch along an edge only, or at a corner only.
-        assert_eq!(
-            cubes(leaves(
-                |i, j, k| k == 0 && [(0, 0), (1, 1)].contains(&(i, j))
-            )),
-            0
-        );
-        assert_eq!(
-            cubes(leaves(|i, j, k| [(0, 0, 0), (1, 1, 1)].contains(&(i, j, k)))),
-            0
-        );
-        // With a third that joins them across faces, they stay.
-        let joined = |i, j, k| k == 0 && [(0, 0), (1, 1), (1, 0)].contains(&(i, j));
-        assert_eq!(cubes(leaves(joined)), 3);
+        for joining in Joining::ALL {
+            let (tree, lattice) = four_cubed();
+            let cubes = |kept: BTreeSet<Key>| {
+                let core = core_of(&tree, &lattice, kept, joining).unwrap();
+                core.cubes.len()
+            };
+            // Two slabs a leaf apart: every cell between them has two squares
+            // only, across from each other.
+            assert_eq!(cubes(leaves(|i, _, _| i == 0 || i == 2)), 0);
+            // Two leaves apart, they stay.
+            assert_eq!(cubes(leaves(|i, _, _| i == 0 || i == 3)), 32);
+            // Leaves that touch along an edge only, or at a corner only.
+            assert_eq!(
+                cubes(leaves(
+                    |i, j, k| k == 0 && [(0, 0), (1, 1)].contains(&(i, j))
+                )),
+                0
+            );
+            assert_eq!(
+                cubes(leaves(|i, j, k| [(0, 0, 0), (1, 1, 1)].contains(&(i, j, k)))),
+                0
+            );
+            // With a third that joins them across faces, they stay.
+            let joined = |i, j, k| k == 0 && [(0, 0), (1, 1), (1, 0)].contains(&(i, j));
+            assert_eq!(cubes(leaves(joined)), 3);
+        }
     }
 
     // Guide 5.2 step 5, 2: a coarse leaf with a fine leaf's room free in
@@ -1562,36 +1812,42 @@ mod tests {
     // in front are taken out.
     #[test]
     fn the_cell_in_front_of_a_square_holds_no_leaf() {
-        let mut tree = Tree {
-            origin: [0.0; 3],
-            side: 4.0,
-            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
-        };
-        tree.divide((0, 0, 0, 0));
-        tree.divide((1, 1, 0, 0));
-        let lattice = Lattice {
-            origin: [0.0; 3],
-            unit: 0.5,
-            finest: 2,
-        };
-        let coarse = (1, 0, 0, 0);
-        let mut kept = BTreeSet::from([coarse]);
-        for (j, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-            kept.insert((2, 3, j, k));
+        for joining in Joining::ALL {
+            let mut tree = Tree {
+                origin: [0.0; 3],
+                side: 4.0,
+                nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
+            };
+            tree.divide((0, 0, 0, 0));
+            tree.divide((1, 1, 0, 0));
+            let lattice = Lattice {
+                origin: [0.0; 3],
+                unit: 0.5,
+                finest: 2,
+            };
+            let coarse = (1, 0, 0, 0);
+            let mut kept = BTreeSet::from([coarse]);
+            for (j, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                kept.insert((2, 3, j, k));
+            }
+            let core = core_of(&tree, &lattice, kept, joining).unwrap();
+            assert_eq!(core.cubes.len(), 1);
+            let side = core.points[core.cubes[0][4] as usize][2]
+                - core.points[core.cubes[0][0] as usize][2];
+            assert_eq!(side, 2.0);
+            // With the fine leaves next to it kept as well, the coarse leaf
+            // joins them: it is divided, and the fine ones stay.
+            let mut kept = BTreeSet::from([coarse]);
+            kept.extend(Tree::children((1, 1, 0, 0)));
+            let core = core_of(&tree, &lattice, kept, joining).unwrap();
+            assert_eq!(core.cubes.len(), 8);
+            let (pyramids, tets) = match joining {
+                Joining::FacePoints => (13, 12),
+                Joining::TransitionPatterns => (5, 4),
+            };
+            assert_eq!(core.tets.len(), tets);
+            assert_eq!(core.pyramids.len() - core.outer_pyramids, pyramids);
         }
-        let core = core_of(&tree, &lattice, kept).unwrap();
-        assert_eq!(core.cubes.len(), 1);
-        let side =
-            core.points[core.cubes[0][4] as usize][2] - core.points[core.cubes[0][0] as usize][2];
-        assert_eq!(side, 2.0);
-        // With the fine leaves next to it kept as well, the coarse leaf
-        // joins them: it is divided, and the fine ones stay.
-        let mut kept = BTreeSet::from([coarse]);
-        kept.extend(Tree::children((1, 1, 0, 0)));
-        let core = core_of(&tree, &lattice, kept).unwrap();
-        assert_eq!(core.cubes.len(), 8);
-        assert_eq!(core.tets.len(), 12);
-        assert_eq!(core.pyramids.len() - core.outer_pyramids, 13);
     }
 
     // Guide 2.5: the pieces of a face follow the marks of its corners, and
@@ -1641,14 +1897,14 @@ mod tests {
     /// the checks that hold for any core: nothing is taken out, the core
     /// is sound, and the leaves that touch a finer one are the ones that
     /// are divided.
-    fn core_of_all(tree: &Tree) -> (GridCore, Lattice) {
+    fn core_of_all(tree: &Tree, joining: Joining) -> (GridCore, Lattice) {
         let lattice = lattice_of(tree);
-        assert!(balanced(tree, &lattice));
+        assert!(balanced(tree, &lattice, joining));
         let all: BTreeSet<Key> = tree.leaves().into_iter().collect();
-        let (core, kept) = core_with_kept(tree, &lattice, all.clone()).unwrap();
+        let (core, kept) = core_with_kept(tree, &lattice, all.clone(), joining).unwrap();
         assert_eq!(kept, all, "leaves were taken out");
         assert_core_sound(&core);
-        assert_eq!(core.cubes.len(), staying_cubes(&lattice, &all));
+        assert_eq!(core.cubes.len(), staying_cubes(&lattice, &all, joining));
         (core, lattice)
     }
 
@@ -1658,92 +1914,137 @@ mod tests {
     }
 
     // Guide 5.5: a flat change of level. The leaves on the coarse side
-    // each become 13 pyramids and 12 tetrahedra (G3).
+    // each become 13 pyramids and 12 tetrahedra, or 5 and 4 by their
+    // pattern (G3).
     #[test]
     fn a_flat_change_of_level_is_joined() {
-        let (mut tree, _) = four_cubed();
-        for leaf in tree.leaves() {
-            if leaf.1 < 2 {
-                tree.divide(leaf);
+        for joining in Joining::ALL {
+            let (mut tree, _) = four_cubed();
+            for leaf in tree.leaves() {
+                if leaf.1 < 2 {
+                    tree.divide(leaf);
+                }
             }
+            let (core, _) = core_of_all(&tree, joining);
+            assert_eq!(core.cubes.len(), 2 * 4 * 4 * 8 + 4 * 4);
+            let (pyramids, tets) = match joining {
+                Joining::FacePoints => (13, 12),
+                Joining::TransitionPatterns => (5, 4),
+            };
+            assert_eq!(core.pyramids.len() - core.outer_pyramids, 16 * pyramids);
+            assert_eq!(core.tets.len(), 16 * tets);
         }
-        let (core, _) = core_of_all(&tree);
-        assert_eq!(core.cubes.len(), 2 * 4 * 4 * 8 + 4 * 4);
-        assert_eq!(core.pyramids.len() - core.outer_pyramids, 16 * 13);
-        assert_eq!(core.tets.len(), 16 * 12);
     }
 
     // Guide 5.5: a fine part with edges and corners that stand out and
     // that go in: two by two by two leaves, less one in a corner. The
     // coarse leaves that have only an edge or only a corner in common with
-    // it are divided too (G3).
+    // it are divided too; with the patterns, those with a corner alone
+    // stay cubes (G3).
     #[test]
     fn a_fine_part_with_edges_and_corners_is_joined() {
-        let (mut tree, _) = four_cubed();
-        for i in 1..3 {
-            for j in 1..3 {
-                for k in 1..3 {
-                    if (i, j, k) != (2, 2, 2) {
-                        tree.divide((2, i, j, k));
+        for joining in Joining::ALL {
+            let (mut tree, _) = four_cubed();
+            for i in 1..3 {
+                for j in 1..3 {
+                    for k in 1..3 {
+                        if (i, j, k) != (2, 2, 2) {
+                            tree.divide((2, i, j, k));
+                        }
                     }
                 }
             }
+            let (core, _) = core_of_all(&tree, joining);
+            // A corner only, an edge only, and the leaf in the corner that
+            // the fine part goes round.
+            assert_eq!(
+                cube_at(&core, [0.0; 3]),
+                joining == Joining::TransitionPatterns
+            );
+            for low in [[0.0, 0.0, 1.0], [2.0, 2.0, 2.0]] {
+                assert!(!cube_at(&core, low), "{low:?}");
+            }
+            assert!(cube_at(&core, [3.0, 3.0, 3.0]));
         }
-        let (core, _) = core_of_all(&tree);
-        // A corner only, an edge only, and the leaf in the corner that
-        // the fine part goes round.
-        for low in [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [2.0, 2.0, 2.0]] {
-            assert!(!cube_at(&core, low), "{low:?}");
-        }
-        assert!(cube_at(&core, [3.0, 3.0, 3.0]));
     }
 
     // Guide 5.5: two fine parts of the same level with one coarse leaf
-    // between them. A face of a coarse leaf has corners marked by both
+    // between them. A face of a coarse leaf has corners marked by both, or
+    // the middles of two of its edges hanging, across from each other
     // (G3).
     #[test]
     fn fine_parts_a_leaf_apart_are_joined() {
+        for joining in Joining::ALL {
+            let (mut tree, _) = four_cubed();
+            for k in 1..3 {
+                tree.divide((2, 0, 1, k));
+                tree.divide((2, 2, 1, k));
+            }
+            let (core, _) = core_of_all(&tree, joining);
+            // Between them, and beside the one between, with one face
+            // marked at x = 1 and at x = 2.
+            assert!(!cube_at(&core, [1.0, 1.0, 1.0]));
+            assert!(!cube_at(&core, [1.0, 0.0, 1.0]));
+            assert!(cube_at(&core, [1.0, 3.0, 1.0]));
+        }
+        // The fine parts on the outer faces of the core, all the height.
         let (mut tree, _) = four_cubed();
         for k in 0..4 {
             tree.divide((2, 0, 0, k));
             tree.divide((2, 2, 0, k));
         }
-        let (core, _) = core_of_all(&tree);
-        // Between them, and beside the one between, with one face marked
-        // at x = 1 and at x = 2.
+        let (core, _) = core_of_all(&tree, Joining::FacePoints);
         assert!(!cube_at(&core, [1.0, 0.0, 0.0]));
         assert!(!cube_at(&core, [1.0, 1.0, 0.0]));
         assert!(cube_at(&core, [1.0, 2.0, 0.0]));
+        // By the patterns, the leaves between them have rectangles on the
+        // outer faces and are taken out, and then those behind them, whose
+        // faces towards them are rectangles too (guide 5.2 step 5, 5). The
+        // fine leaves all stay cubes.
+        let lattice = lattice_of(&tree);
+        let all: BTreeSet<Key> = tree.leaves().into_iter().collect();
+        let (core, left) =
+            core_with_kept(&tree, &lattice, all.clone(), Joining::TransitionPatterns).unwrap();
+        let out: BTreeSet<Key> = all.difference(&left).copied().collect();
+        let between: BTreeSet<Key> = (0..4).flat_map(|k| [(2, 1, 0, k), (2, 1, 1, k)]).collect();
+        assert_eq!(out, between);
+        assert_core_sound(&core);
+        let fine = left.iter().filter(|leaf| leaf.0 == 3).count();
+        assert_eq!(fine, 64);
+        assert!(core.cubes.len() >= fine);
     }
 
-    // Guide 5.5: three levels and more, nested, balanced across faces,
-    // edges and corners (G7): somewhere a leaf has a finer leaf on one
+    // Guide 5.5: three levels and more, nested, balanced as the way to
+    // join needs (G7): somewhere a leaf has a finer leaf on one
     // side and a coarser one on the other, so that a single leaf stands
     // between two changes of level (G3).
     #[test]
     fn levels_nest() {
-        let mut tree = Tree {
-            origin: [0.0; 3],
-            side: 8.0,
-            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
-        };
-        for level in 0..4 {
-            tree.divide((level, 0, 0, 0));
-        }
-        balance(&mut tree);
-        assert!(too_coarse(&tree).is_empty());
-        let (core, lattice) = core_of_all(&tree);
-        let leaves = tree.leaves();
-        let between = leaves.iter().any(|&leaf| {
-            let beside = |level: u8| {
-                (leaves.iter()).any(|&other| other.0 == level && touching(&lattice, leaf, other))
+        for joining in Joining::ALL {
+            let mut tree = Tree {
+                origin: [0.0; 3],
+                side: 8.0,
+                nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
             };
-            leaf.0 > 0 && beside(leaf.0 + 1) && beside(leaf.0 - 1)
-        });
-        assert!(between);
-        let levels: BTreeSet<u8> = leaves.iter().map(|leaf| leaf.0).collect();
-        assert!(levels.len() >= 4, "{levels:?}");
-        assert!(!core.cubes.is_empty());
+            for level in 0..4 {
+                tree.divide((level, 0, 0, 0));
+            }
+            balance(&mut tree, joining);
+            assert!(too_coarse(&tree, joining).is_empty());
+            let (core, lattice) = core_of_all(&tree, joining);
+            let leaves = tree.leaves();
+            let between = leaves.iter().any(|&leaf| {
+                let beside = |level: u8| {
+                    (leaves.iter())
+                        .any(|&other| other.0 == level && touching(&lattice, leaf, other))
+                };
+                leaf.0 > 0 && beside(leaf.0 + 1) && beside(leaf.0 - 1)
+            });
+            assert!(between);
+            let levels: BTreeSet<u8> = leaves.iter().map(|leaf| leaf.0).collect();
+            assert!(levels.len() >= 4, "{levels:?}");
+            assert!(!core.cubes.is_empty());
+        }
     }
 
     // Guide 5.5: a change of level that comes out on the outer faces of
@@ -1753,48 +2054,53 @@ mod tests {
     // and a box about it fits (G1, G3 to G5).
     #[test]
     fn a_change_of_level_on_the_outer_faces_fits() {
-        let (mut tree, _) = four_cubed();
-        for leaf in tree.leaves() {
-            if leaf.3 < 2 {
-                tree.divide(leaf);
+        for joining in Joining::ALL {
+            let (mut tree, _) = four_cubed();
+            for leaf in tree.leaves() {
+                if leaf.3 < 2 {
+                    tree.divide(leaf);
+                }
             }
-        }
-        let lattice = lattice_of(&tree);
-        // An L across x and y, all the height: its edge at x = y = 2 has
-        // 90 degrees on the side of the gap.
-        let two = 2 * lattice.side(2);
-        let kept: BTreeSet<Key> = (tree.leaves().into_iter())
-            .filter(|&leaf| {
-                let low = lattice.low(leaf);
-                !(low[0] >= two && low[1] >= two)
-            })
-            .collect();
-        let (core, left) = core_with_kept(&tree, &lattice, kept.clone()).unwrap();
-        assert_eq!(left, kept);
-        assert_core_sound(&core);
-        // Triangles of leaves between two levels are outer faces.
-        let outer_pyramids = &core.pyramids[core.pyramids.len() - core.outer_pyramids..];
-        let tips: BTreeSet<u32> = outer_pyramids.iter().map(|p| p[4]).collect();
-        assert!((core.surface.iter()).any(|t| t.iter().all(|v| !tips.contains(v))));
-        // Along the edge, the tips are in the cells at the edge, one for
-        // two squares, at both sizes.
-        let mut at_edge: BTreeMap<u32, usize> = BTreeMap::new();
-        for pyramid in outer_pyramids {
-            let tip = core.points[pyramid[4] as usize];
-            if tip[0] > 2.0 && tip[0] - 2.0 == tip[1] - 2.0 {
-                *at_edge.entry(pyramid[4]).or_default() += 1;
+            let lattice = lattice_of(&tree);
+            // An L across x and y, all the height: its edge at x = y = 2 has
+            // 90 degrees on the side of the gap.
+            let two = 2 * lattice.side(2);
+            let kept: BTreeSet<Key> = (tree.leaves().into_iter())
+                .filter(|&leaf| {
+                    let low = lattice.low(leaf);
+                    !(low[0] >= two && low[1] >= two)
+                })
+                .collect();
+            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining).unwrap();
+            assert_eq!(left, kept);
+            assert_core_sound(&core);
+            // Triangles of leaves between two levels are outer faces.
+            let outer_pyramids = &core.pyramids[core.pyramids.len() - core.outer_pyramids..];
+            let tips: BTreeSet<u32> = outer_pyramids.iter().map(|p| p[4]).collect();
+            assert!((core.surface.iter()).any(|t| t.iter().all(|v| !tips.contains(v))));
+            // Along the edge, the tips are in the cells at the edge, one for
+            // two squares, at both sizes.
+            let mut at_edge: BTreeMap<u32, usize> = BTreeMap::new();
+            for pyramid in outer_pyramids {
+                let tip = core.points[pyramid[4] as usize];
+                if tip[0] > 2.0 && tip[0] - 2.0 == tip[1] - 2.0 {
+                    *at_edge.entry(pyramid[4]).or_default() += 1;
+                }
             }
+            assert!(at_edge.values().all(|&n| n == 2), "{at_edge:?}");
+            let sizes: BTreeSet<u64> = (at_edge.keys())
+                .map(|&v| (core.points[v as usize][0] - 2.0).to_bits())
+                .collect();
+            assert_eq!(sizes.len(), 2);
+            let surface = tiled_box([-3.0; 3], [7.0; 3], 1.0);
+            let options = VolumeOptions {
+                joining,
+                ..VolumeOptions::default()
+            };
+            let mesh =
+                fill_around(&surface, &Quads::default(), &core, &options, &mut |_| true).unwrap();
+            assert_sound(&mesh, &surface, 1000.0);
         }
-        assert!(at_edge.values().all(|&n| n == 2), "{at_edge:?}");
-        let sizes: BTreeSet<u64> = (at_edge.keys())
-            .map(|&v| (core.points[v as usize][0] - 2.0).to_bits())
-            .collect();
-        assert_eq!(sizes.len(), 2);
-        let surface = tiled_box([-3.0; 3], [7.0; 3], 1.0);
-        let options = VolumeOptions::default();
-        let mesh =
-            fill_around(&surface, &Quads::default(), &core, &options, &mut |_| true).unwrap();
-        assert_sound(&mesh, &surface, 1000.0);
     }
 
     // Guide 5.5: a groove one leaf wide with three faces about it. The
@@ -1802,19 +2108,88 @@ mod tests {
     // pyramids, and their sides.
     #[test]
     fn a_groove_is_filled_by_pyramids() {
-        let (tree, lattice) = four_cubed();
-        let groove = |i, j, k| i < 3 && j < 3 && k < 3 && (i, j) != (1, 2);
-        let kept = leaves(groove);
-        let (core, left) = core_with_kept(&tree, &lattice, kept.clone()).unwrap();
+        for joining in Joining::ALL {
+            let (tree, lattice) = four_cubed();
+            let groove = |i, j, k| i < 3 && j < 3 && k < 3 && (i, j) != (1, 2);
+            let kept = leaves(groove);
+            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining).unwrap();
+            assert_eq!(left, kept);
+            assert_core_sound(&core);
+            for k in 0..3 {
+                let middle = [1.5, 2.5, k as f64 + 0.5];
+                let tips = (core.pyramids.iter())
+                    .filter(|p| core.points[p[4] as usize] == middle)
+                    .count();
+                assert_eq!(tips, 3);
+            }
+        }
+    }
+
+    // Guide 5.5, for the patterns: of the four fine leaves across a face
+    // of a coarse leaf, some are kept. The middles of all four edges of
+    // the face hang then (step 4, 2): the face is four quarter squares,
+    // which the fine leaves that are kept fit (G3), and the coarse leaf is
+    // divided as one with the whole face fine.
+    #[test]
+    fn a_face_with_some_of_its_fine_leaves_is_divided_in_quarters() {
+        let mut tree = Tree {
+            origin: [0.0; 3],
+            side: 4.0,
+            nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
+        };
+        tree.divide((0, 0, 0, 0));
+        tree.divide((1, 1, 0, 0));
+        let lattice = lattice_of(&tree);
+        let coarse = (1, 0, 0, 0);
+        let across = [(2, 2, 0, 0), (2, 2, 1, 0), (2, 2, 1, 1), (2, 2, 0, 1)];
+        for fine in 1..=4 {
+            let mut kept = BTreeSet::from([coarse]);
+            kept.extend(&across[..fine]);
+            let (core, left) =
+                core_with_kept(&tree, &lattice, kept.clone(), Joining::TransitionPatterns).unwrap();
+            assert_eq!(left, kept, "{fine} fine leaves");
+            assert_core_sound(&core);
+            assert_eq!(core.cubes.len(), fine);
+            assert_eq!(core.tets.len(), 4);
+            assert_eq!(core.pyramids.len() - core.outer_pyramids, 5);
+            // The quarters without a fine leaf have a pyramid each.
+            let on_face = (core.pyramids[core.pyramids.len() - core.outer_pyramids..].iter())
+                .filter(|p| p[..4].iter().all(|&v| core.points[v as usize][0] == 2.0))
+                .count();
+            assert_eq!(on_face, 4 - fine);
+        }
+    }
+
+    // Guide 5.5, for the patterns: an outer face with the middles of two
+    // edges across from each other hanging is two rectangles, which have
+    // no cell in front of them. The leaf is taken out (step 5, 5), and no
+    // cube is lost by it.
+    #[test]
+    fn a_leaf_with_an_outer_face_that_is_no_square_is_taken_out() {
+        let (mut tree, _) = four_cubed();
+        tree.divide((2, 0, 1, 0));
+        tree.divide((2, 2, 1, 0));
+        let lattice = lattice_of(&tree);
+        // A leaf with fine leaves along two edges of its face towards y,
+        // across from each other, and no leaf across that face. The
+        // leaves beside it join it to the fine ones across faces.
+        let between = (2, 1, 0, 0);
+        let mut kept = BTreeSet::from([between, (2, 0, 0, 0), (2, 2, 0, 0)]);
+        kept.extend(Tree::children((2, 0, 1, 0)));
+        kept.extend(Tree::children((2, 2, 1, 0)));
+        let (core, left) =
+            core_with_kept(&tree, &lattice, kept.clone(), Joining::TransitionPatterns).unwrap();
+        let mut without = kept.clone();
+        without.remove(&between);
+        assert_eq!(left, without);
+        assert_core_sound(&core);
+        assert_eq!(core.cubes.len(), 16);
+        // With points on the faces, the face is quarter squares and
+        // triangles, and the leaf stays.
+        let (core, left) =
+            core_with_kept(&tree, &lattice, kept.clone(), Joining::FacePoints).unwrap();
         assert_eq!(left, kept);
         assert_core_sound(&core);
-        for k in 0..3 {
-            let middle = [1.5, 2.5, k as f64 + 0.5];
-            let tips = (core.pyramids.iter())
-                .filter(|p| core.points[p[4] as usize] == middle)
-                .count();
-            assert_eq!(tips, 3);
-        }
     }
 
     /// Numbers that repeat for a seed.
@@ -1840,7 +2215,7 @@ mod tests {
 
     /// A tree on the unit cube: the cells of the level `first`, some
     /// divided at random down to level 5, then balanced.
-    fn random_tree(random: &mut Random, first: u8) -> Tree {
+    fn random_tree(random: &mut Random, first: u8, joining: Joining) -> Tree {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 1.0,
@@ -1857,7 +2232,7 @@ mod tests {
                 .collect();
             tree.divide(open[random.below(open.len())]);
         }
-        balance(&mut tree);
+        balance(&mut tree, joining);
         tree
     }
 
@@ -1867,40 +2242,43 @@ mod tests {
     // other: step 5 has nothing of these to take out.
     #[test]
     fn leaves_kept_by_the_boundary_leave_room_for_pyramids() {
-        let mut random = Random(7);
-        let mut mixed = 0;
-        for seed in 0..12 {
-            let tree = random_tree(&mut random, 3);
-            let center = [0, 1, 2].map(|_| 0.45 + 0.1 * random.fraction());
-            let radius = 0.3 + 0.12 * random.fraction();
-            let surface = sphere_surface(center, radius, 3).unwrap();
-            let lattice = lattice_of(&tree);
-            let kept = kept_leaves(&tree, &surface);
-            let levels: BTreeSet<u8> = kept.iter().map(|leaf| leaf.0).collect();
-            if levels.len() > 1 {
-                mixed += 1;
-            }
-            let cells = cells_of(&lattice, &kept);
-            let (outer, _) = cells.outer();
-            let mut fronts: BTreeMap<(Place, i64), Vec<usize>> = BTreeMap::new();
-            for (cell, corners) in outer.iter().filter(|(_, corners)| corners.len() == 4) {
-                let (axis, front, side) = front_cell(&cells, *cell, corners);
-                fronts.entry((front, side)).or_default().push(axis);
-                for &leaf in &kept {
-                    let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
-                    let inside = (0..3).all(|k| low[k] < front[k] + side && front[k] < low[k] + s);
-                    assert!(!inside, "seed {seed}: a kept leaf in front of a square");
+        for joining in Joining::ALL {
+            let mut random = Random(7);
+            let mut mixed = 0;
+            for seed in 0..12 {
+                let tree = random_tree(&mut random, 3, joining);
+                let center = [0, 1, 2].map(|_| 0.45 + 0.1 * random.fraction());
+                let radius = 0.3 + 0.12 * random.fraction();
+                let surface = sphere_surface(center, radius, 3).unwrap();
+                let lattice = lattice_of(&tree);
+                let kept = kept_leaves(&tree, &surface);
+                let levels: BTreeSet<u8> = kept.iter().map(|leaf| leaf.0).collect();
+                if levels.len() > 1 {
+                    mixed += 1;
+                }
+                let cells = cells_of(&lattice, &kept, joining).unwrap();
+                let (outer, _) = cells.outer();
+                let mut fronts: BTreeMap<(Place, i64), Vec<usize>> = BTreeMap::new();
+                for (cell, corners) in outer.iter().filter(|(_, corners)| cells.square(corners)) {
+                    let (axis, front, side) = front_cell(&cells, *cell, corners);
+                    fronts.entry((front, side)).or_default().push(axis);
+                    for &leaf in &kept {
+                        let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
+                        let inside =
+                            (0..3).all(|k| low[k] < front[k] + side && front[k] < low[k] + s);
+                        assert!(!inside, "seed {seed}: a kept leaf in front of a square");
+                    }
+                }
+                for axes in fronts.values() {
+                    assert!(
+                        !(axes.len() == 2 && axes[0] == axes[1]),
+                        "seed {seed}: a cell between two squares alone"
+                    );
                 }
             }
-            for axes in fronts.values() {
-                assert!(
-                    !(axes.len() == 2 && axes[0] == axes[1]),
-                    "seed {seed}: a cell between two squares alone"
-                );
-            }
+            // Most of the trees keep leaves of more than one level.
+            assert!(mixed > 6, "{mixed}");
         }
-        // Most of the trees keep leaves of more than one level.
-        assert!(mixed > 6, "{mixed}");
     }
 
     // Guide 5.5: random trees, their leaves kept at random. The pyramids
@@ -1909,42 +2287,45 @@ mod tests {
     // which holds no kept leaf.
     #[test]
     fn pyramids_on_leaves_kept_at_random_fit() {
-        let mut random = Random(11);
-        let mut checked = 0;
-        for _ in 0..12 {
-            let tree = random_tree(&mut random, 2);
-            let lattice = lattice_of(&tree);
-            let kept: BTreeSet<Key> = (tree.leaves().into_iter())
-                .filter(|_| random.below(10) < 7)
-                .collect();
-            let (core, left) = core_with_kept(&tree, &lattice, kept).unwrap();
-            if core.surface.is_empty() {
-                continue;
-            }
-            checked += 1;
-            assert_core_sound(&core);
-            let place = |v: u32| {
-                let p = core.points[v as usize];
-                [0, 1, 2].map(|k| ((p[k] - core.origin[k]) / core.unit).round() as i64)
-            };
-            for pyramid in &core.pyramids[core.pyramids.len() - core.outer_pyramids..] {
-                let tip = place(pyramid[4]);
-                let base: Vec<Place> = pyramid[..4].iter().map(|&v| place(v)).collect();
-                let side = (0..3)
-                    .map(|k| {
-                        let along = base.iter().map(|p| p[k]);
-                        along.clone().max().unwrap() - along.min().unwrap()
-                    })
-                    .max()
-                    .unwrap();
-                let front = tip.map(|x| x - side / 2);
-                for &leaf in &left {
-                    let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
-                    let inside = (0..3).all(|k| low[k] < front[k] + side && front[k] < low[k] + s);
-                    assert!(!inside, "a kept leaf in front of a square");
+        for joining in Joining::ALL {
+            let mut random = Random(11);
+            let mut checked = 0;
+            for _ in 0..12 {
+                let tree = random_tree(&mut random, 2, joining);
+                let lattice = lattice_of(&tree);
+                let kept: BTreeSet<Key> = (tree.leaves().into_iter())
+                    .filter(|_| random.below(10) < 7)
+                    .collect();
+                let (core, left) = core_with_kept(&tree, &lattice, kept, joining).unwrap();
+                if core.surface.is_empty() {
+                    continue;
+                }
+                checked += 1;
+                assert_core_sound(&core);
+                let place = |v: u32| {
+                    let p = core.points[v as usize];
+                    [0, 1, 2].map(|k| ((p[k] - core.origin[k]) / core.unit).round() as i64)
+                };
+                for pyramid in &core.pyramids[core.pyramids.len() - core.outer_pyramids..] {
+                    let tip = place(pyramid[4]);
+                    let base: Vec<Place> = pyramid[..4].iter().map(|&v| place(v)).collect();
+                    let side = (0..3)
+                        .map(|k| {
+                            let along = base.iter().map(|p| p[k]);
+                            along.clone().max().unwrap() - along.min().unwrap()
+                        })
+                        .max()
+                        .unwrap();
+                    let front = tip.map(|x| x - side / 2);
+                    for &leaf in &left {
+                        let (low, s) = (lattice.low(leaf), lattice.side(leaf.0));
+                        let inside =
+                            (0..3).all(|k| low[k] < front[k] + side && front[k] < low[k] + s);
+                        assert!(!inside, "a kept leaf in front of a square");
+                    }
                 }
             }
+            assert!(checked > 6, "{checked}");
         }
-        assert!(checked > 6, "{checked}");
     }
 }

@@ -29,6 +29,7 @@ use crate::score::Scored;
 use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
 use crate::topology::{connected_faces, sorted_sides};
 use crate::transform::Transform;
+use crate::volume::Joining;
 use crate::{Error, TriMesh};
 
 /// Version of the project file format written by this build. Versions 1
@@ -76,6 +77,9 @@ pub struct Project {
     /// sizes, with tetrahedra between them and the surface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub volume_cubes: bool,
+    /// How the leaves between cubes of two sizes are divided.
+    #[serde(default, skip_serializing_if = "is_default_joining")]
+    pub volume_joining: Joining,
     /// The quality improvement of the volume mesh treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less it
     /// (volume meshing 6.2 step 6, `θ_v`), once it has been set.
@@ -741,6 +745,7 @@ impl Project {
             volume_max_size: None,
             volume_growth: None,
             volume_cubes: false,
+            volume_joining: Joining::default(),
             volume_improve_angle: None,
             volume_improve_rounds: None,
             view: None,
@@ -1694,6 +1699,7 @@ impl Project {
         project.volume_max_size = None;
         project.volume_growth = None;
         project.volume_cubes = false;
+        project.volume_joining = Joining::default();
         project.volume_improve_angle = None;
         project.volume_improve_rounds = None;
         for part in &mut project.parts {
@@ -2202,6 +2208,10 @@ fn check_part_name(name: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+fn is_default_joining(joining: &Joining) -> bool {
+    *joining == Joining::default()
 }
 
 #[cfg(test)]

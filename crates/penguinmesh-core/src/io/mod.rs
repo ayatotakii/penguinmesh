@@ -328,9 +328,15 @@ pub fn write_volume(
     // What every cell is part of, in the order the cells are written (see
     // [`VolumeRole`]): the cells of a core of cubes are the last of their
     // kinds among those of the layers.
-    let (core_cubes, core_tets, core_pyramids) = mesh
-        .core
-        .map_or((0, 0, 0), |core| (core.cubes, core.tets, core.pyramids));
+    let (core_hexahedra, core_prisms, core_tets, core_pyramids) =
+        mesh.core.map_or((0, 0, 0, 0), |core| {
+            (
+                core.cubes + core.hexahedra,
+                core.prisms,
+                core.tets,
+                core.pyramids,
+            )
+        });
     let mut role: Vec<f64> = Vec::with_capacity(jacobian.len());
     let mut part = |filled: usize, others: usize, of_core: usize| {
         role.extend(std::iter::repeat_n(VolumeRole::Filled as u8 as f64, filled));
@@ -346,8 +352,8 @@ pub fn write_volume(
         mesh.layer_pyramids.len(),
         core_pyramids,
     );
-    part(0, mesh.prisms.len(), 0);
-    part(0, mesh.hexahedra.len(), core_cubes);
+    part(0, mesh.prisms.len(), core_prisms);
+    part(0, mesh.hexahedra.len(), core_hexahedra);
     let cell_data = [
         vtk::CellData {
             name: "scaled_jacobian",
@@ -381,9 +387,15 @@ pub fn write_volume(
         prisms: &mesh.prisms,
         hexahedra: &mesh.hexahedra,
     };
-    // The lattice of a core of cubes, for checking it when read back.
+    // The lattice of a core of cubes, for checking it when read back; with
+    // the patterns, the way the leaves are joined and how many of the
+    // hexahedra of the core are no cubes follow.
     let lattice: Vec<f64> = mesh.core.map_or(Vec::new(), |core| {
-        vec![core.origin[0], core.origin[1], core.origin[2], core.unit]
+        let mut values = vec![core.origin[0], core.origin[1], core.origin[2], core.unit];
+        if core.joining == crate::volume::Joining::TransitionPatterns {
+            values.extend([1.0, core.hexahedra as f64]);
+        }
+        values
     });
     let field = if lattice.is_empty() {
         Vec::new()
@@ -398,7 +410,9 @@ pub fn write_volume(
     Ok(())
 }
 
-/// The name of the field data with the lattice of a core of cubes: the
+/// The name of the field data with the lattice of a core of cubes (and,
+/// after it, 1 and the number of hexahedra of the core that are no cubes,
+/// when the leaves are joined by the patterns): the
 /// origin and the unit length.
 const CORE_LATTICE: &str = "core_lattice";
 
@@ -408,7 +422,7 @@ const CORE_LATTICE: &str = "core_lattice";
 /// lattice of a core of cubes. A file without roles is refused: which
 /// cells the quality improvement may change could not be told.
 pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, Error> {
-    use crate::volume::{CoreCells, VolumeMesh};
+    use crate::volume::{CoreCells, Joining, VolumeMesh};
     let path = path.as_ref();
     let extension = path
         .extension()
@@ -451,7 +465,7 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
         layer_pyramids: Vec::new(),
         core: None,
     };
-    let (mut cubes, mut core_tets, mut core_pyramids) = (0, 0, 0);
+    let (mut cubes, mut core_prisms, mut core_tets, mut core_pyramids) = (0, 0, 0, 0);
     let bad = |what: &str| Error::Format(format!("{}: {what}", path.display()));
     for (i, (kind, c)) in read.cells.iter().enumerate() {
         let role = match role[i] {
@@ -491,7 +505,11 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
                     mesh.layer_pyramids.push(pyramid);
                 }
             }
-            (cells::CellKind::Wedge, VolumeRole::Layers) => {
+            (cells::CellKind::Wedge, VolumeRole::Layers | VolumeRole::Core) => {
+                if role == VolumeRole::Layers && core_prisms > 0 {
+                    return Err(bad("prisms of the layers follow those of the core"));
+                }
+                core_prisms += usize::from(role == VolumeRole::Core);
                 mesh.prisms.push([c[0], c[1], c[2], c[3], c[4], c[5]]);
             }
             (cells::CellKind::Hexahedron, VolumeRole::Layers | VolumeRole::Core) => {
@@ -505,16 +523,29 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
             _ => return Err(bad("a cell has a kind that its role does not have")),
         }
     }
-    if cubes + core_tets + core_pyramids > 0 {
+    if cubes + core_prisms + core_tets + core_pyramids > 0 {
         let lattice = read
             .field_data
             .iter()
             .find(|(n, _)| n == CORE_LATTICE)
             .map(|(_, values)| values)
-            .filter(|values| values.len() == 4)
+            .filter(|values| values.len() == 4 || values.len() == 6)
             .ok_or_else(|| bad("a core of cubes without its lattice"))?;
+        // The hexahedra of the core were counted as cubes: those of the
+        // leaves joined by patterns come before the cubes.
+        let (joining, hexahedra) = match lattice[4..] {
+            [] if core_prisms > 0 => return Err(bad("prisms in a core without patterns")),
+            [] => (Joining::FacePoints, 0),
+            [way, hexahedra] if way == 1.0 && hexahedra >= 0.0 && hexahedra <= cubes as f64 => {
+                (Joining::TransitionPatterns, hexahedra as usize)
+            }
+            _ => return Err(bad("a core of cubes joined in a way that is not known")),
+        };
         mesh.core = Some(CoreCells {
-            cubes,
+            cubes: cubes - hexahedra,
+            hexahedra,
+            prisms: core_prisms,
+            joining,
             tets: core_tets,
             pyramids: core_pyramids,
             origin: [lattice[0], lattice[1], lattice[2]],
@@ -534,7 +565,7 @@ mod tests {
     // file without roles is refused.
     #[test]
     fn a_volume_mesh_reads_back_with_the_roles_of_its_cells() {
-        use crate::volume::{CoreCells, VolumeMesh};
+        use crate::volume::{CoreCells, Joining, VolumeMesh};
         let points: Vec<crate::math::Vec3> = (0..24)
             .map(|i| {
                 let t = f64::from(i);
@@ -552,6 +583,9 @@ mod tests {
             layer_pyramids: vec![[16, 17, 18, 19, 20], [19, 20, 21, 22, 23]],
             core: Some(CoreCells {
                 cubes: 1,
+                hexahedra: 0,
+                prisms: 0,
+                joining: Joining::FacePoints,
                 tets: 2,
                 pyramids: 1,
                 origin: [0.25, -1.5, 3.0],
@@ -564,6 +598,27 @@ mod tests {
             let path = folder.join("v.vtk");
             write_volume(&path, &mesh, encoding).unwrap();
             assert_eq!(read_volume(&path).unwrap(), mesh, "{encoding:?}");
+        }
+        // A core joined by patterns: its prisms, and its hexahedra that
+        // are no cubes before the cubes.
+        let patterns = VolumeMesh {
+            prisms: vec![[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]],
+            core: Some(CoreCells {
+                cubes: 1,
+                hexahedra: 1,
+                prisms: 1,
+                joining: Joining::TransitionPatterns,
+                tets: 2,
+                pyramids: 1,
+                origin: [0.25, -1.5, 3.0],
+                unit: 0.125,
+            }),
+            ..mesh.clone()
+        };
+        for encoding in [VtkEncoding::Ascii, VtkEncoding::Binary] {
+            let path = folder.join("p.vtk");
+            write_volume(&path, &patterns, encoding).unwrap();
+            assert_eq!(read_volume(&path).unwrap(), patterns, "{encoding:?}");
         }
         // Without a core and its lattice.
         let plain = VolumeMesh {

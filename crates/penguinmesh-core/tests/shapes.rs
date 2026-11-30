@@ -607,40 +607,47 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
                 }
                 Err(error) => failures.push(format!("{name}: volume mesh: {error}")),
             }
-            // The same region with cubes inside (hierarchical grid 4.2):
-            // the required properties, and the same result again (G12).
-            let with_cubes = VolumeOptions {
-                cubes: true,
-                ..VolumeOptions::default()
-            };
-            match fill_with_layers(&result, &patch_layers, &fans, &with_cubes) {
-                Ok(volume) => {
-                    let check = check_volume_with_layers(&result, &volume, &with_cubes);
-                    if !check.required_hold() {
-                        failures.push(format!(
-                            "{name}: with cubes, required properties of the volume mesh do not hold: {check:?}"
+            // The same region with cubes inside, joined either way
+            // (hierarchical grid 4.2): the required properties, and the
+            // same result again (G12).
+            for joining in penguinmesh_core::volume::Joining::ALL {
+                let with_cubes = VolumeOptions {
+                    cubes: true,
+                    joining,
+                    ..VolumeOptions::default()
+                };
+                match fill_with_layers(&result, &patch_layers, &fans, &with_cubes) {
+                    Ok(volume) => {
+                        let check = check_volume_with_layers(&result, &volume, &with_cubes);
+                        if !check.required_hold() {
+                            failures.push(format!(
+                                "{name}: with cubes ({joining}), required properties of the volume mesh do not hold: {check:?}"
+                            ));
+                        }
+                        let of_layers = check.layers.as_ref().map_or(0, |l| l.hexahedra);
+                        cubes.push(format!(
+                            "{name:<24} {:<11} {:>9} {:>9} {:>9} {:>8.2} {:>8.2}",
+                            joining.name(),
+                            of_layers,
+                            volume.tets.len(),
+                            volume.layer_pyramids.len() + volume.pyramids.len(),
+                            check.min_dihedral_deg,
+                            check.max_dihedral_deg,
                         ));
+                        if fill_with_layers(&result, &patch_layers, &fans, &with_cubes)
+                            .ok()
+                            .as_ref()
+                            != Some(&volume)
+                        {
+                            failures.push(format!(
+                                "{name}: with cubes ({joining}), a second run gave a different volume mesh"
+                            ));
+                        }
                     }
-                    let of_layers = check.layers.as_ref().map_or(0, |l| l.hexahedra);
-                    cubes.push(format!(
-                        "{name:<24} {:>9} {:>9} {:>9} {:>8.2} {:>8.2}",
-                        of_layers,
-                        volume.tets.len(),
-                        volume.layer_pyramids.len() + volume.pyramids.len(),
-                        check.min_dihedral_deg,
-                        check.max_dihedral_deg,
-                    ));
-                    if fill_with_layers(&result, &patch_layers, &fans, &with_cubes)
-                        .ok()
-                        .as_ref()
-                        != Some(&volume)
-                    {
-                        failures.push(format!(
-                            "{name}: with cubes, a second run gave a different volume mesh"
-                        ));
-                    }
+                    Err(error) => failures.push(format!(
+                        "{name}: volume mesh with cubes ({joining}): {error}"
+                    )),
                 }
-                Err(error) => failures.push(format!("{name}: volume mesh with cubes: {error}")),
             }
         }
         // R6 (required): the same result again, also with one thread.
@@ -700,8 +707,8 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
         println!("{line}");
     }
     println!(
-        "\n{:<24} {:>9} {:>9} {:>9} {:>8} {:>8}",
-        "with cubes", "hexahedra", "tets", "pyramids", "min dih", "max dih"
+        "\n{:<24} {:<11} {:>9} {:>9} {:>9} {:>8} {:>8}",
+        "with cubes", "joined by", "hexahedra", "tets", "pyramids", "min dih", "max dih"
     );
     for line in &cubes {
         println!("{line}");
