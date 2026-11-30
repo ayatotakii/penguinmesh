@@ -16,6 +16,7 @@ use super::recover::{Surface, recover};
 use super::refine::Refiner;
 use super::work::{WorkMesh, face_key};
 use crate::math::{Vec3, norm, sub};
+use crate::region::SizeRegion;
 use crate::surface::size_field::SizeField;
 use crate::surface::{MOST_PLACES, Quads};
 use crate::{Error, TriMesh};
@@ -167,7 +168,7 @@ impl VolumeMesh {
 }
 
 /// How a volume mesh is made.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VolumeOptions {
     /// Largest target edge length (`h_max`). `None`: the largest spacing
     /// of the points of the surface, so that the inside is no coarser than
@@ -190,6 +191,9 @@ pub struct VolumeOptions {
     pub cubes: bool,
     /// How the leaves between cubes of two sizes are divided.
     pub joining: Joining,
+    /// Places where the mesh is to be finer: the target size is nowhere
+    /// above what they allow (see [`crate::region`]).
+    pub regions: Vec<SizeRegion>,
     /// The quality improvement (section 6.2 step 6) treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less
     /// it (`θ_v`).
@@ -215,6 +219,7 @@ impl Default for VolumeOptions {
             threads: 0,
             cubes: false,
             joining: Joining::default(),
+            regions: Vec::new(),
             improve_angle: Self::DEFAULT_IMPROVE_ANGLE,
             improve_rounds: Self::DEFAULT_IMPROVE_ROUNDS,
         }
@@ -261,7 +266,7 @@ pub(super) fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeF
     let border: Vec<(Vec3, f64)> = (surface.points.iter().zip(&spacing))
         .filter_map(|(&p, h)| Some((p, (*h)?)))
         .collect();
-    let field = SizeField::new(border, options.gradation, max_size);
+    let field = SizeField::new(border, options.gradation, max_size).with_regions(&options.regions);
     let given = (surface.points.iter().zip(&spacing))
         .map(|(&p, h)| h.unwrap_or_else(|| field.at(p)))
         .collect();

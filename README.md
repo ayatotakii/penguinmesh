@@ -211,6 +211,16 @@ With `--cubes` (or `pmesh project set --volume-cubes true` for a project, *Cubes
 pmesh volume case.pmesh.json --cubes -o volume.vtk
 ```
 
+A **size region** makes the volume mesh finer in a place, for example in the wake of a body: a box along the axes, a sphere or a cylinder, with a target edge length. The edges of the volume mesh are at most that long inside it, and at most that length plus the growth of the volume mesh times the distance from it outside; cubes inside are of the largest size of cube that is not above it. A size region is no part: it has no faces in the mesh and no ridges, and the surface mesh is as without it. It need not fit the cubes or reach the surface. In the window, *Size regions* in the Volume step adds, sets and removes them, and the view draws them as lines.
+
+```
+pmesh project add-size-cylinder case.pmesh.json --from 0.5,0,0 --to 6,0,0 --radius 0.8 --size 0.05
+pmesh project add-size-box      case.pmesh.json --min 1,-1,-1 --max 6,1,1 --size 0.1
+pmesh project add-size-sphere   case.pmesh.json --center 0,0,0 --radius 2 --size 0.1
+pmesh project list              case.pmesh.json      # the regions with their numbers
+pmesh project remove-size-region case.pmesh.json --region 0
+```
+
 The input is a closed surface mesh (`.vtk` as written by `pmesh surface`, `.vtp`, `.stl` or `.obj`) or a project file, whose surface mesh is made first, from its settings. Points are added inside at the spacing of the surface, growing away from it at the rate `--growth` up to `--max-size`; a project keeps both (`pmesh project set --volume-max-size --volume-growth`). With several surfaces, the regions an odd number of surfaces away from the outside are filled: the space between an outer box and a body, for example. The mesh is written as `.vtk` with the dihedral angles and the mean ratio of every tetrahedron, the depth of its region and the role of every cell as cell data. The report lists the properties that must hold (surface kept, no inverted tetrahedron, no gap or overlap, regions) and the quality. With `--json` it also gives places to look at (`places`): the middle of the tetrahedron with the smallest dihedral angle, and of the first ten that are inverted.
 
 Parts of the work run on every processor; `--threads` sets how many to use. The mesh is the same whatever the number.

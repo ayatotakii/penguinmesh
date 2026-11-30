@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::Source;
+use penguinmesh_core::region::{RegionShape, SizeRegion};
 use penguinmesh_core::score::{Glance, Place};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
@@ -39,6 +40,11 @@ pub enum Action {
     /// Give a box or a sphere other dimensions.
     SetShape(usize, Source),
     RemovePart(usize),
+    /// Add a size region, give one another shape or size, or remove one
+    /// (core `region`).
+    AddSizeRegion(SizeRegion),
+    SetSizeRegion(usize, SizeRegion),
+    RemoveSizeRegion(usize),
     /// Read an imported part again from the file it came from.
     RestorePart(usize),
     RenamePart(usize, String),
@@ -193,6 +199,19 @@ fn part_triangles(triangles: &[(usize, u32)]) -> String {
     keys.join(",")
 }
 
+/// A size region as words: the kind of its shape, what the shape is given
+/// by, and its size.
+fn region_words(region: &SizeRegion) -> String {
+    let shape = match region.shape {
+        RegionShape::Box { min, max } => format!("box {} {}", list(&min), list(&max)),
+        RegionShape::Sphere { center, radius } => format!("sphere {} {radius}", list(&center)),
+        RegionShape::Cylinder { from, to, radius } => {
+            format!("cylinder {} {} {radius}", list(&from), list(&to))
+        }
+    };
+    format!("{shape} {}", region.size)
+}
+
 fn optional(size: &Option<f64>) -> String {
     size.map_or("none".to_string(), |size| size.to_string())
 }
@@ -275,6 +294,11 @@ impl fmt::Display for Action {
                 write!(f, "set-file {part} {}", quoted_path(file))
             }
             RemovePart(part) => write!(f, "remove-part {part}"),
+            AddSizeRegion(region) => write!(f, "add-size-region {}", region_words(region)),
+            SetSizeRegion(at, region) => {
+                write!(f, "set-size-region {at} {}", region_words(region))
+            }
+            RemoveSizeRegion(at) => write!(f, "remove-size-region {at}"),
             RestorePart(part) => write!(f, "restore-part {part}"),
             RenamePart(part, name) => write!(f, "rename-part {part} {}", quoted(name)),
             PartMeshSize(part, size) => write!(f, "part-mesh-size {part} {}", optional(size)),
@@ -548,6 +572,29 @@ pub fn told() -> Vec<Told> {
             "Place a part: scale factors along x, y and z (a negative one mirrors), then \
              rotations about x, y and z in degrees, then a translation.",
             "part-transform 0 1,1,1 0,0,90 0.5,0,0",
+        ),
+        told(
+            "add-size-region",
+            "box X,Y,Z X,Y,Z SIZE | sphere X,Y,Z RADIUS SIZE | cylinder X,Y,Z X,Y,Z RADIUS SIZE",
+            "Add a size region: a box along the axes by two opposite corners, a sphere by \
+             its center and radius, or a cylinder by the two ends of its axis and its \
+             radius. The volume mesh is made with edges of at most SIZE in it, and of SIZE \
+             plus the growth of the volume mesh times the distance from it outside. It is no \
+             part: it has no faces in the mesh, and the surface mesh is as without it.",
+            "add-size-region box 1,-1,-1 6,1,1 0.05",
+        ),
+        told(
+            "set-size-region",
+            "REGION box|sphere|cylinder ...",
+            "Give a size region another shape or size, given as for add-size-region. The \
+             regions are numbered from 0 in the order they were added.",
+            "set-size-region 0 cylinder 0,0,0 6,0,0 1.5 0.05",
+        ),
+        told(
+            "remove-size-region",
+            "REGION",
+            "Remove a size region; those after it are numbered again.",
+            "remove-size-region 0",
         ),
         told(
             "part-mesh-size",
@@ -947,6 +994,31 @@ impl Args<'_> {
     fn path(&mut self) -> Result<PathBuf, String> {
         self.text().map(PathBuf::from)
     }
+
+    /// A size region, as [`region_words`] writes it.
+    fn region(&mut self) -> Result<SizeRegion, String> {
+        let kind = self.text()?;
+        let shape = match kind.as_str() {
+            "box" => RegionShape::Box {
+                min: self.triple()?,
+                max: self.triple()?,
+            },
+            "sphere" => RegionShape::Sphere {
+                center: self.triple()?,
+                radius: self.value()?,
+            },
+            "cylinder" => RegionShape::Cylinder {
+                from: self.triple()?,
+                to: self.triple()?,
+                radius: self.value()?,
+            },
+            _ => return Err(format!("'{kind}' is not box, sphere or cylinder")),
+        };
+        Ok(SizeRegion {
+            shape,
+            size: self.value()?,
+        })
+    }
 }
 
 impl std::str::FromStr for Action {
@@ -1012,6 +1084,9 @@ impl std::str::FromStr for Action {
                 },
             ),
             "remove-part" => RemovePart(a.value()?),
+            "add-size-region" => AddSizeRegion(a.region()?),
+            "set-size-region" => SetSizeRegion(a.value()?, a.region()?),
+            "remove-size-region" => RemoveSizeRegion(a.value()?),
             "restore-part" => RestorePart(a.value()?),
             "rename-part" => RenamePart(a.value()?, a.text()?),
             "part-mesh-size" => PartMeshSize(a.value()?, a.optional()?),
@@ -1344,6 +1419,35 @@ mod tests {
             RenamePart(1, "far field".into()),
             RenamePart(1, "#1".into()),
             PartMeshSize(0, Some(0.1 + 0.2)),
+            AddSizeRegion(SizeRegion {
+                shape: RegionShape::Box {
+                    min: [1.0, -1.0, -0.5],
+                    max: [6.0, 1.0, 1.0 / 3.0],
+                },
+                size: 0.05,
+            }),
+            SetSizeRegion(
+                0,
+                SizeRegion {
+                    shape: RegionShape::Cylinder {
+                        from: [0.0; 3],
+                        to: [6.0, 0.0, 0.5],
+                        radius: 1.5,
+                    },
+                    size: 0.1,
+                },
+            ),
+            SetSizeRegion(
+                1,
+                SizeRegion {
+                    shape: RegionShape::Sphere {
+                        center: [0.0, 1.0, 2.0],
+                        radius: 0.75,
+                    },
+                    size: 0.02,
+                },
+            ),
+            RemoveSizeRegion(2),
             PartMeshSize(0, None),
             PartCurved(1, false),
             PatchesCurved(vec![(0, 4), (1, 74)], true),

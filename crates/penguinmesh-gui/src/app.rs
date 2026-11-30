@@ -18,6 +18,7 @@ use penguinmesh_core::knife::Cut;
 use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::MAX_SPHERE_SUBDIVISIONS;
 use penguinmesh_core::project::{PROJECT_EXTENSION, SavedView, Source, is_project_path};
+use penguinmesh_core::region::{RegionShape, SizeRegion};
 use penguinmesh_core::ridge::{PathCost, RidgeGraph};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide, SideLayers};
 use penguinmesh_core::topology::connected_faces;
@@ -3609,6 +3610,9 @@ impl App {
                         );
                 });
             });
+            if let Some(Err(e)) = size_regions_ui(ui, document) {
+                self.message = self.messages.fail("Could not set the size region", e);
+            }
             ui.separator();
             ui.strong("Improvement").on_hover_text(
                 "Of the worst tetrahedra: done at the end of Generate, and on the volume mesh \
@@ -5370,6 +5374,24 @@ impl App {
             }
         }
 
+        // Volume step: the size regions, as lines round them.
+        if let (Mode::Volume, Some(document)) = (self.mode, &self.document) {
+            let painter = ui.painter().with_clip_rect(rect);
+            let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255));
+            let on_screen = |point: [f64; 3]| {
+                let local = document.scene.to_local(point);
+                let at = self.camera.project(local, view_size)?.0;
+                Some(egui::pos2(rect.min.x + at.x, rect.min.y + at.y))
+            };
+            for region in document.size_regions() {
+                for [a, b] in region.shape.outline() {
+                    if let (Some(a), Some(b)) = (on_screen(a), on_screen(b)) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
+
         // Geometry step: the borders, those chosen to be closed brighter,
         // and the plane that Cut cuts at.
         if let (Mode::Geometry, Some(document)) = (self.mode, &self.document) {
@@ -5897,6 +5919,139 @@ impl ExportTarget {
 
 /// A field of a length or a ratio, which shows its value as every number
 /// of the window is written (see [`crate::words::number`]).
+/// The size regions in the Volume step: a list of them, each with its
+/// shape and size to set, and a menu to add one. Returns what went wrong,
+/// if a change was refused.
+fn size_regions_ui(ui: &mut egui::Ui, document: &mut Document) -> Option<Result<String, String>> {
+    let mut done = None;
+    let mut settled = false;
+    let speed = f64::from(document.scene.radius).max(1.0e-9) * 0.005;
+    ui.horizontal(|ui| {
+        ui.label("Size regions").on_hover_text(
+            "Places where the volume mesh is finer: its edges are at most the size of a \
+             region inside it, and that size plus Size gradient times the distance from it \
+             outside. A region is no part: it has no faces in the mesh, and the surface mesh \
+             is as without it. The view draws the regions as lines.",
+        );
+        ui.menu_button("Add", |ui| {
+            let start = document.default_size_region();
+            let shapes = [
+                start.shape,
+                RegionShape::Sphere {
+                    center: [0.0; 3],
+                    radius: 0.5,
+                },
+                RegionShape::Cylinder {
+                    from: [-0.5, 0.0, 0.0],
+                    to: [0.5, 0.0, 0.0],
+                    radius: 0.5,
+                },
+            ];
+            for shape in shapes {
+                let name = match shape {
+                    RegionShape::Box { .. } => "Box",
+                    RegionShape::Sphere { .. } => "Sphere",
+                    RegionShape::Cylinder { .. } => "Cylinder",
+                };
+                if ui.button(name).clicked() {
+                    ui.close();
+                    let region = SizeRegion { shape, ..start };
+                    done = Some(document.add_size_region(region).map(|_| String::new()));
+                }
+            }
+        });
+    });
+    let mut remove = None;
+    for (at, before) in document.size_regions().to_vec().into_iter().enumerate() {
+        let mut region = before;
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                let name = match region.shape {
+                    RegionShape::Box { .. } => "Box",
+                    RegionShape::Sphere { .. } => "Sphere",
+                    RegionShape::Cylinder { .. } => "Cylinder",
+                };
+                ui.label(format!("{at} · {name}"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Remove")
+                        .on_hover_text("Remove the size region. Undo brings it back.")
+                        .clicked()
+                    {
+                        remove = Some(at);
+                    }
+                });
+            });
+            egui::Grid::new(("size region", at))
+                .num_columns(2)
+                .min_col_width(PLACE_LABELS)
+                .show(ui, |ui| {
+                    let mut point = |ui: &mut egui::Ui, label: &str, v: &mut [f64; 3]| {
+                        ui.label(label);
+                        ui.horizontal(|ui| {
+                            for (x, axis) in v.iter_mut().zip(["x", "y", "z"]) {
+                                ui.weak(axis);
+                                let field = ui.add(number_field(x).speed(speed));
+                                settled |= field.drag_stopped() || field.lost_focus();
+                            }
+                        });
+                        ui.end_row();
+                    };
+                    let mut radius_of = None;
+                    match &mut region.shape {
+                        RegionShape::Box { min, max } => {
+                            point(ui, "Min", min);
+                            point(ui, "Max", max);
+                        }
+                        RegionShape::Sphere { center, radius } => {
+                            point(ui, "Center", center);
+                            radius_of = Some(radius);
+                        }
+                        RegionShape::Cylinder { from, to, radius } => {
+                            point(ui, "From", from);
+                            point(ui, "To", to);
+                            radius_of = Some(radius);
+                        }
+                    }
+                    let mut length = |ui: &mut egui::Ui, label: &str, x: &mut f64, hint: &str| {
+                        ui.label(label);
+                        let step = (*x * 0.01).max(1.0e-9);
+                        let field = ui
+                            .add(number_field(x).speed(step).range(1.0e-9..=f64::INFINITY))
+                            .on_hover_text(hint);
+                        settled |= field.drag_stopped() || field.lost_focus();
+                        ui.end_row();
+                    };
+                    if let Some(radius) = radius_of {
+                        length(ui, "Radius", radius, "The radius of the region.");
+                    }
+                    length(
+                        ui,
+                        "Size",
+                        &mut region.size,
+                        "The largest edge length in the region. Cubes inside are of the largest \
+                         size of cube that is not above it.",
+                    );
+                });
+        });
+        // A shape without an inside, as a box turned inside out while its
+        // corners are dragged, is not taken.
+        if region != before
+            && region.check().is_ok()
+            && let Err(e) = document.set_size_region(at, region)
+        {
+            done = Some(Err(e));
+        }
+    }
+    if let Some(at) = remove {
+        done = Some(document.remove_size_region(at).map(|_| String::new()));
+    }
+    if settled {
+        document.end_drag();
+    }
+    done
+}
+
 fn number_field(value: &mut f64) -> egui::DragValue<'_> {
     egui::DragValue::new(value)
         .custom_formatter(|x, _| number(x))

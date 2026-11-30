@@ -18,6 +18,7 @@ use penguinmesh_core::link::{LinkSame, RidgeLink};
 use penguinmesh_core::project::{
     Assembly, CutPart, PartSurface, Project, SavedView, Source, is_project_path,
 };
+use penguinmesh_core::region::{RegionShape, SizeRegion};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     Edge, EdgeNet, PathCost, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
@@ -80,12 +81,14 @@ struct SurfaceSizes {
 /// quality improvement is not among them: it says how hard the filling
 /// tries, not what is filled, and it can be applied again to the mesh as
 /// it is.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct FillSizes {
     max_size: Option<f64>,
     growth: f64,
     /// With cubes inside, how those beside smaller ones are divided.
     cubes: Option<Joining>,
+    /// The size regions.
+    regions: Vec<SizeRegion>,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -243,7 +246,11 @@ impl PartialEq for State {
 /// Whether two states make the same surface mesh: whether they differ in
 /// nothing but the volume layers on the patches.
 fn same_for_surface(a: &State, b: &State) -> bool {
-    let without = |state: &State| state.project.without_volume_layers();
+    let without = |state: &State| {
+        let mut project = state.project.without_volume_layers();
+        project.size_regions.clear();
+        project
+    };
     same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
 }
 
@@ -254,6 +261,13 @@ struct ClosedBorders {
     borders: usize,
     cap: String,
     turned: Vec<String>,
+}
+
+/// Whether two states differ in nothing but the size regions.
+fn same_but_regions(a: &State, b: &State) -> bool {
+    let mut with_them = a.clone();
+    with_them.project.size_regions = b.project.size_regions.clone();
+    with_them == *b
 }
 
 fn same_surfaces(a: &[Arc<PartSurface>], b: &[Arc<PartSurface>]) -> bool {
@@ -463,6 +477,8 @@ enum Setting {
     Transform(usize),
     /// The dimensions of a box or sphere.
     Shape(usize),
+    /// The shape and the size of a size region.
+    Region(usize),
 }
 
 impl Document {
@@ -970,6 +986,10 @@ impl Document {
             return false;
         }
         let same_surface = same_for_surface(&before, &self.state);
+        // A change of the size regions alone leaves the volume mesh as up
+        // to date as its settings tell (`FillSizes`), no more out of date.
+        let only_regions = same_but_regions(&before, &self.state);
+        let volume_stale = self.volume_stale;
         if setting.is_none() || setting != self.dragging {
             self.undo.push(Step {
                 state: before,
@@ -982,6 +1002,9 @@ impl Document {
         self.dragging = setting;
         self.redo.clear();
         self.rebuild_after(same_surface);
+        if only_regions {
+            self.volume_stale = volume_stale;
+        }
         true
     }
 
@@ -1870,8 +1893,8 @@ impl Document {
         };
         let surface = generated.surface.clone();
         let mesh = volume.mesh.clone();
-        let made_with = volume.made_with;
-        let options = self.volume_options(made_with);
+        let made_with = volume.made_with.clone();
+        let options = self.volume_options(made_with.clone());
         let (sender, receiver) = channel();
         let progress = Arc::new(Mutex::new(VolumeProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1907,6 +1930,7 @@ impl Document {
             max_size: self.volume_max_size,
             growth: self.volume_growth,
             cubes: self.volume_cubes.then_some(self.volume_joining),
+            regions: self.state.project.size_regions.clone(),
         }
     }
 
@@ -1927,6 +1951,7 @@ impl Document {
             gradation: fill.growth,
             cubes: fill.cubes.is_some(),
             joining: fill.cubes.unwrap_or_default(),
+            regions: fill.regions,
             improve_angle: self.volume_improve_angle,
             improve_rounds: self.volume_improve_rounds,
             ..VolumeOptions::default()
@@ -1979,7 +2004,7 @@ impl Document {
     /// once, when it arrives.
     pub fn poll_volume(&mut self) -> Option<Result<(), String>> {
         let job = self.volume_job.as_ref()?;
-        let (made_with, improving) = (job.made_with, job.improving);
+        let (made_with, improving) = (job.made_with.clone(), job.improving);
         let outcome = match job.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
@@ -2177,6 +2202,11 @@ impl Document {
             }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
+            AddSizeRegion(region) => {
+                self.add_size_region(*region)?;
+            }
+            SetSizeRegion(at, region) => self.set_size_region(*at, *region)?,
+            RemoveSizeRegion(at) => self.remove_size_region(*at)?,
             PartCurved(part, curved) => self.set_part_curved(self.has_part(*part)?, *curved),
             PatchesCurved(patches, curved) => {
                 let patches = patches
@@ -2412,6 +2442,9 @@ impl Document {
                 format!("Set the mesh size of {} to {}", part(at), number(*size))
             }
             PartMeshSize(at, None) => format!("Remove the mesh size of {}", part(at)),
+            AddSizeRegion(region) => format!("Add a size region, a {}", region.shape.kind()),
+            SetSizeRegion(at, _) => format!("Change size region {at}"),
+            RemoveSizeRegion(at) => format!("Remove size region {at}"),
             PartCurved(at, true) => format!("Fit {} to a smooth surface", part(at)),
             PartCurved(at, false) => format!("Keep {} on its flat triangles", part(at)),
             PatchesCurved(keys, true) => format!("Fit {} to a smooth surface", patches(keys)),
@@ -3015,6 +3048,8 @@ impl Document {
         self.journal.action(&Action::Undo);
         if let Some(previous) = self.undo.pop() {
             let same_surface = same_for_surface(&previous.state, &self.state);
+            let regions =
+                same_but_regions(&previous.state, &self.state).then_some(self.volume_stale);
             let now = std::mem::replace(&mut self.state, previous.state);
             self.redo.push(Step {
                 state: now,
@@ -3022,6 +3057,9 @@ impl Document {
             });
             self.dragging = None;
             self.rebuild_after(same_surface);
+            if let Some(stale) = regions {
+                self.volume_stale = stale;
+            }
         }
     }
 
@@ -3029,6 +3067,7 @@ impl Document {
         self.journal.action(&Action::Redo);
         if let Some(next) = self.redo.pop() {
             let same_surface = same_for_surface(&next.state, &self.state);
+            let regions = same_but_regions(&next.state, &self.state).then_some(self.volume_stale);
             let now = std::mem::replace(&mut self.state, next.state);
             self.undo.push(Step {
                 state: now,
@@ -3036,6 +3075,9 @@ impl Document {
             });
             self.dragging = None;
             self.rebuild_after(same_surface);
+            if let Some(stale) = regions {
+                self.volume_stale = stale;
+            }
         }
     }
 
@@ -3995,6 +4037,59 @@ impl Document {
                 }
             }
             self.rebuild_scene();
+        }
+    }
+
+    /// The size regions: where the volume mesh is to be finer.
+    pub fn size_regions(&self) -> &[SizeRegion] {
+        &self.state.project.size_regions
+    }
+
+    /// Add a size region. Returns its number.
+    pub fn add_size_region(&mut self, region: SizeRegion) -> Result<usize, String> {
+        region.check().map_err(|e| e.to_string())?;
+        self.log(&Action::AddSizeRegion(region));
+        self.change(None, |state| state.project.size_regions.push(region));
+        Ok(self.size_regions().len() - 1)
+    }
+
+    /// Give a size region another shape or size; while a value is dragged,
+    /// as one step to undo.
+    pub fn set_size_region(&mut self, at: usize, region: SizeRegion) -> Result<(), String> {
+        if at >= self.size_regions().len() {
+            return Err(format!("there is no size region {at}"));
+        }
+        region.check().map_err(|e| e.to_string())?;
+        self.log_setting(
+            &format!("size region {at}"),
+            &Action::SetSizeRegion(at, region),
+        );
+        self.change(Some(Setting::Region(at)), |state| {
+            state.project.size_regions[at] = region;
+        });
+        Ok(())
+    }
+
+    pub fn remove_size_region(&mut self, at: usize) -> Result<(), String> {
+        if at >= self.size_regions().len() {
+            return Err(format!("there is no size region {at}"));
+        }
+        self.log(&Action::RemoveSizeRegion(at));
+        self.change(None, |state| {
+            state.project.size_regions.remove(at);
+        });
+        Ok(())
+    }
+
+    /// The size region a new one starts as: a box of side 1 about the
+    /// origin, with half the size of the segments on the ridges.
+    pub fn default_size_region(&self) -> SizeRegion {
+        SizeRegion {
+            shape: RegionShape::Box {
+                min: [-0.5; 3],
+                max: [0.5; 3],
+            },
+            size: 0.5 * self.segment_size(),
         }
     }
 
@@ -5639,6 +5734,33 @@ mod tests {
         doc.volume_cubes = false;
         assert!(!doc.volume_is_stale());
         doc.volume_joining = Joining::FacePoints;
+        // A size region leaves the volume mesh out of date, and the
+        // surface mesh as it is; undo takes it away again.
+        let region = doc.default_size_region();
+        assert_eq!(doc.add_size_region(region), Ok(0));
+        assert!(doc.volume_is_stale() && !doc.surface_is_stale());
+        let finer = SizeRegion {
+            size: 0.5 * region.size,
+            ..region
+        };
+        doc.set_size_region(0, finer).unwrap();
+        assert_eq!(doc.size_regions(), [finer]);
+        assert!(doc.set_size_region(1, finer).is_err());
+        let inside_out = RegionShape::Box {
+            min: [1.0; 3],
+            max: [0.0; 3],
+        };
+        assert!(
+            doc.add_size_region(SizeRegion {
+                shape: inside_out,
+                ..region
+            })
+            .is_err()
+        );
+        doc.undo();
+        assert_eq!(doc.size_regions(), [region]);
+        doc.remove_size_region(0).unwrap();
+        assert!(doc.size_regions().is_empty() && !doc.volume_is_stale());
         doc.volume_growth = growth + 0.1;
         assert!(doc.volume_is_stale());
         doc.volume_growth = growth;

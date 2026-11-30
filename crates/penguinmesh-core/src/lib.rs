@@ -16,6 +16,7 @@ pub mod primitive;
 pub mod project;
 pub mod quality;
 pub mod recipe;
+pub mod region;
 pub mod report;
 pub mod ridge;
 pub mod score;

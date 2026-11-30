@@ -24,6 +24,7 @@ use crate::link::RidgeLink;
 use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface, uv_sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
+use crate::region::SizeRegion;
 use crate::ridge::{Edge, RidgeGraph, RidgeLine, RidgeOptions, RidgeReport, RidgeSet};
 use crate::score::Scored;
 use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
@@ -80,6 +81,9 @@ pub struct Project {
     /// How the leaves between cubes of two sizes are divided.
     #[serde(default, skip_serializing_if = "is_default_joining")]
     pub volume_joining: Joining,
+    /// Places where the volume mesh is to be finer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub size_regions: Vec<SizeRegion>,
     /// The quality improvement of the volume mesh treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less it
     /// (volume meshing 6.2 step 6, `θ_v`), once it has been set.
@@ -761,6 +765,7 @@ impl Project {
             volume_growth: None,
             volume_cubes: false,
             volume_joining: Joining::default(),
+            size_regions: Vec::new(),
             volume_improve_angle: None,
             volume_improve_rounds: None,
             view: None,
@@ -1715,6 +1720,7 @@ impl Project {
         project.volume_growth = None;
         project.volume_cubes = false;
         project.volume_joining = Joining::default();
+        project.size_regions.clear();
         project.volume_improve_angle = None;
         project.volume_improve_rounds = None;
         for part in &mut project.parts {

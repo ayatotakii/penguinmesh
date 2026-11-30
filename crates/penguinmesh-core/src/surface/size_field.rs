@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use super::SurfaceOptions;
 use super::working_mesh::{EdgeKey, distance, key};
 use crate::math::Vec3;
+use crate::region::SizeRegion;
 
 /// The size field of a patch (guide 6.3): the target edge length at a
 /// point follows from the spacing of the fixed points on the border of the
@@ -20,6 +21,9 @@ pub(crate) struct SizeField {
     pub(super) far: f64,
     /// How the border points that matter at a place are found.
     lookup: Lookup,
+    /// Size regions, which bound the size from above (see
+    /// [`crate::region`]). None for the size field of a patch.
+    regions: Vec<SizeRegion>,
 }
 
 /// Two ways of finding the border points that matter, which give the same
@@ -358,7 +362,20 @@ impl SizeField {
             border,
             gradation,
             max_size,
+            regions: Vec::new(),
         }
+    }
+
+    /// The field with size regions: nowhere above what they allow.
+    pub(crate) fn with_regions(mut self, regions: &[SizeRegion]) -> Self {
+        self.regions = regions.to_vec();
+        self
+    }
+
+    pub(crate) fn at(&self, x: Vec3) -> f64 {
+        (self.regions.iter()).fold(self.by_border(x), |size, region| {
+            size.min(region.size_at(x, self.gradation))
+        })
     }
 
     fn lookup(border: &[(Vec3, f64)], gradation: f64, max_size: f64) -> Lookup {
@@ -397,7 +414,8 @@ impl SizeField {
         }
     }
 
-    pub(crate) fn at(&self, x: Vec3) -> f64 {
+    /// The size that the border points give.
+    fn by_border(&self, x: Vec3) -> f64 {
         if self.gradation == 0.0 {
             return self.far;
         }

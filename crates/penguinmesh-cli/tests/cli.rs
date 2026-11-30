@@ -1383,6 +1383,68 @@ fn a_volume_mesh_can_have_cubes_inside() {
         &dir,
     );
     assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), patterns);
+    // A size region: the volume mesh is finer in it, with and without
+    // cubes; the surface mesh is as it was. Removed, the meshes are as
+    // before.
+    ok(
+        &["project", "set", "p.pmesh.json", "--volume-cubes", "false"],
+        &dir,
+    );
+    let surface = plain_surface_triangles(&dir);
+    let added = ok(
+        &[
+            "project",
+            "add-size-sphere",
+            "p.pmesh.json",
+            "--center",
+            "0.2,0,0",
+            "--radius",
+            "0.3",
+            "--size",
+            "0.05",
+        ],
+        &dir,
+    );
+    assert!(added.contains("added size region 0, a sphere"), "{added}");
+    assert!(ok(&["project", "list", "p.pmesh.json"], &dir).contains("sphere at [0.2, 0.0, 0.0]"));
+    assert_eq!(plain_surface_triangles(&dir), surface);
+    let finer = report(&["volume", "p.pmesh.json", "--json"]);
+    assert!(
+        count(&finer["cells"]) > 2 * count(&plain["cells"]),
+        "{finer}"
+    );
+    let finer_cubes = report(&["volume", "p.pmesh.json", "--cubes", "--json"]);
+    assert!(
+        count(&finer_cubes["cubes"]["cubes"]) > 2 * count(&asked["cubes"]["cubes"]),
+        "{finer_cubes}"
+    );
+    assert_eq!(finer_cubes["cubes"]["angles_outside"], 0);
+    // A shape without an inside is refused.
+    fails(
+        &[
+            "project",
+            "add-size-box",
+            "p.pmesh.json",
+            "--min",
+            "0,0,0",
+            "--max",
+            "1,0,1",
+            "--size",
+            "0.1",
+        ],
+        &dir,
+    );
+    ok(
+        &[
+            "project",
+            "remove-size-region",
+            "p.pmesh.json",
+            "--region",
+            "0",
+        ],
+        &dir,
+    );
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

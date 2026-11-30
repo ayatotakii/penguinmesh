@@ -249,7 +249,7 @@ mod tests {
         let made = fill(&surface, &without).unwrap();
         let options = VolumeOptions {
             improve_rounds: 0,
-            ..without
+            ..without.clone()
         };
         assert_eq!(
             improve_volume(&made, &options, &mut |_| true).unwrap(),

@@ -18,6 +18,7 @@ use penguinmesh_core::primitive::{SPHERE_SUBDIVISIONS, UV_SPHERE_RINGS, UV_SPHER
 use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
+use penguinmesh_core::region::{RegionShape, SizeRegion};
 use penguinmesh_core::report::{SurfaceReport, inspect_surface};
 use penguinmesh_core::ridge::{
     EdgeNet, LayerEndInfo, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
@@ -539,6 +540,91 @@ enum ProjectAction {
         /// Name of the copy. Default: the name with the first free number.
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Add a size region that is a box along the axes: the volume mesh is
+    /// made with edges of at most the size in it, and of the size plus the
+    /// growth of the volume mesh times the distance from it outside. A
+    /// size region is no part: it has no faces in the mesh and no ridges,
+    /// and the surface mesh is as without it.
+    AddSizeBox {
+        /// Project file to change.
+        project: PathBuf,
+        /// Corner with the smallest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        min: Vec<f64>,
+        /// Corner with the largest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        max: Vec<f64>,
+        /// Target edge length in the region.
+        #[arg(long, value_name = "LENGTH")]
+        size: f64,
+    },
+    /// Add a size region that is a sphere (see `add-size-box`).
+    AddSizeSphere {
+        /// Project file to change.
+        project: PathBuf,
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        center: Vec<f64>,
+        #[arg(long, value_name = "LENGTH")]
+        radius: f64,
+        /// Target edge length in the region.
+        #[arg(long, value_name = "LENGTH")]
+        size: f64,
+    },
+    /// Add a size region that is a cylinder about the line from one point
+    /// to another (see `add-size-box`).
+    AddSizeCylinder {
+        /// Project file to change.
+        project: PathBuf,
+        /// One end of its axis.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        from: Vec<f64>,
+        /// The other end of its axis.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        to: Vec<f64>,
+        #[arg(long, value_name = "LENGTH")]
+        radius: f64,
+        /// Target edge length in the region.
+        #[arg(long, value_name = "LENGTH")]
+        size: f64,
+    },
+    /// Remove a size region, by its number as `pmesh project list` gives
+    /// it. Those after it are numbered again.
+    RemoveSizeRegion {
+        /// Project file to change.
+        project: PathBuf,
+        #[arg(long, value_name = "NUMBER")]
+        region: usize,
     },
     /// Remove parts, with their ridges.
     Remove {
@@ -1290,6 +1376,9 @@ fn run(cli: Cli) -> Result<()> {
                 joining: joining
                     .or(saved.as_ref().map(|p| p.volume_joining))
                     .unwrap_or_default(),
+                regions: saved
+                    .as_ref()
+                    .map_or(Vec::new(), |p| p.size_regions.clone()),
                 improve_angle: improve_angle
                     .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
@@ -1346,6 +1435,9 @@ fn run(cli: Cli) -> Result<()> {
                     .or(saved.as_ref().and_then(|p| p.volume_growth))
                     .unwrap_or(SurfaceOptions::DEFAULT_GRADATION),
                 threads,
+                regions: saved
+                    .as_ref()
+                    .map_or(Vec::new(), |p| p.size_regions.clone()),
                 improve_angle: improve_angle
                     .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
@@ -2177,6 +2269,24 @@ fn part_triangle(key: &str, project: &Project) -> Result<(usize, u32)> {
 }
 
 /// Three coordinates given as `X,Y,Z`.
+/// Add a size region to the project at `path`.
+fn add_size_region(
+    path: PathBuf,
+    shape: RegionShape,
+    size: f64,
+) -> Result<(PathBuf, Project, String)> {
+    let mut project = read_project(&path)?;
+    let region = SizeRegion { shape, size };
+    region.check()?;
+    project.size_regions.push(region);
+    let done = format!(
+        "added size region {}, a {} with size {size}",
+        project.size_regions.len() - 1,
+        shape.kind()
+    );
+    Ok((path, project, done))
+}
+
 fn vec3(values: &[f64]) -> Result<[f64; 3]> {
     match values {
         &[x, y, z] => Ok([x, y, z]),
@@ -2443,6 +2553,60 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 project,
                 format!("{} hidden", count(parts.len(), "part")),
             )
+        }
+        ProjectAction::AddSizeBox {
+            project: path,
+            min,
+            max,
+            size,
+        } => {
+            let shape = RegionShape::Box {
+                min: vec3(&min)?,
+                max: vec3(&max)?,
+            };
+            add_size_region(path, shape, size)?
+        }
+        ProjectAction::AddSizeSphere {
+            project: path,
+            center,
+            radius,
+            size,
+        } => {
+            let shape = RegionShape::Sphere {
+                center: vec3(&center)?,
+                radius,
+            };
+            add_size_region(path, shape, size)?
+        }
+        ProjectAction::AddSizeCylinder {
+            project: path,
+            from,
+            to,
+            radius,
+            size,
+        } => {
+            let shape = RegionShape::Cylinder {
+                from: vec3(&from)?,
+                to: vec3(&to)?,
+                radius,
+            };
+            add_size_region(path, shape, size)?
+        }
+        ProjectAction::RemoveSizeRegion {
+            project: path,
+            region,
+        } => {
+            let mut project = read_project(&path)?;
+            if region >= project.size_regions.len() {
+                return Err(format!(
+                    "there is no size region {region}: the project has {}",
+                    project.size_regions.len()
+                )
+                .into());
+            }
+            let removed = project.size_regions.remove(region);
+            let done = format!("removed size region {region}, a {}", removed.shape.kind());
+            (path, project, done)
         }
         ProjectAction::Remove {
             project: path,
@@ -3505,6 +3669,22 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
         println!("segment size  {size}");
     }
     println!("parts         {}", parts.len());
+    if !project.size_regions.is_empty() {
+        println!();
+        println!("size region  size       shape");
+        for (number, region) in project.size_regions.iter().enumerate() {
+            let shape = match region.shape {
+                RegionShape::Box { min, max } => format!("box {min:?} to {max:?}"),
+                RegionShape::Sphere { center, radius } => {
+                    format!("sphere at {center:?}, radius {radius}")
+                }
+                RegionShape::Cylinder { from, to, radius } => {
+                    format!("cylinder from {from:?} to {to:?}, radius {radius}")
+                }
+            };
+            println!("{number:>11}  {:<9}  {shape}", region.size);
+        }
+    }
     if parts.is_empty() {
         return;
     }
