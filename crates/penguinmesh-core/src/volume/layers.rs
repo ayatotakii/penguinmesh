@@ -2853,6 +2853,9 @@ struct Outer {
     sides: Vec<Vec<u32>>,
     /// The faces of cells in it that are the upper face of their cell.
     tops: Vec<Vec<u32>>,
+    /// The open faces of cells that are left out of it: those on an outer
+    /// box, which bound the mesh there.
+    on_box: Vec<Vec<u32>>,
 }
 
 /// The cells of layers, by their kinds. They are counted in this order.
@@ -2897,6 +2900,7 @@ fn outer_surface(
     cells: Cells,
     front: &[bool],
     tops: Option<&std::collections::HashSet<[u32; 4]>>,
+    on_box: &dyn Fn(&[u32]) -> bool,
 ) -> Outer {
     // Every face of every cell: its key, the cell, which face of it, and
     // its corners going round so that it faces out of the cell.
@@ -2917,10 +2921,12 @@ fn outer_surface(
     let mut covered = vec![false; faces.len()];
     let mut wrong = 0;
     let mut open: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+    let mut left_out: Vec<Vec<u32>> = Vec::new();
     for run in cell_faces.chunk_by(|a, b| a.0 == b.0) {
         match (of_surface.get(&run[0].0), run.len()) {
             (Some(&f), 1) => covered[f] = true,
             (Some(_), _) => wrong += 1,
+            (None, 1) if on_box(&run[0].3) => left_out.push(run[0].3.clone()),
             (None, 1) => open.push((run[0].1, run[0].2, run[0].3.clone())),
             (None, 2) => {}
             (None, _) => wrong += 1,
@@ -3018,6 +3024,7 @@ fn outer_surface(
         wrong,
         sides,
         tops,
+        on_box: left_out,
     }
 }
 
@@ -3065,15 +3072,47 @@ pub fn make_layers_watched(
     fans: &[Option<u32>],
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<Layers, Error> {
+    make_layers_in_watched(surface, patch_layers, fans, false, watch)
+}
+
+/// As [`make_layers_in_watched`], without anyone watching.
+pub fn make_layers_in(
+    surface: &SurfaceMesh,
+    patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
+    outside: bool,
+) -> Result<Layers, Error> {
+    make_layers_in_watched(surface, patch_layers, fans, outside, &mut |_| true)
+}
+
+/// As [`make_layers_watched`]. With `outside`, the region that is filled
+/// is what lies outside the surfaces, as in an outer box
+/// ([`VolumeOptions::fills_outside`]; theory: hierarchical grid 4.1): the
+/// layers grow into it, away from the bodies.
+pub fn make_layers_in_watched(
+    surface: &SurfaceMesh,
+    patch_layers: &[Option<LayerSetting>],
+    fans: &[Option<u32>],
+    outside: bool,
+    watch: &mut dyn FnMut(VolumeProgress) -> bool,
+) -> Result<Layers, Error> {
     for setting in patch_layers.iter().flatten() {
         setting.check()?;
     }
     check_input(&surface.mesh)?;
-    // Step 1: the side of every face that is filled.
+    // Step 1: the side of every face that is filled. Counted from an
+    // outer box, every region is the other kind: filled where it was
+    // not.
     let sides = if patch_layers.iter().all(Option::is_none) {
         Vec::new()
     } else {
-        triangle_sides(&surface.mesh, watch)?
+        let mut sides = triangle_sides(&surface.mesh, watch)?;
+        if outside {
+            for side in &mut sides {
+                *side = [!side[0], !side[1]];
+            }
+        }
+        sides
     };
     let built = build(surface, patch_layers, fans, &sides)?;
     // Step 5: what bounds the rest.
@@ -3088,6 +3127,7 @@ pub fn make_layers_watched(
         },
         &built.front,
         Some(&built.top_faces),
+        &|_| false,
     );
     let not_closed = if outer.wrong > 0 {
         Some(match outer.wrong {
@@ -3409,7 +3449,8 @@ pub fn fill_with_layers_watched(
         };
     }
     check_options(options)?;
-    let layers = make_layers_watched(surface, patch_layers, fans, watch)?;
+    let layers =
+        make_layers_in_watched(surface, patch_layers, fans, options.fills_outside(), watch)?;
     fill_layers_watched(&layers, options, watch)
 }
 
@@ -3426,12 +3467,33 @@ pub fn check_volume_with_layers(
         && mesh.hexahedra.is_empty()
         && mesh.layer_tets.is_empty()
         && mesh.layer_pyramids.is_empty());
+    // V3 against the surface itself: the region it tells to fill, in an
+    // outer box what lies outside it.
+    let region = super::fill::region_volume(
+        &surface.mesh,
+        options.outer_box.as_ref().filter(|_| mesh.core.is_some()),
+    );
     if !made_before {
-        return check_volume_with_quads(&surface.mesh, &surface.quads, mesh, options);
+        let mut check = check_volume_with_quads(&surface.mesh, &surface.quads, mesh, options);
+        check.region_volume = region;
+        return check;
     }
     // The rest of the region is measured as a mesh of its own, bounded by
     // the outer faces of the layers.
-    let outer = outer_surface(surface, &mesh.points, Cells::of(mesh), &[], None);
+    // The faces of cubes on an outer box bound the mesh there: the rest
+    // does not meet them (hierarchical grid 5.2 step 5).
+    let outer_box = options.outer_box.filter(|_| mesh.core.is_some());
+    let on_box = |corners: &[u32]| {
+        outer_box.is_some_and(|outer| {
+            let far = outer.far();
+            (0..3).any(|k| {
+                let along =
+                    |plane: f64| corners.iter().all(|&v| mesh.points[v as usize][k] == plane);
+                along(outer.min[k]) || along(far[k])
+            })
+        })
+    };
+    let outer = outer_surface(surface, &mesh.points, Cells::of(mesh), &[], None, &on_box);
     let mut of_layers = vec![false; mesh.points.len()];
     for (cell, _) in Cells::of(mesh).all() {
         for &v in cell {
@@ -3540,6 +3602,7 @@ pub fn check_volume_with_layers(
     check.kinds = mesh.kinds();
     check.volume += layer_volume;
     check.boundary_volume += layer_volume;
+    check.region_volume = region;
     check.layers = Some(LayerCheck {
         prisms: prisms.len(),
         hexahedra: hexahedra.len(),
@@ -3564,6 +3627,24 @@ pub fn check_volume_with_layers(
             angles_outside: measured.angles_outside.len(),
             min_angle_deg: measured.min_angle_deg,
             max_angle_deg: measured.max_angle_deg,
+            box_uncovered: outer_box.map(|the_box| {
+                // G13: the faces on the box against its whole surface.
+                let covered: f64 = (outer.on_box.iter())
+                    .map(|corners| {
+                        let at = |k: usize| mesh.points[corners[k] as usize];
+                        (1..corners.len() - 1)
+                            .map(|k| {
+                                let (u, v) = (sub(at(k), at(0)), sub(at(k + 1), at(0)));
+                                0.5 * norm(cross(u, v))
+                            })
+                            .sum::<f64>()
+                    })
+                    .sum();
+                let far = the_box.far();
+                let side = [0, 1, 2].map(|k| far[k] - the_box.min[k]);
+                let whole = 2.0 * (side[0] * side[1] + side[1] * side[2] + side[2] * side[0]);
+                (whole - covered) / whole
+            }),
         });
     }
     check
@@ -3757,6 +3838,57 @@ mod tests {
             let inside = (0..2).all(|k| p[k] > 1e-9 && p[k] < 1.0 - 1e-9);
             assert!(inside || p[2] > heights[3] + 1e-9, "{p:?}");
         }
+    }
+
+    // Hierarchical grid 4.1: in an outer box, what lies outside the
+    // surfaces is filled, and the layers grow into it, away from the body.
+    // Layers made on the other side are told by the check: the cells then
+    // do not fill the region that the surface tells (V3).
+    #[test]
+    fn layers_in_an_outer_box_grow_out_of_the_body() {
+        use super::super::fill::OuterBox;
+        let ball = crate::primitive::sphere_surface([0.0; 3], 0.5, 2).unwrap();
+        let mut case = Case::new(ball, 0.2);
+        for entry in &mut case.layers {
+            *entry = Some(setting(0.02, 1.2, 3));
+        }
+        let surface = case.surface();
+        let outer = OuterBox {
+            min: [-2.0; 3],
+            max: [2.0; 3],
+            size: 0.5,
+        };
+        let options = VolumeOptions {
+            cubes: true,
+            outer_box: Some(outer),
+            ..VolumeOptions::default()
+        };
+        assert!(options.fills_outside());
+        let mesh = fill_with_layers(&surface, &case.layers, &case.fans, &options).unwrap();
+        let check = check_volume_with_layers(&surface, &mesh, &options);
+        assert!(check.required_hold(), "{check:?}");
+        assert!(!mesh.prisms.is_empty());
+        // Every point of the layers is on the ball or outside it.
+        let far = |p: &Vec3| p.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let on_ball = (surface.mesh.points.iter())
+            .map(far)
+            .fold(f64::INFINITY, f64::min);
+        for prism in &mesh.prisms {
+            assert!(
+                prism
+                    .iter()
+                    .all(|&v| far(&mesh.points[v as usize]) >= on_ball - 1e-12)
+            );
+        }
+        let (region, enclosed) = check.region_volume.unwrap();
+        assert!((region - (64.0 - enclosed)).abs() < 1e-9);
+        assert!((check.volume - region).abs() < 1e-3 * enclosed);
+        // The layers on the inside of the ball, and the box filled about
+        // them: the cells overlap, and their volume is not the region's.
+        let inside = make_layers(&surface, &case.layers, &case.fans).unwrap();
+        let wrong = fill_layers(&inside, &options).unwrap();
+        let check = check_volume_with_layers(&surface, &wrong, &options);
+        assert!(!check.fills_the_region() && !check.required_hold());
     }
 
     // Layers 8.9 (required): layers all over a cube, on its outside. The

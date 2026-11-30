@@ -137,6 +137,34 @@ impl Camera {
     }
 }
 
+impl Camera {
+    /// The pixel positions of the two ends of a line, as much of it as
+    /// lies in front of the eye. Unlike [`Camera::project`], it keeps
+    /// what is nearer than the near plane: for lines drawn over the view,
+    /// of things that may reach outside the scene.
+    pub fn project_line(&self, a: Vec3, b: Vec3, size: Vec2) -> Option<[Vec2; 2]> {
+        let transform = self.view_proj(size);
+        let (mut a, mut b) = (transform * a.extend(1.0), transform * b.extend(1.0));
+        // `w` is the distance in front of the eye.
+        let least = 1e-3 * self.distance.max(f32::MIN_POSITIVE);
+        if a.w < least && b.w < least {
+            return None;
+        }
+        if a.w < least {
+            a = a + (b - a) * ((least - a.w) / (b.w - a.w));
+        } else if b.w < least {
+            b = b + (a - b) * ((least - b.w) / (a.w - b.w));
+        }
+        let pixel = |clip: Vec4| {
+            Vec2::new(
+                0.5 * (clip.x / clip.w + 1.0) * size.x,
+                0.5 * (1.0 - clip.y / clip.w) * size.y,
+            )
+        };
+        Some([pixel(a), pixel(b)])
+    }
+}
+
 /// View matrix of a right-handed camera at `eye` looking at `target`, z up.
 /// In view space the camera looks along -z.
 fn look_at(eye: Vec3, target: Vec3) -> Mat4 {

@@ -1445,6 +1445,91 @@ fn a_volume_mesh_can_have_cubes_inside() {
         &dir,
     );
     assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
+    // An outer box: with cubes, the mesh fills the box outside the ball,
+    // and the cubes cover all of the box (G13). Without cubes it is
+    // refused. Taken away, the mesh is as before.
+    let set = ok(
+        &[
+            "project",
+            "outer-box",
+            "p.pmesh.json",
+            "--min",
+            "-3,-3,-3",
+            "--max",
+            "3.1,3,3",
+            "--size",
+            "0.5",
+        ],
+        &dir,
+    );
+    assert!(set.contains("12 by 12 by 12 cubes of 0.5"), "{set}");
+    assert!(ok(&["project", "list", "p.pmesh.json"], &dir).contains("outer box"));
+    let boxed = report(&["volume", "p.pmesh.json", "--cubes", "--json"]);
+    assert_eq!(boxed["cubes"]["box_uncovered"], 0.0, "{boxed}");
+    assert_eq!(boxed["cubes"]["angles_outside"], 0);
+    let inside = plain["volume"].as_f64().unwrap();
+    let outside = boxed["volume"].as_f64().unwrap();
+    assert!(
+        (inside + outside - 216.0).abs() < 1e-6,
+        "{inside} {outside}"
+    );
+    assert!(asked["cubes"]["box_uncovered"].is_null());
+    let refused = fails(&["volume", "p.pmesh.json"], &dir);
+    assert!(refused.contains("outer box"), "{refused}");
+    // Layers of the volume mesh on the ball grow into what is filled:
+    // outwards, in the box. The cells fill the same volume as without.
+    ok(
+        &[
+            "project",
+            "patch-layers",
+            "p.pmesh.json",
+            "sphere:0",
+            "--first-height",
+            "0.01",
+            "--growth",
+            "1.2",
+            "--layers",
+            "3",
+        ],
+        &dir,
+    );
+    let layered = report(&["volume", "p.pmesh.json", "--cubes", "--json"]);
+    assert!(count(&layered["layers"]["prisms"]) > 0, "{layered}");
+    assert_eq!(layered["layers"]["inverted"], 0);
+    let with_layers = layered["volume"].as_f64().unwrap();
+    assert!(
+        (with_layers - outside).abs() < 1e-6,
+        "{with_layers} {outside}"
+    );
+    assert_eq!(layered["cubes"]["box_uncovered"], 0.0, "{layered}");
+    ok(
+        &[
+            "project",
+            "patch-layers",
+            "p.pmesh.json",
+            "sphere:0",
+            "--remove",
+        ],
+        &dir,
+    );
+    // A box that the ball is too close to.
+    ok(
+        &[
+            "project",
+            "outer-box",
+            "p.pmesh.json",
+            "--min=-1.1,-1.1,-1.1",
+            "--max",
+            "1.1,1.1,1.1",
+            "--size",
+            "0.2",
+        ],
+        &dir,
+    );
+    let refused = fails(&["volume", "p.pmesh.json", "--cubes"], &dir);
+    assert!(refused.contains("do not reach the outer box"), "{refused}");
+    ok(&["project", "outer-box", "p.pmesh.json", "--none"], &dir);
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

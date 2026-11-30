@@ -30,7 +30,7 @@ use crate::score::Scored;
 use crate::surface::{LayerSetting, PatchMethod, Quads, kept_ridges};
 use crate::topology::{connected_faces, sorted_sides};
 use crate::transform::Transform;
-use crate::volume::Joining;
+use crate::volume::{Joining, OuterBox};
 use crate::{Error, TriMesh};
 
 /// Version of the project file format written by this build. Versions 1
@@ -84,6 +84,10 @@ pub struct Project {
     /// Places where the volume mesh is to be finer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub size_regions: Vec<SizeRegion>,
+    /// With cubes inside, the outer boundary of the volume mesh as a box
+    /// that the cubes fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_outer_box: Option<OuterBox>,
     /// The quality improvement of the volume mesh treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less it
     /// (volume meshing 6.2 step 6, `θ_v`), once it has been set.
@@ -766,6 +770,7 @@ impl Project {
             volume_cubes: false,
             volume_joining: Joining::default(),
             size_regions: Vec::new(),
+            volume_outer_box: None,
             volume_improve_angle: None,
             volume_improve_rounds: None,
             view: None,
@@ -1721,6 +1726,7 @@ impl Project {
         project.volume_cubes = false;
         project.volume_joining = Joining::default();
         project.size_regions.clear();
+        project.volume_outer_box = None;
         project.volume_improve_angle = None;
         project.volume_improve_rounds = None;
         for part in &mut project.parts {

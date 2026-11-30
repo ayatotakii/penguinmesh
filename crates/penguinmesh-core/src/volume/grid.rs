@@ -12,7 +12,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fill::{
-    CoreCells, Joining, VolumeMesh, VolumeOptions, VolumeProgress, check_options, target_sizes,
+    CoreCells, Joining, OuterBox, VolumeMesh, VolumeOptions, VolumeProgress, check_options,
+    target_sizes,
 };
 use super::layers::{HEXAHEDRON_FACES, PRISM_FACES, PYRAMID_FACES, TET_FACES};
 use super::patterns;
@@ -63,6 +64,10 @@ pub struct GridCore {
     pub hexahedra: Vec<[u32; 8]>,
     /// How the leaves that join two sizes are divided.
     pub joining: Joining,
+    /// With an outer box, the faces of the cells that lie on its faces:
+    /// the outer boundary of the mesh there (guide 5.2 step 5). Each by
+    /// its corners, going round so that it faces out.
+    pub outer_faces: Vec<Vec<u32>>,
     /// The faces that only one cell has, all triangles: the sides of the
     /// outer pyramids and the outer triangles of the joining leaves, each
     /// going round so that it faces out of its cell.
@@ -76,7 +81,13 @@ pub struct GridCore {
 /// The octree: which cells there are, and which of them are leaves.
 struct Tree {
     origin: Vec3,
+    /// The side of a cell of level 0.
     side: f64,
+    /// How many cells of level 0 there are along x, y and z.
+    roots: [u32; 3],
+    /// Whether the cells of level 0 are an outer box: its faces are then
+    /// the outer boundary of the mesh (guide 3.3).
+    bounded: bool,
     /// Every cell: `true` for a leaf, `false` for one that is divided.
     nodes: QuickMap<Key, bool>,
 }
@@ -116,17 +127,30 @@ impl Tree {
         }
     }
 
-    /// The cell beside `key` in a direction, if it lies in the first cube.
-    fn beside((level, i, j, k): Key, step: [i32; 3]) -> Option<Key> {
-        let most = 1i64 << level;
+    /// The cells of level 0, in their order.
+    fn first(&self) -> Vec<Key> {
+        let [nx, ny, nz] = self.roots;
+        let mut keys = Vec::new();
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    keys.push((0, i, j, k));
+                }
+            }
+        }
+        keys
+    }
+
+    /// The cell beside `key` in a direction, if it lies in the cells of
+    /// level 0.
+    fn beside(&self, (level, i, j, k): Key, step: [i32; 3]) -> Option<Key> {
         let moved = [i, j, k]
             .iter()
             .zip(step)
             .map(|(&at, by)| i64::from(at) + i64::from(by))
             .collect::<Vec<i64>>();
-        moved
-            .iter()
-            .all(|&at| (0..most).contains(&at))
+        (0..3)
+            .all(|axis| (0..i64::from(self.roots[axis]) << level).contains(&moved[axis]))
             .then(|| (level, moved[0] as u32, moved[1] as u32, moved[2] as u32))
     }
 
@@ -173,7 +197,7 @@ impl Tree {
     fn across(&self, key: Key, axis: usize, up: bool) -> Vec<Key> {
         let mut step = [0; 3];
         step[axis] = if up { 1 } else { -1 };
-        let Some(beside) = Tree::beside(key, step) else {
+        let Some(beside) = self.beside(key, step) else {
             return Vec::new();
         };
         match self.over(beside) {
@@ -208,34 +232,53 @@ fn least_size(tree: &Tree, key: Key, field: &SizeField, gradation: f64) -> f64 {
 
 /// Guide 5.2 steps 1 and 2: the octree whose leaves are nowhere larger
 /// than the target size allows, balanced as the way the leaves are joined
-/// needs.
+/// needs. With an outer box, its cells of level 0 fill the box; without,
+/// there is one, a cube about the surface.
 fn octree(
     surface: &TriMesh,
     field: &SizeField,
     gradation: f64,
     joining: Joining,
+    outer: Option<&OuterBox>,
 ) -> Result<Tree, Error> {
-    let mut low = [f64::INFINITY; 3];
-    let mut high = [f64::NEG_INFINITY; 3];
-    for p in &surface.points {
-        for k in 0..3 {
-            low[k] = low[k].min(p[k]);
-            high[k] = high[k].max(p[k]);
+    let mut tree = match outer {
+        Some(outer) => {
+            outer.check()?;
+            Tree {
+                origin: outer.min,
+                side: outer.size,
+                roots: outer.cells(),
+                bounded: true,
+                nodes: QuickMap::default(),
+            }
         }
-    }
-    // The first cube: about the box of the surface, with the same middle.
-    let side = (0..3).map(|k| high[k] - low[k]).fold(0.0, f64::max);
-    if !(side > 0.0 && side.is_finite()) {
-        return Err(Error::InvalidInput("the surface has no extent".into()));
-    }
-    let origin = [0, 1, 2].map(|k| 0.5 * (low[k] + high[k]) - 0.5 * side);
-    let mut tree = Tree {
-        origin,
-        side,
-        nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
+        None => {
+            let mut low = [f64::INFINITY; 3];
+            let mut high = [f64::NEG_INFINITY; 3];
+            for p in &surface.points {
+                for k in 0..3 {
+                    low[k] = low[k].min(p[k]);
+                    high[k] = high[k].max(p[k]);
+                }
+            }
+            // The first cube: about the box of the surface, with the same
+            // middle.
+            let side = (0..3).map(|k| high[k] - low[k]).fold(0.0, f64::max);
+            if !(side > 0.0 && side.is_finite()) {
+                return Err(Error::InvalidInput("the surface has no extent".into()));
+            }
+            Tree {
+                origin: [0, 1, 2].map(|k| 0.5 * (low[k] + high[k]) - 0.5 * side),
+                side,
+                roots: [1; 3],
+                bounded: false,
+                nodes: QuickMap::default(),
+            }
+        }
     };
+    let mut open = tree.first();
+    tree.nodes.extend(open.iter().map(|&key| (key, true)));
     // Step 1.
-    let mut open = vec![(0, 0, 0, 0)];
     while let Some(key) = open.pop() {
         if tree.size(key.0) > least_size(&tree, key, field, gradation) {
             if key.0 == MOST_LEVELS {
@@ -280,7 +323,7 @@ fn too_coarse(tree: &Tree, joining: Joining) -> BTreeSet<Key> {
             if joining == Joining::TransitionPatterns && step.iter().all(|&by| by != 0) {
                 continue;
             }
-            let Some(beside) = Tree::beside(leaf, step) else {
+            let Some(beside) = tree.beside(leaf, step) else {
                 continue;
             };
             if let Some((other, true)) = tree.over(beside)
@@ -309,6 +352,7 @@ fn lattice_of(tree: &Tree) -> Lattice {
         origin: tree.origin,
         unit: tree.size(finest) / 2.0,
         finest,
+        roots: tree.roots,
     }
 }
 
@@ -346,7 +390,7 @@ fn box_meets_triangle(low: Vec3, high: Vec3, triangle: &[Vec3; 3]) -> bool {
 /// surface that the ray passes through is counted for the triangles on
 /// one side of it only: seen along the ray, a triangle holds the points
 /// that a line from them crosses its outline an odd number of times.
-fn crossings(p: Vec3, surface: &TriMesh) -> usize {
+pub(super) fn crossings(p: Vec3, surface: &TriMesh) -> usize {
     use robust::{Coord, orient2d};
     let flat = |q: Vec3| Coord { x: q[1], y: q[2] };
     (surface.triangles.iter())
@@ -380,6 +424,8 @@ struct Lattice {
     origin: Vec3,
     unit: f64,
     finest: u8,
+    /// How many cells of level 0 there are along x, y and z.
+    roots: [u32; 3],
 }
 
 impl Lattice {
@@ -397,12 +443,21 @@ impl Lattice {
         [0, 1, 2].map(|k| self.origin[k] + place[k] as f64 * self.unit)
     }
 
+    /// Whether points all lie on one face of the box of the cells of
+    /// level 0.
+    fn on_box(&self, places: impl Iterator<Item = Place> + Clone) -> bool {
+        (0..3).any(|k| {
+            let far = self.side(0) * i64::from(self.roots[k]);
+            places.clone().all(|p| p[k] == 0) || places.clone().all(|p| p[k] == far)
+        })
+    }
+
     /// The cell with this lowest corner and side, if it is one of the tree.
     fn cell(&self, low: Place, side: i64) -> Option<Key> {
         let level = (0..=self.finest).find(|&level| self.side(level) == side)?;
-        let most = 1i64 << level;
         let at = low.map(|x| x.div_euclid(side));
-        (low.iter().all(|x| x.rem_euclid(side) == 0) && at.iter().all(|x| (0..most).contains(x)))
+        let within = (0..3).all(|k| (0..i64::from(self.roots[k]) << level).contains(&at[k]));
+        (low.iter().all(|x| x.rem_euclid(side) == 0) && within)
             .then(|| (level, at[0] as u32, at[1] as u32, at[2] as u32))
     }
 }
@@ -725,8 +780,31 @@ fn front_cell(cells: &Cells, owner: usize, corners: &[u32]) -> (usize, Place, i6
 /// changed. Without a leaf that can be kept, the core is empty.
 pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore, Error> {
     check_options(options)?;
+    // With an outer box, the cubes grow to those of its level 0 away from
+    // the surface, unless a largest edge length is set: the target size
+    // reaches so far above their side that its least value in a cube,
+    // which is reckoned from its middle with the gradation over half the
+    // diagonal, allows the side with room to spare.
+    let grown;
+    let options = match (&options.outer_box, options.max_size) {
+        (Some(outer), None) => {
+            let reach = 1.0 + options.gradation * 3f64.sqrt();
+            grown = VolumeOptions {
+                max_size: Some(outer.size * reach),
+                ..options.clone()
+            };
+            &grown
+        }
+        _ => options,
+    };
     let (field, _) = target_sizes(surface, options);
-    let tree = octree(surface, &field, options.gradation, options.joining)?;
+    let tree = octree(
+        surface,
+        &field,
+        options.gradation,
+        options.joining,
+        options.outer_box.as_ref(),
+    )?;
     // Step 7, for the tree: G7 and G8. G7 was measured on this tree by
     // the balancing of step 2, which stops only when it finds no leaf.
     let middle = |key: Key| tree.low(key).map(|x| x + 0.5 * tree.size(key.0));
@@ -755,7 +833,7 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
                 (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt()
             })
             .fold(0.0, f64::max);
-        let mut open = vec![(0, 0, 0, 0)];
+        let mut open = tree.first();
         while let Some(key) = open.pop() {
             let a = tree.size(key.0);
             let grown = GAP * a.max(longest);
@@ -805,8 +883,10 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
         }
         // `first` is the least of its group: the leaves are gone through
         // in their order.
+        // In an outer box, what lies outside every surface is filled:
+        // the box counts as the outermost surface (guide 5.2 step 3).
         let middle = tree.low(first).map(|x| x + 0.5 * tree.size(first.0));
-        if crossings(middle, surface) % 2 == 1 {
+        if crossings(middle, surface) % 2 == usize::from(!tree.bounded) {
             kept.extend(group);
         }
     }
@@ -832,7 +912,7 @@ fn core_with_kept(
     mut kept: BTreeSet<Key>,
     joining: Joining,
 ) -> Result<(GridCore, BTreeSet<Key>), Error> {
-    let (cells, outer) = loop {
+    let (cells, outer, on_box) = loop {
         let cells = cells_of(lattice, &kept, joining)?;
         let (outer, crowded) = cells.outer();
         if crowded {
@@ -842,10 +922,23 @@ fn core_with_kept(
         }
         let mut out: BTreeSet<Key> = BTreeSet::new();
         let owner = |n: usize| cells.cells[n].leaf;
+        // The faces on an outer box are the boundary there: they get no
+        // pyramids and may have any shape (step 5, on S_D).
+        let on_box: Vec<bool> = (outer.iter())
+            .map(|(_, corners)| {
+                tree.bounded && lattice.on_box(corners.iter().map(|&v| cells.places[v as usize]))
+            })
+            .collect();
+        // The outer faces towards the gap.
+        let gap = || {
+            (outer.iter().zip(&on_box))
+                .filter(|(_, on)| !**on)
+                .map(|(face, _)| face)
+        };
         // 5: an outer face of four corners that is no square has no cell
         // in front of it for the tip of a pyramid. Only leaves divided by
         // a pattern have such faces.
-        let odd: BTreeSet<Key> = (outer.iter())
+        let odd: BTreeSet<Key> = gap()
             .filter(|(_, corners)| corners.len() == 4 && !cells.square(corners))
             .map(|(cell, _)| owner(*cell))
             .collect();
@@ -857,7 +950,7 @@ fn core_with_kept(
         }
         // 2: the cell in front of an outer square holds no kept leaf.
         let mut fronts: BTreeMap<(Place, i64), Vec<(usize, usize)>> = BTreeMap::new();
-        for (cell, corners) in outer.iter().filter(|(_, corners)| corners.len() == 4) {
+        for (cell, corners) in gap().filter(|(_, corners)| corners.len() == 4) {
             let (axis, front, side) = front_cell(&cells, *cell, corners);
             fronts.entry((front, side)).or_default().push((axis, *cell));
             if let Some(key) = lattice.cell(front, side) {
@@ -934,7 +1027,7 @@ fn core_with_kept(
             }
         }
         if out.is_empty() {
-            break (cells, outer);
+            break (cells, outer, on_box);
         }
         for leaf in out {
             kept.remove(&leaf);
@@ -944,13 +1037,36 @@ fn core_with_kept(
     let inside = cells.cells.len();
     // Step 5, 6: a pyramid on every outer square, its tip in the middle of
     // the cell in front.
-    for (cell, corners) in outer.iter().filter(|(_, corners)| corners.len() == 4) {
+    for ((cell, corners), _) in
+        (outer.iter().zip(&on_box)).filter(|((_, corners), on)| corners.len() == 4 && !**on)
+    {
         let (_, front, side) = front_cell(&cells, *cell, corners);
         let tip = cells.point(front.map(|x| x + side / 2));
         let leaf = cells.cells[*cell].leaf;
         cells.cone(corners.clone(), tip, leaf);
     }
+    // Step 5, on S_D: the faces on an outer box cover all of it, which
+    // they do when every leaf with a face on the box is kept. The other
+    // open faces are then a closed surface apart from the box.
+    if tree.bounded {
+        for leaf in tree.leaves() {
+            let (low, side) = (lattice.low(leaf), lattice.side(leaf.0));
+            let on_box = (0..3).any(|k| {
+                low[k] == 0 || low[k] + side == lattice.side(0) * i64::from(tree.roots[k])
+            });
+            if on_box && !kept.contains(&leaf) {
+                return Err(Error::Failed(format!(
+                    "the cubes do not reach the outer box at {:?}: a surface is too close to \
+                     the box there, or outside it",
+                    lattice.at(low.map(|x| x + side / 2))
+                )));
+            }
+        }
+    }
     let (open, crowded) = cells.outer();
+    let (boundary, open): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, corners)| {
+        tree.bounded && lattice.on_box(corners.iter().map(|&v| cells.places[v as usize]))
+    });
     if crowded || open.iter().any(|(_, corners)| corners.len() != 3) {
         return Err(Error::Failed(
             "the pyramids on the outer squares of the cubes do not fit together".into(),
@@ -969,6 +1085,7 @@ fn core_with_kept(
         origin: lattice.origin,
         unit: lattice.unit,
         joining,
+        outer_faces: boundary.into_iter().map(|(_, corners)| corners).collect(),
         ..GridCore::default()
     };
     for cell in &cells.cells {
@@ -1002,7 +1119,7 @@ pub fn fill_with_grid_watched(
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
     let core = grid_core(surface, options)?;
-    if core.surface.is_empty() {
+    if core.surface.is_empty() && core.outer_faces.is_empty() {
         return fill_with_quads_watched(surface, quads, options, watch);
     }
     let mesh = fill_around(surface, quads, &core, options, watch)?;
@@ -1264,7 +1381,23 @@ fn fill_around(
         });
         both.triangles.push(corners);
     }
-    let inner = fill_with_quads_watched(&both, quads, options, watch)?;
+    // An outer box without a surface in it is all cubes: nothing is left
+    // to fill.
+    let inner = if both.triangles.is_empty() {
+        VolumeMesh {
+            points: Vec::new(),
+            tets: Vec::new(),
+            depth: Vec::new(),
+            pyramids: Vec::new(),
+            prisms: Vec::new(),
+            hexahedra: Vec::new(),
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
+            core: None,
+        }
+    } else {
+        fill_with_quads_watched(&both, quads, options, watch)?
+    };
     let core_points = core.points.len() as u32;
     let known = first + global.len() as u32;
     let place = |v: u32| {
@@ -1712,6 +1845,8 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 4.0,
+            roots: [1; 3],
+            bounded: false,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
@@ -1722,6 +1857,7 @@ mod tests {
             origin: [0.0; 3],
             unit: 0.5,
             finest: 2,
+            roots: [1; 3],
         };
         (tree, lattice)
     }
@@ -1816,6 +1952,8 @@ mod tests {
             let mut tree = Tree {
                 origin: [0.0; 3],
                 side: 4.0,
+                roots: [1; 3],
+                bounded: false,
                 nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
             };
             tree.divide((0, 0, 0, 0));
@@ -1824,6 +1962,7 @@ mod tests {
                 origin: [0.0; 3],
                 unit: 0.5,
                 finest: 2,
+                roots: [1; 3],
             };
             let coarse = (1, 0, 0, 0);
             let mut kept = BTreeSet::from([coarse]);
@@ -2024,6 +2163,8 @@ mod tests {
             let mut tree = Tree {
                 origin: [0.0; 3],
                 side: 8.0,
+                roots: [1; 3],
+                bounded: false,
                 nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
             };
             for level in 0..4 {
@@ -2135,6 +2276,8 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 4.0,
+            roots: [1; 3],
+            bounded: false,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
@@ -2192,6 +2335,216 @@ mod tests {
         assert_core_sound(&core);
     }
 
+    /// G1, G3 to G5 and G13 in an outer box: the faces of the cells are
+    /// shared by two cells, or are faces of the surface, or lie on the box
+    /// and cover it; no cell is turned inside out; and the cells fill the
+    /// box less what the surface encloses.
+    fn assert_fills_box(mesh: &VolumeMesh, surface: &TriMesh, outer: &OuterBox) {
+        let at = |v: u32| mesh.points[v as usize];
+        let far = outer.far();
+        let mut faces: BTreeMap<Vec<u32>, Vec<Vec<u32>>> = BTreeMap::new();
+        let mut volume = 0.0;
+        for (corners, slots) in cells(mesh) {
+            let n = corners.len() as f64;
+            let middle = [0, 1, 2].map(|k| corners.iter().map(|&v| at(v)[k]).sum::<f64>() / n);
+            for slot in slots {
+                let face: Vec<u32> = slot.iter().map(|&k| corners[k]).collect();
+                let mut key = face.clone();
+                key.sort_unstable();
+                faces.entry(key).or_default().push(face);
+                let [a, b, c] = [0, 1, 2].map(|k| at(corners[slot[k]]));
+                assert_eq!(orient(a, b, c, middle), Ordering::Greater, "{corners:?}");
+                for k in 1..slot.len() - 1 {
+                    let [b, c] = [k, k + 1].map(|k| at(corners[slot[k]]));
+                    volume += tet_volume(&[a, b, c, middle]);
+                }
+            }
+        }
+        let of_surface: BTreeSet<Vec<u32>> = (surface.triangles.iter())
+            .map(|t| {
+                let mut key = t.to_vec();
+                key.sort_unstable();
+                key
+            })
+            .collect();
+        let mut covered = 0.0;
+        let mut met = 0;
+        for (key, of) in &faces {
+            assert!(of.len() <= 2, "a face has {} cells", of.len());
+            if of.len() == 2 {
+                continue;
+            }
+            if of_surface.contains(key) {
+                met += 1;
+                continue;
+            }
+            let on_box = (0..3).any(|k| {
+                key.iter().all(|&v| at(v)[k] == outer.min[k])
+                    || key.iter().all(|&v| at(v)[k] == far[k])
+            });
+            assert!(
+                on_box,
+                "a face with one cell is neither of the surface nor on the box"
+            );
+            let face = &of[0];
+            for k in 1..face.len() - 1 {
+                let [a, b, c] = [0, k, k + 1].map(|k| at(face[k]));
+                let (u, v) = (
+                    [0, 1, 2].map(|k| b[k] - a[k]),
+                    [0, 1, 2].map(|k| c[k] - a[k]),
+                );
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                covered += 0.5 * cross.iter().map(|x| x * x).sum::<f64>().sqrt();
+            }
+        }
+        assert_eq!(
+            met,
+            surface.triangles.len(),
+            "triangles of the surface that are no face"
+        );
+        let side = [0, 1, 2].map(|k| far[k] - outer.min[k]);
+        let whole = 2.0 * (side[0] * side[1] + side[1] * side[2] + side[2] * side[0]);
+        assert!(
+            (covered - whole).abs() < 1e-9 * whole,
+            "{covered} of {whole}"
+        );
+        let filled = side[0] * side[1] * side[2] - enclosed(surface);
+        assert!((volume - filled).abs() < 1e-9 * filled, "{volume} {filled}");
+    }
+
+    // Guide 5.5: an outer box with no surface in it is filled by its
+    // largest cubes alone, with nothing between them and the box (G2,
+    // G13). Its far corner is where a whole number of them ends.
+    #[test]
+    fn an_outer_box_without_a_surface_is_all_cubes() {
+        let outer = OuterBox {
+            min: [1.0, -2.0, 0.5],
+            max: [5.1, 0.0, 2.4],
+            size: 1.0,
+        };
+        assert_eq!(outer.cells(), [4, 2, 2]);
+        assert_eq!(outer.far(), [5.0, 0.0, 2.5]);
+        let empty = TriMesh {
+            points: Vec::new(),
+            triangles: Vec::new(),
+        };
+        for joining in Joining::ALL {
+            let options = VolumeOptions {
+                cubes: true,
+                joining,
+                outer_box: Some(outer),
+                ..VolumeOptions::default()
+            };
+            let mesh =
+                fill_with_grid_watched(&empty, &Quads::default(), &options, &mut |_| true).unwrap();
+            let core = mesh.core.unwrap();
+            assert_eq!((core.cubes, mesh.hexahedra.len()), (16, 16));
+            assert!(mesh.tets.is_empty() && mesh.layer_tets.is_empty());
+            assert!(mesh.pyramids.is_empty() && mesh.layer_pyramids.is_empty());
+            assert_eq!(mesh.points.len(), 5 * 3 * 3);
+            assert_fills_box(&mesh, &empty, &outer);
+            let measured = measure_core(&mesh).unwrap();
+            assert!(measured.not_on_lattice.is_empty());
+        }
+    }
+
+    // Guide 5.5: an outer box about a ball. Every leaf with a face on the
+    // box is kept, the box has no pyramids on it, and the gap about the
+    // ball alone is filled with tetrahedra (G1, G3 to G6, G13).
+    #[test]
+    fn cubes_reach_an_outer_box_about_a_ball() {
+        let surface = sphere_surface([0.1, 0.0, -0.1], 0.5, 3).unwrap();
+        let outer = OuterBox {
+            min: [-2.0; 3],
+            max: [2.0; 3],
+            size: 0.5,
+        };
+        for joining in Joining::ALL {
+            let options = VolumeOptions {
+                cubes: true,
+                joining,
+                outer_box: Some(outer),
+                ..VolumeOptions::default()
+            };
+            let core = grid_core(&surface, &options).unwrap();
+            // Faces on the box, and the wall of the hollow about the ball.
+            assert!(core.outer_faces.len() >= 6 * 8 * 8);
+            assert!(!core.surface.is_empty());
+            let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                .unwrap();
+            assert!(!mesh.tets.is_empty());
+            assert_fills_box(&mesh, &surface, &outer);
+            // The same again (G12).
+            let again =
+                fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                    .unwrap();
+            assert_eq!(mesh, again);
+        }
+    }
+
+    // Guide 5.5: a change of level that comes out on the outer box. The
+    // faces of the leaves that join the two sizes are part of the
+    // boundary as they are, triangles among them, and no leaf is taken
+    // out for a face on the box that is no square (G3, G13).
+    #[test]
+    fn a_change_of_level_on_an_outer_box_is_part_of_the_boundary() {
+        let outer = OuterBox {
+            min: [0.0; 3],
+            max: [4.0; 3],
+            size: 1.0,
+        };
+        let empty = TriMesh {
+            points: Vec::new(),
+            triangles: Vec::new(),
+        };
+        // Finer in a corner of the box and along an edge of it.
+        let finer = |min: Vec3, max: Vec3| crate::region::SizeRegion {
+            shape: crate::region::RegionShape::Box { min, max },
+            size: 0.5,
+        };
+        for joining in Joining::ALL {
+            let options = VolumeOptions {
+                cubes: true,
+                joining,
+                outer_box: Some(outer),
+                regions: vec![
+                    finer([0.0; 3], [1.0; 3]),
+                    finer([3.0, 0.0, 2.0], [4.0, 4.0, 3.0]),
+                ],
+                ..VolumeOptions::default()
+            };
+            let core = grid_core(&empty, &options).unwrap();
+            assert!(core.surface.is_empty());
+            assert!(core.outer_faces.iter().any(|face| face.len() == 3));
+            assert!(core.cubes.len() > 8 && !core.tets.is_empty());
+            let mesh =
+                fill_with_grid_watched(&empty, &Quads::default(), &options, &mut |_| true).unwrap();
+            assert_fills_box(&mesh, &empty, &outer);
+        }
+    }
+
+    // Guide 5.5: a surface too close to the outer box. The cubes cannot
+    // reach the box there, and it is told where.
+    #[test]
+    fn a_surface_too_close_to_the_outer_box_is_refused() {
+        let surface = sphere_surface([0.0; 3], 0.5, 3).unwrap();
+        let options = VolumeOptions {
+            cubes: true,
+            outer_box: Some(OuterBox {
+                min: [-0.6; 3],
+                max: [0.6; 3],
+                size: 0.15,
+            }),
+            ..VolumeOptions::default()
+        };
+        let refused = grid_core(&surface, &options).unwrap_err().to_string();
+        assert!(refused.contains("do not reach the outer box"), "{refused}");
+    }
+
     /// Numbers that repeat for a seed.
     struct Random(u64);
 
@@ -2219,6 +2572,8 @@ mod tests {
         let mut tree = Tree {
             origin: [0.0; 3],
             side: 1.0,
+            roots: [1; 3],
+            bounded: false,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         for _ in 0..first {

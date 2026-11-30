@@ -106,6 +106,138 @@ impl std::str::FromStr for Joining {
     }
 }
 
+/// An outer box: with cubes inside, the outer boundary of the mesh, made
+/// of the faces of the cubes themselves, with no surface mesh on it and
+/// no gap along it (theory: hierarchical grid 3.3). The cubes of the
+/// largest size, `size`, fill it: its far corner is moved so that every
+/// side is a whole number of them. The surfaces lie inside it, away from
+/// its faces, and what lies outside them is filled.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OuterBox {
+    pub min: Vec3,
+    pub max: Vec3,
+    /// The side of the largest cubes.
+    pub size: f64,
+}
+
+impl OuterBox {
+    /// The most cubes of the largest size along a side.
+    pub const MOST_CELLS: u32 = 4096;
+
+    pub fn check(&self) -> Result<(), Error> {
+        let finite = |p: &Vec3| p.iter().all(|x| x.is_finite());
+        if !(finite(&self.min) && finite(&self.max) && (0..3).all(|k| self.min[k] < self.max[k])) {
+            return Err(Error::InvalidInput(format!(
+                "the outer box needs a smaller and a larger corner, not {:?} and {:?}",
+                self.min, self.max
+            )));
+        }
+        if !(self.size.is_finite() && self.size > 0.0) {
+            return Err(Error::InvalidInput(format!(
+                "the largest cubes of the outer box need a positive size, not {}",
+                self.size
+            )));
+        }
+        if (0..3).any(|k| (self.max[k] - self.min[k]) / self.size > f64::from(Self::MOST_CELLS)) {
+            return Err(Error::InvalidInput(format!(
+                "the outer box has more than {} of its largest cubes along a side",
+                Self::MOST_CELLS
+            )));
+        }
+        Ok(())
+    }
+
+    /// How many of the largest cubes there are along x, y and z: the
+    /// whole number nearest to the side divided by their size, one at
+    /// least.
+    pub fn cells(&self) -> [u32; 3] {
+        [0, 1, 2].map(|k| (((self.max[k] - self.min[k]) / self.size).round() as u32).max(1))
+    }
+
+    /// The far corner of the box as it is filled: `min` and so many of
+    /// the largest cubes.
+    pub fn far(&self) -> Vec3 {
+        let cells = self.cells();
+        [0, 1, 2].map(|k| self.min[k] + f64::from(cells[k]) * self.size)
+    }
+}
+
+/// The volume of the region that is filled, reckoned from the surface
+/// alone, and the sum of the volumes that its closed parts enclose. Every
+/// closed part of the surface that hangs together counts by how many of
+/// the others it lies in: the regions are filled in turn from the
+/// outside, the first one unless an outer box is the outermost surface
+/// (theory: volume meshing 5.1; hierarchical grid 4.1). `None` for a
+/// surface with an edge that does not have two triangles: its parts do
+/// not each enclose a volume.
+pub(super) fn region_volume(surface: &TriMesh, outer: Option<&OuterBox>) -> Option<(f64, f64)> {
+    let mut edges: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for (t, triangle) in surface.triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
+            edges.entry((a.min(b), a.max(b))).or_default().push(t);
+        }
+    }
+    if edges.values().any(|triangles| triangles.len() != 2) {
+        return None;
+    }
+    // The triangles that hang together across edges.
+    let mut group: Vec<usize> = (0..surface.triangles.len()).collect();
+    fn root(group: &mut [usize], mut k: usize) -> usize {
+        while group[k] != k {
+            group[k] = group[group[k]];
+            k = group[k];
+        }
+        k
+    }
+    for triangles in edges.values() {
+        let (a, b) = (
+            root(&mut group, triangles[0]),
+            root(&mut group, triangles[1]),
+        );
+        group[a.max(b)] = a.min(b);
+    }
+    let of: Vec<usize> = (0..group.len()).map(|t| root(&mut group, t)).collect();
+    let mut firsts: Vec<usize> = of.clone();
+    firsts.sort_unstable();
+    firsts.dedup();
+    let (mut filled, mut enclosed) = (0.0, 0.0);
+    for first in firsts {
+        let volume: f64 = (surface.triangles.iter().zip(&of))
+            .filter(|&(_, &part)| part == first)
+            .map(|(t, _)| {
+                let [a, b, c] = t.map(|v| surface.points[v as usize]);
+                tet_volume(&[a, b, c, [0.0; 3]])
+            })
+            .sum::<f64>()
+            .abs();
+        // In how many of the others it lies, odd or even: from one of its
+        // points, which is on none of them.
+        let others = TriMesh {
+            points: surface.points.clone(),
+            triangles: (surface.triangles.iter().zip(&of))
+                .filter(|&(_, &part)| part != first)
+                .map(|(t, _)| *t)
+                .collect(),
+        };
+        let point = surface.points[surface.triangles[first][0] as usize];
+        let inner = super::grid::crossings(point, &others) % 2 == 1;
+        enclosed += volume;
+        // Without a box, the outermost parts enclose what is filled, and
+        // those in them hollows; in a box it is the other way round.
+        filled += if inner == outer.is_some() {
+            volume
+        } else {
+            -volume
+        };
+    }
+    if let Some(outer) = outer {
+        let far = outer.far();
+        filled += (0..3).map(|k| far[k] - outer.min[k]).product::<f64>();
+    }
+    Some((filled, enclosed))
+}
+
 /// Where the cells of a core of cubes are in a [`VolumeMesh`]: the last of
 /// its `hexahedra` (the cubes, and before them the hexahedra of the leaves
 /// between two levels), of its `prisms`, of its `layer_tets` and of its
@@ -194,6 +326,8 @@ pub struct VolumeOptions {
     /// Places where the mesh is to be finer: the target size is nowhere
     /// above what they allow (see [`crate::region`]).
     pub regions: Vec<SizeRegion>,
+    /// With `cubes`, the outer boundary as a box of cubes.
+    pub outer_box: Option<OuterBox>,
     /// The quality improvement (section 6.2 step 6) treats the tetrahedra
     /// with a dihedral angle below this many degrees, or above 180 less
     /// it (`θ_v`).
@@ -203,6 +337,12 @@ pub struct VolumeOptions {
 }
 
 impl VolumeOptions {
+    /// Whether the region that is filled is what lies outside the
+    /// surfaces: with cubes in an outer box.
+    pub fn fills_outside(&self) -> bool {
+        self.cubes && self.outer_box.is_some()
+    }
+
     /// `θ_v` unless set.
     pub const DEFAULT_IMPROVE_ANGLE: f64 = 30.0;
     /// `N_q` unless set.
@@ -220,6 +360,7 @@ impl Default for VolumeOptions {
             cubes: false,
             joining: Joining::default(),
             regions: Vec::new(),
+            outer_box: None,
             improve_angle: Self::DEFAULT_IMPROVE_ANGLE,
             improve_rounds: Self::DEFAULT_IMPROVE_ROUNDS,
         }
@@ -623,6 +764,17 @@ pub struct VolumeCheck {
     /// boundary, which must agree.
     pub volume: f64,
     pub boundary_volume: f64,
+    /// V3, against the surface the mesh was made from: the volume of the
+    /// region that is filled, reckoned from that surface alone, and the
+    /// sum of the volumes that its closed parts enclose
+    /// ([`region_volume`]). The volume of the cells must be that of the
+    /// region, within [`VolumeCheck::REGION_SHARE`] of what is enclosed:
+    /// the cells of layers on a curved surface are measured as
+    /// tetrahedra, which is not exact. It tells of layers made on the
+    /// wrong side of the surface, which `boundary_volume` does not, as
+    /// that is reckoned from the outer faces of the layers. `None` where
+    /// the surface has an edge without two triangles.
+    pub region_volume: Option<(f64, f64)>,
     /// V4: the depths of the regions that were filled.
     pub depths: Vec<u32>,
     /// V6: the shortest and the longest edge, as multiples of the target
@@ -701,6 +853,9 @@ pub struct CubeCheck {
     /// G9: the least and the greatest of those angles.
     pub min_angle_deg: f64,
     pub max_angle_deg: f64,
+    /// G13, with an outer box: the share of its surface that no face of a
+    /// cell of the core lies on. 0 when the cubes reach all of it.
+    pub box_uncovered: Option<f64>,
 }
 
 /// What was measured on the pyramids of a volume mesh (section 7.2).
@@ -721,10 +876,23 @@ pub struct PyramidCheck {
 }
 
 impl VolumeCheck {
+    /// The most the volume of the cells may differ from that of the
+    /// region, as a share of the volume that the surface encloses.
+    pub const REGION_SHARE: f64 = 1e-3;
+
+    /// Whether the cells fill the region that the surface tells
+    /// ([`VolumeCheck::region_volume`]).
+    pub fn fills_the_region(&self) -> bool {
+        self.region_volume.is_none_or(|(region, enclosed)| {
+            (self.volume - region).abs() <= Self::REGION_SHARE * enclosed
+        })
+    }
+
     /// Whether the properties that must hold do (V1 to V4).
     pub fn required_hold(&self) -> bool {
         let scale = self.volume.abs().max(self.boundary_volume.abs());
         self.surface_triangles_missing == 0
+            && self.fills_the_region()
             && self.inverted == 0
             && self.open_faces == 0
             && (self.volume - self.boundary_volume).abs() <= 1e-9 * scale
@@ -737,10 +905,12 @@ impl VolumeCheck {
                 .layers
                 .as_ref()
                 .is_none_or(|l| l.inverted == 0 && l.faces_wrong == 0)
-            && self
-                .cubes
-                .as_ref()
-                .is_none_or(|c| c.inverted == 0 && c.not_on_lattice == 0 && c.angles_outside == 0)
+            && self.cubes.as_ref().is_none_or(|c| {
+                c.inverted == 0
+                    && c.not_on_lattice == 0
+                    && c.angles_outside == 0
+                    && c.box_uncovered.is_none_or(|open| open.abs() <= 1e-9)
+            })
     }
 }
 
@@ -983,6 +1153,7 @@ pub fn check_volume_with_quads(
         open_faces,
         volume,
         boundary_volume,
+        region_volume: None,
         depths,
         min_dihedral_deg: min_angle,
         max_dihedral_deg: max_angle,

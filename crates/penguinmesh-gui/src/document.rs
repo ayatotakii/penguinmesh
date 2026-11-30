@@ -45,8 +45,8 @@ use penguinmesh_core::volume::delaunay::neighbors_of;
 /// Faces of layers: the patch each lies on, and its corners.
 pub type LayerFaces = Vec<(u32, Vec<[f64; 3]>)>;
 use penguinmesh_core::volume::{
-    Joining, Layers, MissingBand, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
-    check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_watched,
+    Joining, Layers, MissingBand, OuterBox, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
+    check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_in_watched,
 };
 
 use crate::action::Action;
@@ -89,6 +89,8 @@ struct FillSizes {
     cubes: Option<Joining>,
     /// The size regions.
     regions: Vec<SizeRegion>,
+    /// The outer box, which counts with cubes inside alone.
+    outer_box: Option<OuterBox>,
 }
 
 /// A generated volume mesh with its measurements and its picture.
@@ -249,6 +251,7 @@ fn same_for_surface(a: &State, b: &State) -> bool {
     let without = |state: &State| {
         let mut project = state.project.without_volume_layers();
         project.size_regions.clear();
+        project.volume_outer_box = None;
         project
     };
     same_surfaces(&a.surfaces, &b.surfaces) && without(a) == without(b)
@@ -263,10 +266,12 @@ struct ClosedBorders {
     turned: Vec<String>,
 }
 
-/// Whether two states differ in nothing but the size regions.
+/// Whether two states differ in nothing but the size regions and the
+/// outer box.
 fn same_but_regions(a: &State, b: &State) -> bool {
     let mut with_them = a.clone();
     with_them.project.size_regions = b.project.size_regions.clone();
+    with_them.project.volume_outer_box = b.project.volume_outer_box;
     with_them == *b
 }
 
@@ -403,6 +408,9 @@ pub struct Document {
     /// Why no layers can be made as they are set, if none can.
     pub layers_problem: Option<String>,
     layers_job: Option<LayersJob>,
+    /// Whether the volume layers were made, or are being made, into what
+    /// lies outside the parts: with cubes in an outer box.
+    layers_outside: bool,
     /// The surface mesh, whole, with the volume layers on it,
     /// which are cut open as the volume mesh is: what the Volume step
     /// shows before the rest is filled.
@@ -479,6 +487,8 @@ enum Setting {
     Shape(usize),
     /// The shape and the size of a size region.
     Region(usize),
+    /// The outer box.
+    OuterBox,
 }
 
 impl Document {
@@ -615,6 +625,7 @@ impl Document {
             layers: None,
             layers_problem: None,
             layers_job: None,
+            layers_outside: false,
             cut_surface: None,
             layer_cells: None,
             layer_pictures: None,
@@ -986,10 +997,12 @@ impl Document {
             return false;
         }
         let same_surface = same_for_surface(&before, &self.state);
-        // A change of the size regions alone leaves the volume mesh as up
-        // to date as its settings tell (`FillSizes`), no more out of date.
+        // The size regions and the outer box are in nothing that is drawn
+        // or derived from the parts: a change of them alone leaves all of
+        // it as it is. Whether the volume mesh is out of date then, its
+        // settings tell (`FillSizes`); the side the layers grow to is
+        // looked after by `keep_layers_side`.
         let only_regions = same_but_regions(&before, &self.state);
-        let volume_stale = self.volume_stale;
         if setting.is_none() || setting != self.dragging {
             self.undo.push(Step {
                 state: before,
@@ -1001,9 +1014,8 @@ impl Document {
         }
         self.dragging = setting;
         self.redo.clear();
-        self.rebuild_after(same_surface);
-        if only_regions {
-            self.volume_stale = volume_stale;
+        if !only_regions {
+            self.rebuild_after(same_surface);
         }
         true
     }
@@ -1031,6 +1043,8 @@ impl Document {
     /// none.
     fn refresh_layers(&mut self) {
         self.layers_job = None; // dropping the job asks it to stop
+        let outside = self.fills_outside();
+        self.layers_outside = outside;
         let settings = self.assembly.patch_layers(&self.graph);
         let surface = match &self.generated {
             Some(generated) if !self.surface_stale && settings.iter().any(Option::is_some) => {
@@ -1053,12 +1067,30 @@ impl Document {
         std::thread::spawn(move || {
             let mut watch = |_: VolumeProgress| !stop.load(Ordering::Relaxed);
             // Nobody listens any more if the settings changed meanwhile.
-            let _ = sender.send(make_layers_watched(&surface, &settings, &fans, &mut watch));
+            let made = make_layers_in_watched(&surface, &settings, &fans, outside, &mut watch);
+            let _ = sender.send(made);
         });
         self.layers_job = Some(LayersJob {
             result: receiver,
             cancel,
         });
+    }
+
+    /// Whether the region that is filled is what lies outside the parts:
+    /// with cubes in an outer box.
+    pub fn fills_outside(&self) -> bool {
+        self.volume_cubes && self.outer_box().is_some()
+    }
+
+    /// Make the volume layers again if they were made on the other side
+    /// of the surfaces than is filled now: Cubes inside is switched
+    /// without a step of its own.
+    pub fn keep_layers_side(&mut self) {
+        if self.layers_outside != self.fills_outside()
+            && (self.layers.is_some() || self.layers_job.is_some())
+        {
+            self.refresh_layers();
+        }
     }
 
     /// Whether the volume layers are being made.
@@ -1830,7 +1862,8 @@ impl Document {
             };
             // The layers first; the rest is filled when they are made as
             // they are set.
-            let result = make_layers_watched(&surface, &layers, &fans, &mut watch)
+            let outside = options.fills_outside();
+            let result = make_layers_in_watched(&surface, &layers, &fans, outside, &mut watch)
                 .map_err(|e| e.describe(name))
                 .and_then(|layers| {
                     let defects = layers.defects.describe(&layers.points, &name);
@@ -1931,6 +1964,7 @@ impl Document {
             growth: self.volume_growth,
             cubes: self.volume_cubes.then_some(self.volume_joining),
             regions: self.state.project.size_regions.clone(),
+            outer_box: (self.state.project.volume_outer_box).filter(|_| self.volume_cubes),
         }
     }
 
@@ -1952,6 +1986,7 @@ impl Document {
             cubes: fill.cubes.is_some(),
             joining: fill.cubes.unwrap_or_default(),
             regions: fill.regions,
+            outer_box: fill.outer_box,
             improve_angle: self.volume_improve_angle,
             improve_rounds: self.volume_improve_rounds,
             ..VolumeOptions::default()
@@ -2207,6 +2242,7 @@ impl Document {
             }
             SetSizeRegion(at, region) => self.set_size_region(*at, *region)?,
             RemoveSizeRegion(at) => self.remove_size_region(*at)?,
+            SetOuterBox(outer) => self.set_outer_box(*outer)?,
             PartCurved(part, curved) => self.set_part_curved(self.has_part(*part)?, *curved),
             PatchesCurved(patches, curved) => {
                 let patches = patches
@@ -2445,6 +2481,8 @@ impl Document {
             AddSizeRegion(region) => format!("Add a size region, a {}", region.shape.kind()),
             SetSizeRegion(at, _) => format!("Change size region {at}"),
             RemoveSizeRegion(at) => format!("Remove size region {at}"),
+            SetOuterBox(Some(_)) => "Set the outer box".into(),
+            SetOuterBox(None) => "Take the outer box away".into(),
             PartCurved(at, true) => format!("Fit {} to a smooth surface", part(at)),
             PartCurved(at, false) => format!("Keep {} on its flat triangles", part(at)),
             PatchesCurved(keys, true) => format!("Fit {} to a smooth surface", patches(keys)),
@@ -3048,17 +3086,15 @@ impl Document {
         self.journal.action(&Action::Undo);
         if let Some(previous) = self.undo.pop() {
             let same_surface = same_for_surface(&previous.state, &self.state);
-            let regions =
-                same_but_regions(&previous.state, &self.state).then_some(self.volume_stale);
+            let only_regions = same_but_regions(&previous.state, &self.state);
             let now = std::mem::replace(&mut self.state, previous.state);
             self.redo.push(Step {
                 state: now,
                 name: previous.name,
             });
             self.dragging = None;
-            self.rebuild_after(same_surface);
-            if let Some(stale) = regions {
-                self.volume_stale = stale;
+            if !only_regions {
+                self.rebuild_after(same_surface);
             }
         }
     }
@@ -3067,16 +3103,15 @@ impl Document {
         self.journal.action(&Action::Redo);
         if let Some(next) = self.redo.pop() {
             let same_surface = same_for_surface(&next.state, &self.state);
-            let regions = same_but_regions(&next.state, &self.state).then_some(self.volume_stale);
+            let only_regions = same_but_regions(&next.state, &self.state);
             let now = std::mem::replace(&mut self.state, next.state);
             self.undo.push(Step {
                 state: now,
                 name: next.name,
             });
             self.dragging = None;
-            self.rebuild_after(same_surface);
-            if let Some(stale) = regions {
-                self.volume_stale = stale;
+            if !only_regions {
+                self.rebuild_after(same_surface);
             }
         }
     }
@@ -4079,6 +4114,84 @@ impl Document {
             state.project.size_regions.remove(at);
         });
         Ok(())
+    }
+
+    /// The radius about the origin of the scene that holds all that is
+    /// drawn: the scene, and the outer box while cubes fill it, which
+    /// reaches beyond the parts.
+    pub fn view_radius(&self) -> f32 {
+        let Some(outer) = self.outer_box().filter(|_| self.volume_cubes) else {
+            return self.scene.radius;
+        };
+        let far = outer.far();
+        (0..8)
+            .map(|n| {
+                let corner = [0, 1, 2].map(|k| {
+                    if n >> k & 1 == 0 {
+                        outer.min[k]
+                    } else {
+                        far[k]
+                    }
+                });
+                self.scene.to_local(corner).length()
+            })
+            .fold(self.scene.radius, f32::max)
+    }
+
+    /// The middle and the radius of a sphere about the outer box, while
+    /// cubes fill it.
+    pub fn outer_box_sphere(&self) -> Option<([f64; 3], f64)> {
+        let outer = self.outer_box().filter(|_| self.volume_cubes)?;
+        let far = outer.far();
+        let middle = [0, 1, 2].map(|k| 0.5 * (outer.min[k] + far[k]));
+        let radius = 0.5
+            * (0..3)
+                .map(|k| (far[k] - outer.min[k]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+        Some((middle, radius))
+    }
+
+    /// The outer box of the volume mesh, if one is set.
+    pub fn outer_box(&self) -> Option<OuterBox> {
+        self.state.project.volume_outer_box
+    }
+
+    /// Set the outer box, or take it away; while a value is dragged, as
+    /// one step to undo.
+    pub fn set_outer_box(&mut self, outer: Option<OuterBox>) -> Result<(), String> {
+        if let Some(outer) = &outer {
+            outer.check().map_err(|e| e.to_string())?;
+        }
+        self.log_setting("outer box", &Action::SetOuterBox(outer));
+        let dragged = (outer.is_some() && self.outer_box().is_some()).then_some(Setting::OuterBox);
+        self.change(dragged, |state| state.project.volume_outer_box = outer);
+        Ok(())
+    }
+
+    /// The outer box a new one starts as: about the parts, as far from
+    /// them on every side as they are large, with largest cubes of a
+    /// sixth of its longest side.
+    pub fn default_outer_box(&self) -> OuterBox {
+        let (min, max) = (self.mesh().bounding_box())
+            .map_or(([-0.5; 3], [0.5; 3]), |bounds| (bounds.min, bounds.max));
+        let extent = (0..3)
+            .map(|k| max[k] - min[k])
+            .fold(0.0, f64::max)
+            .max(1.0e-9);
+        let round = |x: f64| {
+            if x == 0.0 {
+                return x;
+            }
+            let unit = 10f64.powf(x.abs().log10().floor() - 1.0);
+            (x / unit).round() * unit
+        };
+        let size = round(0.5 * extent);
+        OuterBox {
+            min: [0, 1, 2].map(|k| round(min[k] - extent)),
+            max: [0, 1, 2].map(|k| round(max[k] + extent)),
+            size,
+        }
     }
 
     /// The size region a new one starts as: a box of side 1 about the
@@ -5761,6 +5874,24 @@ mod tests {
         assert_eq!(doc.size_regions(), [region]);
         doc.remove_size_region(0).unwrap();
         assert!(doc.size_regions().is_empty() && !doc.volume_is_stale());
+        // An outer box counts with cubes inside alone.
+        let outer = doc.default_outer_box();
+        doc.set_outer_box(Some(outer)).unwrap();
+        assert!(!doc.volume_is_stale() && !doc.surface_is_stale());
+        doc.volume_cubes = true;
+        assert!(doc.volume_is_stale());
+        doc.volume_cubes = false;
+        let inside_out = OuterBox {
+            max: outer.min,
+            ..outer
+        };
+        assert!(doc.set_outer_box(Some(inside_out)).is_err());
+        doc.undo();
+        assert_eq!(doc.outer_box(), None);
+        doc.redo();
+        assert_eq!(doc.outer_box(), Some(outer));
+        doc.set_outer_box(None).unwrap();
+        assert!(!doc.volume_is_stale());
         doc.volume_growth = growth + 0.1;
         assert!(doc.volume_is_stale());
         doc.volume_growth = growth;

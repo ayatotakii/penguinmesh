@@ -18,7 +18,7 @@ use penguinmesh_core::region::{RegionShape, SizeRegion};
 use penguinmesh_core::score::{Glance, Place};
 use penguinmesh_core::surface::{LayerSetting, PatchMethod, RidgeSide};
 use penguinmesh_core::transform::Transform;
-use penguinmesh_core::volume::Joining;
+use penguinmesh_core::volume::{Joining, OuterBox};
 
 use crate::journal::{quoted, quoted_path};
 
@@ -45,6 +45,8 @@ pub enum Action {
     AddSizeRegion(SizeRegion),
     SetSizeRegion(usize, SizeRegion),
     RemoveSizeRegion(usize),
+    /// Set the outer box of the volume mesh, or take it away.
+    SetOuterBox(Option<OuterBox>),
     /// Read an imported part again from the file it came from.
     RestorePart(usize),
     RenamePart(usize, String),
@@ -299,6 +301,14 @@ impl fmt::Display for Action {
                 write!(f, "set-size-region {at} {}", region_words(region))
             }
             RemoveSizeRegion(at) => write!(f, "remove-size-region {at}"),
+            SetOuterBox(Some(outer)) => write!(
+                f,
+                "outer-box {} {} {}",
+                list(&outer.min),
+                list(&outer.max),
+                outer.size
+            ),
+            SetOuterBox(None) => write!(f, "outer-box none"),
             RestorePart(part) => write!(f, "restore-part {part}"),
             RenamePart(part, name) => write!(f, "rename-part {part} {}", quoted(name)),
             PartMeshSize(part, size) => write!(f, "part-mesh-size {part} {}", optional(size)),
@@ -595,6 +605,18 @@ pub fn told() -> Vec<Told> {
             "REGION",
             "Remove a size region; those after it are numbered again.",
             "remove-size-region 0",
+        ),
+        told(
+            "outer-box",
+            "X,Y,Z X,Y,Z SIZE | none",
+            "Set the outer box of the volume mesh, by its corners with the smallest and the \
+             largest coordinates and the side of its largest cubes; none takes it away. With \
+             cubes inside, the mesh then ends at the box, which the cubes fill, with their \
+             faces as its boundary: no part is needed about the others, and no surface mesh \
+             is made on the box. The parts lie in it, away from its faces, and what is \
+             outside them is filled. Its far corner is where a whole number of the largest \
+             cubes ends.",
+            "outer-box -4,-4,-4 12,4,4 1",
         ),
         told(
             "part-mesh-size",
@@ -1087,6 +1109,22 @@ impl std::str::FromStr for Action {
             "add-size-region" => AddSizeRegion(a.region()?),
             "set-size-region" => SetSizeRegion(a.value()?, a.region()?),
             "remove-size-region" => RemoveSizeRegion(a.value()?),
+            "outer-box" => {
+                if a.words
+                    .as_slice()
+                    .first()
+                    .is_some_and(|word| word == "none")
+                {
+                    a.words.next();
+                    SetOuterBox(None)
+                } else {
+                    SetOuterBox(Some(OuterBox {
+                        min: a.triple()?,
+                        max: a.triple()?,
+                        size: a.value()?,
+                    }))
+                }
+            }
             "restore-part" => RestorePart(a.value()?),
             "rename-part" => RenamePart(a.value()?, a.text()?),
             "part-mesh-size" => PartMeshSize(a.value()?, a.optional()?),
@@ -1448,6 +1486,12 @@ mod tests {
                 },
             ),
             RemoveSizeRegion(2),
+            SetOuterBox(Some(OuterBox {
+                min: [-4.0, -4.0, -0.5],
+                max: [12.0, 4.0, 1.0 / 3.0],
+                size: 0.25,
+            })),
+            SetOuterBox(None),
             PartMeshSize(0, None),
             PartCurved(1, false),
             PatchesCurved(vec![(0, 4), (1, 74)], true),

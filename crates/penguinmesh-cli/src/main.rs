@@ -37,8 +37,8 @@ use penguinmesh_core::surface::{
 use penguinmesh_core::topology::connected_faces;
 use penguinmesh_core::transform::Transform;
 use penguinmesh_core::volume::{
-    Joining, VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers, improve_volume,
-    make_layers,
+    Joining, OuterBox, VolumeCheck, VolumeOptions, check_volume_with_layers, fill_layers,
+    improve_volume, make_layers_in,
 };
 use penguinmesh_core::words::{self, count, numbered};
 
@@ -617,6 +617,42 @@ enum ProjectAction {
         /// Target edge length in the region.
         #[arg(long, value_name = "LENGTH")]
         size: f64,
+    },
+    /// Set the outer box of the volume mesh: with cubes inside, the mesh
+    /// ends at a box that the cubes themselves fill, with their faces as
+    /// its boundary, in place of a part about the others. The parts lie in
+    /// it, away from its faces, and what is outside them is filled. No
+    /// surface mesh is made on the box. Its largest cubes have the size
+    /// given, and its far corner is where a whole number of them ends.
+    /// The cubes are smaller towards the parts, as the growth of the
+    /// volume mesh lets them.
+    OuterBox {
+        /// Project file to change.
+        project: PathBuf,
+        /// Corner with the smallest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            required_unless_present = "none"
+        )]
+        min: Vec<f64>,
+        /// Corner with the largest coordinates.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            allow_hyphen_values = true,
+            required_unless_present = "none"
+        )]
+        max: Vec<f64>,
+        /// The side of the largest cubes.
+        #[arg(long, value_name = "LENGTH", required_unless_present = "none")]
+        size: Option<f64>,
+        /// Take the outer box away.
+        #[arg(long, conflicts_with_all = ["min", "max", "size"])]
+        none: bool,
     },
     /// Remove a size region, by its number as `pmesh project list` gives
     /// it. Those after it are numbered again.
@@ -1379,6 +1415,7 @@ fn run(cli: Cli) -> Result<()> {
                 regions: saved
                     .as_ref()
                     .map_or(Vec::new(), |p| p.size_regions.clone()),
+                outer_box: saved.as_ref().and_then(|p| p.volume_outer_box),
                 improve_angle: improve_angle
                     .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
@@ -1386,9 +1423,16 @@ fn run(cli: Cli) -> Result<()> {
                     .or(saved.as_ref().and_then(|p| p.volume_improve_rounds))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ROUNDS),
             };
+            if options.outer_box.is_some() && !options.cubes {
+                return Err(
+                    "the project has an outer box, which is made of cubes: give \
+                            --cubes, or take the box away (pmesh project outer-box --none)"
+                        .into(),
+                );
+            }
             // The layers first; the rest is filled when they are made as
             // they are set.
-            let layers = make_layers(&surface, &layers, &fans)
+            let layers = make_layers_in(&surface, &layers, &fans, options.fills_outside())
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             let defects = layers.defects.describe(&layers.points, &name);
             if !defects.is_empty() {
@@ -1438,6 +1482,7 @@ fn run(cli: Cli) -> Result<()> {
                 regions: saved
                     .as_ref()
                     .map_or(Vec::new(), |p| p.size_regions.clone()),
+                outer_box: saved.as_ref().and_then(|p| p.volume_outer_box),
                 improve_angle: improve_angle
                     .or(saved.as_ref().and_then(|p| p.volume_improve_angle))
                     .unwrap_or(VolumeOptions::DEFAULT_IMPROVE_ANGLE),
@@ -1485,7 +1530,11 @@ fn run(cli: Cli) -> Result<()> {
                 fans,
                 name,
             } = read_surface_mesh(&file)?;
-            let layers = make_layers(&surface, &settings, &fans)
+            // In an outer box, the layers grow into what is outside the
+            // parts.
+            let project = read_project(&file)?;
+            let outside = project.volume_cubes && project.volume_outer_box.is_some();
+            let layers = make_layers_in(&surface, &settings, &fans, outside)
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             if let Some(path) = &output {
                 penguinmesh_core::io::write_volume(path, &layers.cells(), encoding(ascii))
@@ -1700,6 +1749,15 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
         c.volume,
         c.boundary_volume
     );
+    if let Some((region, _)) = c.region_volume {
+        println!(
+            "  {:<25}{} (volume {:.6e}, of the region the surface tells {:.6e})",
+            "V3 fills the region",
+            mark(c.fills_the_region()),
+            c.volume,
+            region
+        );
+    }
     println!(
         "  V4 regions               {} (depths {:?})",
         mark(c.depths.iter().all(|d| d % 2 == 1)),
@@ -1722,6 +1780,14 @@ fn print_volume_check(file: &Path, c: &VolumeCheck) {
             mark(cubes.angles_outside == 0),
             cubes.angles_outside
         );
+        if let Some(open) = cubes.box_uncovered {
+            println!(
+                "  {:<25}{} ({:.3e} of its surface without a face of a cube)",
+                "G13 outer box covered",
+                mark(open.abs() <= 1e-9),
+                open
+            );
+        }
     }
     println!();
     println!("Quality");
@@ -2591,6 +2657,40 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 radius,
             };
             add_size_region(path, shape, size)?
+        }
+        ProjectAction::OuterBox {
+            project: path,
+            min,
+            max,
+            size,
+            none,
+        } => {
+            let mut project = read_project(&path)?;
+            let done = match size.filter(|_| !none) {
+                Some(size) => {
+                    let outer = OuterBox {
+                        min: vec3(&min)?,
+                        max: vec3(&max)?,
+                        size,
+                    };
+                    outer.check()?;
+                    project.volume_outer_box = Some(outer);
+                    let cells = outer.cells();
+                    format!(
+                        "outer box from {:?} to {:?}: {} by {} by {} cubes of {size}",
+                        outer.min,
+                        outer.far(),
+                        cells[0],
+                        cells[1],
+                        cells[2]
+                    )
+                }
+                None => {
+                    project.volume_outer_box = None;
+                    "no outer box".to_string()
+                }
+            };
+            (path, project, done)
         }
         ProjectAction::RemoveSizeRegion {
             project: path,
@@ -3669,6 +3769,18 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
         println!("segment size  {size}");
     }
     println!("parts         {}", parts.len());
+    if let Some(outer) = &project.volume_outer_box {
+        let cells = outer.cells();
+        println!(
+            "outer box     {:?} to {:?}: {} by {} by {} cubes of {}",
+            outer.min,
+            outer.far(),
+            cells[0],
+            cells[1],
+            cells[2],
+            outer.size
+        );
+    }
     if !project.size_regions.is_empty() {
         println!();
         println!("size region  size       shape");

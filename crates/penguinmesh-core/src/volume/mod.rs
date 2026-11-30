@@ -20,15 +20,16 @@ pub mod work;
 pub use again::improve_volume;
 pub use delaunay::{Tetrahedralization, delaunay};
 pub use fill::{
-    CellKinds, CoreCells, CubeCheck, Joining, LayerCheck, PyramidCheck, VolumeCheck, VolumeMesh,
-    VolumeOptions, VolumeProgress, VolumeStage, check_volume, check_volume_with_quads, fill,
-    fill_watched,
+    CellKinds, CoreCells, CubeCheck, Joining, LayerCheck, OuterBox, PyramidCheck, VolumeCheck,
+    VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage, check_volume, check_volume_with_quads,
+    fill, fill_watched,
 };
 pub use grid::{GridCore, fill_with_grid_watched, grid_core};
 pub use layers::{
     DifferingLayers, FanCandidate, HEXAHEDRON_FACES, LayerDefects, Layers, MissingBand, NoFan,
     PRISM_FACES, PYRAMID_FACES, TET_FACES, check_volume_with_layers, fill_layers,
     fill_layers_watched, fill_with_layers, fill_with_layers_watched, hexahedron_scaled_jacobian,
-    make_layers, make_layers_watched, prism_scaled_jacobian, ridge_fans,
+    make_layers, make_layers_in, make_layers_in_watched, make_layers_watched,
+    prism_scaled_jacobian, ridge_fans,
 };
 pub use pyramids::{fill_with_quads, fill_with_quads_watched};

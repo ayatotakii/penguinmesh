@@ -1187,6 +1187,10 @@ impl App {
             (None, Some(points)) => {
                 bounding_sphere(points.iter().map(|&v| document.mesh().points[v as usize]))
             }
+            // In the Volume step, the outer box holds all there is.
+            (None, None) if self.mode == Mode::Volume && document.outer_box_sphere().is_some() => {
+                document.outer_box_sphere()
+            }
             (None, None) => self
                 .part
                 .and_then(|part| document.part_sphere(part))
@@ -1199,7 +1203,7 @@ impl App {
             Some((middle, radius)) => {
                 let scene = &document.scene;
                 Camera::fit_to(
-                    scene.radius,
+                    document.view_radius(),
                     scene.origin,
                     glam::DVec3::from(middle),
                     (radius as f32).max(1e-6 * scene.radius),
@@ -3610,6 +3614,9 @@ impl App {
                         );
                 });
             });
+            if let Err(e) = outer_box_ui(ui, document) {
+                self.message = self.messages.fail("Could not set the outer box", e);
+            }
             if let Some(Err(e)) = size_regions_ui(ui, document) {
                 self.message = self.messages.fail("Could not set the size region", e);
             }
@@ -3694,6 +3701,11 @@ impl App {
                     none("lost triangles", c.surface_triangles_missing, vec![]),
                     none("inverted", c.inverted, c.places.inverted.clone()),
                     none("open faces", c.open_faces, vec![]),
+                    none(
+                        "region not filled",
+                        usize::from(!c.fills_the_region()),
+                        vec![],
+                    ),
                     measured("volume", number(c.volume)),
                 ];
                 let tetrahedra = vec![
@@ -4465,7 +4477,7 @@ impl App {
         // works in the frame of the scene as it is now, whose clip planes
         // must enclose the whole of it. Its target stays where it is.
         if let Some(document) = &self.document {
-            self.camera.scene_radius = document.scene.radius;
+            self.camera.scene_radius = document.view_radius();
             self.camera.origin = document.scene.origin;
         }
         let rect = ui.available_rect_before_wrap();
@@ -5378,15 +5390,30 @@ impl App {
         if let (Mode::Volume, Some(document)) = (self.mode, &self.document) {
             let painter = ui.painter().with_clip_rect(rect);
             let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255));
-            let on_screen = |point: [f64; 3]| {
-                let local = document.scene.to_local(point);
-                let at = self.camera.project(local, view_size)?.0;
-                Some(egui::pos2(rect.min.x + at.x, rect.min.y + at.y))
+            // All of a line that is in front of the eye, also where it
+            // reaches outside the scene.
+            let on_screen = |a: [f64; 3], b: [f64; 3]| {
+                let (a, b) = (document.scene.to_local(a), document.scene.to_local(b));
+                let ends = self.camera.project_line(a, b, view_size)?;
+                Some(ends.map(|at| egui::pos2(rect.min.x + at.x, rect.min.y + at.y)))
             };
             for region in document.size_regions() {
                 for [a, b] in region.shape.outline() {
-                    if let (Some(a), Some(b)) = (on_screen(a), on_screen(b)) {
-                        painter.line_segment([a, b], stroke);
+                    if let Some(ends) = on_screen(a, b) {
+                        painter.line_segment(ends, stroke);
+                    }
+                }
+            }
+            // The outer box, as far as the cubes fill it.
+            if let Some(outer) = document.outer_box().filter(|_| document.volume_cubes) {
+                let filled = RegionShape::Box {
+                    min: outer.min,
+                    max: outer.far(),
+                };
+                let stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(220));
+                for [a, b] in filled.outline() {
+                    if let Some(ends) = on_screen(a, b) {
+                        painter.line_segment(ends, stroke);
                     }
                 }
             }
@@ -5706,6 +5733,7 @@ impl eframe::App for App {
                     Err(e) => self.message = self.messages.fail("Volume mesh failed", e),
                 }
             }
+            document.keep_layers_side();
             document.poll_layers();
             if document.is_layering() {
                 ui.ctx()
@@ -5919,6 +5947,80 @@ impl ExportTarget {
 
 /// A field of a length or a ratio, which shows its value as every number
 /// of the window is written (see [`crate::words::number`]).
+/// The outer box in the Volume step, under Cubes inside: whether there is
+/// one, its corners and the size of its largest cubes. Returns what went
+/// wrong, if a change was refused.
+fn outer_box_ui(ui: &mut egui::Ui, document: &mut Document) -> Result<(), String> {
+    let cubes = document.volume_cubes;
+    let before = document.outer_box();
+    let mut on = before.is_some();
+    let mut settled = false;
+    ui.add_enabled_ui(cubes, |ui| {
+        ui.checkbox(&mut on, "Outer box")
+            .on_hover_text(
+                "End the mesh at a box that the cubes fill, with their faces as its \
+                 boundary: no part is needed about the others, and no surface mesh is made \
+                 on the box. The parts lie in it, away from its faces, and what is outside \
+                 them is filled. The view draws the box.",
+            )
+            .on_disabled_hover_text("An outer box is made of cubes: with Cubes inside.");
+    });
+    let mut outer = match (on, before) {
+        (true, Some(outer)) => outer,
+        (true, None) => return document.set_outer_box(Some(document.default_outer_box())),
+        (false, Some(_)) => return document.set_outer_box(None),
+        (false, None) => return Ok(()),
+    };
+    let speed = f64::from(document.scene.radius).max(1.0e-9) * 0.005;
+    ui.add_enabled_ui(cubes, |ui| {
+        ui.indent("outer box", |ui| {
+            egui::Grid::new("outer box values")
+                .num_columns(2)
+                .min_col_width(PLACE_LABELS)
+                .show(ui, |ui| {
+                    for (label, corner) in [("Min", &mut outer.min), ("Max", &mut outer.max)] {
+                        ui.label(label);
+                        ui.horizontal(|ui| {
+                            for (x, axis) in corner.iter_mut().zip(["x", "y", "z"]) {
+                                ui.weak(axis);
+                                let field = ui.add(number_field(x).speed(speed));
+                                settled |= field.drag_stopped() || field.lost_focus();
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("Size");
+                    let step = (outer.size * 0.01).max(1.0e-9);
+                    let cells = outer.cells();
+                    let field = ui
+                        .add(
+                            number_field(&mut outer.size)
+                                .speed(step)
+                                .range(1.0e-9..=f64::INFINITY),
+                        )
+                        .on_hover_text(format!(
+                            "The side of the largest cubes. The box is filled by {} by {} by \
+                             {} of them: it ends where a whole number of them ends. Towards \
+                             the parts the cubes are smaller, as Size gradient lets them.",
+                            cells[0], cells[1], cells[2]
+                        ));
+                    settled |= field.drag_stopped() || field.lost_focus();
+                    ui.end_row();
+                });
+        });
+    });
+    // A box turned inside out while its corners are dragged is not taken.
+    let done = if Some(outer) != before && outer.check().is_ok() {
+        document.set_outer_box(Some(outer))
+    } else {
+        Ok(())
+    };
+    if settled {
+        document.end_drag();
+    }
+    done
+}
+
 /// The size regions in the Volume step: a list of them, each with its
 /// shape and size to set, and a menu to add one. Returns what went wrong,
 /// if a change was refused.

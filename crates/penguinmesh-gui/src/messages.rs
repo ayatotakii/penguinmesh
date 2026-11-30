@@ -820,6 +820,11 @@ fn volume_failures(check: &VolumeCheck) -> Vec<Item> {
     counted("lost triangles", check.surface_triangles_missing, &[]);
     counted("inverted", check.inverted, &check.places.inverted);
     counted("open faces", check.open_faces, &[]);
+    counted(
+        "region not filled",
+        usize::from(!check.fills_the_region()),
+        &[],
+    );
     if let Some(pyramids) = &check.pyramids {
         counted("quadrilaterals lost", pyramids.quads_without, &[]);
         counted("sides lost", pyramids.sides_missing, &[]);

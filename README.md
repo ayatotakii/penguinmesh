@@ -211,6 +211,14 @@ With `--cubes` (or `pmesh project set --volume-cubes true` for a project, *Cubes
 pmesh volume case.pmesh.json --cubes -o volume.vtk
 ```
 
+With cubes inside, the mesh can end at an **outer box** in place of a part about the others: a box that the cubes themselves fill, with their faces as its boundary. No surface mesh is made on it, and nothing but cubes lies along it. The parts lie in the box, away from its faces, and what is outside them is filled. The box is given by two corners and the side of its largest cubes; its far corner is where a whole number of them ends, and towards the parts the cubes are smaller, as the growth of the volume mesh lets them. A part that reaches a face of the box, as one cut at a plane of symmetry, cannot be meshed so yet. In the window, *Outer box* under *Cubes inside* sets it, and the view draws it.
+
+```
+pmesh project outer-box case.pmesh.json --min -4,-4,-4 --max 12,4,4 --size 1
+pmesh volume case.pmesh.json --cubes -o volume.vtk
+pmesh project outer-box case.pmesh.json --none
+```
+
 A **size region** makes the volume mesh finer in a place, for example in the wake of a body: a box along the axes, a sphere or a cylinder, with a target edge length. The edges of the volume mesh are at most that long inside it, and at most that length plus the growth of the volume mesh times the distance from it outside; cubes inside are of the largest size of cube that is not above it. A size region is no part: it has no faces in the mesh and no ridges, and the surface mesh is as without it. It need not fit the cubes or reach the surface. In the window, *Size regions* in the Volume step adds, sets and removes them, and the view draws them as lines.
 
 ```
