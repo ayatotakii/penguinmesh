@@ -14,6 +14,64 @@ pub const SPHERE_SUBDIVISIONS: u32 = 5;
 /// The most splits a sphere may have: 20 * 4^7 = 327680 triangles.
 pub const MAX_SPHERE_SUBDIVISIONS: u32 = 7;
 
+/// The meridians and the parallels of a UV sphere unless told otherwise.
+pub const UV_SPHERE_SEGMENTS: u32 = 32;
+pub const UV_SPHERE_RINGS: u32 = 16;
+
+/// The most meridians and parallels a UV sphere may have.
+pub const MAX_UV_SPHERE_DIVISIONS: u32 = 1024;
+
+/// UV sphere: `segments` meridians round the z axis and `rings` bands from
+/// pole to pole, as lines of longitude and latitude at equal angles. The
+/// bands at the poles are triangles, the others quadrilaterals, each as
+/// two triangles: `2 * segments * (rings - 1)` triangles. Facing out.
+pub fn uv_sphere_surface(
+    center: Vec3,
+    radius: f64,
+    segments: u32,
+    rings: u32,
+) -> Result<TriMesh, Error> {
+    if !(radius.is_finite() && radius > 0.0 && center.iter().all(|x| x.is_finite())) {
+        return Err(Error::InvalidInput(format!(
+            "the sphere needs a positive radius, not {radius}"
+        )));
+    }
+    let most = MAX_UV_SPHERE_DIVISIONS;
+    if !(3..=most).contains(&segments) || !(2..=most).contains(&rings) {
+        return Err(Error::InvalidInput(format!(
+            "a UV sphere needs 3 to {most} segments and 2 to {most} rings, not {segments} and \
+             {rings}"
+        )));
+    }
+    // The pole at the top, the parallels from there down, the other pole.
+    let mut points = vec![[center[0], center[1], center[2] + radius]];
+    for ring in 1..rings {
+        let polar = std::f64::consts::PI * f64::from(ring) / f64::from(rings);
+        for segment in 0..segments {
+            let around = std::f64::consts::TAU * f64::from(segment) / f64::from(segments);
+            points.push([
+                center[0] + radius * polar.sin() * around.cos(),
+                center[1] + radius * polar.sin() * around.sin(),
+                center[2] + radius * polar.cos(),
+            ]);
+        }
+    }
+    points.push([center[0], center[1], center[2] - radius]);
+    let at = |ring: u32, segment: u32| 1 + (ring - 1) * segments + segment % segments;
+    let last = (points.len() - 1) as u32;
+    let mut triangles = Vec::new();
+    for segment in 0..segments {
+        triangles.push([0, at(1, segment), at(1, segment + 1)]);
+        for ring in 1..rings - 1 {
+            let (a, b) = (at(ring, segment), at(ring, segment + 1));
+            let (c, d) = (at(ring + 1, segment + 1), at(ring + 1, segment));
+            triangles.extend([[a, d, c], [a, c, b]]);
+        }
+        triangles.push([last, at(rings - 1, segment + 1), at(rings - 1, segment)]);
+    }
+    Ok(TriMesh { points, triangles })
+}
+
 /// Box between two opposite corners, two triangles per face, facing out.
 pub fn box_surface(min: Vec3, max: Vec3) -> Result<TriMesh, Error> {
     if (0..3).any(|k| !(min[k].is_finite() && max[k].is_finite() && min[k] < max[k])) {
@@ -131,6 +189,51 @@ pub fn sphere_surface(center: Vec3, radius: f64, subdivisions: u32) -> Result<Tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A UV sphere is closed, faces out, and has its points on the sphere.
+    #[test]
+    fn a_uv_sphere_is_closed_and_faces_out() {
+        let (center, radius) = ([0.5, -1.0, 2.0], 1.5);
+        for (segments, rings) in [(3, 2), (8, 4), (32, 16)] {
+            let sphere = uv_sphere_surface(center, radius, segments, rings).unwrap();
+            assert_eq!(sphere.triangles.len() as u32, 2 * segments * (rings - 1));
+            assert_eq!(sphere.points.len() as u32, segments * (rings - 1) + 2);
+            let mut edges = std::collections::BTreeMap::new();
+            let mut volume = 0.0;
+            for t in &sphere.triangles {
+                for k in 0..3 {
+                    *edges.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+                }
+                let [a, b, c] = t.map(|v| {
+                    let p = sphere.points[v as usize];
+                    [p[0] - center[0], p[1] - center[1], p[2] - center[2]]
+                });
+                volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                    / 6.0;
+            }
+            // Every edge once each way.
+            assert!(
+                edges
+                    .iter()
+                    .all(|(&(a, b), &n)| n == 1 && edges.contains_key(&(b, a)))
+            );
+            let ball = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+            assert!(volume > 0.0 && volume <= ball, "{volume}");
+            if segments == 32 {
+                assert!(volume > 0.97 * ball);
+            }
+            for p in &sphere.points {
+                let d = (0..3)
+                    .map(|k| (p[k] - center[k]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!((d - radius).abs() < 1e-12);
+            }
+        }
+        assert!(uv_sphere_surface(center, radius, 2, 4).is_err());
+        assert!(uv_sphere_surface(center, radius, 8, 1).is_err());
+    }
     use crate::topology::analyze_topology;
 
     /// Volume enclosed by a closed surface that faces out.

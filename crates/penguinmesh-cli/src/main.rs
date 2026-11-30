@@ -14,7 +14,7 @@ use penguinmesh_core::cap;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
 use penguinmesh_core::knife::Cut;
 use penguinmesh_core::link::LinkSame;
-use penguinmesh_core::primitive::SPHERE_SUBDIVISIONS;
+use penguinmesh_core::primitive::{SPHERE_SUBDIVISIONS, UV_SPHERE_RINGS, UV_SPHERE_SEGMENTS};
 use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
@@ -383,6 +383,38 @@ enum ProjectAction {
         /// Target edge length on the part, instead of the sizes of the
         /// project: an outer boundary is usually much coarser than the body.
         /// Default: a fifteenth of its largest side.
+        #[arg(long, value_name = "LENGTH")]
+        mesh_size: Option<f64>,
+    },
+    /// Add a UV sphere: meridians round the z axis and bands from pole to
+    /// pole, as lines of longitude and latitude at equal angles. The bands
+    /// at the poles are triangles, the others quadrilaterals as two
+    /// triangles each. It has no ridges.
+    AddUvSphere {
+        /// Project file to change; it is created if it does not exist.
+        project: PathBuf,
+        /// Center of the sphere.
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            value_delimiter = ',',
+            required = true,
+            allow_hyphen_values = true
+        )]
+        center: Vec<f64>,
+        #[arg(long, value_name = "LENGTH")]
+        radius: f64,
+        /// Meridians round the z axis, 3 at least.
+        #[arg(long, value_name = "COUNT", default_value_t = UV_SPHERE_SEGMENTS)]
+        segments: u32,
+        /// Bands from pole to pole, 2 at least.
+        #[arg(long, value_name = "COUNT", default_value_t = UV_SPHERE_RINGS)]
+        rings: u32,
+        /// Name of the part. Default: uv_sphere.
+        #[arg(long)]
+        name: Option<String>,
+        /// Target edge length on the part, instead of the sizes of the
+        /// project. Default: a fifteenth of its diameter.
         #[arg(long, value_name = "LENGTH")]
         mesh_size: Option<f64>,
     },
@@ -2242,6 +2274,26 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             let done = format!("added the box '{}'", project.parts[part].name);
             (path, project, done)
         }
+        ProjectAction::AddUvSphere {
+            project: path,
+            center,
+            radius,
+            segments,
+            rings,
+            name,
+            mesh_size,
+        } => {
+            let mut project = read_or_new_project(&path)?;
+            let source = Source::UvSphere {
+                center: vec3(&center)?,
+                radius,
+                segments,
+                rings,
+            };
+            let part = add_shape(&mut project, name.as_deref(), source, mesh_size)?;
+            let done = format!("added the UV sphere '{}'", project.parts[part].name);
+            (path, project, done)
+        }
         ProjectAction::AddSphere {
             project: path,
             center,
@@ -3467,6 +3519,14 @@ fn print_parts(file: &Path, project: &Project, parts: &[PartListing]) {
                 radius,
                 subdivisions,
             } => format!("sphere at {center:?}, radius {radius}, split {subdivisions} times"),
+            Source::UvSphere {
+                center,
+                radius,
+                segments,
+                rings,
+            } => format!(
+                "UV sphere at {center:?}, radius {radius}, {segments} segments, {rings} rings"
+            ),
         };
         let size = part
             .mesh_size

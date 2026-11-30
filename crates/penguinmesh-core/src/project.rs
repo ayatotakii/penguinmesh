@@ -22,7 +22,7 @@ use crate::cap::{Border, Filled, fill};
 use crate::knife::{Cut, cut};
 use crate::link::RidgeLink;
 use crate::math::Vec3;
-use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface};
+use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface, uv_sphere_surface};
 use crate::recipe::{GeometrySize, lists_on_one_line};
 use crate::ridge::{Edge, RidgeGraph, RidgeLine, RidgeOptions, RidgeReport, RidgeSet};
 use crate::score::Scored;
@@ -243,6 +243,14 @@ pub enum Source {
         )]
         subdivisions: u32,
     },
+    /// A UV sphere: `segments` meridians round the z axis and `rings`
+    /// bands from pole to pole (see [`uv_sphere_surface`]).
+    UvSphere {
+        center: Vec3,
+        radius: f64,
+        segments: u32,
+        rings: u32,
+    },
 }
 
 fn sphere_subdivisions() -> u32 {
@@ -293,6 +301,12 @@ impl Source {
                 radius,
                 subdivisions,
             } => Ok(sphere_surface(*center, *radius, *subdivisions)?.into()),
+            Source::UvSphere {
+                center,
+                radius,
+                segments,
+                rings,
+            } => Ok(uv_sphere_surface(*center, *radius, *segments, *rings)?.into()),
             Source::Imported { .. } => Err(Error::InvalidInput(
                 "the surface of an imported part is in the geometry file of its project".into(),
             )),
@@ -306,7 +320,7 @@ impl Source {
         let extent = match self {
             Source::Imported { .. } => return None,
             Source::Box { min, max } => (0..3).map(|k| max[k] - min[k]).fold(0.0, f64::max),
-            Source::Sphere { radius, .. } => 2.0 * radius,
+            Source::Sphere { radius, .. } | Source::UvSphere { radius, .. } => 2.0 * radius,
         };
         (extent > 0.0 && extent.is_finite()).then(|| round_to_two_digits(extent / 15.0))
     }
@@ -321,6 +335,7 @@ impl Source {
                 .unwrap_or_else(|| "part".into()),
             Source::Box { .. } => "box".into(),
             Source::Sphere { .. } => "sphere".into(),
+            Source::UvSphere { .. } => "uv_sphere".into(),
         }
     }
 }

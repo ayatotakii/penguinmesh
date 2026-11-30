@@ -498,6 +498,11 @@ impl Document {
         }
     }
 
+    /// A project without parts, which is in no file yet.
+    pub fn empty() -> Result<Self, String> {
+        Self::from_project(Project::new(), Vec::new(), None)
+    }
+
     /// A surface file opened, with the ridges that Detect finds on it, as
     /// a document that nothing was done in yet.
     #[cfg(test)]
@@ -2142,7 +2147,7 @@ impl Document {
     pub fn apply(&mut self, action: &Action) -> Result<(), String> {
         use Action::*;
         match action {
-            Open(_) => return Err("a document is open already".into()),
+            New | Open(_) => return Err("a document is open already".into()),
             Import {
                 feature_angle,
                 corner_angle,
@@ -2388,6 +2393,7 @@ impl Document {
             )
         };
         match action {
+            New => "New project".into(),
             Open(path) => format!("Open {}", file(path)),
             Import { files, .. } => {
                 let names: Vec<String> = files.iter().map(file).collect();
@@ -2395,6 +2401,7 @@ impl Document {
             }
             AddShape(Source::Box { .. }) => "Add a box".into(),
             AddShape(Source::Sphere { .. }) => "Add a sphere".into(),
+            AddShape(Source::UvSphere { .. }) => "Add a UV sphere".into(),
             AddShape(Source::Imported { from, .. }) => format!("Import {}", file(from)),
             SetShape(at, Source::Imported { .. }) => format!("Read {} from another file", part(at)),
             SetShape(at, _) => format!("Change the size of {}", part(at)),
@@ -3991,39 +3998,35 @@ impl Document {
         }
     }
 
-    /// A box around all parts, three times their size, for the outer
-    /// boundary of the region to mesh around them.
+    /// The box a new one starts as: of side 1 about the origin.
     pub fn default_box(&self) -> Source {
-        let (min, max) = self.bounds();
-        let size: Vec<f64> = (0..3).map(|k| max[k] - min[k]).collect();
-        let largest = size.iter().copied().fold(0.0, f64::max).max(1.0e-9);
-        let margin = |k: usize| size[k].max(0.1 * largest);
         Source::Box {
-            min: [0, 1, 2].map(|k| round(min[k] - margin(k))),
-            max: [0, 1, 2].map(|k| round(max[k] + margin(k))),
+            min: [-0.5; 3],
+            max: [0.5; 3],
         }
     }
 
-    /// A sphere around all parts, five times their size.
+    /// The sphere a new one starts as: of diameter 1 about the origin.
     pub fn default_sphere(&self) -> Source {
-        let (min, max) = self.bounds();
-        let center = [0, 1, 2].map(|k| round(0.5 * (min[k] + max[k])));
-        let radius = 0.5
-            * (0..3)
-                .map(|k| (max[k] - min[k]).powi(2))
-                .sum::<f64>()
-                .sqrt();
         Source::Sphere {
-            center,
-            radius: round(5.0 * radius.max(1.0e-9)),
+            center: [0.0; 3],
+            radius: 0.5,
             subdivisions: penguinmesh_core::primitive::SPHERE_SUBDIVISIONS,
         }
     }
 
-    fn bounds(&self) -> ([f64; 3], [f64; 3]) {
-        self.mesh()
-            .bounding_box()
-            .map_or(([0.0; 3], [1.0; 3]), |bb| (bb.min, bb.max))
+    /// A UV sphere as large as [`Document::default_sphere`].
+    pub fn default_uv_sphere(&self) -> Source {
+        use penguinmesh_core::primitive::{UV_SPHERE_RINGS, UV_SPHERE_SEGMENTS};
+        let Source::Sphere { center, radius, .. } = self.default_sphere() else {
+            unreachable!("a sphere");
+        };
+        Source::UvSphere {
+            center,
+            radius,
+            segments: UV_SPHERE_SEGMENTS,
+            rings: UV_SPHERE_RINGS,
+        }
     }
 }
 
@@ -4033,15 +4036,6 @@ fn radius(mesh: &TriMesh) -> f32 {
         let d: f64 = (0..3).map(|k| (bb.max[k] - bb.min[k]).powi(2)).sum();
         (0.5 * d.sqrt()) as f32
     })
-}
-
-/// A number rounded to two significant digits, for sizes the user reads.
-fn round(x: f64) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    let unit = 10f64.powf(x.abs().log10().floor() - 1.0);
-    (x / unit).round() * unit
 }
 
 /// A round segment size that divides a model of this radius into a few
@@ -4440,7 +4434,8 @@ mod tests {
         let Source::Box { min, max } = box_ else {
             panic!("a box");
         };
-        assert!(min[0] < 0.0 && max[0] > 2.0, "{min:?} {max:?}");
+        // A new box is of side 1 about the origin.
+        assert_eq!((min, max), ([-0.5; 3], [0.5; 3]));
         let part = doc.add_shape(box_).unwrap();
         assert_eq!(part, 1);
         assert_eq!(doc.project().parts[1].name, "box");
@@ -4462,9 +4457,10 @@ mod tests {
         doc.redo();
         assert!(!doc.project().parts[1].visible);
 
-        // A new box gets a coarse mesh size of its own, which can be changed.
+        // A new box gets a mesh size of its own, a fifteenth of its side,
+        // which can be changed.
         let suggested = doc.project().parts[1].mesh_size.unwrap();
-        assert!(suggested > doc.segment_size(), "{suggested}");
+        assert_eq!(suggested, 0.067);
         let box_ridge = doc.graph.ridges.len() - 1;
         let coarse = doc.grid[box_ridge].points.len();
         doc.set_part_mesh_size(1, Some(suggested / 4.0));

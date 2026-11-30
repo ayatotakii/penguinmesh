@@ -23,6 +23,8 @@ use crate::journal::{quoted, quoted_path};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// Start a project without parts.
+    New,
     /// Open a project or a surface file.
     Open(PathBuf),
     /// Add surface files as parts, without ridges; the angles are those of
@@ -199,6 +201,7 @@ impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use Action::*;
         match self {
+            New => write!(f, "new"),
             Open(path) => write!(f, "open {}", quoted_path(path)),
             Import {
                 feature_angle,
@@ -220,6 +223,18 @@ impl fmt::Display for Action {
             }) => {
                 write!(f, "add-sphere {} {radius} {subdivisions}", list(center))
             }
+            AddShape(Source::UvSphere {
+                center,
+                radius,
+                segments,
+                rings,
+            }) => {
+                write!(
+                    f,
+                    "add-uv-sphere {} {radius} {segments} {rings}",
+                    list(center)
+                )
+            }
             // Files are added by `import`.
             AddShape(Source::Imported { from: file, .. }) => {
                 write!(f, "import 30 45 {}", quoted_path(file))
@@ -238,6 +253,21 @@ impl fmt::Display for Action {
                 write!(
                     f,
                     "set-sphere {part} {} {radius} {subdivisions}",
+                    list(center)
+                )
+            }
+            SetShape(
+                part,
+                Source::UvSphere {
+                    center,
+                    radius,
+                    segments,
+                    rings,
+                },
+            ) => {
+                write!(
+                    f,
+                    "set-uv-sphere {part} {} {radius} {segments} {rings}",
                     list(center)
                 )
             }
@@ -429,6 +459,13 @@ pub fn told() -> Vec<Told> {
     };
     vec![
         told(
+            "new",
+            "",
+            "Start a project without parts, in place of what is open: parts are added to it \
+             with `import`, `add-box`, `add-sphere` and `add-uv-sphere`.",
+            "new",
+        ),
+        told(
             "import",
             "FEATURE_ANGLE CORNER_ANGLE FILE...",
             "Add surface files (.stl, .obj, .vtk, .vtp) as parts, without ridges. The angles, \
@@ -450,6 +487,13 @@ pub fn told() -> Vec<Told> {
             "add-sphere 0,0,0 5 3",
         ),
         told(
+            "add-uv-sphere",
+            "X,Y,Z RADIUS SEGMENTS RINGS",
+            "Add a UV sphere as a part, by its center and radius: SEGMENTS meridians round \
+             the z axis and RINGS bands from pole to pole.",
+            "add-uv-sphere 0,0,0 5 32 16",
+        ),
+        told(
             "set-box",
             "PART X,Y,Z X,Y,Z",
             "Give a box other corners.",
@@ -460,6 +504,12 @@ pub fn told() -> Vec<Told> {
             "PART X,Y,Z RADIUS [SUBDIVISIONS]",
             "Give a sphere another center, radius or division.",
             "set-sphere 1 0,0,0 8 3",
+        ),
+        told(
+            "set-uv-sphere",
+            "PART X,Y,Z RADIUS SEGMENTS RINGS",
+            "Give a UV sphere another center, radius or division.",
+            "set-uv-sphere 1 0,0,0 8 48 24",
         ),
         told(
             "set-file",
@@ -908,6 +958,7 @@ impl std::str::FromStr for Action {
         let (name, rest) = words.split_first().ok_or("the line is empty")?;
         let mut a = Args { words: rest.iter() };
         let action = match name.as_str() {
+            "new" => New,
             "open" => Open(a.path()?),
             "import" => Import {
                 feature_angle: a.value()?,
@@ -923,6 +974,21 @@ impl std::str::FromStr for Action {
                 radius: a.value()?,
                 subdivisions: a.or(SPHERE_SUBDIVISIONS)?,
             }),
+            "add-uv-sphere" => AddShape(Source::UvSphere {
+                center: a.triple()?,
+                radius: a.value()?,
+                segments: a.value()?,
+                rings: a.value()?,
+            }),
+            "set-uv-sphere" => SetShape(
+                a.value()?,
+                Source::UvSphere {
+                    center: a.triple()?,
+                    radius: a.value()?,
+                    segments: a.value()?,
+                    rings: a.value()?,
+                },
+            ),
             "set-box" => SetShape(
                 a.value()?,
                 Source::Box {
@@ -1258,8 +1324,15 @@ mod tests {
                 radius: 0.7,
                 subdivisions: 3,
             },
+            Source::UvSphere {
+                center: [1.0, 2.0, -3.5],
+                radius: 0.25,
+                segments: 12,
+                rings: 6,
+            },
         ];
         let mut actions = vec![
+            New,
             Open(file()),
             Import {
                 feature_angle: 30.0,

@@ -487,6 +487,9 @@ impl App {
             frames: 0,
             pointer_script: Vec::new(),
         };
+        if opened.is_none() {
+            app.new_project();
+        }
         if let Some((file, document)) = opened {
             app.adopt(&file, document);
             if let (true, Some(document)) = (surface || volume, &mut app.document) {
@@ -510,6 +513,18 @@ impl App {
             }
         }
         app
+    }
+
+    /// Start a project without parts, in place of what is open.
+    fn new_project(&mut self) {
+        self.journal.action(&Action::New);
+        match Document::empty() {
+            Ok(document) => {
+                self.adopt(Path::new(""), document);
+                self.message = "New project: add parts in the Geometry step".into();
+            }
+            Err(e) => self.message = self.messages.fail("Could not start a project", e),
+        }
     }
 
     fn open(&mut self, path: &Path) {
@@ -1296,6 +1311,14 @@ impl App {
             let has_document = self.document.is_some();
             ui.menu_button("File", |ui| {
                 if ui
+                    .button("New")
+                    .on_hover_text("Start a project without parts, in place of what is open.")
+                    .clicked()
+                {
+                    ui.close();
+                    self.new_project();
+                }
+                if ui
                     .button("Open…")
                     .on_hover_text(format!(
                         "Open a project (.pmesh.json), or a surface ({}) as a new project of \
@@ -1631,6 +1654,7 @@ impl App {
                         ),
                         Source::Box { .. } => (Icon::Box, "A box made here."),
                         Source::Sphere { .. } => (Icon::Sphere, "A sphere made here."),
+                        Source::UvSphere { .. } => (Icon::Sphere, "A UV sphere made here."),
                     };
                     icon(ui, kind).on_hover_text(what);
                     let row = ui
@@ -2191,20 +2215,25 @@ impl App {
             let shapes = [
                 (
                     "Box",
-                    "A box around the parts, as the outer boundary of the region to mesh.",
+                    "A box of side 1 about the origin; its corners are set below.",
                 ),
                 (
                     "Sphere",
-                    "A sphere around the parts, as the outer boundary of the region to mesh.",
+                    "A sphere of diameter 1 about the origin, of triangles of about one size.",
+                ),
+                (
+                    "UV sphere",
+                    "A sphere of diameter 1 about the origin, with meridians round the z axis and \
+                     bands from pole to pole.",
                 ),
             ];
             for (name, hint) in shapes {
                 if ui.button(name).on_hover_text(hint).clicked() {
                     ui.close();
-                    let shape = if name == "Box" {
-                        document.default_box()
-                    } else {
-                        document.default_sphere()
+                    let shape = match name {
+                        "Box" => document.default_box(),
+                        "Sphere" => document.default_sphere(),
+                        _ => document.default_uv_sphere(),
                     };
                     self.message = match add_shape(document, shape, &mut self.part) {
                         Ok(name) => {
@@ -2341,7 +2370,7 @@ impl App {
                 });
                 // The dimensions of a box or sphere: the part follows a value
                 // while it is dragged, as one step to undo.
-                if matches!(part.source, Source::Box { .. } | Source::Sphere { .. }) {
+                if !matches!(part.source, Source::Imported { .. }) {
                     ui.separator();
                     let mut shape = part.source.clone();
                     let speed = f64::from(document.scene.radius) * 0.005;
@@ -2406,6 +2435,34 @@ impl App {
                                     );
                             }
                             ui.end_row();
+                        }
+                        Source::UvSphere {
+                            center,
+                            radius,
+                            segments,
+                            rings,
+                        } => {
+                            settled |= coordinates(ui, "Center", center);
+                            ui.label("Radius");
+                            let field = ui.add(
+                                number_field(radius)
+                                    .speed(speed)
+                                    .range(1.0e-9..=f64::INFINITY),
+                            );
+                            settled |= field.drag_stopped() || field.lost_focus();
+                            ui.end_row();
+                            let most = penguinmesh_core::primitive::MAX_UV_SPHERE_DIVISIONS;
+                            for (label, count, least, hint) in [
+                                ("Segments", segments, 3, "Meridians round the z axis."),
+                                ("Rings", rings, 2, "Bands from pole to pole."),
+                            ] {
+                                ui.label(label);
+                                let field = ui
+                                    .add(egui::DragValue::new(count).speed(0.1).range(least..=most))
+                                    .on_hover_text(hint);
+                                settled |= field.drag_stopped() || field.lost_focus();
+                                ui.end_row();
+                            }
                         }
                         Source::Imported { .. } => {}
                     });

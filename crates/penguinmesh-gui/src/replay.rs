@@ -37,9 +37,13 @@ pub fn replay(
     let mut document: Option<Document> = None;
     for (at, action) in actions.iter().enumerate() {
         tell(&action.to_string());
-        if let Action::Open(path) = action {
+        if matches!(action, Action::Open(_) | Action::New) {
             journal.action(action);
-            match Document::open(path) {
+            let opened = match action {
+                Action::Open(path) => Document::open(path),
+                _ => Document::empty(),
+            };
+            match opened {
                 Ok(mut opened) => {
                     opened.journal = journal.clone();
                     document = Some(opened);
