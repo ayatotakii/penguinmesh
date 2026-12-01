@@ -129,6 +129,7 @@ fn parse_cut(text: &str) -> Result<penguinmesh_core::knife::Cut, String> {
             axis,
             at,
             keep_above,
+            within: 0.0,
         })
         .ok_or("expected AXIS,AT,SIDE, like x,0,above".into())
 }

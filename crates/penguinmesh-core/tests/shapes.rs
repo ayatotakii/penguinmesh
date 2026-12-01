@@ -104,10 +104,11 @@ fn joined_parts(name: &str, case: &Value, parts: &[Value]) -> (TriMesh, RidgeSet
             axis: plane["axis"].as_u64().unwrap() as usize,
             at: plane["at"].as_f64().unwrap(),
             keep_above: plane["keep_above"].as_bool().unwrap(),
+            within: 0.0,
         };
         for (part, surface) in surfaces.iter_mut().enumerate() {
             match project.cut_part(part, surface, &plane).unwrap() {
-                CutPart::Cut(left) => *surface = left,
+                CutPart::Cut(left, _) => *surface = left,
                 other => panic!("{name}: part {part} is not cut: {other:?}"),
             }
         }

@@ -2280,6 +2280,67 @@ fn a_part_is_read_again_from_its_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Points that lay beside the plane of a cut by the rounding of their
+// coordinates were cut apart from it, and triangles without area, or as
+// good as without, were left along the border. The cut tells how near the
+// nearest point beside the plane lies, refuses to leave what cannot be
+// used, and moves points onto the plane within a distance that is given.
+#[test]
+fn points_beside_the_plane_of_a_cut_are_moved_onto_it() {
+    let dir = workdir("cut-snap");
+    // Two pyramids on one square, whose corners lie `off` above z = 0.
+    let shape = |off: &str| {
+        format!(
+            "v 0 0 1\nv 1 0 {off}\nv 0 1 {off}\nv -1 0 {off}\nv 0 -1 {off}\nv 0 0 -1\n\
+             f 1 2 3\nf 1 3 4\nf 1 4 5\nf 1 5 2\nf 6 3 2\nf 6 4 3\nf 6 5 4\nf 6 2 5\n"
+        )
+    };
+    let cut = |project: &'static str, snap: &'static str| {
+        let mut args = vec![
+            "project", "cut", project, "--axis", "z", "--at", "0", "--keep", "above",
+        ];
+        if !snap.is_empty() {
+            args.extend(["--snap", snap]);
+        }
+        args
+    };
+    // By less than the coordinates tell: refused, and nothing is changed.
+    std::fs::write(dir.join("near.obj"), shape("3e-17")).unwrap();
+    ok(&["project", "import", "near.pmesh.json", "near.obj"], &dir);
+    let before = ok(&["info", "near.pmesh.json", "--json"], &dir);
+    let refused = fails(&cut("near.pmesh.json", ""), &dir);
+    assert!(
+        refused.contains("cannot be told from points beside it")
+            && refused.contains("3.000e-17")
+            && refused.contains("--snap"),
+        "{refused}"
+    );
+    assert_eq!(ok(&["info", "near.pmesh.json", "--json"], &dir), before);
+    let done = ok(&cut("near.pmesh.json", "1e-12"), &dir);
+    assert!(
+        done.contains("(4 triangles left)")
+            && done.contains("moved 4 points onto the plane, by 3.000e-17 at most")
+            && done.contains("the nearest point beside the plane is 1 from it"),
+        "{done}"
+    );
+    let closed = ok(&["project", "fill", "near.pmesh.json"], &dir);
+    assert!(closed.contains("closed 1 border"), "{closed}");
+    // By more: the cut is made, and tells how near the points lie.
+    std::fs::write(dir.join("thin.obj"), shape("1e-9")).unwrap();
+    ok(&["project", "import", "thin.pmesh.json", "thin.obj"], &dir);
+    let done = ok(&cut("thin.pmesh.json", ""), &dir);
+    assert!(
+        done.contains("(12 triangles left)")
+            && done.contains("the nearest point beside the plane is 1.000e-9 from it")
+            && !done.contains("moved"),
+        "{done}"
+    );
+    // A distance that is none.
+    let refused = fails(&cut("thin.pmesh.json", "nan"), &dir);
+    assert!(refused.contains("must not be negative"), "{refused}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Whether the points of the surface mesh go onto the curved surface is set
 // for patches, or for all patches of a part, and listed with the patches.
 #[test]

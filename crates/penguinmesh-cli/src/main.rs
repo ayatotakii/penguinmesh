@@ -12,7 +12,7 @@ use penguinmesh_core::TriMesh;
 use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::cap;
 use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
-use penguinmesh_core::knife::Cut;
+use penguinmesh_core::knife::{Beside, Cut};
 use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::{SPHERE_SUBDIVISIONS, UV_SPHERE_RINGS, UV_SPHERE_SEGMENTS};
 use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
@@ -706,7 +706,13 @@ enum ProjectAction {
     /// `pmesh project fill` closes it. A part that is cut is kept as it is
     /// placed, without its transform, and a box or sphere as a surface;
     /// ridges are left as far as their edges are. A part with nothing on
-    /// the side that stays is removed.
+    /// the side that stays is removed. A point is on a side of the plane
+    /// or in it as its coordinate compares with that of the plane, without
+    /// a tolerance: points that lie beside the plane by the rounding of a
+    /// file belong on it and are moved onto it with `--snap`. How near the
+    /// nearest point beside the plane lies is printed. A cut that would
+    /// leave triangles without area, or make points that the coordinates
+    /// cannot tell from points beside the plane, is refused.
     Cut {
         /// Project file to change.
         project: PathBuf,
@@ -725,6 +731,11 @@ enum ProjectAction {
         /// larger, or `below` it.
         #[arg(long, value_enum)]
         keep: Side,
+        /// Move the points that lie this far from the plane or nearer onto
+        /// it, straight across, before the cut is made: on both sides of
+        /// it. Default: no point is moved.
+        #[arg(long, value_name = "DISTANCE", default_value_t = 0.0)]
+        snap: f64,
         /// Parts to cut, by name or number. Default: all.
         #[arg(long, value_name = "PARTS", value_delimiter = ',')]
         part: Vec<String>,
@@ -2776,6 +2787,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             axis,
             at,
             keep,
+            snap,
             part,
         } => {
             let mut project = read_project(&path)?;
@@ -2790,8 +2802,10 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                 axis,
                 at,
                 keep_above: keep == Side::Above,
+                within: snap,
             };
             let (mut cut, mut removed) = (Vec::new(), Vec::new());
+            let mut beside = Beside::default();
             // From the last part on, so that removing one leaves the
             // numbers of those still to cut.
             for &part in parts.iter().rev() {
@@ -2801,7 +2815,15 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     .map_err(context)?
                 {
                     CutPart::Untouched => {}
-                    CutPart::Cut(left) => {
+                    CutPart::Cut(left, found) => {
+                        if let Some(why) = found.refusal() {
+                            return Err(format!(
+                                "'{name}': {why}; move them onto it with --snap and a \
+                                 distance, or cut elsewhere"
+                            )
+                            .into());
+                        }
+                        beside = beside.with(found);
                         cut.push(format!(
                             "'{name}' ({} left)",
                             count(left.mesh.triangles.len(), "triangle")
@@ -2840,6 +2862,9 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     "; removed {}, of which nothing is left",
                     removed.join(", ")
                 ));
+            }
+            for said in beside.describe() {
+                done.push_str(&format!("; {said}"));
             }
             project.write_geometry(&path, &surfaces).map_err(context)?;
             (path, project, done)

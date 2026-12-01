@@ -219,6 +219,7 @@ fn planes_of(cuts: &[ViewCut; 3]) -> Vec<Cut> {
         axis,
         at: cut.at,
         keep_above: cut.keep_above,
+        within: 0.0,
     })
     .collect()
 }
@@ -345,6 +346,9 @@ pub struct App {
     /// Geometry step: the planes across x, y and z that the view of the
     /// parts is cut at, and that Cut cuts the parts at.
     cuts: [ViewCut; 3],
+    /// Geometry step: how near a plane points are moved onto it when the
+    /// parts are cut.
+    cut_snap: f64,
     /// Geometry step: the borders chosen to be closed, by their numbers,
     /// and whether the borders are drawn in the view (while their list is
     /// open).
@@ -464,6 +468,7 @@ impl App {
             tag_busy: false,
             pick_faces: false,
             knife: KnifeTool::default(),
+            cut_snap: 0.0,
             cuts: [ViewCut {
                 on: false,
                 at: 0.0,
@@ -2829,6 +2834,7 @@ impl App {
         };
         let mut done: Option<Result<String, String>> = None;
         let cuts = &mut self.cuts;
+        let snap = &mut self.cut_snap;
         let planes = planes_of(cuts);
         egui::CollapsingHeader::new("Cut")
             .id_salt("cut parts")
@@ -2861,6 +2867,25 @@ impl App {
                         });
                     });
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Snap");
+                    ui.add(
+                        egui::DragValue::new(snap)
+                            .speed(1e-4 * extent)
+                            .range(0.0..=f64::MAX)
+                            .custom_formatter(|x, _| match x == 0.0 {
+                                true => "0".to_string(),
+                                false => format!("{x:e}"),
+                            })
+                            .custom_parser(|text| text.trim().parse().ok()),
+                    )
+                    .on_hover_text(
+                        "Points that lie this far from a plane or nearer are moved onto it \
+                         before the parts are cut: points that belong on the plane and lie \
+                         beside it by the rounding of a file. 0 moves none. A cut tells how \
+                         near the nearest point beside the plane lies.",
+                    );
+                });
                 if !planes.is_empty() {
                     ui.weak("The view is cut in this step; the parts are whole.");
                 }
@@ -2875,6 +2900,12 @@ impl App {
                     )
                     .clicked()
                 {
+                    let planes: Vec<Cut> = (planes.iter())
+                        .map(|plane| Cut {
+                            within: *snap,
+                            ..*plane
+                        })
+                        .collect();
                     done = Some(document.cut_and_close(&planes));
                     if matches!(done, Some(Ok(_))) {
                         for cut in cuts.iter_mut() {

@@ -819,6 +819,7 @@ mod tests {
                 axis: 0,
                 at: 0.999,
                 keep_above: false,
+                within: 0.0,
             }];
             let pointer = Pointer {
                 cuts: &cuts,

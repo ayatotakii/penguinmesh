@@ -91,11 +91,13 @@ pub enum Action {
     /// each a part and a triangle of its own surface.
     RemoveConnectedFaces(Vec<(usize, u32)>),
     /// Cut all parts at the plane across an axis (0, 1 or 2 for x, y or
-    /// z) at a coordinate, and leave the side above it or below.
+    /// z) at a coordinate, and leave the side above it or below. Points
+    /// `within` this distance of the plane are moved onto it first.
     Cut {
         axis: usize,
         at: f64,
         keep_above: bool,
+        within: f64,
     },
     /// Score a line into a part as it is drawn over the part seen from a
     /// position: in straight pieces, each as looks along it, with places
@@ -363,9 +365,14 @@ impl fmt::Display for Action {
                 axis,
                 at,
                 keep_above,
+                within,
             } => {
                 let side = if *keep_above { "above" } else { "below" };
-                write!(f, "cut {} {at} {side}", ["x", "y", "z"][*axis % 3])
+                write!(f, "cut {} {at} {side}", ["x", "y", "z"][*axis % 3])?;
+                if *within != 0.0 {
+                    write!(f, " {within}")?;
+                }
+                Ok(())
             }
             Knife {
                 part,
@@ -669,10 +676,16 @@ pub fn told() -> Vec<Told> {
         ),
         told(
             "cut",
-            "x|y|z AT above|below",
+            "x|y|z AT above|below [SNAP]",
             "Cut all parts at the plane across an axis at a coordinate, and keep the side \
-             above it or below.",
-            "cut x 0 above",
+             above it or below. A point is on a side of the plane or in it as its \
+             coordinate compares with AT, without a tolerance; with SNAP, the points that \
+             lie this far from the plane or nearer are moved onto it first. The answer \
+             tells how near the nearest point beside the plane lies. A cut that would \
+             leave triangles without area, or make points that the coordinates cannot \
+             tell from points beside the plane, is refused: points lie too near the \
+             plane, and SNAP moves them onto it.",
+            "cut x 0 above 1e-6",
         ),
         told(
             "fill-borders",
@@ -1205,6 +1218,7 @@ impl std::str::FromStr for Action {
                     axis: axis.ok_or("the axis is not x, y or z")?,
                     at,
                     keep_above,
+                    within: a.or(0.0)?,
                 }
             }
             "knife" | "knife-through" => {
@@ -1544,6 +1558,13 @@ mod tests {
                 axis: 1,
                 at: -0.25,
                 keep_above: false,
+                within: 0.0,
+            },
+            Cut {
+                axis: 2,
+                at: 0.0,
+                keep_above: true,
+                within: 1e-9,
             },
             Knife {
                 part: 1,

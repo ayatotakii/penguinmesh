@@ -13,7 +13,7 @@ use penguinmesh_core::cap::{Border, borders};
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_volume;
 use penguinmesh_core::io::{write_surface, write_surface_mesh};
-use penguinmesh_core::knife::Cut;
+use penguinmesh_core::knife::{Beside, Cut};
 use penguinmesh_core::link::{LinkSame, RidgeLink};
 use penguinmesh_core::project::{
     Assembly, CutPart, PartSurface, Project, SavedView, Source, is_project_path,
@@ -2321,11 +2321,13 @@ impl Document {
                 axis,
                 at,
                 keep_above,
+                within,
             } => {
                 self.cut(penguinmesh_core::knife::Cut {
                     axis: *axis,
                     at: *at,
                     keep_above: *keep_above,
+                    within: *within,
                 })?;
             }
             FillBorders(borders) => {
@@ -3380,16 +3382,31 @@ impl Document {
 
     /// Cut all parts at a plane across an axis and leave what lies on one
     /// side of it (see [`Project::cut_part`]); a part with nothing there is
-    /// removed. This can be undone. Returns what was done, in words.
+    /// removed. A cut that would leave triangles without area, or make
+    /// points that cannot be told from points beside the plane, is
+    /// refused: points lie too near the plane to be cut apart from it. This can be undone. Returns what was done,
+    /// in words, with how near the nearest point beside the plane lies.
     pub fn cut(&mut self, plane: Cut) -> Result<String, String> {
+        let (mut done, beside) = self.cut_parts(plane)?;
+        for said in beside.describe() {
+            done.push_str(&format!("; {said}"));
+        }
+        Ok(done)
+    }
+
+    /// As [`Document::cut`]: what was done, and what the cut found and did
+    /// beside the plane, apart.
+    fn cut_parts(&mut self, plane: Cut) -> Result<(String, Beside), String> {
         self.log(&Action::Cut {
             axis: plane.axis,
             at: plane.at,
             keep_above: plane.keep_above,
+            within: plane.within,
         });
         let at = format!("{} = {}", ["x", "y", "z"][plane.axis % 3], plane.at);
         let mut state = self.state.clone();
         let (mut cut, mut removed) = (0, 0);
+        let mut beside = Beside::default();
         // From the last part on, so that removing one leaves the numbers
         // of those still to cut.
         for part in (0..state.project.parts.len()).rev() {
@@ -3400,7 +3417,14 @@ impl Document {
                 .map_err(|e| e.to_string())?
             {
                 CutPart::Untouched => {}
-                CutPart::Cut(left) => {
+                CutPart::Cut(left, found) => {
+                    if let Some(why) = found.refusal() {
+                        return Err(format!(
+                            "Part '{}' is not cut at {at}: {why}. Snap moves them onto it",
+                            state.project.parts[part].name
+                        ));
+                    }
+                    beside = beside.with(found);
                     state.surfaces[part] = Arc::new(left);
                     cut += 1;
                 }
@@ -3426,14 +3450,15 @@ impl Document {
             1 => "1 part".to_string(),
             _ => format!("{count} parts"),
         };
-        Ok(match removed {
+        let done = match removed {
             0 => format!("Cut {} at {at}", parts(cut)),
             _ => format!(
                 "Cut {} at {at}; removed {}, of which nothing is left",
                 parts(cut),
                 parts(removed)
             ),
-        })
+        };
+        Ok((done, beside))
     }
 
     /// Cut all parts at planes across axes, one after the other, and close
@@ -3447,15 +3472,19 @@ impl Document {
         let at = |plane: &Cut| format!("{} = {}", ["x", "y", "z"][plane.axis % 3], plane.at);
         let (mut caps, mut turned): (Vec<String>, Vec<String>) = Default::default();
         let mut failed = None;
+        let mut beside = Beside::default();
         for plane in planes {
-            if let Err(message) = self.cut(*plane) {
-                // Back to where it began.
-                if self.undo.len() > undone {
-                    self.undo.truncate(undone);
-                    self.change(None, |state| *state = before);
-                    self.undo.truncate(undone);
+            match self.cut_parts(*plane) {
+                Ok((_, found)) => beside = beside.with(found),
+                Err(message) => {
+                    // Back to where it began.
+                    if self.undo.len() > undone {
+                        self.undo.truncate(undone);
+                        self.change(None, |state| *state = before);
+                        self.undo.truncate(undone);
+                    }
+                    return Err(message);
                 }
-                return Err(message);
             }
             let numbers: Vec<usize> = (0..self.borders.len())
                 .filter(|&number| self.borders[number].plane == Some((plane.axis, plane.at)))
@@ -3495,6 +3524,9 @@ impl Document {
         if !turned.is_empty() {
             turned.dedup();
             done.push_str(&format!("; turned over {}", turned.join(", ")));
+        }
+        for said in beside.describe() {
+            done.push_str(&format!("; {said}"));
         }
         Ok(done)
     }
@@ -4846,6 +4878,7 @@ mod tests {
             axis: 0,
             at: 0.5,
             keep_above: true,
+            within: 0.0,
         };
         doc.cut_and_close(&[plane]).unwrap();
         let cut = doc.mesh().clone();
@@ -5430,8 +5463,12 @@ mod tests {
             axis: 0,
             at: 0.5,
             keep_above: true,
+            within: 0.0,
         };
-        assert_eq!(doc.cut(plane).unwrap(), "Cut 1 part at x = 0.5");
+        assert_eq!(
+            doc.cut(plane).unwrap(),
+            "Cut 1 part at x = 0.5; the nearest point beside the plane is 0.2 from it"
+        );
         assert!(doc.mesh().points.iter().all(|p| p[0] >= 0.5));
         assert!(!doc.report.topology.watertight);
         assert!(!doc.borders().is_empty());
@@ -5462,6 +5499,7 @@ mod tests {
             axis,
             at,
             keep_above: true,
+            within: 0.0,
         };
         let beside = doc.cut_and_close(&[plane(0, 0.5), plane(1, -50.0)]);
         assert!(beside.unwrap_err().starts_with("Nothing is cut at y = -50"));
@@ -5471,7 +5509,8 @@ mod tests {
         let done = doc.cut_and_close(&[plane(0, 0.5), plane(1, 0.5)]).unwrap();
         assert_eq!(
             done,
-            "Cut at x = 0.5 and y = 0.5, closed with parts 'cap' and 'cap_2'"
+            "Cut at x = 0.5 and y = 0.5, closed with parts 'cap' and 'cap_2'; the nearest \
+             point beside the plane is 0.0585 from it"
         );
         assert_eq!(doc.project().parts.len(), 3);
         assert!(doc.mesh().points.iter().all(|p| p[0] >= 0.5 && p[1] >= 0.5));
@@ -5808,6 +5847,71 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    // Points that lay beside the plane of a cut by the rounding of their
+    // coordinates were cut apart from it, and the surface mesh could not
+    // be made on what was left. Such a cut is refused, and nothing is
+    // changed; with the distance within which points are moved onto the
+    // plane, the parts are cut and closed, and the cut tells what it
+    // moved. The line of the cut in the log has the distance.
+    #[test]
+    fn points_beside_the_plane_of_a_cut_are_moved_onto_it() {
+        // Two pyramids on one square, whose corners lie beside z = 0.
+        let off = "3e-17";
+        let text = format!(
+            "v 0 0 1\nv 1 0 {off}\nv 0 1 {off}\nv -1 0 {off}\nv 0 -1 {off}\nv 0 0 -1\n\
+             f 1 2 3\nf 1 3 4\nf 1 4 5\nf 1 5 2\nf 6 3 2\nf 6 4 3\nf 6 5 4\nf 6 2 5\n"
+        );
+        let file = std::env::temp_dir().join(format!("pmesh-gui-snap-{}.obj", std::process::id()));
+        std::fs::write(&file, text).unwrap();
+        let mut doc = Document::open_detected(&file);
+        std::fs::remove_file(&file).unwrap();
+        let whole = doc.mesh().clone();
+        let plane = Cut {
+            axis: 2,
+            at: 0.0,
+            keep_above: true,
+            within: 0.0,
+        };
+        let refused = doc.cut_and_close(&[plane]).unwrap_err();
+        assert!(
+            refused.contains("cannot be told from points beside it") && refused.contains("Snap"),
+            "{refused}"
+        );
+        assert_eq!(doc.mesh(), &whole);
+        assert!(!doc.can_undo());
+        let near = Cut {
+            within: 1e-12,
+            ..plane
+        };
+        let done = doc.cut_and_close(&[near]).unwrap();
+        assert!(
+            done.contains("closed with part 'cap'")
+                && done.contains("moved 4 points onto the plane")
+                && done.contains("the nearest point beside the plane is 1 from it"),
+            "{done}"
+        );
+        assert_eq!(doc.project().parts.len(), 2);
+        assert_eq!(doc.assembly.part_mesh(0).triangles.len(), 4);
+        assert!(doc.borders().is_empty());
+        doc.undo();
+        assert_eq!(doc.mesh(), &whole);
+        let done = doc.cut(near).unwrap();
+        assert!(
+            done.contains("moved 4 points onto the plane, by 3.000e-17 at most")
+                && done.contains("the nearest point beside the plane is 1 from it"),
+            "{done}"
+        );
+        let line = Action::Cut {
+            axis: 2,
+            at: 0.0,
+            keep_above: true,
+            within: 1e-12,
+        }
+        .to_string();
+        assert_eq!(line, "cut z 0 above 0.000000000001");
+        assert_eq!(line.parse::<Action>().unwrap().to_string(), line);
     }
 
     // A volume mesh stayed up to date when the settings of the filling or

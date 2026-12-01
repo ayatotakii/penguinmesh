@@ -658,6 +658,7 @@ mod tests {
                     axis,
                     at,
                     keep_above,
+                    within: 0.0,
                 },
             )
             .mesh;
@@ -700,6 +701,7 @@ mod tests {
                 axis: 0,
                 at: 0.0,
                 keep_above: true,
+                within: 0.0,
             },
         )
         .mesh;
@@ -730,6 +732,7 @@ mod tests {
                 axis: 0,
                 at: 0.0,
                 keep_above: true,
+                within: 0.0,
             },
         )
         .mesh;

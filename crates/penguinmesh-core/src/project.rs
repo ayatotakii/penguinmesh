@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::cap::{Border, Filled, fill};
-use crate::knife::{Cut, cut};
+use crate::knife::{Beside, Cut, cut};
 use crate::link::RidgeLink;
 use crate::math::Vec3;
 use crate::primitive::{SPHERE_SUBDIVISIONS, box_surface, sphere_surface, uv_sphere_surface};
@@ -361,8 +361,9 @@ impl Source {
 pub enum CutPart {
     /// All of the part lies on the side that stays: nothing is changed.
     Untouched,
-    /// The surface that is left of it.
-    Cut(PartSurface),
+    /// The surface that is left of it, and what the cut found and did
+    /// beside the plane.
+    Cut(PartSurface, Beside),
     /// Nothing is left of it: it is to be removed.
     Gone,
 }
@@ -1332,6 +1333,7 @@ impl Project {
         surface: &PartSurface,
         plane: &Cut,
     ) -> Result<CutPart, Error> {
+        plane.check()?;
         let entry = &self.parts[part];
         let transform = entry.transform;
         let placed = transform.apply(&surface.mesh);
@@ -1433,10 +1435,13 @@ impl Project {
                 _ => false,
             }
         });
-        Ok(CutPart::Cut(PartSurface {
-            mesh: left.mesh,
-            quads,
-        }))
+        Ok(CutPart::Cut(
+            PartSurface {
+                mesh: left.mesh,
+                quads,
+            },
+            left.beside,
+        ))
     }
 
     /// Score a line into `surface`, the surface of the part at `part`, as
@@ -2680,8 +2685,9 @@ mod tests {
             axis: 0,
             at: 0.0,
             keep_above: true,
+            within: 0.0,
         };
-        let CutPart::Cut(left) = project.cut_part(0, &surfaces[0], &plane).unwrap() else {
+        let CutPart::Cut(left, _) = project.cut_part(0, &surfaces[0], &plane).unwrap() else {
             panic!("the box is cut");
         };
         surfaces[0] = left;
@@ -2755,10 +2761,11 @@ mod tests {
                 axis,
                 at,
                 keep_above: true,
+                within: 0.0,
             };
             for part in (0..project.parts.len()).rev() {
                 match project.cut_part(part, &surfaces[part], &plane).unwrap() {
-                    CutPart::Cut(left) => surfaces[part] = left,
+                    CutPart::Cut(left, _) => surfaces[part] = left,
                     other => panic!("every part is cut: {other:?}"),
                 }
             }
@@ -2824,9 +2831,10 @@ mod tests {
             axis: 0,
             at: 0.0,
             keep_above: false,
+            within: 0.0,
         };
         for (part, surface) in surfaces.iter_mut().enumerate() {
-            let CutPart::Cut(left) = project.cut_part(part, surface, &plane).unwrap() else {
+            let CutPart::Cut(left, _) = project.cut_part(part, surface, &plane).unwrap() else {
                 panic!("both parts are cut");
             };
             *surface = left;
@@ -3340,8 +3348,9 @@ mod tests {
             axis: 0,
             at: 0.5,
             keep_above: true,
+            within: 0.0,
         };
-        let CutPart::Cut(left) = project.cut_part(0, &whole, &plane).unwrap() else {
+        let CutPart::Cut(left, _) = project.cut_part(0, &whole, &plane).unwrap() else {
             panic!("the cube is cut");
         };
         assert_ne!(left, whole);
