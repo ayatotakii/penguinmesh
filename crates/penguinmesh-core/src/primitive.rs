@@ -1,6 +1,7 @@
 //! Basic shapes made inside the program: outer boundaries for the flow
 //! around a body, such as a box or a sphere (ADR 0006).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::math::Vec3;
@@ -46,13 +47,13 @@ pub fn uv_sphere_surface(
     // The pole at the top, the parallels from there down, the other pole.
     let mut points = vec![[center[0], center[1], center[2] + radius]];
     for ring in 1..rings {
-        let polar = std::f64::consts::PI * f64::from(ring) / f64::from(rings);
+        let (down, out) = turn(ring, 2 * rings);
         for segment in 0..segments {
-            let around = std::f64::consts::TAU * f64::from(segment) / f64::from(segments);
+            let (along_x, along_y) = turn(segment, segments);
             points.push([
-                center[0] + radius * polar.sin() * around.cos(),
-                center[1] + radius * polar.sin() * around.sin(),
-                center[2] + radius * polar.cos(),
+                center[0] + radius * out * along_x,
+                center[1] + radius * out * along_y,
+                center[2] + radius * down,
             ]);
         }
     }
@@ -70,6 +71,42 @@ pub fn uv_sphere_surface(
         triangles.push([last, at(rings - 1, segment + 1), at(rings - 1, segment)]);
     }
     Ok(TriMesh { points, triangles })
+}
+
+/// The cosine and the sine of `part` of `whole` equal parts of a turn.
+/// They are found from the angle as it is mirrored into the first eighth
+/// of a turn: at angles that are mirror images of each other across the
+/// axes or the lines halfway between them, they have the same sizes, and
+/// on an axis they are 0 and 1 exactly. A point of a sphere made with
+/// them that belongs in a plane through its center across an axis lies in
+/// it, and the sphere can be cut there along its edges.
+fn turn(part: u32, whole: u32) -> (f64, f64) {
+    // Quarter turns, and what is left of a quarter turn in parts of it.
+    let fourfold = 4 * u64::from(part % whole);
+    let whole = u64::from(whole);
+    let (quarters, rest) = (fourfold / whole, fourfold % whole);
+    let eighth = |rest: u64| {
+        let angle = std::f64::consts::FRAC_PI_2 * rest as f64 / whole as f64;
+        (angle.cos(), angle.sin())
+    };
+    let (cos, sin) = match (2 * rest).cmp(&whole) {
+        _ if rest == 0 => (1.0, 0.0),
+        Ordering::Less => eighth(rest),
+        Ordering::Equal => (
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ),
+        Ordering::Greater => {
+            let (cos, sin) = eighth(whole - rest);
+            (sin, cos)
+        }
+    };
+    match quarters {
+        0 => (cos, sin),
+        1 => (-sin, cos),
+        2 => (-cos, -sin),
+        _ => (sin, -cos),
+    }
 }
 
 /// Box between two opposite corners, two triangles per face, facing out.
@@ -233,6 +270,45 @@ mod tests {
         }
         assert!(uv_sphere_surface(center, radius, 2, 4).is_err());
         assert!(uv_sphere_surface(center, radius, 8, 1).is_err());
+    }
+
+    // The points on the equator of a UV sphere lay beside the plane
+    // through its center by the rounding of the cosine of a right angle,
+    // and a cut there (as at a plane of symmetry) left triangles without
+    // area along it. The points that belong in a plane through the center
+    // across an axis lie in it, and the others are mirror images of each
+    // other across it.
+    #[test]
+    fn a_uv_sphere_is_the_same_on_both_sides_of_the_planes_through_its_center() {
+        for (segments, rings) in [(32, 16), (12, 6), (8, 5), (5, 4), (36, 18)] {
+            let sphere = uv_sphere_surface([0.0; 3], 0.5, segments, rings).unwrap();
+            let at = |ring: u32, segment: u32| {
+                sphere.points[(1 + (ring - 1) * segments + segment % segments) as usize]
+            };
+            for ring in 1..rings {
+                for segment in 0..segments {
+                    let [x, y, z] = at(ring, segment);
+                    // Across z = 0, y = 0 and, with an even number of
+                    // meridians, x = 0.
+                    assert_eq!(at(rings - ring, segment), [x, y, -z]);
+                    assert_eq!(at(ring, segments - segment), [x, -y, z]);
+                    if segments % 2 == 0 {
+                        assert_eq!(at(ring, segments / 2 + segments - segment), [-x, y, z]);
+                    }
+                }
+            }
+        }
+        // Cut along its equator, half of it is left as it was.
+        let sphere = uv_sphere_surface([0.25, -1.0, 2.0], 0.5, 32, 16).unwrap();
+        let cut = crate::knife::Cut {
+            axis: 2,
+            at: 2.0,
+            keep_above: true,
+            within: 0.0,
+        };
+        let half = crate::knife::cut(&sphere, &cut).mesh;
+        assert_eq!(half.triangles.len(), sphere.triangles.len() / 2);
+        assert!(half.points.iter().all(|p| sphere.points.contains(p)));
     }
     use crate::topology::analyze_topology;
 
