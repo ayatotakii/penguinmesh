@@ -28,6 +28,20 @@ const TILT_RESIDUAL: f64 = 1e-10;
 /// them, as a share of the thickness of the layers.
 const TILT_REACH: f64 = 2.0;
 
+/// Layers 8.3, a point of a border in the face of the outer box across
+/// `axis`: the tilt that brings its base direction `d0` into the face, the
+/// shortest there is. `None` where that tilt is as long as `λ` or longer:
+/// the surface lies too flat against the face there for the curves beside
+/// the point to follow it without crossing.
+fn tilt_into_face(d0: Vec3, axis: usize) -> Option<Vec3> {
+    let mut flat = d0;
+    flat[axis] = 0.0;
+    // The square of the length of `flat`; that of the tilt is its inverse
+    // less 1.
+    let along = dot(flat, d0);
+    (along * (1.0 + TILT_REACH * TILT_REACH) > 1.0).then(|| sub(scale(flat, 1.0 / along), d0))
+}
+
 fn add(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -1881,6 +1895,7 @@ fn build(
     settings: &[Option<LayerSetting>],
     fans: &[Option<u32>],
     sides: &[[bool; 2]],
+    in_plane: &HashMap<u32, usize>,
 ) -> Result<Built, Error> {
     let mesh = &surface.mesh;
     let faces = surface_faces(surface);
@@ -2305,6 +2320,22 @@ fn build(
                 }
             }
         };
+    // A point of a border in a face of an outer box (layers 8.3): its
+    // curve lies in the face. Its tilt is what brings its base direction
+    // into the face; the tilts along the ridges that end there and inside
+    // the patches follow it as they follow those where ridges end.
+    for (&slot, &(d0, mu)) in &bases {
+        let (v, _) = slot;
+        let Some(&axis) = in_plane.get(&v) else {
+            continue;
+        };
+        if is_fixed(&b, v) || mu.partial_cmp(&0.0) != Some(Ordering::Greater) {
+            continue;
+        }
+        if let Some(tilt) = tilt_into_face(d0, axis) {
+            tilt_of.insert(slot, tilt);
+        }
+    }
     // Along the ridges whose two patches share one curve: between the
     // tilts at their ends.
     for (ridge, points) in surface.ridge_points.iter().enumerate() {
@@ -2366,7 +2397,7 @@ fn build(
     let inside: Vec<(u32, u32)> = free
         .iter()
         .copied()
-        .filter(|&slot| alone(&b, slot))
+        .filter(|&slot| alone(&b, slot) && !in_plane.contains_key(&slot.0))
         .collect();
     let place: HashMap<(u32, u32), usize> = inside
         .iter()
@@ -2400,7 +2431,18 @@ fn build(
         }
         let tilt = tilt_of.get(&slot).copied().unwrap_or([0.0; 3]);
         let tilt = sub(tilt, scale(d0, dot(tilt, d0)));
-        let step = scale(add(d0, tilt), 1.0 / mu);
+        let mut step = scale(add(d0, tilt), 1.0 / mu);
+        // A point of a border in a face of an outer box: its curve lies in
+        // the face, exactly.
+        if let Some(&axis) = in_plane.get(&v) {
+            let Some(tilt) = tilt_into_face(d0, axis) else {
+                // The surface lies too flat against the face there.
+                no_curve.insert(v);
+                continue;
+            };
+            step = scale(add(d0, tilt), 1.0 / mu);
+            step[axis] = 0.0;
+        }
         let from = b.at(v);
         let mut curve = vec![v];
         for s in &setting_at(&b, slot).distances()[1..] {
@@ -3099,14 +3141,26 @@ pub fn make_layers_in_watched(
     for setting in patch_layers.iter().flatten() {
         setting.check()?;
     }
-    check_input(&surface.mesh)?;
+    // In an outer box, the surface may reach the faces of the box and be
+    // open there (layers 7.1; hierarchical grid 4.1): the box closes it.
+    let closed = if outside {
+        super::grid::closed_in_planes(&surface.mesh)?
+    } else {
+        None
+    };
+    let (bounding, planes) = match &closed {
+        Some(closed) => (&closed.mesh, &closed.planes[..]),
+        None => (&surface.mesh, &[][..]),
+    };
+    check_input(bounding)?;
     // Step 1: the side of every face that is filled. Counted from an
     // outer box, every region is the other kind: filled where it was
     // not.
     let sides = if patch_layers.iter().all(Option::is_none) {
         Vec::new()
     } else {
-        let mut sides = triangle_sides(&surface.mesh, watch)?;
+        let mut sides = triangle_sides(bounding, watch)?;
+        sides.truncate(surface.mesh.triangles.len());
         if outside {
             for side in &mut sides {
                 *side = [!side[0], !side[1]];
@@ -3114,7 +3168,22 @@ pub fn make_layers_in_watched(
         }
         sides
     };
-    let built = build(surface, patch_layers, fans, &sides)?;
+    // The points of the borders, by the axis across the plane they lie in.
+    let mut in_plane: HashMap<u32, usize> = HashMap::new();
+    if !planes.is_empty() {
+        for border in crate::cap::borders(&surface.mesh) {
+            if let Some((axis, _)) = border.plane {
+                in_plane.extend(border.edges.iter().map(|&(a, _)| (a, axis)));
+            }
+        }
+    }
+    let built = build(surface, patch_layers, fans, &sides, &in_plane)?;
+    // The faces of the layers in the planes the surface is open in bound
+    // the mesh there.
+    let on_planes = |corners: &[u32]| {
+        (planes.iter())
+            .any(|&(axis, at)| (corners.iter()).all(|&v| built.points[v as usize][axis] == at))
+    };
     // Step 5: what bounds the rest.
     let outer = outer_surface(
         surface,
@@ -3127,15 +3196,22 @@ pub fn make_layers_in_watched(
         },
         &built.front,
         Some(&built.top_faces),
-        &|_| false,
+        &on_planes,
     );
     let not_closed = if outer.wrong > 0 {
         Some(match outer.wrong {
             1 => "1 face belongs to more elements than it can".to_string(),
             n => format!("{n} faces belong to more elements than they can"),
         })
-    } else {
+    } else if planes.is_empty() {
         check_input(&outer.mesh).err().map(|e| e.to_string())
+    } else {
+        // Open in the same planes, and closed with them.
+        match super::grid::closed_in_planes(&outer.mesh) {
+            Ok(Some(closed)) => check_input(&closed.mesh).err().map(|e| e.to_string()),
+            Ok(None) => None,
+            Err(e) => Some(e.to_string()),
+        }
     };
     let cuts = intersecting_triangles(&outer.mesh)
         .into_iter()
@@ -3469,9 +3545,15 @@ pub fn check_volume_with_layers(
         && mesh.layer_pyramids.is_empty());
     // V3 against the surface itself: the region it tells to fill, in an
     // outer box what lies outside it.
+    // A surface that reaches an outer box and is open there bounds the
+    // region with the faces that close it (hierarchical grid 4.1).
+    let box_of_core = options.outer_box.as_ref().filter(|_| mesh.core.is_some());
+    let closed = super::grid::closed_by_box(&surface.mesh, box_of_core)
+        .ok()
+        .flatten();
     let region = super::fill::region_volume(
-        &surface.mesh,
-        options.outer_box.as_ref().filter(|_| mesh.core.is_some()),
+        closed.as_ref().map_or(&surface.mesh, |closed| &closed.mesh),
+        box_of_core,
     );
     if !made_before {
         let mut check = check_volume_with_quads(&surface.mesh, &surface.quads, mesh, options);
@@ -3505,8 +3587,46 @@ pub fn check_volume_with_layers(
     for (k, &v) in outer.number.iter().enumerate() {
         local[v as usize] = k as u32;
     }
+    // Where the surface reaches the box, the rest comes out on the box:
+    // its faces there bound it as the outer faces of the layers do, and
+    // their points come with those of the outer faces.
+    let mut box_faces: Vec<[u32; 3]> = Vec::new();
+    let mut rest_on_box = 0.0;
+    if outer_box.is_some() {
+        let mut faces: Vec<([u32; 3], [u32; 3])> = (mesh.tets.iter())
+            .flat_map(|t| {
+                TET_FACES.map(|face| {
+                    let corners = [t[face[0]], t[face[1]], t[face[2]]];
+                    let mut key = corners;
+                    key.sort_unstable();
+                    (key, corners)
+                })
+            })
+            .collect();
+        faces.sort_unstable();
+        for run in faces.chunk_by(|a, b| a.0 == b.0) {
+            let corners = run[0].1;
+            if run.len() == 1 && on_box(&corners) {
+                let [a, b, c] = corners.map(|v| mesh.points[v as usize]);
+                rest_on_box += 0.5 * norm(cross(sub(b, a), sub(c, a)));
+                for v in corners {
+                    if local[v as usize] == u32::MAX {
+                        local[v as usize] = points.len() as u32;
+                        points.push(mesh.points[v as usize]);
+                    }
+                }
+                box_faces.push(corners.map(|v| local[v as usize]));
+            }
+        }
+    }
+    let bounding = TriMesh {
+        points: points.clone(),
+        triangles: (outer.mesh.triangles.iter().copied())
+            .chain(box_faces)
+            .collect(),
+    };
     for v in surface.mesh.points.len()..mesh.points.len() {
-        if !of_layers[v] {
+        if !of_layers[v] && local[v] == u32::MAX {
             local[v] = points.len() as u32;
             points.push(mesh.points[v]);
         }
@@ -3535,7 +3655,7 @@ pub fn check_volume_with_layers(
         layer_pyramids: Vec::new(),
         core: None,
     };
-    let mut check = check_volume_with_quads(&outer.mesh, &outer.quads, &rest, options);
+    let mut check = check_volume_with_quads(&bounding, &outer.quads, &rest, options);
     // The cells of the layers come first; those of a core of cubes follow
     // them.
     let (core_hexahedra, core_prisms, core_tets, core_pyramids) =
@@ -3643,7 +3763,17 @@ pub fn check_volume_with_layers(
                 let far = the_box.far();
                 let side = [0, 1, 2].map(|k| far[k] - the_box.min[k]);
                 let whole = 2.0 * (side[0] * side[1] + side[1] * side[2] + side[2] * side[0]);
-                (whole - covered) / whole
+                // What closes a surface that reaches the box is no part
+                // of the boundary; the faces of the rest on the box are.
+                let closing: f64 = closed.as_ref().map_or(0.0, |closed| {
+                    (closed.mesh.triangles[surface.mesh.triangles.len()..].iter())
+                        .map(|t| {
+                            let [a, b, c] = t.map(|v| closed.mesh.points[v as usize]);
+                            0.5 * norm(cross(sub(b, a), sub(c, a)))
+                        })
+                        .sum()
+                });
+                (whole - closing - covered - rest_on_box) / whole
             }),
         });
     }
@@ -3889,6 +4019,98 @@ mod tests {
         let wrong = fill_layers(&inside, &options).unwrap();
         let check = check_volume_with_layers(&surface, &wrong, &options);
         assert!(!check.fills_the_region() && !check.required_hold());
+    }
+
+    // Layers 8.10 (required): a body cut at a face of the outer box, open
+    // there. The curves of the points of its border lie in the face, the
+    // sides of the layers there are part of the boundary, and the gap
+    // comes out on the face between them and the cubes. A ball that meets
+    // the face at a right angle, one that meets it at a slant, and a box
+    // whose ridges end on the face; the face is a far one of the box whose
+    // coordinate the sum of the cubes gives only with rounding.
+    #[test]
+    fn layers_reach_a_face_of_the_outer_box() {
+        use super::super::fill::OuterBox;
+        use crate::knife::{Cut, cut};
+        let ball = |center: Vec3| crate::primitive::sphere_surface(center, 0.5, 2).unwrap();
+        let block = moved(block([1.0, 0.6, 0.5]), [-0.5, -0.3, -0.25]);
+        let cases = [
+            (ball([0.0; 3]), 0.0, [-2.0, -2.0, -2.0], 0.5),
+            (ball([0.0, -0.2, 0.0]), 0.0, [-2.0, -2.0, -2.0], 0.5),
+            (block, 0.1, [-2.0, -2.3, -2.0], 0.3),
+        ];
+        for (body, at, min, size) in cases {
+            let half = cut(
+                &body,
+                &Cut {
+                    axis: 1,
+                    at,
+                    keep_above: false,
+                    within: 0.0,
+                },
+            )
+            .mesh;
+            let mut case = Case::new(half, 0.2);
+            for entry in &mut case.layers {
+                *entry = Some(setting(0.02, 1.2, 3));
+            }
+            let surface = case.surface();
+            let outer = OuterBox {
+                min,
+                max: [2.0, at, 2.0],
+                size,
+            };
+            assert_eq!(outer.far()[1], at);
+            let options = VolumeOptions {
+                cubes: true,
+                outer_box: Some(outer),
+                ..VolumeOptions::default()
+            };
+            let layers = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+            assert!(layers.defects.is_empty(), "{:?}", layers.defects);
+            let mesh = fill_layers(&layers, &options).unwrap();
+            let check = check_volume_with_layers(&surface, &mesh, &options);
+            assert!(check.required_hold(), "{check:?}");
+            assert_eq!(check.layers.as_ref().unwrap().inverted, 0);
+            assert!(!mesh.prisms.is_empty() && mesh.core.unwrap().cubes > 0);
+            // Nothing lies beyond the face, and the layers have faces on
+            // it.
+            assert!(mesh.points.iter().all(|p| p[1] <= at));
+            let on_face = |cell: &[u32]| {
+                cell.iter()
+                    .filter(|&&v| mesh.points[v as usize][1] == at)
+                    .count()
+            };
+            assert!(mesh.prisms.iter().any(|prism| on_face(prism) == 4));
+            // Without the box the surface is open.
+            assert!(make_layers(&surface, &case.layers, &case.fans).is_err());
+        }
+        // A ball that lies flat against the face: the tilt that would
+        // bring the curves of its border into the face is longer than the
+        // tilts reach, and the points have no curve.
+        let flat = cut(
+            &ball([0.0, -0.49, 0.0]),
+            &Cut {
+                axis: 1,
+                at: 0.0,
+                keep_above: false,
+                within: 0.0,
+            },
+        )
+        .mesh;
+        let mut case = Case::new(flat, 0.2);
+        for entry in &mut case.layers {
+            *entry = Some(setting(0.02, 1.2, 3));
+        }
+        let surface = case.surface();
+        let layers = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+        let border: Vec<u32> = (0..surface.mesh.points.len() as u32)
+            .filter(|&v| surface.mesh.points[v as usize][1] == 0.0)
+            .collect();
+        assert!(!border.is_empty());
+        for v in border {
+            assert!(layers.defects.no_curve.contains(&v), "{v}");
+        }
     }
 
     // Layers 8.9 (required): layers all over a cube, on its outside. The

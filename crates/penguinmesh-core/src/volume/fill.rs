@@ -123,6 +123,10 @@ pub struct OuterBox {
 impl OuterBox {
     /// The most cubes of the largest size along a side.
     pub const MOST_CELLS: u32 = 4096;
+    /// A side counts as a whole number of the largest cubes when it
+    /// differs from one by no more than this part of their size: what the
+    /// rounding of the numbers given leaves.
+    const WHOLE: f64 = 1e-9;
 
     pub fn check(&self) -> Result<(), Error> {
         let finite = |p: &Vec3| p.iter().all(|x| x.is_finite());
@@ -155,10 +159,20 @@ impl OuterBox {
     }
 
     /// The far corner of the box as it is filled: `min` and so many of
-    /// the largest cubes.
+    /// the largest cubes. Along a side that is a whole number of them as
+    /// it is given, but for the rounding of the numbers, it is `max`
+    /// itself: a surface that is cut at that coordinate reaches the face
+    /// there.
     pub fn far(&self) -> Vec3 {
         let cells = self.cells();
-        [0, 1, 2].map(|k| self.min[k] + f64::from(cells[k]) * self.size)
+        [0, 1, 2].map(|k| {
+            let far = self.min[k] + f64::from(cells[k]) * self.size;
+            if (far - self.max[k]).abs() <= Self::WHOLE * self.size {
+                self.max[k]
+            } else {
+                far
+            }
+        })
     }
 }
 
@@ -258,6 +272,10 @@ pub struct CoreCells {
     /// j, k)` for whole numbers `i`, `j`, `k`, reckoned so.
     pub origin: Vec3,
     pub unit: f64,
+    /// With an outer box, its far corner ([`OuterBox::far`]): the points
+    /// of the lattice on the far faces of the box have its coordinates,
+    /// which the sum above gives but for its rounding.
+    pub far: Option<Vec3>,
 }
 
 /// How many cells of each kind a volume mesh has, those of the layers and

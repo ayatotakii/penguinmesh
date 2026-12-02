@@ -620,9 +620,11 @@ pub fn told() -> Vec<Told> {
              largest coordinates and the side of its largest cubes; none takes it away. With \
              cubes inside, the mesh then ends at the box, which the cubes fill, with their \
              faces as its boundary: no part is needed about the others, and no surface mesh \
-             is made on the box. The parts lie in it, away from its faces, and what is \
-             outside them is filled. Its far corner is where a whole number of the largest \
-             cubes ends.",
+             is made on the box. The parts lie in it, and what is outside them is filled. \
+             A part that was cut at a face of the box (cut), as at a plane of symmetry, \
+             reaches the box there and stays open: the box closes it. Elsewhere the parts \
+             stay away from its faces. Its far corner is where a whole number of the \
+             largest cubes ends: where it is given, if that is one.",
             "outer-box -4,-4,-4 12,4,4 1",
         ),
         told(

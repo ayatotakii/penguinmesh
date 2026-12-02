@@ -397,14 +397,20 @@ pub fn write_volume(
         }
         values
     });
-    let field = if lattice.is_empty() {
-        Vec::new()
-    } else {
-        vec![vtk::CellData {
+    let far = mesh.core.and_then(|core| core.far);
+    let mut field = Vec::new();
+    if !lattice.is_empty() {
+        field.push(vtk::CellData {
             name: CORE_LATTICE,
             values: &lattice,
-        }]
-    };
+        });
+    }
+    if let Some(far) = &far {
+        field.push(vtk::CellData {
+            name: CORE_FAR,
+            values: far,
+        });
+    }
     vtk::write_vtk_cells_with_field(&mut w, &mesh.points, cells, &cell_data, &field, encoding)?;
     std::io::Write::flush(&mut w)?;
     Ok(())
@@ -415,6 +421,10 @@ pub fn write_volume(
 /// when the leaves are joined by the patterns): the
 /// origin and the unit length.
 const CORE_LATTICE: &str = "core_lattice";
+
+/// The name of the field data with the far corner of the outer box of a
+/// core of cubes (see [`crate::volume::CoreCells::far`]).
+const CORE_FAR: &str = "core_far";
 
 /// Read a volume mesh from a `.vtk` file that [`write_volume`] wrote: its
 /// cells by their roles (cell data `role`, see [`VolumeRole`]), the depths
@@ -550,6 +560,12 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
             pyramids: core_pyramids,
             origin: [lattice[0], lattice[1], lattice[2]],
             unit: lattice[3],
+            far: (read.field_data.iter())
+                .find(|(n, _)| n == CORE_FAR)
+                .and_then(|(_, values)| match values[..] {
+                    [x, y, z] => Some([x, y, z]),
+                    _ => None,
+                }),
         });
     }
     Ok(mesh)
@@ -590,6 +606,7 @@ mod tests {
                 pyramids: 1,
                 origin: [0.25, -1.5, 3.0],
                 unit: 0.125,
+                far: None,
             }),
         };
         let folder = std::env::temp_dir().join(format!("pmesh-io-volume-{}", std::process::id()));
@@ -612,6 +629,7 @@ mod tests {
                 pyramids: 1,
                 origin: [0.25, -1.5, 3.0],
                 unit: 0.125,
+                far: Some([4.25, 0.5, 5.0]),
             }),
             ..mesh.clone()
         };

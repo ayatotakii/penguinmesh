@@ -621,11 +621,16 @@ enum ProjectAction {
     /// Set the outer box of the volume mesh: with cubes inside, the mesh
     /// ends at a box that the cubes themselves fill, with their faces as
     /// its boundary, in place of a part about the others. The parts lie in
-    /// it, away from its faces, and what is outside them is filled. No
-    /// surface mesh is made on the box. Its largest cubes have the size
-    /// given, and its far corner is where a whole number of them ends.
-    /// The cubes are smaller towards the parts, as the growth of the
-    /// volume mesh lets them.
+    /// it, and what is outside them is filled. A part that was cut at a
+    /// face of the box (`pmesh project cut`), as at a plane of symmetry,
+    /// reaches the box there and stays open: the box closes it, the
+    /// layers of the volume mesh end on the face, and the cubes lie on it
+    /// beside the part. Elsewhere the parts stay away from the faces of
+    /// the box, and a part cut at two faces that meet is not filled yet.
+    /// No surface mesh is made on the box. Its largest cubes have the size
+    /// given, and its far corner is where a whole number of them ends:
+    /// where it is given, if that is one. The cubes are smaller towards
+    /// the parts, as the growth of the volume mesh lets them.
     OuterBox {
         /// Project file to change.
         project: PathBuf,

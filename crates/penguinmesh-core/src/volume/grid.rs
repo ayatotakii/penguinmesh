@@ -76,6 +76,15 @@ pub struct GridCore {
     /// whole numbers.
     pub origin: Vec3,
     pub unit: f64,
+    /// With an outer box, its far corner: the points on its far faces
+    /// have its coordinates (see [`CoreCells::far`]).
+    pub far: Option<Vec3>,
+    /// Where the surface reaches an outer box: the corners, on the faces
+    /// of the box it reaches, of the leaves there that are not kept, each
+    /// with the side of the smallest such leaf at it. The gap comes out on
+    /// the box there, and is divided with those of them that lie in it
+    /// (guide 5.2 step 6).
+    pub gap_points: Vec<(Vec3, f64)>,
 }
 
 /// The octree: which cells there are, and which of them are leaves.
@@ -88,6 +97,8 @@ struct Tree {
     /// Whether the cells of level 0 are an outer box: its faces are then
     /// the outer boundary of the mesh (guide 3.3).
     bounded: bool,
+    /// The far corner of an outer box (see [`OuterBox::far`]).
+    far: Option<Vec3>,
     /// Every cell: `true` for a leaf, `false` for one that is divided.
     nodes: QuickMap<Key, bool>,
 }
@@ -249,6 +260,7 @@ fn octree(
                 side: outer.size,
                 roots: outer.cells(),
                 bounded: true,
+                far: Some(outer.far()),
                 nodes: QuickMap::default(),
             }
         }
@@ -272,6 +284,7 @@ fn octree(
                 side,
                 roots: [1; 3],
                 bounded: false,
+                far: None,
                 nodes: QuickMap::default(),
             }
         }
@@ -353,6 +366,7 @@ fn lattice_of(tree: &Tree) -> Lattice {
         unit: tree.size(finest) / 2.0,
         finest,
         roots: tree.roots,
+        far: tree.far,
     }
 }
 
@@ -426,6 +440,8 @@ struct Lattice {
     finest: u8,
     /// How many cells of level 0 there are along x, y and z.
     roots: [u32; 3],
+    /// The far corner of an outer box: where its far faces are.
+    far: Option<Vec3>,
 }
 
 impl Lattice {
@@ -440,7 +456,10 @@ impl Lattice {
     }
 
     fn at(&self, place: Place) -> Vec3 {
-        [0, 1, 2].map(|k| self.origin[k] + place[k] as f64 * self.unit)
+        [0, 1, 2].map(|k| match self.far {
+            Some(far) if place[k] == self.side(0) * i64::from(self.roots[k]) => far[k],
+            _ => self.origin[k] + place[k] as f64 * self.unit,
+        })
     }
 
     /// Whether points all lie on one face of the box of the cells of
@@ -815,13 +834,115 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
         )));
     }
     let lattice = lattice_of(&tree);
-    let kept = kept_leaves(&tree, surface);
-    core_of(&tree, &lattice, kept, options.joining)
+    let closed = closed_by_box(surface, options.outer_box.as_ref())?;
+    let kept = match &closed {
+        Some(closed) => kept_leaves(&tree, surface, &closed.mesh),
+        None => kept_leaves(&tree, surface, surface),
+    };
+    let reached = closed.map(|closed| closed.faces).unwrap_or_default();
+    core_with_kept(&tree, &lattice, kept, options.joining, &reached).map(|(core, _)| core)
+}
+
+/// A surface that is open in planes across an axis, closed there.
+pub(super) struct ClosedInPlanes {
+    /// The surface, and after its triangles those that close it, between
+    /// its own points.
+    pub mesh: TriMesh,
+    /// The planes it is open in: the axis across each, and its coordinate.
+    pub planes: Vec<(usize, f64)>,
+}
+
+/// Close a surface whose borders each lie in a plane across an axis, as a
+/// cut leaves them (see [`crate::knife`]), with triangles between the
+/// points of the borders: what lies inside an odd number of the borders
+/// in a plane. `None` for a surface without borders.
+pub(super) fn closed_in_planes(surface: &TriMesh) -> Result<Option<ClosedInPlanes>, Error> {
+    let borders = crate::cap::borders(surface);
+    if borders.is_empty() {
+        return Ok(None);
+    }
+    let mut planes: BTreeMap<(usize, u64), Vec<(u32, u32)>> = BTreeMap::new();
+    for border in borders {
+        let Some((axis, at)) = border.plane else {
+            let (low, high) = border.bounds(surface);
+            return Err(Error::InvalidInput(format!(
+                "the surface is not closed: it has a border between {low:?} and {high:?}, \
+                 which does not lie in one plane across an axis (a surface that is cut at \
+                 two planes that meet is not filled yet)"
+            )));
+        };
+        (planes.entry((axis, at.to_bits())).or_default()).extend(border.edges);
+    }
+    let mut mesh = surface.clone();
+    for ((axis, _), edges) in &planes {
+        let (triangles, _) = crate::cap::fill_plane(surface, *axis, edges, &[])?;
+        mesh.triangles.extend(triangles);
+    }
+    let planes = (planes.into_keys())
+        .map(|(axis, at)| (axis, f64::from_bits(at)))
+        .collect();
+    Ok(Some(ClosedInPlanes { mesh, planes }))
+}
+
+/// A surface that is open on faces of an outer box, closed there.
+pub(super) struct ClosedByBox {
+    /// The surface, and after its triangles those that close it, between
+    /// its own points.
+    pub mesh: TriMesh,
+    /// The faces of the box that the surface reaches: the axis across
+    /// each, and whether it is the far one.
+    pub faces: Vec<(usize, bool)>,
+}
+
+/// Guide 4.1: a surface may reach the faces of an outer box and be open
+/// there, as a body is that was cut at a plane of symmetry: the box closes
+/// it. Its borders must each lie in a face of the box. `None` for a
+/// surface without borders.
+pub(super) fn closed_by_box(
+    surface: &TriMesh,
+    outer: Option<&OuterBox>,
+) -> Result<Option<ClosedByBox>, Error> {
+    let Some(closed) = closed_in_planes(surface)? else {
+        return Ok(None);
+    };
+    let mut faces = Vec::new();
+    for &(axis, at) in &closed.planes {
+        let face = outer.and_then(|outer| {
+            if at == outer.min[axis] {
+                Some((axis, false))
+            } else if at == outer.far()[axis] {
+                Some((axis, true))
+            } else {
+                None
+            }
+        });
+        let Some(face) = face else {
+            let name = ["x", "y", "z"][axis];
+            let faces = match outer {
+                Some(outer) => format!(
+                    "the faces of the outer box are at {name} = {} and {}",
+                    outer.min[axis],
+                    outer.far()[axis]
+                ),
+                None => "there is no outer box, which would close it at a face".into(),
+            };
+            return Err(Error::InvalidInput(format!(
+                "the surface is not closed: it is open at {name} = {at}, and {faces}"
+            )));
+        };
+        faces.push(face);
+    }
+    Ok(Some(ClosedByBox {
+        mesh: closed.mesh,
+        faces,
+    }))
 }
 
 /// Guide 5.2 step 3: the leaves to keep, those that are not near the
 /// boundary and lie in the region it encloses.
-fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
+/// `closed` is the surface as it bounds the region: with the faces that
+/// close it where it is open on an outer box.
+fn kept_leaves(tree: &Tree, surface: &TriMesh, closed: &TriMesh) -> BTreeSet<Key> {
     let leaves = tree.leaves();
     // Step 3, 1: the leaves near the boundary.
     let mut near: QuickSet<Key> = QuickSet::default();
@@ -886,7 +1007,7 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
         // In an outer box, what lies outside every surface is filled:
         // the box counts as the outermost surface (guide 5.2 step 3).
         let middle = tree.low(first).map(|x| x + 0.5 * tree.size(first.0));
-        if crossings(middle, surface) % 2 == usize::from(!tree.bounded) {
+        if crossings(middle, closed) % 2 == usize::from(!tree.bounded) {
             kept.extend(group);
         }
     }
@@ -896,21 +1017,25 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh) -> BTreeSet<Key> {
 /// Guide 5.2 steps 4 and 5: the cells of the leaves in `kept`, less those
 /// that are taken out so that the pyramids on the outer squares fit and
 /// the outer faces are a closed manifold, with those pyramids.
+#[cfg(test)]
 fn core_of(
     tree: &Tree,
     lattice: &Lattice,
     kept: BTreeSet<Key>,
     joining: Joining,
 ) -> Result<GridCore, Error> {
-    core_with_kept(tree, lattice, kept, joining).map(|(core, _)| core)
+    core_with_kept(tree, lattice, kept, joining, &[]).map(|(core, _)| core)
 }
 
-/// As [`core_of`], with the leaves that are kept in the end.
+/// As [`core_of`], with the leaves that are kept in the end. `reached`
+/// are the faces of an outer box that the surface reaches (see
+/// [`closed_by_box`]): the cubes need not cover them.
 fn core_with_kept(
     tree: &Tree,
     lattice: &Lattice,
     mut kept: BTreeSet<Key>,
     joining: Joining,
+    reached: &[(usize, bool)],
 ) -> Result<(GridCore, BTreeSet<Key>), Error> {
     let (cells, outer, on_box) = loop {
         let cells = cells_of(lattice, &kept, joining)?;
@@ -1048,13 +1173,46 @@ fn core_with_kept(
     // Step 5, on S_D: the faces on an outer box cover all of it, which
     // they do when every leaf with a face on the box is kept. The other
     // open faces are then a closed surface apart from the box.
+    let mut gap_points: BTreeMap<Place, i64> = BTreeMap::new();
     if tree.bounded {
         for leaf in tree.leaves() {
             let (low, side) = (lattice.low(leaf), lattice.side(leaf.0));
-            let on_box = (0..3).any(|k| {
-                low[k] == 0 || low[k] + side == lattice.side(0) * i64::from(tree.roots[k])
+            if !kept.contains(&leaf) {
+                for &(k, far) in reached {
+                    let at = if far { low[k] + side } else { low[k] };
+                    let end = if far {
+                        lattice.side(0) * i64::from(tree.roots[k])
+                    } else {
+                        0
+                    };
+                    if at != end {
+                        continue;
+                    }
+                    let (u, v) = ((k + 1) % 3, (k + 2) % 3);
+                    for (du, dv) in [(0, 0), (side, 0), (0, side), (side, side)] {
+                        let mut place = low;
+                        place[k] = at;
+                        place[u] += du;
+                        place[v] += dv;
+                        let least = gap_points.entry(place).or_insert(side);
+                        *least = (*least).min(side);
+                    }
+                }
+            }
+            // The faces of the box it has a face on.
+            let mut on = (0..3).flat_map(|k| {
+                let far = low[k] + side == lattice.side(0) * i64::from(tree.roots[k]);
+                [
+                    (low[k] == 0).then_some((k, false)),
+                    far.then_some((k, true)),
+                ]
             });
-            if on_box && !kept.contains(&leaf) {
+            let mut on = on.by_ref().flatten().peekable();
+            let on_box = on.peek().is_some();
+            // Where the surface reaches the box, the gap comes out on it
+            // (step 6).
+            let open = on.any(|face| reached.contains(&face));
+            if on_box && !open && !kept.contains(&leaf) {
                 return Err(Error::Failed(format!(
                     "the cubes do not reach the outer box at {:?}: a surface is too close to \
                      the box there, or outside it",
@@ -1084,8 +1242,12 @@ fn core_with_kept(
             .collect(),
         origin: lattice.origin,
         unit: lattice.unit,
+        far: lattice.far,
         joining,
         outer_faces: boundary.into_iter().map(|(_, corners)| corners).collect(),
+        gap_points: (gap_points.into_iter())
+            .map(|(place, side)| (lattice.at(place), side as f64 * lattice.unit))
+            .collect(),
         ..GridCore::default()
     };
     for cell in &cells.cells {
@@ -1164,9 +1326,13 @@ pub(super) fn measure_core(mesh: &VolumeMesh) -> Option<CoreMeasures> {
     // the lattice reckons its points, it must give the same numbers.
     let place = |v: u32| -> Option<Place> {
         let p = at(v);
-        let place = [0, 1, 2].map(|k| ((p[k] - core.origin[k]) / core.unit).round() as i64);
+        let of = |x: f64, k: usize| ((x - core.origin[k]) / core.unit).round() as i64;
+        let place = [0, 1, 2].map(|k| of(p[k], k));
         (0..3)
-            .all(|k| core.origin[k] + place[k] as f64 * core.unit == p[k])
+            .all(|k| {
+                core.origin[k] + place[k] as f64 * core.unit == p[k]
+                    || (core.far).is_some_and(|far| p[k] == far[k] && place[k] == of(far[k], k))
+            })
             .then_some(place)
     };
     let middle = |corners: &[u32]| {
@@ -1353,6 +1519,107 @@ fn gcd(a: i128, b: i128) -> i128 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// The edges of the borders of `mesh`, by the face of the outer box they
+/// lie in: the axis across it, and the edges, each the other way round
+/// than its triangle goes. Fails for a border that lies in no face of the
+/// box.
+#[allow(clippy::type_complexity)]
+fn borders_on_box(
+    mesh: &TriMesh,
+    outer: Option<&OuterBox>,
+) -> Result<Vec<(usize, Vec<(u32, u32)>)>, Error> {
+    let mut faces: BTreeMap<(usize, bool), Vec<(u32, u32)>> = BTreeMap::new();
+    for border in crate::cap::borders(mesh) {
+        let face = (border.plane).zip(outer).and_then(|((axis, at), outer)| {
+            if at == outer.min[axis] {
+                Some((axis, false))
+            } else if at == outer.far()[axis] {
+                Some((axis, true))
+            } else {
+                None
+            }
+        });
+        let Some(face) = face else {
+            let (low, high) = border.bounds(mesh);
+            return Err(Error::Failed(format!(
+                "the gap between the surface and the cubes comes out on more than one face \
+                 of the outer box, between {low:?} and {high:?}: a surface that reaches two \
+                 faces of the box at their edge is not filled yet"
+            )));
+        };
+        faces.entry(face).or_default().extend(border.edges);
+    }
+    Ok((faces.into_iter())
+        .map(|((axis, _), edges)| (axis, edges))
+        .collect())
+}
+
+/// `c_b` (guide 5.4): how far a point that is added where the gap comes
+/// out on an outer box stays from the border of the surface there, in
+/// sides of the leaf it is a corner of.
+const GAP_POINT_CLEAR: f64 = 0.6;
+
+/// Guide 5.2 step 6, where the gap comes out on a face of an outer box
+/// across `axis`: of `candidates` (see [`GridCore::gap_points`]), those in
+/// the plane of `edges`, the borders there, that lie in `triangles`, which
+/// fill what is between the borders, and away from the borders: from
+/// those of the surface, whose points come before `first`, by
+/// [`GAP_POINT_CLEAR`] sides, and off those of the core.
+fn gap_points_in(
+    mesh: &TriMesh,
+    first: u32,
+    axis: usize,
+    edges: &[(u32, u32)],
+    triangles: &[[u32; 3]],
+    candidates: &[(Vec3, f64)],
+) -> Vec<Vec3> {
+    use robust::{Coord, orient2d};
+    let Some(&(start, _)) = edges.first() else {
+        return Vec::new();
+    };
+    let at = mesh.points[start as usize][axis];
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let flat = |p: Vec3| Coord { x: p[u], y: p[v] };
+    let of = |n: u32| flat(mesh.points[n as usize]);
+    // The squared distance from a point to a segment.
+    let apart = |p: Coord<f64>, a: Coord<f64>, b: Coord<f64>| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length = dx * dx + dy * dy;
+        let t = if length > 0.0 {
+            (((p.x - a.x) * dx + (p.y - a.y) * dy) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p.x - a.x - t * dx).powi(2) + (p.y - a.y - t * dy).powi(2)
+    };
+    (candidates.iter())
+        .filter(|(p, _)| p[axis] == at)
+        .filter(|&&(p, side)| {
+            let p = flat(p);
+            let clear = edges.iter().all(|&(a, b)| {
+                // Off a border of the core, a candidate is half a side
+                // from it at least (step 6): a quarter tells those on it
+                // from the others.
+                let least = if a < first {
+                    GAP_POINT_CLEAR * side
+                } else {
+                    0.25 * side
+                };
+                apart(p, of(a), of(b)) >= least * least
+            });
+            clear
+                && triangles.iter().any(|t| {
+                    let [a, b, c] = t.map(of);
+                    let turn = orient2d(a, b, c);
+                    [(a, b), (b, c), (c, a)]
+                        .iter()
+                        .all(|&(x, y)| orient2d(x, y, p) * turn >= 0.0)
+                })
+        })
+        .map(|&(p, _)| p)
+        .collect()
+}
+
 /// Guide 5.2 step 6: fill the rest of the region, between `surface` and
 /// the outer faces of `core`. The result is as that of
 /// [`fill_with_grid_watched`].
@@ -1381,6 +1648,29 @@ fn fill_around(
         });
         both.triangles.push(corners);
     }
+    // Where the surface reaches an outer box, the gap comes out on the
+    // faces of the box: between the border of the surface and that of the
+    // faces of the core there, triangles close what bounds the rest.
+    // The points of the core among those of `both` end here: what follows
+    // are points of the rest.
+    let known = both.points.len() as u32;
+    for (axis, edges) in borders_on_box(&both, options.outer_box.as_ref())? {
+        // Between the points of the borders alone first: this tells what
+        // is filled. Then with the corners of the leaves left out there
+        // that lie in it, away from the borders, so that the triangles
+        // are of the size of the cubes beside them.
+        let (triangles, _) = crate::cap::fill_plane(&both, axis, &edges, &[])?;
+        let more = gap_points_in(&both, first, axis, &edges, &triangles, &core.gap_points);
+        if more.is_empty() {
+            both.triangles.extend(triangles);
+            continue;
+        }
+        let start = both.points.len() as u32;
+        both.points.extend_from_slice(&more);
+        let more: Vec<u32> = (start..both.points.len() as u32).collect();
+        let (triangles, _) = crate::cap::fill_plane(&both, axis, &edges, &more)?;
+        both.triangles.extend(triangles);
+    }
     // An outer box without a surface in it is all cubes: nothing is left
     // to fill.
     let inner = if both.triangles.is_empty() {
@@ -1399,7 +1689,6 @@ fn fill_around(
         fill_with_quads_watched(&both, quads, options, watch)?
     };
     let core_points = core.points.len() as u32;
-    let known = first + global.len() as u32;
     let place = |v: u32| {
         if v < first {
             v
@@ -1433,6 +1722,7 @@ fn fill_around(
             joining: core.joining,
             origin: core.origin,
             unit: core.unit,
+            far: core.far,
         }),
     })
 }
@@ -1631,6 +1921,7 @@ mod tests {
                 pyramids: core.pyramids.len(),
                 origin: core.origin,
                 unit: core.unit,
+                far: core.far,
             }),
         }
     }
@@ -1847,6 +2138,7 @@ mod tests {
             side: 4.0,
             roots: [1; 3],
             bounded: false,
+            far: None,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
@@ -1856,6 +2148,7 @@ mod tests {
         let lattice = Lattice {
             origin: [0.0; 3],
             unit: 0.5,
+            far: None,
             finest: 2,
             roots: [1; 3],
         };
@@ -1954,6 +2247,7 @@ mod tests {
                 side: 4.0,
                 roots: [1; 3],
                 bounded: false,
+                far: None,
                 nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
             };
             tree.divide((0, 0, 0, 0));
@@ -1961,6 +2255,7 @@ mod tests {
             let lattice = Lattice {
                 origin: [0.0; 3],
                 unit: 0.5,
+                far: None,
                 finest: 2,
                 roots: [1; 3],
             };
@@ -2040,7 +2335,7 @@ mod tests {
         let lattice = lattice_of(tree);
         assert!(balanced(tree, &lattice, joining));
         let all: BTreeSet<Key> = tree.leaves().into_iter().collect();
-        let (core, kept) = core_with_kept(tree, &lattice, all.clone(), joining).unwrap();
+        let (core, kept) = core_with_kept(tree, &lattice, all.clone(), joining, &[]).unwrap();
         assert_eq!(kept, all, "leaves were taken out");
         assert_core_sound(&core);
         assert_eq!(core.cubes.len(), staying_cubes(&lattice, &all, joining));
@@ -2142,8 +2437,14 @@ mod tests {
         // fine leaves all stay cubes.
         let lattice = lattice_of(&tree);
         let all: BTreeSet<Key> = tree.leaves().into_iter().collect();
-        let (core, left) =
-            core_with_kept(&tree, &lattice, all.clone(), Joining::TransitionPatterns).unwrap();
+        let (core, left) = core_with_kept(
+            &tree,
+            &lattice,
+            all.clone(),
+            Joining::TransitionPatterns,
+            &[],
+        )
+        .unwrap();
         let out: BTreeSet<Key> = all.difference(&left).copied().collect();
         let between: BTreeSet<Key> = (0..4).flat_map(|k| [(2, 1, 0, k), (2, 1, 1, k)]).collect();
         assert_eq!(out, between);
@@ -2165,6 +2466,7 @@ mod tests {
                 side: 8.0,
                 roots: [1; 3],
                 bounded: false,
+                far: None,
                 nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
             };
             for level in 0..4 {
@@ -2212,7 +2514,7 @@ mod tests {
                     !(low[0] >= two && low[1] >= two)
                 })
                 .collect();
-            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining).unwrap();
+            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining, &[]).unwrap();
             assert_eq!(left, kept);
             assert_core_sound(&core);
             // Triangles of leaves between two levels are outer faces.
@@ -2253,7 +2555,7 @@ mod tests {
             let (tree, lattice) = four_cubed();
             let groove = |i, j, k| i < 3 && j < 3 && k < 3 && (i, j) != (1, 2);
             let kept = leaves(groove);
-            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining).unwrap();
+            let (core, left) = core_with_kept(&tree, &lattice, kept.clone(), joining, &[]).unwrap();
             assert_eq!(left, kept);
             assert_core_sound(&core);
             for k in 0..3 {
@@ -2278,6 +2580,7 @@ mod tests {
             side: 4.0,
             roots: [1; 3],
             bounded: false,
+            far: None,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         tree.divide((0, 0, 0, 0));
@@ -2288,8 +2591,14 @@ mod tests {
         for fine in 1..=4 {
             let mut kept = BTreeSet::from([coarse]);
             kept.extend(&across[..fine]);
-            let (core, left) =
-                core_with_kept(&tree, &lattice, kept.clone(), Joining::TransitionPatterns).unwrap();
+            let (core, left) = core_with_kept(
+                &tree,
+                &lattice,
+                kept.clone(),
+                Joining::TransitionPatterns,
+                &[],
+            )
+            .unwrap();
             assert_eq!(left, kept, "{fine} fine leaves");
             assert_core_sound(&core);
             assert_eq!(core.cubes.len(), fine);
@@ -2320,8 +2629,14 @@ mod tests {
         let mut kept = BTreeSet::from([between, (2, 0, 0, 0), (2, 2, 0, 0)]);
         kept.extend(Tree::children((2, 0, 1, 0)));
         kept.extend(Tree::children((2, 2, 1, 0)));
-        let (core, left) =
-            core_with_kept(&tree, &lattice, kept.clone(), Joining::TransitionPatterns).unwrap();
+        let (core, left) = core_with_kept(
+            &tree,
+            &lattice,
+            kept.clone(),
+            Joining::TransitionPatterns,
+            &[],
+        )
+        .unwrap();
         let mut without = kept.clone();
         without.remove(&between);
         assert_eq!(left, without);
@@ -2330,7 +2645,7 @@ mod tests {
         // With points on the faces, the face is quarter squares and
         // triangles, and the leaf stays.
         let (core, left) =
-            core_with_kept(&tree, &lattice, kept.clone(), Joining::FacePoints).unwrap();
+            core_with_kept(&tree, &lattice, kept.clone(), Joining::FacePoints, &[]).unwrap();
         assert_eq!(left, kept);
         assert_core_sound(&core);
     }
@@ -2340,6 +2655,17 @@ mod tests {
     /// and cover it; no cell is turned inside out; and the cells fill the
     /// box less what the surface encloses.
     fn assert_fills_box(mesh: &VolumeMesh, surface: &TriMesh, outer: &OuterBox) {
+        assert_reaches_box(mesh, surface, surface, outer);
+    }
+
+    /// As [`assert_fills_box`], for a surface that reaches the box and is
+    /// open there: `closed` is the surface with the faces that close it.
+    fn assert_reaches_box(
+        mesh: &VolumeMesh,
+        surface: &TriMesh,
+        closed: &TriMesh,
+        outer: &OuterBox,
+    ) {
         let at = |v: u32| mesh.points[v as usize];
         let far = outer.far();
         let mut faces: BTreeMap<Vec<u32>, Vec<Vec<u32>>> = BTreeMap::new();
@@ -2407,12 +2733,30 @@ mod tests {
             "triangles of the surface that are no face"
         );
         let side = [0, 1, 2].map(|k| far[k] - outer.min[k]);
-        let whole = 2.0 * (side[0] * side[1] + side[1] * side[2] + side[2] * side[0]);
+        // The faces that close the surface lie on the box and are no part
+        // of the boundary.
+        let closing: f64 = closed.triangles[surface.triangles.len()..]
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| closed.points[v as usize]);
+                let (u, v) = (
+                    [0, 1, 2].map(|k| b[k] - a[k]),
+                    [0, 1, 2].map(|k| c[k] - a[k]),
+                );
+                let cross = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                0.5 * cross.iter().map(|x| x * x).sum::<f64>().sqrt()
+            })
+            .sum();
+        let whole = 2.0 * (side[0] * side[1] + side[1] * side[2] + side[2] * side[0]) - closing;
         assert!(
             (covered - whole).abs() < 1e-9 * whole,
             "{covered} of {whole}"
         );
-        let filled = side[0] * side[1] * side[2] - enclosed(surface);
+        let filled = side[0] * side[1] * side[2] - enclosed(closed);
         assert!((volume - filled).abs() < 1e-9 * filled, "{volume} {filled}");
     }
 
@@ -2574,6 +2918,7 @@ mod tests {
             side: 1.0,
             roots: [1; 3],
             bounded: false,
+            far: None,
             nodes: QuickMap::from_iter([((0, 0, 0, 0), true)]),
         };
         for _ in 0..first {
@@ -2606,7 +2951,7 @@ mod tests {
                 let radius = 0.3 + 0.12 * random.fraction();
                 let surface = sphere_surface(center, radius, 3).unwrap();
                 let lattice = lattice_of(&tree);
-                let kept = kept_leaves(&tree, &surface);
+                let kept = kept_leaves(&tree, &surface, &surface);
                 let levels: BTreeSet<u8> = kept.iter().map(|leaf| leaf.0).collect();
                 if levels.len() > 1 {
                     mixed += 1;
@@ -2651,7 +2996,7 @@ mod tests {
                 let kept: BTreeSet<Key> = (tree.leaves().into_iter())
                     .filter(|_| random.below(10) < 7)
                     .collect();
-                let (core, left) = core_with_kept(&tree, &lattice, kept, joining).unwrap();
+                let (core, left) = core_with_kept(&tree, &lattice, kept, joining, &[]).unwrap();
                 if core.surface.is_empty() {
                     continue;
                 }
@@ -2682,5 +3027,100 @@ mod tests {
             }
             assert!(checked > 6, "{checked}");
         }
+    }
+    // Guide 5.5 (required): a ball cut at a face of the outer box, open
+    // there. The box closes it, the cubes lie on that face away from the
+    // ball, and the gap comes out on it as triangles (G1, G3, G13).
+    #[test]
+    fn a_surface_cut_at_a_face_of_the_outer_box_is_filled() {
+        use crate::knife::{Cut, cut};
+        let ball = sphere_surface([0.1, 0.0, -0.1], 0.5, 3).unwrap();
+        for (axis, keep_above) in [(1, true), (0, false), (2, true)] {
+            let at = 0.0;
+            let half = cut(
+                &ball,
+                &Cut {
+                    axis,
+                    at,
+                    keep_above,
+                    within: 0.0,
+                },
+            )
+            .mesh;
+            assert!(!crate::cap::borders(&half).is_empty());
+            let mut outer = OuterBox {
+                min: [-2.0; 3],
+                max: [2.0; 3],
+                size: 0.5,
+            };
+            if keep_above {
+                outer.min[axis] = at;
+            } else {
+                outer.max[axis] = at;
+            }
+            for joining in Joining::ALL {
+                let options = VolumeOptions {
+                    cubes: true,
+                    joining,
+                    outer_box: Some(outer),
+                    ..VolumeOptions::default()
+                };
+                let mesh =
+                    fill_with_grid_watched(&half, &Quads::default(), &options, &mut |_| true)
+                        .unwrap();
+                assert!(mesh.core.unwrap().cubes > 0 && !mesh.tets.is_empty());
+                let closed = closed_by_box(&half, Some(&outer)).unwrap().unwrap();
+                assert_eq!(closed.faces, vec![(axis, !keep_above)]);
+                assert_reaches_box(&mesh, &half, &closed.mesh, &outer);
+            }
+        }
+        // A far face whose coordinate the sum of the cubes gives only
+        // with rounding is where the box is given to end.
+        let outer = OuterBox {
+            min: [-2.0, -2.3, -2.0],
+            max: [2.0, 0.1, 2.0],
+            size: 0.3,
+        };
+        assert_ne!(-2.3 + 8.0 * 0.3, 0.1);
+        assert_eq!(outer.far()[1], 0.1);
+        let half = cut(
+            &ball,
+            &Cut {
+                axis: 1,
+                at: 0.1,
+                keep_above: false,
+                within: 0.0,
+            },
+        )
+        .mesh;
+        let options = VolumeOptions {
+            cubes: true,
+            outer_box: Some(outer),
+            ..VolumeOptions::default()
+        };
+        let mesh =
+            fill_with_grid_watched(&half, &Quads::default(), &options, &mut |_| true).unwrap();
+        let closed = closed_by_box(&half, Some(&outer)).unwrap().unwrap();
+        assert_reaches_box(&mesh, &half, &closed.mesh, &outer);
+        assert!(measure_core(&mesh).unwrap().not_on_lattice.is_empty());
+        // Without a box, and with a box whose face is elsewhere, the
+        // surface is open.
+        let half = cut(
+            &ball,
+            &Cut {
+                axis: 1,
+                at: 0.0,
+                keep_above: true,
+                within: 0.0,
+            },
+        )
+        .mesh;
+        let outer = OuterBox {
+            min: [-2.0; 3],
+            max: [2.0; 3],
+            size: 0.5,
+        };
+        assert!(closed_by_box(&half, None).is_err());
+        assert!(closed_by_box(&half, Some(&outer)).is_err());
     }
 }

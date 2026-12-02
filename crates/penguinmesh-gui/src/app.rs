@@ -6118,8 +6118,9 @@ fn outer_box_ui(ui: &mut egui::Ui, document: &mut Document) -> Result<(), String
             .on_hover_text(
                 "End the mesh at a box that the cubes fill, with their faces as its \
                  boundary: no part is needed about the others, and no surface mesh is made \
-                 on the box. The parts lie in it, away from its faces, and what is outside \
-                 them is filled. The view draws the box.",
+                 on the box. The parts lie in it, and what is outside them is filled. A \
+                 part cut at a face of the box, as at a plane of symmetry, stays open \
+                 there: the box closes it. The view draws the box.",
             )
             .on_disabled_hover_text("An outer box is made of cubes: with Cubes inside.");
     });

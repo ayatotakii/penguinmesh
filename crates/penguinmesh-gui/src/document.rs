@@ -5914,6 +5914,43 @@ mod tests {
         assert_eq!(line.parse::<Action>().unwrap().to_string(), line);
     }
 
+    // A part that is cut at a face of the outer box and left open there
+    // is filled: the box closes it (hierarchical grid 4.1).
+    #[test]
+    fn a_part_cut_at_a_face_of_the_outer_box_is_filled() {
+        let mut doc = sample();
+        let plane = Cut {
+            axis: 0,
+            at: 0.5,
+            keep_above: true,
+            within: 0.0,
+        };
+        doc.cut(plane).unwrap();
+        doc.set_segment_size(0.25);
+        doc.end_drag();
+        doc.surface_max_size = 0.25;
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        doc.volume_cubes = true;
+        let outer = OuterBox {
+            min: [0.5, -2.0, -2.0],
+            max: [4.5, 3.0, 4.0],
+            size: 0.5,
+        };
+        doc.set_outer_box(Some(outer)).unwrap();
+        doc.volume_improve_rounds = 2;
+        doc.start_volume().unwrap();
+        wait_for_volume(&mut doc).unwrap();
+        let check = &doc.volume.as_ref().unwrap().check;
+        assert!(check.required_hold(), "{check:?}");
+        doc.start_improve().unwrap();
+        wait_for_volume(&mut doc).unwrap();
+        let check = &doc.volume.as_ref().unwrap().check;
+        assert!(check.required_hold(), "{check:?}");
+    }
+
     // A volume mesh stayed up to date when the settings of the filling or
     // of the surface mesh changed, though it would be made otherwise from
     // them. It is out of date while they differ from those it was made

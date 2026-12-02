@@ -1530,6 +1530,42 @@ fn a_volume_mesh_can_have_cubes_inside() {
     assert!(refused.contains("do not reach the outer box"), "{refused}");
     ok(&["project", "outer-box", "p.pmesh.json", "--none"], &dir);
     assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
+    // Half of the ball, cut at a face of the outer box and left open
+    // there: the box closes it, and what is outside the half ball is
+    // filled up to the face.
+    ok(
+        &[
+            "project",
+            "cut",
+            "p.pmesh.json",
+            "--axis",
+            "y",
+            "--at",
+            "0",
+            "--keep",
+            "above",
+        ],
+        &dir,
+    );
+    ok(
+        &[
+            "project",
+            "outer-box",
+            "p.pmesh.json",
+            "--min=-3,0,-3",
+            "--max",
+            "3,3,3",
+            "--size",
+            "0.5",
+        ],
+        &dir,
+    );
+    let half = report(&["volume", "p.pmesh.json", "--cubes", "--json"]);
+    let uncovered = half["cubes"]["box_uncovered"].as_f64().unwrap();
+    assert!(uncovered.abs() < 1e-12, "{half}");
+    assert_eq!(half["cubes"]["angles_outside"], 0);
+    let volume = half["volume"].as_f64().unwrap();
+    assert!((volume - outside / 2.0).abs() < 0.01, "{volume} {outside}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

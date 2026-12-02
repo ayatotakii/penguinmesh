@@ -129,7 +129,7 @@ pub fn fill(mesh: &TriMesh, borders: &[&Border]) -> Result<Filled, Error> {
             .iter()
             .flat_map(|border| border.edges.iter().copied())
             .collect();
-        let (triangles, against) = fill_plane(mesh, axis, &edges)?;
+        let (triangles, against) = fill_plane(mesh, axis, &edges, &[])?;
         filled.against.extend(against);
         for triangle in triangles {
             filled.mesh.triangles.push(triangle.map(|v| {
@@ -146,16 +146,20 @@ pub fn fill(mesh: &TriMesh, borders: &[&Border]) -> Result<Filled, Error> {
 /// The triangles that fill what lies inside an odd number of the closed
 /// lines that `edges` make, edges of `mesh` in one plane across `axis`, and
 /// the edges that they go round the other way than given. They go round
-/// the outermost lines as given.
+/// the outermost lines as given. `more` are points of `mesh` in the plane,
+/// on none of the lines, that the triangles are to have as corners too
+/// where they lie in what is filled.
 #[allow(clippy::type_complexity)]
-fn fill_plane(
+pub(crate) fn fill_plane(
     mesh: &TriMesh,
     axis: usize,
     edges: &[(u32, u32)],
+    more: &[u32],
 ) -> Result<(Vec<[u32; 3]>, Vec<(u32, u32)>), Error> {
     // The points of the edges, and where they lie in the plane: seen from
     // the side the axis points to, with the other two axes in their order.
     let mut global: Vec<u32> = edges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    global.extend_from_slice(more);
     global.sort_unstable();
     global.dedup();
     let local = |v: u32| global.binary_search(&v).expect("a point of the edges") as u32;
