@@ -411,6 +411,9 @@ pub struct Document {
     /// Whether the volume layers were made, or are being made, into what
     /// lies outside the parts: with cubes in an outer box.
     layers_outside: bool,
+    /// The outer box that was taken away last: one that is asked for
+    /// again starts as it.
+    outer_box_before: Option<OuterBox>,
     /// The surface mesh, whole, with the volume layers on it,
     /// which are cut open as the volume mesh is: what the Volume step
     /// shows before the rest is filled.
@@ -626,6 +629,7 @@ impl Document {
             layers_problem: None,
             layers_job: None,
             layers_outside: false,
+            outer_box_before: None,
             cut_surface: None,
             layer_cells: None,
             layer_pictures: None,
@@ -1087,7 +1091,7 @@ impl Document {
     /// without a step of its own.
     pub fn keep_layers_side(&mut self) {
         if self.layers_outside != self.fills_outside()
-            && (self.layers.is_some() || self.layers_job.is_some())
+            && (self.layers.is_some() || self.layers_job.is_some() || self.layers_problem.is_some())
         {
             self.refresh_layers();
         }
@@ -4196,15 +4200,22 @@ impl Document {
             outer.check().map_err(|e| e.to_string())?;
         }
         self.log_setting("outer box", &Action::SetOuterBox(outer));
+        if let (None, Some(before)) = (outer, self.outer_box()) {
+            self.outer_box_before = Some(before);
+        }
         let dragged = (outer.is_some() && self.outer_box().is_some()).then_some(Setting::OuterBox);
         self.change(dragged, |state| state.project.volume_outer_box = outer);
         Ok(())
     }
 
-    /// The outer box a new one starts as: about the parts, as far from
-    /// them on every side as they are large, with largest cubes of a
-    /// sixth of its longest side.
+    /// The outer box a new one starts as: the one that was taken away
+    /// last, if there was one; else about the parts, as far from them on
+    /// every side as they are large, with largest cubes of a sixth of its
+    /// longest side.
     pub fn default_outer_box(&self) -> OuterBox {
+        if let Some(before) = self.outer_box_before {
+            return before;
+        }
         let (min, max) = (self.mesh().bounding_box())
             .map_or(([-0.5; 3], [0.5; 3]), |bounds| (bounds.min, bounds.max));
         let extent = (0..3)
@@ -5949,6 +5960,70 @@ mod tests {
         wait_for_volume(&mut doc).unwrap();
         let check = &doc.volume.as_ref().unwrap().check;
         assert!(check.required_hold(), "{check:?}");
+    }
+
+    // The warning that the layers cannot be made stayed when Cubes inside
+    // or the outer box was switched off and on again on a part cut at a
+    // face of the box, and the box came back as a new one, about the
+    // parts, which the cut is no face of. Layers that failed are made
+    // again when the side they grow to is the one before, and the box
+    // comes back as it was.
+    #[test]
+    fn the_outer_box_of_a_cut_part_comes_back_as_it_was() {
+        fn wait_for_layers(doc: &mut Document) {
+            doc.keep_layers_side();
+            while doc.is_layering() {
+                doc.poll_layers();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let mut doc = sample();
+        let plane = Cut {
+            axis: 0,
+            at: 0.5,
+            keep_above: true,
+            within: 0.0,
+        };
+        doc.cut(plane).unwrap();
+        doc.set_segment_size(0.25);
+        doc.end_drag();
+        doc.surface_max_size = 0.25;
+        doc.volume_cubes = true;
+        let outer = OuterBox {
+            min: [0.5, -2.0, -2.0],
+            max: [4.5, 3.0, 4.0],
+            size: 0.5,
+        };
+        doc.set_outer_box(Some(outer)).unwrap();
+        let setting = LayerSetting {
+            first_height: 0.02,
+            growth: 1.5,
+            layers: 3,
+        };
+        let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        doc.set_patch_layers(&all, Some(setting)).unwrap();
+        doc.end_drag();
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        wait_for_layers(&mut doc);
+        assert!(doc.layers.is_some(), "{:?}", doc.layers_problem);
+        // Without cubes the part is open, and with them again it is not.
+        doc.volume_cubes = false;
+        wait_for_layers(&mut doc);
+        assert!(doc.layers.is_none() && doc.layers_problem.is_some());
+        doc.volume_cubes = true;
+        wait_for_layers(&mut doc);
+        assert!(doc.layers.is_some(), "{:?}", doc.layers_problem);
+        // So without the box, and with it again.
+        doc.set_outer_box(None).unwrap();
+        wait_for_layers(&mut doc);
+        assert!(doc.layers.is_none() && doc.layers_problem.is_some());
+        doc.set_outer_box(Some(doc.default_outer_box())).unwrap();
+        assert_eq!(doc.outer_box(), Some(outer));
+        wait_for_layers(&mut doc);
+        assert!(doc.layers.is_some(), "{:?}", doc.layers_problem);
     }
 
     // A volume mesh stayed up to date when the settings of the filling or
