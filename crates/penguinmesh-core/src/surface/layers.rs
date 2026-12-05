@@ -329,7 +329,7 @@ impl<'a> Shape<'a> {
     /// on that side, each as long as twice its area, with the first of
     /// them. The side is walked from `u` through `v` to `w`, with the
     /// patch on its left: the triangles are those from the one on the edge
-    /// from `u` to `v` round to the one on the edge from `v` to `w`. Where
+    /// from `u` to `v` around to the one on the edge from `v` to `w`. Where
     /// the patch lies on both sides of a ridge, the other side's triangles
     /// are not counted.
     fn normal_between(&self, u: u32, v: u32, w: u32) -> (Vec3, u32) {
@@ -1432,7 +1432,7 @@ struct State {
     blocks: BTreeMap<(usize, usize), (usize, usize)>,
 }
 
-/// A face of the layers: a quadrilateral or a triangle, going round as the
+/// A face of the layers: a quadrilateral or a triangle, going around as the
 /// surface does, with the curves of every edge (for the blame of layers
 /// 6.5).
 #[derive(Debug, Clone)]
@@ -1740,7 +1740,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            // The loop goes round: the curves before its first break belong
+            // The loop goes around: the curves before its first break belong
             // to the run that reaches its end, and go after it.
             if broke {
                 let first = items.iter().take_while(|item| item.run == initial).count();
@@ -4241,7 +4241,7 @@ mod more_tests {
 
     // Layers 6.9 (required): layers as thick as a curved patch is round
     // follow it. They grow from a straight edge of a quarter of a cylinder of
-    // radius 1 round it, to 0.83; their ends lie on the arcs at the bottom
+    // radius 1 around it, to 0.83; their ends lie on the arcs at the bottom
     // and the top.
     #[test]
     fn thick_layers_follow_a_curved_patch() {
@@ -4254,9 +4254,9 @@ mod more_tests {
         assert!(check.required_hold(), "{check:#?}");
         let side = &check.layers.unwrap().sides[0];
         assert_eq!((side.least, side.most), (8, 8), "{side:?}");
-        // Every point of the layers is about s_k round the cylinder from the
+        // Every point of the layers is about s_k around the cylinder from the
         // edge. A step h in the plane of a triangle comes to about h - h^3/3
-        // round it (h < 0.18 here), so 0.02 is ample for the eight; going
+        // around it (h < 0.18 here), so 0.02 is ample for the eight; going
         // straight on from the edge would fall 0.13 short at the last.
         let s = layers.distances();
         for &q in &result.layers.quads {
@@ -4490,7 +4490,7 @@ mod grid_tests {
         assert_eq!(result.mesh.triangles.len(), 2 * result.quads.corners.len());
         let quads = check.quads.as_ref().unwrap();
         assert!(quads.min_scaled_jacobian > 0.95, "{quads:?}");
-        // As in thick_layers_follow_a_curved_patch: about s_k round the
+        // As in thick_layers_follow_a_curved_patch: about s_k around the
         // cylinder from the edge.
         let s = layers.distances();
         assert!(!result.layers.quads.is_empty());
@@ -4898,7 +4898,7 @@ mod tilt_tests {
     }
 
     // Layers 6.9 (required): two sides with layers at a right angle, set
-    // not to end along each other, go round the corner along the line
+    // not to end along each other, go around the corner along the line
     // that halves it, without a block.
     #[test]
     fn layers_at_a_right_angle_set_not_along_go_round_it() {
@@ -5250,7 +5250,7 @@ mod tilt_tests {
     }
 
     /// The distance of `p` from the ellipse of half axes `a` and `b`,
-    /// found on a fine walk round it.
+    /// found on a fine walk around it.
     fn from_ellipse(p: Vec3, a: f64, b: f64) -> f64 {
         (0..20_000)
             .map(|i| {

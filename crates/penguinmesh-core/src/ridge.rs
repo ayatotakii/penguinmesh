@@ -2009,7 +2009,7 @@ mod tests {
             none.line_through_edge(&net, &mesh, (0, 1), 45.0, Some(30.0)),
             [0, 1]
         );
-        // Round a tube of 16 sides it closes into a loop.
+        // Around a tube of 16 sides it closes into a loop.
         let (n, rings) = (16u32, 3u32);
         let mut tube = TriMesh::default();
         for j in 0..rings {

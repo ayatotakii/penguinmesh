@@ -521,7 +521,7 @@ mod tests {
         let mut camera = Camera::fit(2.0);
         let middle = 0.5 * SIZE;
         let first = camera.frame();
-        // Down and down again goes over the top and all the way round.
+        // Down and down again goes over the top and all the way around.
         let step = Vec2::new(0.0, 12.0);
         let mut over = 0;
         let mut turned = 0.0;
@@ -564,7 +564,7 @@ mod tests {
         assert!((pixel - middle).length() < 1e-2);
     }
 
-    // A drag round the edge of the view rolls the picture, and not much
+    // A drag around the edge of the view rolls the picture, and not much
     // else: the scene turns with the pointer.
     #[test]
     fn a_drag_round_the_edge_rolls_the_picture() {

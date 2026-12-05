@@ -810,7 +810,7 @@ impl Document {
         let together = only(&|ridge, side| !unfit[ridge][side.index()]);
         // The sides left out, in lots with the same first height and
         // growth: those of a lot fit each other, and are drawn together,
-        // so that layers round a closed line of ridges stay whole. A lot
+        // so that layers around a closed line of ridges stay whole. A lot
         // that cannot be made so is drawn side by side.
         let mut lots: BTreeMap<(u64, u64), Vec<(usize, RidgeSide)>> = BTreeMap::new();
         for ridge in 0..count {
@@ -3536,7 +3536,7 @@ impl Document {
     }
 
     /// The borders of the surface of all parts: the edges with one
-    /// triangle that hang together, as round a hole.
+    /// triangle that hang together, as around a hole.
     pub fn borders(&self) -> &[Border] {
         &self.borders
     }
@@ -4548,7 +4548,7 @@ mod tests {
         assert_eq!(doc.grid_info.ridges[0].segments, 3);
         assert_eq!(doc.grid_info.ridges[1].segments, 7);
         assert_eq!(doc.ridge_rule(0).size, Some(0.3));
-        // Setting a count replaces the size, and the other way round.
+        // Setting a count replaces the size, and the other way around.
         doc.set_ridge_segments(&[0], 12);
         assert_eq!(doc.ridge_rule(0).size, None);
         doc.set_ridge_size(&[0], 0.5);

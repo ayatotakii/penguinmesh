@@ -296,7 +296,7 @@ pub struct SurfaceLayers {
 /// The quadrilaterals of a surface mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Quads {
-    /// The corners, going round as the triangles of the surface do.
+    /// The corners, going around as the triangles of the surface do.
     pub corners: Vec<[u32; 4]>,
     /// The two triangles of the mesh each one is split into, along its
     /// shorter diagonal.
@@ -1450,9 +1450,9 @@ fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32], on_ridge: &[bool]
         // Collapse onto the point before, or else onto the one after: the
         // triangles around `v` can go flat on the way to one of them.
         // Splitting the edge to a blocking point clears the way. Where the
-        // triangles round `v` would turn over or too far on the way to
+        // triangles around `v` would turn over or too far on the way to
         // either, an edge at `v` that is not of the ridge is flipped, which
-        // leaves one triangle less round `v`: the edge whose flip makes
+        // leaves one triangle less around `v`: the edge whose flip makes
         // the better triangles. Failing that, a point next to `v` that lies
         // on no ridge and on no border of a patch is taken away first, by
         // collapsing it onto a point next to it: the nearest to `v` that

@@ -367,7 +367,7 @@ mod tests {
     }
 
     // Cut through, the same drag cuts the faces behind as well: the line
-    // goes all round the cube, and every point of it is seen under the
+    // goes all around the cube, and every point of it is seen under the
     // line that was drawn.
     #[test]
     fn a_drag_cuts_through_the_part_behind_what_is_seen() {
@@ -388,7 +388,7 @@ mod tests {
             let done = done.unwrap().unwrap();
             assert!(done.contains("Cut a line"), "{done}");
             let mesh = document.mesh();
-            // As many points again behind: round the cube, the line crosses
+            // As many points again behind: around the cube, the line crosses
             // an edge or a diagonal of every face it passes.
             assert!(mesh.points.len() - before > seen_only, "{done}");
             for p in &mesh.points[before..] {

@@ -43,7 +43,7 @@ pub fn write_vtk(
 
 /// Write a surface of triangles and quadrilaterals as a legacy VTK
 /// unstructured grid: a face of three points is a triangle cell, one of
-/// four a quadrilateral cell. The points of a face go round it.
+/// four a quadrilateral cell. The points of a face go around it.
 pub fn write_vtk_faces(
     mut w: impl Write,
     points: &[Vec3],
@@ -200,7 +200,7 @@ pub fn write_vtk_cells_with_field(
     }
     // VTK counts the corners of a tetrahedron, those of the base of a
     // pyramid, and those of the two faces of a hexahedron the other way
-    // round. A prism it counts as the volume mesh does.
+    // around. A prism it counts as the volume mesh does.
     let mut rows: Vec<Vec<u32>> = Vec::with_capacity(count);
     rows.extend(cells.tets.iter().map(|&[a, b, c, d]| vec![b, a, c, d]));
     rows.extend(
@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(read.mesh.points.len(), 5);
         assert!(read.quads.corners.is_empty());
         assert!((enclosed(&read.mesh) - (1.0 / 6.0 + 1.0 / 3.0)).abs() < 1e-12);
-        // The same with every cell going round the other way.
+        // The same with every cell going around the other way.
         let turned: &[(i32, &[u32])] = &[(10, &[1, 0, 2, 3]), (10, &[2, 1, 3, 4])];
         let read = read_vtk(&grid(&points, turned, "")).unwrap();
         assert!((enclosed(&read.mesh) - (1.0 / 6.0 + 1.0 / 3.0)).abs() < 1e-12);
@@ -808,7 +808,7 @@ mod tests {
         assert!(text.contains("CELL_TYPES 2\n10\n14\n"), "{text}");
         assert!(text.contains("CELL_DATA 2\n"), "{text}");
         // In VTK the fourth point of a tetrahedron, and the apex of a
-        // pyramid, lie in front of the corners before them, which go round
+        // pyramid, lie in front of the corners before them, which go around
         // counterclockwise as seen from there.
         let front = |a: usize, b: usize, c: usize, d: usize| {
             let [a, b, c, d] = [a, b, c, d].map(|v| points[v]);

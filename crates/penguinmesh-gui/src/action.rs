@@ -530,7 +530,7 @@ pub fn told() -> Vec<Told> {
         told(
             "add-uv-sphere",
             "X,Y,Z RADIUS SEGMENTS RINGS",
-            "Add a UV sphere as a part, by its center and radius: SEGMENTS meridians round \
+            "Add a UV sphere as a part, by its center and radius: SEGMENTS meridians around \
              the z axis and RINGS bands from pole to pole.",
             "add-uv-sphere 0,0,0 5 32 16",
         ),
@@ -652,7 +652,7 @@ pub fn told() -> Vec<Told> {
             "PART:POINT PART:TRIANGLE along|not-along|auto",
             "How the layers along ridges end at a corner of a patch: the corner as a point \
              of a part, the patch by a triangle of the part. Along the ridge beside them, \
-             not along it (they go down to none, or round the corner), or as the angle \
+             not along it (they go down to none, or around the corner), or as the angle \
              there decides.",
             "layer-end 0:8 0:110 along",
         ),
@@ -711,7 +711,7 @@ pub fn told() -> Vec<Told> {
             "knife-through",
             "PART X,Y,Z / dX,Y,Z dX,Y,Z ...",
             "The same, cut into all of the part under the line, behind what is seen as well: a \
-             line across a body goes all round it. One piece, which holds the corners of the \
+             line across a body goes all around it. One piece, which holds the corners of the \
              line.",
             "knife-through 0 0.5,0.5,9 / d-2,-0.2,-8 d2,0.1,-8",
         ),

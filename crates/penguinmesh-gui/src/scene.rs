@@ -89,7 +89,7 @@ impl LineInstance {
     /// `ridge` value of a segment of a ridge linked to a selected one,
     /// drawn dashed.
     pub const LINKED: f32 = -13.0;
-    /// `ridge` value of an edge of the line round selected patches, drawn
+    /// `ridge` value of an edge of the line around selected patches, drawn
     /// over the grid points.
     pub const PATCH_BORDER: f32 = -14.0;
 }
@@ -642,7 +642,7 @@ impl Scene {
         }
         let mut surface = Vec::new();
         // A face of a cell, seen from outside the cell: its corners go
-        // round anticlockwise, as those of a surface seen from its front.
+        // around counterclockwise, as those of a surface seen from its front.
         // `hidden` is the corner across from an edge that is not drawn.
         let mut draw =
             |mut face: [Vec3; 3], inside: Vec3, color: [f32; 3], hidden: Option<usize>| {
@@ -1266,7 +1266,7 @@ mod tests {
             1.0,
         );
         assert_eq!(layers.surface.len(), (2 + 2 * 2 + 2 * 5) * 3);
-        // And the other way round the faces they stood on.
+        // And the other way around the faces they stood on.
         let rest = frame.of_volume(
             &mesh,
             &neighbors,

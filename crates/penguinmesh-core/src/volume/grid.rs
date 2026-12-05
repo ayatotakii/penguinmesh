@@ -49,7 +49,7 @@ type Place = [i64; 3];
 pub struct GridCore {
     pub points: Vec<Vec3>,
     /// The leaves that stay cubes, as hexahedra are written (lower face
-    /// going round, upper face above it).
+    /// going around, upper face above it).
     pub cubes: Vec<[u32; 8]>,
     /// The pyramids: those of the leaves that join two sizes, then those on
     /// the outer squares of the core.
@@ -66,11 +66,11 @@ pub struct GridCore {
     pub joining: Joining,
     /// With an outer box, the faces of the cells that lie on its faces:
     /// the outer boundary of the mesh there (guide 5.2 step 5). Each by
-    /// its corners, going round so that it faces out.
+    /// its corners, going around so that it faces out.
     pub outer_faces: Vec<Vec<u32>>,
     /// The faces that only one cell has, all triangles: the sides of the
     /// outer pyramids and the outer triangles of the joining leaves, each
-    /// going round so that it faces out of its cell.
+    /// going around so that it faces out of its cell.
     pub surface: Vec<[u32; 3]>,
     /// The lattice the points are on: at `origin + unit * (i, j, k)` for
     /// whole numbers.
@@ -545,7 +545,7 @@ impl Cells<'_> {
     }
 
     /// The faces of the cells that one cell alone has, each with its cell
-    /// and going round so that it faces out of it; and whether some face
+    /// and going around so that it faces out of it; and whether some face
     /// has more than two cells.
     fn outer(&self) -> (Vec<(usize, Vec<u32>)>, bool) {
         let mut faces: BTreeMap<[u32; 4], Vec<(usize, Vec<u32>)>> = BTreeMap::new();
@@ -713,7 +713,7 @@ fn cells_of<'a>(
         let marked = |place: Place| corners_of.contains(&(leaf.0 + 1, place));
         let corner = |n: i64| [0, 1, 2].map(|k| low[k] + s * (n >> k & 1));
         let cube = |made: &mut Cells| {
-            // The lower face going round so that it faces down, then the
+            // The lower face going around so that it faces down, then the
             // upper face above it.
             let order = [0, 2, 3, 1, 4, 6, 7, 5];
             let corners = order.iter().map(|&n| made.point(corner(n))).collect();
@@ -1451,7 +1451,7 @@ fn flat_face_angles_deg(corners: &[Vec3], faces: &[&[usize]]) -> Vec<f64> {
 /// G9, decided exactly: whether every angle between two faces of a cell
 /// that share an edge is within the bounds, given as [`angle_bounds`]
 /// gives them. The cell is given by
-/// points of the lattice and its faces as they go round. The points are
+/// points of the lattice and its faces as they go around. The points are
 /// first moved to the first and divided by what their coordinates have in
 /// common, so that the numbers stay small; a cell whose numbers would
 /// overflow is not one of the core, and fails.
@@ -1493,7 +1493,7 @@ fn angles_within(
             .checked_add(a[1].checked_mul(b[1])?)?
             .checked_add(a[2].checked_mul(b[2])?)
     };
-    // The faces go round the same way seen from inside, so the angle θ
+    // The faces go around the same way seen from inside, so the angle θ
     // between two of them has cos θ = -d / (|m| |n|), with d the product
     // of their normals m and n. θ is at least the least angle, whose
     // cosine squared is p / q, when d ≥ 0 or q d² ≤ p |m|² |n|²; it is at
@@ -1520,7 +1520,7 @@ fn gcd(a: i128, b: i128) -> i128 {
 }
 
 /// The edges of the borders of `mesh`, by the face of the outer box they
-/// lie in: the axis across it, and the edges, each the other way round
+/// lie in: the axis across it, and the edges, each the other way around
 /// than its triangle goes. Fails for a border that lies in no face of the
 /// box.
 #[allow(clippy::type_complexity)]
@@ -1770,7 +1770,7 @@ mod tests {
                 key.sort_unstable();
                 *faces.entry(key).or_default() += 1;
             }
-            // Positive: every face, seen from a point inside, goes round
+            // Positive: every face, seen from a point inside, goes around
             // the other way; and the volume, from the faces as triangles.
             let n = corners.len() as f64;
             let middle = [0, 1, 2].map(|k| corners.iter().map(|&v| at(v)[k]).sum::<f64>() / n);
@@ -1821,7 +1821,7 @@ mod tests {
     }
 
     /// A box from `low` to `high` whose faces are divided into squares of
-    /// side `step`, each into two triangles going round outwards.
+    /// side `step`, each into two triangles going around outwards.
     fn tiled_box(low: Vec3, high: Vec3, step: f64) -> TriMesh {
         let n = [0, 1, 2].map(|k| ((high[k] - low[k]) / step).round() as i64);
         let mut number: BTreeMap<[i64; 3], u32> = BTreeMap::new();
@@ -1846,7 +1846,7 @@ mod tests {
                             })
                         });
                         let [p, q, r, s] = corners;
-                        // Seen from outside, u then v go round the upper
+                        // Seen from outside, u then v go around the upper
                         // face counterclockwise, and the lower one the
                         // other way.
                         if up {
@@ -2390,7 +2390,7 @@ mod tests {
             }
             let (core, _) = core_of_all(&tree, joining);
             // A corner only, an edge only, and the leaf in the corner that
-            // the fine part goes round.
+            // the fine part goes around.
             assert_eq!(
                 cube_at(&core, [0.0; 3]),
                 joining == Joining::TransitionPatterns

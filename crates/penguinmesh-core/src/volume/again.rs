@@ -28,7 +28,7 @@ pub fn improve_volume(
         return Ok(mesh.clone());
     }
     // The border of the part: the faces of its tetrahedra that only one of
-    // them has, going round as seen from outside.
+    // them has, going around as seen from outside.
     let mut faces: HashMap<[u32; 3], Vec<(u32, usize)>> = HashMap::new();
     for (t, &tet) in mesh.tets.iter().enumerate() {
         for slot in 0..4 {
@@ -110,7 +110,7 @@ pub fn improve_volume(
     let mut size = given;
     size.extend(start.points[fixed..].iter().map(|&p| field.at(p)));
     let constraints = Surface::new(&border_local);
-    // The apexes of the pyramids, with their bases going round as they are
+    // The apexes of the pyramids, with their bases going around as they are
     // (volume meshing 7.3 step P4).
     let mut apex_bases: Vec<Vec<[u32; 4]>> = vec![Vec::new(); fixed];
     for pyramid in &mesh.pyramids {
@@ -201,11 +201,11 @@ pub fn improve_volume(
     })
 }
 
-/// The face of a tetrahedron opposite a corner, going round as seen from
+/// The face of a tetrahedron opposite a corner, going around as seen from
 /// outside the tetrahedron.
 fn outer_face(tet: [u32; 4], slot: usize) -> [u32; 3] {
     // The faces opposite each corner of a positive tetrahedron, going
-    // round outwards.
+    // around outwards.
     const OUT: [[usize; 3]; 4] = [[1, 3, 2], [0, 2, 3], [0, 3, 1], [0, 1, 2]];
     OUT[slot].map(|k| tet[k])
 }

@@ -246,7 +246,7 @@ impl CutSurface {
     }
 
     /// The edge of `mesh` that is left of an edge of the surface that was
-    /// cut, the same way round: the edge itself, or the piece of it on the
+    /// cut, the same way around: the edge itself, or the piece of it on the
     /// side that stays.
     pub fn edge(&self, a: u32, b: u32) -> Option<(u32, u32)> {
         let key = (a.min(b), a.max(b));
@@ -260,7 +260,7 @@ impl CutSurface {
 /// is cut along the plane and its piece on the side that stays is left, as
 /// one triangle or two; a triangle with no corner on the side that stays is
 /// left out, and one with no corner on the other side is left whole, also
-/// one that lies in the plane. Triangles keep the way they go round. The
+/// one that lies in the plane. Triangles keep the way they go around. The
 /// points left come first, in their order, then the points made in the
 /// plane.
 ///
@@ -324,7 +324,7 @@ pub fn cut(mesh: &TriMesh, cut: &Cut) -> CutSurface {
         if !stays(corners) {
             continue;
         }
-        // Round the triangle: the corners that stay, and a point where an
+        // Around the triangle: the corners that stay, and a point where an
         // edge crosses the plane.
         let mut piece: Vec<u32> = Vec::with_capacity(4);
         for k in 0..3 {
@@ -397,7 +397,7 @@ mod tests {
     }
 
     // A box cut in half: the half that stays is open in the plane, with a
-    // border of points exactly in it, and its triangles go round as before.
+    // border of points exactly in it, and its triangles go around as before.
     // Points that lay beside the plane by the rounding of their
     // coordinates were on a side of it, and the cut left triangles along
     // it that had no area, or as good as none. The cut tells how near the

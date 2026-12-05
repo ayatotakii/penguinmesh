@@ -84,7 +84,7 @@ pub(super) struct Input {
 pub(super) struct Grid {
     /// Points made inside the patch.
     pub points: Vec<Vec3>,
-    /// Quadrilaterals, their corners going round as the triangles of the
+    /// Quadrilaterals, their corners going around as the triangles of the
     /// patch do.
     pub quads: Vec<[Vertex; 4]>,
 }
@@ -158,7 +158,7 @@ fn conditions(input: &Input) -> Result<(Vec<EdgeKey>, [Side; 4]), String> {
 
 /// The border of a patch that is a disc.
 struct Border {
-    /// Its points, going round as the triangles do.
+    /// Its points, going around as the triangles do.
     points: Vec<u32>,
     /// The edges with a triangle on both sides; sorted.
     inner: Vec<EdgeKey>,
@@ -191,7 +191,7 @@ fn ridge_names(lines: &[Along]) -> String {
     }
 }
 
-/// The border of the patch as one loop of points, going round as its
+/// The border of the patch as one loop of points, going around as its
 /// triangles do (quad-surface-meshing 6.1, condition 1, and the second
 /// half of condition 2: no ridge runs inside the patch).
 fn border_loop(input: &Input) -> Result<Border, String> {
@@ -304,7 +304,7 @@ struct Side {
 
 /// quad-surface-meshing 6.1, condition 2, and 6.2: the border is exactly
 /// four ridges, each of which is a side of the grid; the corners are
-/// where they meet. No angle is looked at. The sides go round as the
+/// where they meet. No angle is looked at. The sides go around as the
 /// border does, from the corner with the smallest number.
 fn sides_of(input: &Input, border: &[u32]) -> Result<[Side; 4], String> {
     let n = border.len();
@@ -446,7 +446,7 @@ fn split_edges(input: &Input, edges: &[EdgeKey]) -> Input {
 }
 
 /// The point of the square `[0, 1]²` at the fraction `t` of side `k`,
-/// going round from (0, 0) through (1, 0), (1, 1) and (0, 1)
+/// going around from (0, 0) through (1, 0), (1, 1) and (0, 1)
 /// (quad-surface-meshing 6.2 and 6.3, step 2).
 fn on_square(k: usize, t: f64) -> [f64; 2] {
     match k {
@@ -993,7 +993,7 @@ mod tests {
     }
 
     /// The unit square cut into `k` by `k` cells, each in two triangles,
-    /// with the points of its border in order round it.
+    /// with the points of its border in order around it.
     fn square(k: u32) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
         let at = |i: u32, j: u32| j * (k + 1) + i;
         let points = (0..=k)
@@ -1200,7 +1200,7 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("does not count as one side"), "{reason}");
-        // One ridge all round.
+        // One ridge all around.
         let (points, triangles, border) = square(2);
         let input = patch(points, triangles, &border, &[0]);
         let reason = obstacle(&input).unwrap();

@@ -1344,7 +1344,7 @@ impl App {
         ui.menu_button("Rotation", |ui| {
             let trackball = &mut self.settings.trackball;
             ui.radio_value(trackball, false, "Turntable")
-                .on_hover_text("The view turns round z, which stays up.");
+                .on_hover_text("The view turns around z, which stays up.");
             ui.radio_value(trackball, true, "Trackball").on_hover_text(
                 "The view turns any way, and rolls where it is dragged near the edge.",
             );
@@ -2289,7 +2289,7 @@ impl App {
                 ),
                 (
                     "UV sphere",
-                    "A sphere of diameter 1 about the origin, with meridians round the z axis and \
+                    "A sphere of diameter 1 about the origin, with meridians around the z axis and \
                      bands from pole to pole.",
                 ),
             ];
@@ -2519,7 +2519,7 @@ impl App {
                             ui.end_row();
                             let most = penguinmesh_core::primitive::MAX_UV_SPHERE_DIVISIONS;
                             for (label, count, least, hint) in [
-                                ("Segments", segments, 3, "Meridians round the z axis."),
+                                ("Segments", segments, 3, "Meridians around the z axis."),
                                 ("Rings", rings, 2, "Bands from pole to pole."),
                             ] {
                                 ui.label(label);
@@ -5544,7 +5544,7 @@ impl App {
             }
         }
 
-        // Volume step: the size regions, as lines round them.
+        // Volume step: the size regions, as lines around them.
         if let (Mode::Volume, Some(document)) = (self.mode, &self.document) {
             let painter = ui.painter().with_clip_rect(rect);
             let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255));

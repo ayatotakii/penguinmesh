@@ -65,7 +65,7 @@ type InBand = (usize, usize, usize);
 /// A face of the surface: a triangle that is not half of a quadrilateral,
 /// or a quadrilateral.
 struct SurfaceFace {
-    /// Three or four corners, going round as the surface has them.
+    /// Three or four corners, going around as the surface has them.
     corners: Vec<u32>,
     patch: u32,
     /// Its triangle, or the first of its two.
@@ -103,7 +103,7 @@ fn face_key(corners: &[u32]) -> [u32; 4] {
 }
 
 /// The faces of a prism and of a hexahedron, by the places of their
-/// corners, each going round so that it faces out of a positive cell. The
+/// corners, each going around so that it faces out of a positive cell. The
 /// first is the lower face and the second the upper.
 pub const PRISM_FACES: [&[usize]; 5] = [
     &[0, 1, 2],
@@ -513,7 +513,7 @@ impl NoFan {
     }
 }
 
-/// The vector a share `t` of the way round from `u` to `v` (layers 8.5):
+/// The vector a share `t` of the way around from `u` to `v` (layers 8.5):
 /// turned from `u` towards `v` in their plane by that share of the angle
 /// between them, as long as the share between their lengths. `None` where
 /// they go opposite ways, or one of them has no length.
@@ -537,11 +537,11 @@ fn rot(u: Vec3, v: Vec3, t: f64) -> Option<Vec3> {
     Some(scale(way, (1.0 - t) * long_u + t * long_v))
 }
 
-/// The groups of patches round a point where fans end, and the fans
+/// The groups of patches around a point where fans end, and the fans
 /// between them (layers 8.5).
 struct Corner {
-    /// The groups, each by the least of its patches, going round
-    /// anticlockwise as seen from the side that is filled.
+    /// The groups, each by the least of its patches, going around
+    /// counterclockwise as seen from the side that is filled.
     keys: Vec<u32>,
     /// The parts of the fan between each group and the next.
     parts: Vec<u32>,
@@ -645,7 +645,7 @@ fn fan_groups(
     groups
 }
 
-/// The groups round the end `c` of ridges with fans and the fans between
+/// The groups around the end `c` of ridges with fans and the fans between
 /// them, or why fans cannot end there (layers 8.5, the ends (1) and (2)).
 /// With `any_parts` the numbers of parts are not looked at.
 fn fan_corner(
@@ -670,7 +670,7 @@ fn fan_corner(
             .find(|group| group.contains(&patch))
             .map(|group| group[0])
     };
-    // The faces round the point, anticlockwise as seen from the side that
+    // The faces around the point, counterclockwise as seen from the side that
     // is filled: each from the edge to its first corner after the point
     // to the edge to its last.
     let faces = &b.point_faces[c as usize];
@@ -1362,7 +1362,7 @@ fn plan_fans(
 }
 
 /// A face of no area added for a fan (layers 8.5), by the curves of its
-/// corners: going round as the corners of the lower face of a cell do.
+/// corners: going around as the corners of the lower face of a cell do.
 /// The curves of a face along a ridge start at its two points, the first
 /// and the last at one and the two between at the other; those of a face
 /// at a point where fans meet all start there.
@@ -1428,7 +1428,7 @@ fn fan_curves(
 }
 
 /// Add the faces of the fans (layers 8.5): along the ridges that have
-/// one, and round the points where three or four of them meet. The
+/// one, and around the points where three or four of them meet. The
 /// curves between those of the patches are made on the way.
 fn add_fans(
     b: &mut Builder,
@@ -1499,7 +1499,7 @@ fn add_fans(
             }
         }
     }
-    // Round the points where three or four fans meet.
+    // Around the points where three or four fans meet.
     let mut corners: Vec<u32> = surface
         .ridge_points
         .iter()
@@ -2152,7 +2152,7 @@ fn build(
                 continue;
             }
             if b.setting(across).is_some() && !mine {
-                // The other way round of the case above; it is told there.
+                // The other way around of the case above; it is told there.
                 continue;
             }
             let band = &b.bands[&(ridge, across)];
@@ -2451,7 +2451,7 @@ fn build(
         }
         own.insert(slot, Rc::new(curve));
     }
-    // The faces added along the ridges with fans and round the points
+    // The faces added along the ridges with fans and around the points
     // where they meet, with the curves of their corners (8.5).
     let added = add_fans(
         &mut b,
@@ -2642,10 +2642,10 @@ struct CellsMade {
 
 impl CellsMade {
     /// Make the cells over a face, one for every layer, from the curves
-    /// of its corners, which go round as the corners of the lower face of
+    /// of its corners, which go around as the corners of the lower face of
     /// a cell do. On a face added for a fan the first cell has corners
     /// that are one point: along a ridge it is a prism with its triangles
-    /// at the two points of the ridge, round a point a pyramid or a
+    /// at the two points of the ridge, around a point a pyramid or a
     /// tetrahedron with the point as its apex. `patch` is the patch the
     /// cells are told to stand over.
     fn stand_on(&mut self, points: &[Vec3], curves: &[Curve], front: bool, patch: u32) {
@@ -2945,7 +2945,7 @@ fn outer_surface(
     on_box: &dyn Fn(&[u32]) -> bool,
 ) -> Outer {
     // Every face of every cell: its key, the cell, which face of it, and
-    // its corners going round so that it faces out of the cell.
+    // its corners going around so that it faces out of the cell.
     let mut cell_faces: Vec<([u32; 4], usize, usize, Vec<u32>)> = Vec::new();
     for (cell, (corners_of, faces)) in cells.all().enumerate() {
         for (slot, face) in faces.iter().enumerate() {
@@ -3014,7 +3014,7 @@ fn outer_surface(
         } else {
             tops.push(corners.clone());
         }
-        // As the faces of the surface go round: with the filled region in
+        // As the faces of the surface go around: with the filled region in
         // front of them where it is in front of the face the cell stands
         // over.
         if !front.get(cell).copied().unwrap_or(true) {
@@ -4553,9 +4553,9 @@ mod tests {
 
     // Layers 8.10 (required): fans along the twelve ridges of a cube with
     // layers on all its faces. The curves of the faces go straight out,
-    // those added along the ridges and round the corners keep the
+    // those added along the ridges and around the corners keep the
     // distance of their layer from the cube, and the first cells are
-    // prisms along the ridges, pyramids and tetrahedra round the corners.
+    // prisms along the ridges, pyramids and tetrahedra around the corners.
     #[test]
     fn fans_round_a_cube() {
         let (case, layers) = cube_with_fans(3);
@@ -4576,7 +4576,7 @@ mod tests {
             "{:?}",
             made.defects.describe(&made.points, &|p| p.to_string())
         );
-        // Round each corner, three rings of three: two of quadrilaterals
+        // Around each corner, three rings of three: two of quadrilaterals
         // and one of triangles.
         assert_eq!(made.pyramids.len(), 8 * 6);
         assert_eq!(made.tets.len(), 8 * 3);
@@ -4638,7 +4638,7 @@ mod tests {
 
     // Layers 8.10 (required): fans of other numbers of parts meet at the
     // corners of a cube, two of each three with as many. The faces added
-    // round the corners share their edges with those along the ridges.
+    // around the corners share their edges with those along the ridges.
     #[test]
     fn fans_of_other_numbers_of_parts_meet() {
         let (mut case, layers) = cube_with_fans(2);
@@ -4650,7 +4650,7 @@ mod tests {
         let surface = case.surface();
         let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
         assert_no_defects(&made);
-        // Round each corner, two rings of four: one of quadrilaterals and
+        // Around each corner, two rings of four: one of quadrilaterals and
         // one of triangles.
         assert_eq!(made.pyramids.len(), 8 * 4);
         assert_eq!(made.tets.len(), 8 * 4);
@@ -4664,7 +4664,7 @@ mod tests {
         assert_sound(&check);
     }
 
-    // Layers 8.10 (required): fans along the four ridges round one face of
+    // Layers 8.10 (required): fans along the four ridges around one face of
     // a cube alone. At each of its corners the two fans are between the
     // same two groups of patches, the face and the two sides that share a
     // curve there, and go on into each other.
@@ -4685,7 +4685,7 @@ mod tests {
         let surface = case.surface();
         let made = make_layers(&surface, &case.layers, &case.fans).unwrap();
         assert_no_defects(&made);
-        // No faces are added round the corners.
+        // No faces are added around the corners.
         assert!(made.tets.is_empty() && made.pyramids.is_empty());
         let (_, mesh, check) = case.fill().unwrap();
         assert_sound(&check);
@@ -4724,7 +4724,7 @@ mod tests {
 
         // A fan beside a patch without layers is not used, and is no
         // defect (8.5): here only the top of the cube has layers, and the
-        // sides of its layers are left open on the four ridges round it,
+        // sides of its layers are left open on the four ridges around it,
         // which fold outwards (8.2 (b)).
         let (mut case, _) = cube_with_fans(3);
         let top = case.patch(|p| p[2] == 2.0 && p.iter().all(|x| (1.0..=2.0).contains(x)));
@@ -4742,8 +4742,8 @@ mod tests {
 
     // Layers 8.10 (required): a cube with layers on all its faces but the
     // bottom, fans along the eight ridges between them and fans set along
-    // the four round the bottom too. The sides of the layers on the ridges
-    // round the bottom, and the ends of the fans at its corners, are left
+    // the four around the bottom too. The sides of the layers on the ridges
+    // around the bottom, and the ends of the fans at its corners, are left
     // open in the plane of the bottom; nothing is a defect, and the rest is
     // filled.
     #[test]
@@ -4774,7 +4774,7 @@ mod tests {
     }
 
     // Layers 8.10 (required): a cube whose bottom has other layers than its
-    // other faces, with fans along all its ridges. The ridges round the
+    // other faces, with fans along all its ridges. The ridges around the
     // bottom fold outwards: the sides of the layers on both sides of them
     // are left open, the fans there are not used, those along the walls
     // end at the corners of the bottom left open, nothing is a defect, and
@@ -4797,7 +4797,7 @@ mod tests {
     }
 
     // Layers 8.10 (required): inside a cube, the bottom has other layers
-    // than the walls. The ridges round it fold inwards, where the layers
+    // than the walls. The ridges around it fold inwards, where the layers
     // would run into each other: they are defects, the layers are made all
     // the same, and the rest is not filled.
     #[test]
@@ -5038,7 +5038,7 @@ mod tests {
     }
 
     // A prism and a hexahedron that stand straight are positive, and
-    // with their upper face turned half round they are not, though they
+    // with their upper face turned halfway around they are not, though they
     // are positive at every corner.
     #[test]
     fn a_cell_turned_round_is_not_positive() {

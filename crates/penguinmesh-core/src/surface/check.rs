@@ -644,7 +644,7 @@ fn fold_edges(mesh: &TriMesh, triangle_patch: &[u32]) -> Vec<(u32, EdgeKey)> {
         if patch != triangle_patch[u as usize] {
             continue;
         }
-        // Triangles that go round the same way pass their edge in
+        // Triangles that go around the same way pass their edge in
         // opposite directions; if these do not, one is taken reversed.
         let same_sense = forward != other_forward;
         // The sign is decided exactly (guide 6.2, "geometric decisions").
@@ -862,7 +862,7 @@ mod tests {
 
     #[test]
     fn folds_inside_a_patch_are_counted() {
-        // Two triangles at the edge 0-1, going round the same way; the
+        // Two triangles at the edge 0-1, going around the same way; the
         // far corner of the second is moved to fold it over.
         let pair = |far: Vec3| TriMesh {
             points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0], far],
@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(folds_by_patch(&folded, &[0, 0], 1), [1]);
         // Not across the border of two patches.
         assert_eq!(folds_by_patch(&folded, &[0, 1], 2), [0, 0]);
-        // Triangles that go round opposite ways are compared as if one
+        // Triangles that go around opposite ways are compared as if one
         // were turned.
         let mut turned = folded.clone();
         turned.triangles[1] = [0, 1, 3];

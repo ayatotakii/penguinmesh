@@ -267,7 +267,7 @@ mod tests {
                             .push(piece.collect());
                     }
                     (None, 2) => {
-                        // The same face, going round the other way.
+                        // The same face, going around the other way.
                         let (a, b) = (&of[0], &of[1]);
                         let at = b.iter().position(|p| *p == a[0]).expect("the same corners");
                         let n = a.len();

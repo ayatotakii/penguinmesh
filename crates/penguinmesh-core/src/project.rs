@@ -259,7 +259,7 @@ pub enum Source {
         )]
         subdivisions: u32,
     },
-    /// A UV sphere: `segments` meridians round the z axis and `rings`
+    /// A UV sphere: `segments` meridians around the z axis and `rings`
     /// bands from pole to pole (see [`uv_sphere_surface`]).
     UvSphere {
         center: Vec3,
@@ -1239,8 +1239,8 @@ impl Project {
                 left.quads.triangles.push([a, b]);
             }
         }
-        // The edges left, each the way a triangle goes round it: the face on
-        // the left of a ridge goes round its edges in the ridge's direction
+        // The edges left, each the way a triangle goes around it: the face on
+        // the left of a ridge goes around its edges in the ridge's direction
         // (ADR 0013).
         let sides: BTreeSet<(u32, u32)> = kept
             .iter()
@@ -1366,7 +1366,7 @@ impl Project {
                 quads.triangles.push([a, b]);
             }
         }
-        // The edges left, each the way a triangle goes round it.
+        // The edges left, each the way a triangle goes around it.
         let sides: BTreeSet<(u32, u32)> = left
             .mesh
             .triangles
@@ -1515,12 +1515,12 @@ impl Project {
 
     /// Close `borders`, borders of `assembly` (see [`crate::cap::borders`])
     /// that each lie in a plane across an axis, with faces that are added
-    /// as a part, named `name` or `cap`. The faces go round the outermost
+    /// as a part, named `name` or `cap`. The faces go around the outermost
     /// borders as the surface there asks. Where the surface at a border
     /// faces the other way, as a body inside an outer boundary does that
     /// is turned to its own outside, the connected faces there are turned
     /// over, so that the parts and the faces that close them face one way
-    /// all round the region they enclose.
+    /// all around the region they enclose.
     pub fn close_borders<M: Borrow<PartSurface>>(
         &mut self,
         surfaces: &[M],
@@ -1560,7 +1560,7 @@ impl Project {
     /// imported part at `part`, over, so that they face the other way, and
     /// return the surface. Points and triangles keep their numbers. The
     /// quadrilaterals among them turn with them, and the ridges along them
-    /// have their left and right the other way round (ADR 0013). The part
+    /// have their left and right the other way around (ADR 0013). The part
     /// gets a surface of its own in the geometry file (ADR 0014).
     pub fn turn_over(
         &mut self,
@@ -3448,7 +3448,7 @@ mod tests {
         assert_eq!(part.geometry, GeometrySize::of(&left.mesh));
         assert!(matches!(part.source, Source::Imported { id: 1, .. }));
         part.ridges.check(&left.mesh).unwrap();
-        // The four ridges round the bottom keep the layers on the side
+        // The four ridges around the bottom keep the layers on the side
         // that has a face; the others keep both.
         assert_eq!(part.ridges.len(), 12);
         let one_sided = part

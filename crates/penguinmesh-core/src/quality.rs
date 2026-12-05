@@ -442,7 +442,7 @@ mod tests {
         assert!(close(q.warp_deg, 0.0));
         assert!(close(q.edge_ratio, 1.0));
         assert!(quad_corners_positive(&p));
-        // Going round the other way it is as convex: its own normal turns
+        // Going around the other way it is as convex: its own normal turns
         // with it. Which way it faces is for the checks of the surface.
         let back = [p[3], p[2], p[1], p[0]];
         assert!(quad_corners_positive(&back));

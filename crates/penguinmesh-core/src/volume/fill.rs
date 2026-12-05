@@ -32,20 +32,20 @@ pub struct VolumeMesh {
     /// (section 6.2 step 4).
     pub depth: Vec<u32>,
     /// The pyramids on the quadrilaterals of the surface (chapter 7): the
-    /// four corners of the base, going round, and the apex. A pyramid is
+    /// four corners of the base, going around, and the apex. A pyramid is
     /// positive when each three corners in a row and the apex are a
     /// positive tetrahedron (see [`orient`]). Empty when the surface has
     /// no quadrilaterals.
     pub pyramids: Vec<[u32; 5]>,
     /// The prisms of the layers on the triangles of the surface (theory:
-    /// layers 8.6): the three corners of the lower face, going round, and
+    /// layers 8.6): the three corners of the lower face, going around, and
     /// the corners of the upper face above them. A prism is positive when
     /// each corner and the three it shares an edge with are a positive
     /// tetrahedron, as the first is with `[a, b, c, d]` of `[a, b, c, d,
     /// e, f]`. Empty without layers.
     pub prisms: Vec<[u32; 6]>,
     /// The hexahedra of the layers on the quadrilaterals of the surface:
-    /// the four corners of the lower face, going round, and the corners of
+    /// the four corners of the lower face, going around, and the corners of
     /// the upper face above them; positive as a prism is.
     pub hexahedra: Vec<[u32; 8]>,
     /// The tetrahedra of the layers (theory: layers 8.6): the first cells
@@ -238,7 +238,7 @@ pub(super) fn region_volume(surface: &TriMesh, outer: Option<&OuterBox>) -> Opti
         let inner = super::grid::crossings(point, &others) % 2 == 1;
         enclosed += volume;
         // Without a box, the outermost parts enclose what is filled, and
-        // those in them hollows; in a box it is the other way round.
+        // those in them hollows; in a box it is the other way around.
         filled += if inner == outer.is_some() {
             volume
         } else {
@@ -501,7 +501,7 @@ pub fn fill_watched(
 /// As [`fill_watched`], for a surface some of whose points are apexes of
 /// pyramids that stand on it (section 7.3 step P4): `apex_bases` gives,
 /// for every point of the surface, the bases of the pyramids it is the
-/// apex of, going round so that the pyramids are positive. The quality
+/// apex of, going around so that the pyramids are positive. The quality
 /// improvement may move these points, as a last resort; the result has
 /// them where they ended.
 pub(super) fn fill_moving(

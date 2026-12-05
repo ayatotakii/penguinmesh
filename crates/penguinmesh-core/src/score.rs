@@ -328,7 +328,7 @@ impl Work {
     }
 
     /// Split the edge between `a` and `b` at the position `at`: every
-    /// triangle with the edge becomes two, which go round as it did.
+    /// triangle with the edge becomes two, which go around as it did.
     fn split_edge(&mut self, a: u32, b: u32, at: Vec3) -> u32 {
         let m = self.add_point(at);
         for t in self.with_edge(a, b) {
@@ -342,7 +342,7 @@ impl Work {
     }
 
     /// Put a point into triangle `t` at the position `at`: the triangle
-    /// becomes three, which go round as it did.
+    /// becomes three, which go around as it did.
     fn split_face(&mut self, t: u32, at: Vec3) -> u32 {
         let m = self.add_point(at);
         let [a, b, c] = self.triangles[t as usize];
@@ -773,7 +773,7 @@ impl Work {
 
 /// Score a line through `places` into `mesh`, each piece of it in the
 /// plane that `sight` gives. Places that follow each other at the same
-/// point count once. Triangles keep the way they go round.
+/// point count once. Triangles keep the way they go around.
 ///
 /// A piece that cannot be followed from one place to the next along the
 /// surface is an error, and so is a piece that is seen end on: the surface
@@ -1464,7 +1464,7 @@ mod tests {
     }
 
     // A line drawn across a cube from beside it to beside it, cut through:
-    // it goes all round the cube, over the faces that are seen and those
+    // it goes all around the cube, over the faces that are seen and those
     // behind, as one closed line in the plane of the line and the eye.
     #[test]
     fn a_line_through_a_body_goes_all_round_it() {
@@ -1507,7 +1507,7 @@ mod tests {
 
     // A line that ends over the body, cut through: it has an end in the
     // face that is seen there and one in the face behind it, and goes
-    // from one to the other round the side the line came from.
+    // from one to the other around the side the line came from.
     #[test]
     fn a_line_through_a_body_ends_in_the_faces_under_its_end() {
         let mesh = cube();
@@ -1526,7 +1526,7 @@ mod tests {
         let behind = sub(ends[1], eye);
         let sight = line[1].direction;
         assert!(norm(cross(behind, sight)) < 1e-12 * norm(behind) * norm(sight));
-        // Round the side at x = 0, not the one at x = 1.
+        // Around the side at x = 0, not the one at x = 1.
         assert!(open.iter().any(|&v| at(v)[0] == 0.0));
         assert!(open.iter().all(|&v| at(v)[0] < 1.0));
         assert!(is_closed(&scored.mesh));
@@ -1546,7 +1546,7 @@ mod tests {
         let line = &scored.lines[0];
         assert!(is_joined(&scored.mesh, line));
         assert!(line.iter().any(|&v| at(&scored, v) == [0.6, 0.0, 0.35]));
-        // From the side at x = 0 round to the top, at the front and behind.
+        // From the side at x = 0 around to the top, at the front and behind.
         assert!(line.iter().any(|&v| at(&scored, v)[0] == 0.0));
         assert!(line.iter().filter(|&&v| at(&scored, v)[2] == 1.0).count() >= 2);
         assert!(is_closed(&scored.mesh));
@@ -1564,7 +1564,7 @@ mod tests {
         for line in &scored.lines {
             assert!(is_joined(&scored.mesh, line));
         }
-        // The first and the third piece go all round and cross at the
+        // The first and the third piece go all around and cross at the
         // front and behind: lines meet at those points, four at each.
         let mut ends: BTreeMap<u32, usize> = BTreeMap::new();
         for line in &scored.lines {

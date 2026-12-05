@@ -311,7 +311,7 @@ enum Command {
         json: bool,
     },
     /// Change a project file (.pmesh.json): its parts, their ridges and
-    /// how the ridges are divided. The GUI reads and writes the same file.
+    /// how the ridges are divided. The window reads and writes the same file.
     Project {
         #[command(subcommand)]
         action: ProjectAction,
@@ -387,7 +387,7 @@ enum ProjectAction {
         #[arg(long, value_name = "LENGTH")]
         mesh_size: Option<f64>,
     },
-    /// Add a UV sphere: meridians round the z axis and bands from pole to
+    /// Add a UV sphere: meridians around the z axis and bands from pole to
     /// pole, as lines of longitude and latitude at equal angles. The bands
     /// at the poles are triangles, the others quadrilaterals as two
     /// triangles each. It has no ridges.
@@ -405,7 +405,7 @@ enum ProjectAction {
         center: Vec<f64>,
         #[arg(long, value_name = "LENGTH")]
         radius: f64,
-        /// Meridians round the z axis, 3 at least.
+        /// Meridians around the z axis, 3 at least.
         #[arg(long, value_name = "COUNT", default_value_t = UV_SPHERE_SEGMENTS)]
         segments: u32,
         /// Bands from pole to pole, 2 at least.
@@ -466,7 +466,7 @@ enum ProjectAction {
         /// The new name.
         name: String,
     },
-    /// Draw parts again in the GUI.
+    /// Draw parts again in the window.
     Show {
         /// Project file to change.
         project: PathBuf,
@@ -478,7 +478,7 @@ enum ProjectAction {
         #[arg(long, value_name = "0-1")]
         opacity: Option<f64>,
     },
-    /// Stop drawing parts in the GUI. Hidden parts are meshed all the same.
+    /// Stop drawing parts in the window. Hidden parts are meshed all the same.
     Hide {
         /// Project file to change.
         project: PathBuf,
@@ -755,13 +755,13 @@ enum ProjectAction {
     /// it, out to its border or to where it turns away. With
     /// `--cut-through` as well, the line is scored into all of the part
     /// under it: into the faces behind those that are seen too, so that a
-    /// line across a body goes all round it. With `--along`,
+    /// line across a body goes all around it. With `--along`,
     /// the places are on the part, and between two of them the line
     /// follows the surface in the plane through both that holds the
     /// direction. The numbers of the points along the line are printed,
     /// as `pmesh project add-ridge --through` takes them; a line that is
     /// scored in several, where it leaves the part and comes back or goes
-    /// round it, is printed as several, and one that is closed ends at
+    /// around it, is printed as several, and one that is closed ends at
     /// the point it starts at. A part that is
     /// scored is kept as it is placed, without its transform, and a box or
     /// sphere as a surface; its points keep their numbers, and its ridges
@@ -812,7 +812,7 @@ enum ProjectAction {
         cut_through: bool,
     },
     /// List the borders of the surface of all parts: the edges with one
-    /// triangle that hang together, as round a hole. Parts whose borders
+    /// triangle that hang together, as around a hole. Parts whose borders
     /// lie on each other are joined there, which leaves no border.
     Borders {
         /// Project file to read.
@@ -1011,7 +1011,7 @@ enum ProjectAction {
     /// Set how the layers along ridges end at a corner of a patch: along
     /// the ridge beside them, where their side lies on it and two that
     /// meet make a block of quadrilaterals; not along it, where they go
-    /// down to none at the corner, or round it if the ridge beside has
+    /// down to none at the corner, or around it if the ridge beside has
     /// layers too; or as the angle of the patch at the corner decides (up
     /// to 135 degrees along the ridge beside), which is so where nothing
     /// is set. `pmesh ridges` lists the corners where layers end, with
@@ -1066,7 +1066,7 @@ enum ProjectAction {
     /// Set a fan along ridges that fold outwards between two patches with
     /// layers of the volume mesh (`pmesh project patch-layers`): the
     /// layers on the two patches go straight out of them, and the space
-    /// between them round the ridge is filled by a fan of so many parts.
+    /// between them around the ridge is filled by a fan of so many parts.
     /// Without a fan the layers of the two patches share one curve at the
     /// points of the ridge, halfway between them. Where fans end, two
     /// that meet must have as many parts; of three, two must; of four,
@@ -1140,7 +1140,7 @@ enum ProjectAction {
         #[arg(long, value_name = "true|false")]
         curved: Option<bool>,
         /// Largest edge length in the patches of parts without a mesh size
-        /// of their own, for `pmesh surface` and the GUI.
+        /// of their own, for `pmesh surface` and the window.
         #[arg(long, value_name = "LENGTH")]
         surface_max_size: Option<f64>,
         /// How fast the edge length of the surface mesh may grow away from
@@ -1148,11 +1148,11 @@ enum ProjectAction {
         #[arg(long, value_name = "RATE")]
         surface_growth: Option<f64>,
         /// The least angle quality of a quadrilateral in quad-dominant
-        /// patches, from 0 to 1, for `pmesh surface` and the GUI.
+        /// patches, from 0 to 1, for `pmesh surface` and the window.
         #[arg(long, value_name = "QUALITY")]
         quad_threshold: Option<f64>,
         /// Largest edge length inside the volume mesh, for `pmesh volume`
-        /// and the GUI.
+        /// and the window.
         #[arg(long, value_name = "LENGTH", conflicts_with = "no_volume_max_size")]
         volume_max_size: Option<f64>,
         /// Let the inside of the volume mesh be as coarse as the coarsest
@@ -1165,7 +1165,7 @@ enum ProjectAction {
         volume_growth: Option<f64>,
         /// Whether the inside of the volume mesh is made of cubes of
         /// several sizes (see `pmesh volume --cubes`), for `pmesh volume`
-        /// and the GUI.
+        /// and the window.
         #[arg(long, value_name = "true|false")]
         volume_cubes: Option<bool>,
         /// How the cubes beside smaller ones are divided (see `pmesh
@@ -1567,7 +1567,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("  prisms       {}", layers.prisms.len());
                 println!("  hexahedra    {}", layers.hexahedra.len());
                 if !layers.tets.is_empty() || !layers.pyramids.is_empty() {
-                    // The first cells round the points where fans meet.
+                    // The first cells around the points where fans meet.
                     println!("  tetrahedra   {}", layers.tets.len());
                     println!("  pyramids     {}", layers.pyramids.len());
                 }

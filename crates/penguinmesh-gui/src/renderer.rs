@@ -34,7 +34,7 @@ pub struct ViewStyle {
     /// [`Renderer::set_selected_patches`]): they keep their colors and the
     /// others are drawn faded toward gray. With patch colors off, the
     /// selected ones are tinted in the color of selections. A line in the
-    /// color of selections goes round them where neither ridges nor grid
+    /// color of selections goes around them where neither ridges nor grid
     /// points are drawn: there, these mark the borders of patches, and the
     /// line would hide the grid points or look like selected ridges.
     pub patch_selection: bool,
@@ -189,11 +189,11 @@ pub struct Renderer {
     overlay_lines: Option<Batch>,
     overlay_points: Option<Batch>,
     /// The edges of the scene between faces of two patches, and at the
-    /// border of the surface, for the line round selected patches.
+    /// border of the surface, for the line around selected patches.
     borders: Vec<Border>,
     /// The bits last given to [`Renderer::set_selected_patches`].
     selected_bits: Vec<u32>,
-    /// The line round the selected patches.
+    /// The line around the selected patches.
     selection_border: Option<Batch>,
 }
 
@@ -631,7 +631,7 @@ fn patch_borders<'a>(vertices: impl Iterator<Item = &'a SurfaceVertex>) -> Vec<B
     borders
 }
 
-/// The line round the patches whose bits are set: the borders with a
+/// The line around the patches whose bits are set: the borders with a
 /// selected patch on one side and none on the other, or with nothing on
 /// the other.
 fn selection_border(borders: &[Border], bits: &[u32]) -> Vec<LineInstance> {

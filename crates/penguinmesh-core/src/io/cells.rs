@@ -12,7 +12,7 @@ use crate::volume::predicates::orient;
 
 /// A cell of a mesh file. Its corners are in the order the VTK file format
 /// gives them; the reader of another format puts them in that order.
-/// Which way a cell goes round does not matter (see [`surface`]).
+/// Which way a cell goes around does not matter (see [`surface`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
     Triangle,
@@ -40,7 +40,7 @@ impl CellKind {
     }
 
     /// The faces of a volume cell, by the places of their corners in the
-    /// cell, going round each face; none for a triangle or quadrilateral.
+    /// cell, going around each face; none for a triangle or quadrilateral.
     fn faces(self) -> &'static [&'static [usize]] {
         match self {
             CellKind::Triangle | CellKind::Quad => &[],
@@ -82,9 +82,9 @@ impl CellKind {
 /// With volume cells, the surface is the faces that belong to one cell
 /// only, on the points they use, in the order of the cells; the faces
 /// between two cells are inside, and triangles and quadrilaterals among
-/// the cells are left out. Each face goes round so that it faces out of
+/// the cells are left out. Each face goes around so that it faces out of
 /// its cell: a corner of the cell off the face lies behind it, which is
-/// decided exactly, whichever way the file goes round the cell.
+/// decided exactly, whichever way the file goes around the cell.
 /// Without volume cells, the triangles and quadrilaterals are the surface
 /// as they are, on all the points.
 pub fn surface(points: Vec<Vec3>, cells: &[(CellKind, Vec<u32>)]) -> (TriMesh, Quads) {

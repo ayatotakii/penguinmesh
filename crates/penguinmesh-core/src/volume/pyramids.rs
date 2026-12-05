@@ -31,7 +31,7 @@ fn scale(a: Vec3, s: f64) -> Vec3 {
 /// The side of a quadrilateral that is filled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The side its corners go round counterclockwise as seen from.
+    /// The side its corners go around counterclockwise as seen from.
     Front,
     Back,
 }
@@ -145,7 +145,7 @@ fn fill_bounded(
     watch: &mut dyn FnMut(VolumeProgress) -> bool,
 ) -> Result<VolumeMesh, Error> {
     // Positive: three corners in a row and the apex are a positive
-    // tetrahedron, the apex behind the corners going round.
+    // tetrahedron, the apex behind the corners going around.
     let pyramids: Vec<[u32; 5]> = bases
         .iter()
         .zip(apex_number)
@@ -189,7 +189,7 @@ fn check_quads(surface: &TriMesh, quads: &Quads) -> Result<(), Error> {
 }
 
 /// Steps 1 to 4 on a surface tell on which side of every one of its
-/// triangles tetrahedra were left: in front, where its corners go round
+/// triangles tetrahedra were left: in front, where its corners go around
 /// counterclockwise, and behind.
 pub(super) fn triangle_sides(
     surface: &TriMesh,
@@ -227,7 +227,7 @@ pub(super) fn triangle_sides(
             let t = wanted[at].1;
             let [a, b, c] = surface.triangles[t].map(|v| surface.points[v as usize]);
             // The fourth point lies in front of a triangle, where its
-            // corners go round counterclockwise, when the four are a
+            // corners go around counterclockwise, when the four are a
             // negative tetrahedron.
             match orient(a, b, c, mesh.points[corners[slot] as usize]) {
                 Ordering::Less => sides[t][0] = true,
@@ -409,7 +409,7 @@ fn with_sides(
         };
         apex_number.push(apex);
         for i in 0..4 {
-            // Going round as the quadrilateral does, so that the surface
+            // Going around as the quadrilateral does, so that the surface
             // keeps its orientation.
             let side = [base.corners[i], base.corners[(i + 1) % 4], apex];
             let mut key = side;

@@ -19,8 +19,8 @@ use crate::{Error, TriMesh};
 /// A border of a surface: edges with one triangle that hang together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Border {
-    /// Its edges, each the other way round than its triangle goes: the way
-    /// a face that closes the border goes round it.
+    /// Its edges, each the other way around than its triangle goes: the way
+    /// a face that closes the border goes around it.
     pub edges: Vec<(u32, u32)>,
     /// The axis and the coordinate of the plane across an axis that all
     /// its points lie in, if there is one.
@@ -96,14 +96,14 @@ pub struct Filled {
     /// the borders.
     pub mesh: TriMesh,
     /// The edges of the borders, as they were given, that the faces go
-    /// round the same way as the triangle of the surface there: the
+    /// around the same way as the triangle of the surface there: the
     /// surface faces the other way there than at the outermost borders,
     /// which the faces follow.
     pub against: Vec<(u32, u32)>,
 }
 
 /// Fill `borders`, borders of `mesh` that each lie in a plane across an
-/// axis: those in one plane together, with triangles that go round the
+/// axis: those in one plane together, with triangles that go around the
 /// outermost borders the other way than the surface does there. A surface
 /// inside them that bounds the same region faces the other way if it is
 /// turned as a body by itself is, to its outside: the edges there are told
@@ -145,7 +145,7 @@ pub fn fill(mesh: &TriMesh, borders: &[&Border]) -> Result<Filled, Error> {
 
 /// The triangles that fill what lies inside an odd number of the closed
 /// lines that `edges` make, edges of `mesh` in one plane across `axis`, and
-/// the edges that they go round the other way than given. They go round
+/// the edges that they go around the other way than given. They go around
 /// the outermost lines as given. `more` are points of `mesh` in the plane,
 /// on none of the lines, that the triangles are to have as corners too
 /// where they lie in what is filled.
@@ -179,7 +179,7 @@ pub(crate) fn fill_plane(
     }
     let depth = plane.depths(&edges)?;
     let inside = |t: u32| t != NONE && plane.alive[t as usize] && depth[t as usize] % 2 == 1;
-    // Which way the triangles go round the edges: all of them, and those
+    // Which way the triangles go around the edges: all of them, and those
     // of the outermost lines.
     let directed: BTreeSet<(u32, u32)> = edges.iter().copied().collect();
     let (mut with, mut against) = ([0usize; 2], [0usize; 2]);
@@ -233,7 +233,7 @@ const NONE: u32 = u32::MAX;
 /// whose three corners are the last points.
 struct Triangulation {
     points: Vec<[f64; 2]>,
-    /// The triangles, going round anticlockwise. Those taken out again
+    /// The triangles, going around counterclockwise. Those taken out again
     /// stay in the list, not `alive`.
     triangles: Vec<[u32; 3]>,
     /// For every triangle, the triangle across the edge opposite each of
@@ -320,7 +320,7 @@ impl Triangulation {
             }
             return t;
         }
-        // The walk went round: look at every triangle.
+        // The walk went around: look at every triangle.
         (0..self.triangles.len() as u32)
             .find(|&t| {
                 let [a, b, c] = self.triangles[t as usize];
@@ -345,7 +345,7 @@ impl Triangulation {
         }
         let mut hole = vec![first];
         let mut taken: BTreeSet<u32> = [first].into();
-        // The edges round the hole, each with the triangle outside it.
+        // The edges around the hole, each with the triangle outside it.
         let mut rim: Vec<(u32, u32, u32)> = Vec::new();
         let mut next = 0;
         while next < hole.len() {
@@ -415,7 +415,7 @@ impl Triangulation {
             .expect("a corner of the triangle")
     }
 
-    /// The triangles round the point `v`, anticlockwise, each with the
+    /// The triangles around the point `v`, counterclockwise, each with the
     /// place of `v` in it.
     fn around(&self, v: u32) -> Vec<(u32, usize)> {
         let first = self.at_point[v as usize];

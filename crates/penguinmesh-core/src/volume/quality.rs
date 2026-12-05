@@ -34,7 +34,7 @@ pub fn tet_dihedral_angles_deg(p: &[Vec3; 4]) -> [f64; 6] {
 /// The eight angles between the faces of a pyramid in degrees (section
 /// 7.2, V5): the four between the base and a side, in the order of the
 /// edges of the base, then the four between two sides, in the order of
-/// the corners. `p` is the four corners of the base, going round, and the
+/// the corners. `p` is the four corners of the base, going around, and the
 /// apex. The base is measured as the plane at right angles to the normal
 /// of the quadrilateral, the cross product of its diagonals. A pyramid
 /// with sides of regular triangles has about 54.7 and 109.5.

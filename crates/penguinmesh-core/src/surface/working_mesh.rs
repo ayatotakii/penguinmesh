@@ -336,7 +336,7 @@ mod tests {
                 let p = [0.5 + f64::from(i) * unit, 0.5 + f64::from(j) * unit, 0.0];
                 let after = [p, [12.0, 12.0, 0.0], [24.0, 24.0, 0.0]];
                 let exact = robust::orient2d(coord(after[0]), coord(after[1]), coord(after[2]));
-                // Positive when the corners go round anticlockwise, as
+                // Positive when the corners go around counterclockwise, as
                 // those of `before` do.
                 let same = exact > 0.0;
                 assert_eq!(same_side(before, after), same, "{i} {j}");

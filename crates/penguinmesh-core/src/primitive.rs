@@ -22,7 +22,7 @@ pub const UV_SPHERE_RINGS: u32 = 16;
 /// The most meridians and parallels a UV sphere may have.
 pub const MAX_UV_SPHERE_DIVISIONS: u32 = 1024;
 
-/// UV sphere: `segments` meridians round the z axis and `rings` bands from
+/// UV sphere: `segments` meridians around the z axis and `rings` bands from
 /// pole to pole, as lines of longitude and latitude at equal angles. The
 /// bands at the poles are triangles, the others quadrilaterals, each as
 /// two triangles: `2 * segments * (rings - 1)` triangles. Facing out.

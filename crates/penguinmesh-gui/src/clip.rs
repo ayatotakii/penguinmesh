@@ -48,7 +48,7 @@ impl Plane {
     }
 
     /// Where the plane passes through the box: the corners of a convex
-    /// polygon, going round. Fewer than three where it misses the box.
+    /// polygon, going around. Fewer than three where it misses the box.
     pub fn outline(&self, bounds: &Bounds) -> Vec<DVec3> {
         let normal = DVec3::from(self.normal);
         let corner = |k: usize| {
@@ -75,7 +75,7 @@ impl Plane {
         if found.len() < 3 {
             return Vec::new();
         }
-        // Round their middle, in the plane.
+        // Around their middle, in the plane.
         let middle = found.iter().copied().sum::<DVec3>() / found.len() as f64;
         let u = normal.any_orthonormal_vector();
         let v = normal.cross(u);
@@ -235,7 +235,7 @@ pub struct Handle {
 
 impl Handle {
     /// The handle of the plane through the corners `outline` (going
-    /// round, in the local frame) with the unit normal `normal`. Its stem
+    /// around, in the local frame) with the unit normal `normal`. Its stem
     /// stands at `foot` if that is given: the point a plane that is
     /// being tilted turns about. None where nothing of the plane is in
     /// the view.
@@ -365,7 +365,7 @@ fn clipped_to_view(polygon: &[Vec2], view_size: Vec2) -> Vec<Vec2> {
     now
 }
 
-/// Whether a point lies in a convex polygon, whichever way it goes round.
+/// Whether a point lies in a convex polygon, whichever way it goes around.
 fn within(polygon: &[Vec2], point: Vec2) -> bool {
     let mut sign = 0.0f32;
     for (k, &p) in polygon.iter().enumerate() {
@@ -400,7 +400,7 @@ pub enum Drag {
         on_screen: Vec2,
     },
     /// About a point of the plane: the knob follows the pointer on a
-    /// sphere round that point.
+    /// sphere around that point.
     Tilt {
         /// The point the plane turns about, in the local frame and in the
         /// coordinates of the model.
@@ -684,7 +684,7 @@ mod tests {
             let up = handle.anchor_at - Vec2::new(0.0, STEM);
             let (normal, _) = drag.plane_at(up, &camera, size);
             assert_eq!(normal, DVec3::Z);
-            // Half way round, it lies between the two.
+            // Halfway around, it lies between the two.
             let between = handle.anchor_at + Vec2::new(0.6, -0.6) * STEM;
             let (normal, _) = drag.plane_at(between, &camera, size);
             assert!(normal.x > 0.5 && normal.z > 0.5, "{normal:?}");

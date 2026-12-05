@@ -20,7 +20,7 @@ pub(super) struct Candidate {
     /// The two triangles, as their places in the list of triangles of the
     /// patch, the smaller first.
     pub(super) pair: [usize; 2],
-    /// The corners of the quadrilateral, going round as the triangles do.
+    /// The corners of the quadrilateral, going around as the triangles do.
     pub(super) corners: [u32; 4],
     /// The angle quality `η` of the quadrilateral (quad-surface-meshing 1.3).
     pub(super) eta: f64,
@@ -635,7 +635,7 @@ mod tests {
         let triangles = [0, 1, 2];
         let free = candidates(&work, &triangles, 0.0);
         assert_eq!(free.len(), 2);
-        // The square is the better pair; its corners go round as the
+        // The square is the better pair; its corners go around as the
         // triangles do.
         let square = free.iter().find(|c| c.pair == [0, 1]).unwrap();
         assert_eq!(square.eta, 1.0);

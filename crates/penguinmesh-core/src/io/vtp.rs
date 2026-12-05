@@ -28,7 +28,7 @@ fn bad(what: impl std::fmt::Display) -> Error {
 /// The polygons (`Polys`) are the faces: those of three points are
 /// triangles, those of four quadrilaterals, and others are not read, as
 /// in a legacy VTK file. A triangle strip (`Strips`) is its triangles,
-/// which go round the same way. Vertices (`Verts`), lines (`Lines`) and
+/// which go around the same way. Vertices (`Verts`), lines (`Lines`) and
 /// the data on points and cells are left out. The pieces of a file are
 /// one surface: the points and faces of each follow those of the one
 /// before.
@@ -73,7 +73,7 @@ pub fn read_vtp(bytes: &[u8]) -> Result<(TriMesh, Quads), Error> {
                     crate::words::count(strip.len(), "point")
                 )));
             }
-            // Every second triangle of a strip goes round the other way
+            // Every second triangle of a strip goes around the other way
             // as its points come: two of them are swapped.
             for (k, t) in strip.windows(3).enumerate() {
                 let triangle = if k % 2 == 0 {

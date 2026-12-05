@@ -2143,7 +2143,7 @@ fn a_line_is_scored_into_a_part_for_a_ridge() {
     let after = json(&["info", project, "--json"]);
     assert_eq!(after["bounding_box"], before["bounding_box"]);
     assert_eq!(after["watertight"], before["watertight"]);
-    // Cut through, the same line goes all round the box: over the top,
+    // Cut through, the same line goes all around the box: over the top,
     // down the sides and under it, back to where it starts.
     let text = run(&[&across[..], &["--cut-through"]].concat());
     assert!(text.contains("scored a line into 'box'"), "{text}");

@@ -1040,7 +1040,7 @@ impl Edit<'_> {
     }
 }
 
-/// How good a tetrahedron of four corners is, whichever way round they
+/// How good a tetrahedron of four corners is, whichever way around they
 /// are given (the measure of section 6.2 step 6).
 fn worth_of(p: [Vec3; 4]) -> f64 {
     match orient(p[0], p[1], p[2], p[3]) {
