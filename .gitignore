@@ -21,3 +21,7 @@
 /samples/*.recipe.json
 /samples/*.pmesh.json
 /samples/*.meshes/
+
+# The surface that samples/make_penguin.py writes
+/samples/penguin.stl
+/penguin.stl
