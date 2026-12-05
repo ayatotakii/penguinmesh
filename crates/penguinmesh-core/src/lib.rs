@@ -1,7 +1,7 @@
 //! PenguinMesh core library.
 //!
 //! Everything the mesher can do lives here and is independent of any user
-//! interface. The CLI, the GUI and (later) the MCP server are thin callers.
+//! interface. The CLI and the window are thin callers.
 
 pub mod bvh;
 pub mod cap;
