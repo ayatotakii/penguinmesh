@@ -2,7 +2,7 @@
 type: theory-manual
 title: 階層直交格子による体積メッシュ生成
 status: reviewed
-revision: 6
+revision: 7
 authors:
   - Ayato Takii
   - Claude Fable 5.2 (AI)
@@ -31,16 +31,20 @@ verified:
     at: 2026-12-02
     revision: 6
     scope: "3.3, 4.1, 4.2, 4.3, 5.2, 5.4, 5.5, 5.6 (a boundary that reaches a face of the outer box)"
+  - by: Ayato Takii
+    at: 2026-12-06
+    revision: 7
+    scope: "2.1, 2.4, 2.5 and the references (what is in the literature and what this guide defines)"
 ---
 
 # 理論マニュアル: 階層直交格子による体積メッシュ生成
 
 | | |
 |---|---|
-| 状態 | 第 6 版 |
+| 状態 | 第 7 版 |
 | 著者 | Ayato Takii、AI(Claude Fable 5.2、Claude Opus 5.5) |
 | 初稿 | AI(Claude Fable 5.2)、2026-11-25 |
-| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-26)。第 2 版で改めた 2.4 節、2.5 節、3 章、4.1 節、4.2 節、4.3 節、5.2 節、5.3 節、5.5 節、5.6 節(遷移パターンを使う方法)と、第 3 版で改めた 5.6 節(同じ親を持つ 8 個の葉をまとめて細分する決まりを採らないこと)は確認済み(Ayato Takii、2026-11-30)。第 4 版で改めた 3.3 節、4.1 節、4.2 節、4.3 節、5.2 節、5.5 節、5.6 節(外部境界の直方体。第 4 版では「外側の箱」と呼んでいた)は確認済み(Ayato Takii、2026-11-30)。第 5 版で改めた用語(「外側の箱」を「外部境界の直方体」に改めた。内容は変えていない)は確認済み(Ayato Takii、2026-12-01)。第 6 版で改めた 3.3 節、4.1 節、4.2 節、4.3 節、5.2 節、5.4 節、5.5 節、5.6 節(外部境界の直方体の面まで届く境界)は確認済み(Ayato Takii、2026-12-02) |
+| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-26)。第 2 版で改めた 2.4 節、2.5 節、3 章、4.1 節、4.2 節、4.3 節、5.2 節、5.3 節、5.5 節、5.6 節(遷移パターンを使う方法)と、第 3 版で改めた 5.6 節(同じ親を持つ 8 個の葉をまとめて細分する決まりを採らないこと)は確認済み(Ayato Takii、2026-11-30)。第 4 版で改めた 3.3 節、4.1 節、4.2 節、4.3 節、5.2 節、5.5 節、5.6 節(外部境界の直方体。第 4 版では「外側の箱」と呼んでいた)は確認済み(Ayato Takii、2026-11-30)。第 5 版で改めた用語(「外側の箱」を「外部境界の直方体」に改めた。内容は変えていない)は確認済み(Ayato Takii、2026-12-01)。第 6 版で改めた 3.3 節、4.1 節、4.2 節、4.3 節、5.2 節、5.4 節、5.5 節、5.6 節(外部境界の直方体の面まで届く境界)は確認済み(Ayato Takii、2026-12-02)。第 7 版で改めた 2.1 節、2.4 節、2.5 節、参考文献(文献にあるものと、この文書で定めるものの区別)は確認済み(Ayato Takii、2026-12-06) |
 
 表面メッシュと層を保ったまま、残りの領域の内部を、階層直交格子(1.1 節)で埋める方法の理論と、採用するアルゴリズムの仕様をまとめる。四面体だけで埋める方法は、理論マニュアル「体積メッシュ生成」(以下「体積編」)が扱う。層は、理論マニュアル「層」(以下「層編」)が扱う。
 
@@ -103,7 +107,8 @@ verified:
 
 **B: 六面体だけで適合させる**
 
-- 葉ごとに、決まった六面体の組で置き換える方法は、すべての場合を覆えない。六面体だけで埋められる領域は、表面の四角形の数が偶数でなければならないが、葉の面を隣の葉に合わせて分けると、四角形の数が奇数になる場合があるためである [Schneiders]。
+- 葉の頂点のうち、細かい葉の頂点でもあるものに印をつけ、葉の面の分け方を、その面の頂点の印のつき方で選び、葉を、面の分け方に合う六面体の組で置き換える方法がある。面を共有する 2 つの葉は、その面で同じ分け方になるので、適合する [Schneiders]。
+- この方法は、すべての場合を覆えない。六面体だけで埋められる領域は、表面の四角形の数が偶数でなければならないが、葉の面を印で選んだ分け方にすると、四角形の数が奇数になる場合があるためである [Schneiders]。
 - 細分を足して、どの頂点も 8 つの葉に、どの辺も 4 つの葉に共有されるようにし、葉の中心を頂点とするメッシュをとると、六面体だけになる [Maréchal 2009; Livesu ほか 2021]。この方法は、面・辺・頂点の均衡と、同じ大きさの葉がどの方向にも偶数個並ぶことを要求し、そのために葉の数が増える [Pitzalis ほか 2021]。
 - できる六面体は、レベルの変わり目の近くで立方体ではない。境界は、格子から作った四角形のメッシュを表面へ合わせて作るので、与えた表面メッシュは残らない [Schneiders; Maréchal 2009]。
 
@@ -152,6 +157,7 @@ verified:
 
 - 中心の点を使う方法で、ハンギングノードのない所でも、葉の面の中央と辺の中点に点を足す(どこに足すかは 2.5 節で定める)。足した点は、その面や辺を共有する隣の葉の上にもあるので、隣の葉も、その点に合わせて分ける。そのため、遷移の葉は、細かい葉と頂点だけを共有する葉にも広がる。そのかわり、面の分け方の種類が少なくなり、要素の形がそろう。
 - 面の分け方を 2.5 節のように決めると、要素の二面角は、すべて 45° から 120° の範囲に収まる。
+- 文献にあるものと、この文書で定めるものを分ける。頂点の印で面の分け方を選び、そこから適合を得ることは、六面体だけで適合させる方法にある(2.1 節 B)[Schneiders]。中心の点とピラミッド・四面体で埋めることと、ハンギングノードのない面の中央に点を足すことは、中心の点を使う方法にある [Biswas & Strawn 1997; Karamete ほか 2017]。この文書で定めるのは、この 2 つを組み合わせること、つまり、頂点の印で選んだ面の分け方を、中心の点から、ピラミッドと四面体だけで埋めることと、そのための面の分け方(2.5 節)である。
 - 理由: 文献の 2 つの方法より、要素の二面角の範囲を狭くするため(2.5 節の比較の表)。
 
 ### 2.5 面に点を足す方法の、面の分け方
@@ -167,11 +173,12 @@ verified:
 
 ![遷移の葉の面の 4 つの分け方](figures/hierarchical-face-patterns.svg)
 
+- 型 1 の分け方は、比例境界有限要素法の八分木のメッシュで、隣り合う 2 本の辺の中点にハンギングノードがある面の分け方として図に示されているものと、同じ形である [Gravenkamp ほか 2020]。そこでは、分け方を、頂点の印ではなく、辺の中点のハンギングノードの有無で選ぶ。
 - 辺の中点が使われるのは、その辺の端のどちらかに印がある場合で、その場合に限る。面の中央が使われるのは、その面の頂点のどれかに印がある場合で、その場合に限る。
 - どの型も、印のつき方を変えない正方形の鏡映で、変わらない。分け方は面の頂点の印だけで決まるので、2.3 節の条件を満たす。
 - 細かい葉 4 個に面する面は、4 つの頂点のすべてに印があるので、型 3 になり、細かい葉の面と一致する。
 - ある辺の中点が使われるなら、その端の印のついた頂点から出る、隣の辺の中点も使われる。向かい合う 2 本の辺の中点だけが使われる面は、現れない。印のつき方は、正方形の回転でまとめると 6 通り(なし、1 つ、隣り合う 2 つ、対角の 2 つ、3 つ、4 つ)で、どれも 4 つの型のどれかになる。
-- 葉の分け方は、8 つの頂点の印のつき方で決まる。印が 1 つ以上ある場合は 255 通りで、回転でまとめると 22 通りである。22 通りのすべてで、要素はどれも正の体積を持ち、葉を空きも重なりもなく埋め、二面角は 45° から 120°、最も長い辺と最も短い辺の比は 2 以下、要素の数は 18 から 30 である。
+- 葉の分け方は、8 つの頂点の印のつき方で決まる。印が 1 つ以上ある場合は 255 通りで、回転でまとめると 22 通りである(立方体の頂点の印のつき方を回転でまとめた 23 通りから、印のない場合を除いた数)。六面体だけで適合させる方法でも、印のつき方の類の数として、22 が挙げられている [Schneiders]。22 通りのすべてで、要素はどれも正の体積を持ち、葉を空きも重なりもなく埋め、二面角は 45° から 120°、最も長い辺と最も短い辺の比は 2 以下、要素の数は 18 から 30 である。
 
 **八分木に要ること**
 
@@ -546,7 +553,7 @@ verified:
 - [Isaac ほか 2012] T. Isaac, C. Burstedde, O. Ghattas, "Low-cost parallel algorithms for 2:1 octree balance," Proc. 2012 IEEE 26th International Parallel and Distributed Processing Symposium (IPDPS), pp. 426–437, 2012. [DOI](https://doi.org/10.1109/ipdps.2012.47)(定義の部分を確認)
 
 ### 六面体だけで適合させる方法(2.1 節)
-- [Schneiders] R. Schneiders, "Algorithms for quadrilateral and hexahedral mesh generation," von Karman Institute の講義ノート(年の記載なし)。
+- [Schneiders] R. Schneiders, "Algorithms for quadrilateral and hexahedral mesh generation," von Karman Institute の講義ノート(年の記載なし)。(5.3 節と 5.7 節の、頂点の印とテンプレートの部分を確認)
 - [Maréchal 2009] L. Maréchal, "Advances in octree-based all-hexahedral mesh generation: handling sharp features," Proc. 18th International Meshing Roundtable, 2009.
 - [Livesu ほか 2021] M. Livesu, L. Pitzalis, G. Cherchi, "Optimal dual schemes for adaptive grid based hexmeshing," arXiv:2103.07745, 2021. [arXiv](https://arxiv.org/abs/2103.07745)
 - [Pitzalis ほか 2021] L. Pitzalis, M. Livesu, G. Cherchi, E. Gobbetti, R. Scateni, "Generalized adaptive refinement for grid-based hexahedral meshing," ACM Transactions on Graphics 40(6), Article 257, 2021. [DOI](https://doi.org/10.1145/3478513.3480508)
@@ -557,6 +564,7 @@ verified:
 - [Jaillet & Lobos 2022] F. Jaillet, C. Lobos, "Fast Quadtree/Octree adaptive meshing and re-meshing with linear mixed elements," Engineering with Computers 38(4), pp. 3399–3416, 2022. [DOI](https://doi.org/10.1007/s00366-021-01330-w)(本文を確認。表の数値と付録は未確認)
 - [Biswas & Strawn 1997] R. Biswas, R. C. Strawn, "Tetrahedral and hexahedral mesh adaptation for CFD problems," NAS Technical Report NAS-97-007, NASA Ames Research Center, 1997.(4 章の、中心の点を足す部分を確認)
 - [Karamete ほか 2017] B. K. Karamete, R. Aubry, E. L. Mestreau, S. Dey, "Yet another hexahedral dominant meshing algorithm: HexDom," Finite Elements in Analysis and Design 136, pp. 1–17, 2017. [DOI](https://doi.org/10.1016/j.finel.2017.07.009)
+- [Gravenkamp ほか 2020] H. Gravenkamp, A. A. Saputra, S. Eisenträger, "Three-dimensional image-based modeling by combining SBFEM and transfinite element shape functions," Computational Mechanics 66, pp. 911–930, 2020.(arXiv:2310.19646 の版の、図 2 を確認)
 - [Karman 2004] S. L. Karman, Jr., "Hierarchical unstructured mesh generation," AIAA Paper 2004-613, 42nd AIAA Aerospace Sciences Meeting and Exhibit, 2004.(体積メッシュの生成と、ハンギングノードを埋める要素の節を確認。平滑化と結果の節は未確認)
 
 ### 立方体の部分と境界の間(3 章)
