@@ -361,8 +361,6 @@ const MAX_ROUNDS: usize = 100;
 const WATCH_EVERY: Duration = Duration::from_millis(5);
 /// Rounds of the final flips by the Delaunay criterion (guide 6.2, step 3).
 const FINISH_ROUNDS: usize = 10;
-/// Attempts to make a ridge point removable by splitting edges around it.
-const RIDGE_ATTEMPTS: usize = 16;
 /// Generate a surface mesh on `mesh` (guide 6.2).
 ///
 /// `graph` is the ridge graph of the surface and `grid` the grid points of
@@ -1459,7 +1457,14 @@ fn collapse_along(work: &mut Work, line: &[u32], kept: &[u32], on_ridge: &[bool]
         // can be, onto the nearest to it that it can be.
         let next = line[i + 1];
         let mut done = false;
-        for _ in 0..RIDGE_ATTEMPTS {
+        // The guide repeats this until the point can be taken away, or
+        // nothing more can be done: where the triangles beside the ridge
+        // are much smaller than the segments of the ridge, many points
+        // next to `v` go first. Splitting an edge and taking its middle
+        // away again could go on for ever, so the tries are counted: each
+        // of the other steps takes a point or a triangle at `v` away, and
+        // there are no more of those than points.
+        for _ in 0..work.points.len() {
             if let Some(target) = [previous, next]
                 .into_iter()
                 .find(|&w| work.can_collapse(v, w))

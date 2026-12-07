@@ -62,6 +62,28 @@ def bent_side_plate():
     return tris
 
 
+def fan_on_border(around, radius=0.05, at=0.2):
+    """A plate in z = 0, facing +z, 4 wide and 2 high. Its lower border has
+    one point between its ends, with `around` small triangles about it:
+    their other corners lie on a half circle of `radius` about the point.
+    """
+    v, nxt, prev = (at, 0.0, 0.0), (2.0, 0.0, 0.0), (-2.0, 0.0, 0.0)
+    ring = [
+        (
+            at + radius * math.cos(math.pi * (i + 1) / around),
+            radius * math.sin(math.pi * (i + 1) / around),
+            0.0,
+        )
+        for i in range(around - 1)
+    ]
+    tris = [(v, nxt, ring[0]), (v, ring[-1], prev)]
+    tris += [(v, ring[i], ring[i + 1]) for i in range(len(ring) - 1)]
+    hub = (at, 1.0, 0.0)
+    outline = [nxt, (2.0, 2.0, 0.0), (-2.0, 2.0, 0.0), prev] + ring[::-1]
+    tris += [(hub, outline[i], outline[(i + 1) % len(outline)]) for i in range(len(outline))]
+    return tris
+
+
 def grid_square(n):
     """Unit square in z = 0 from an n x n grid of squares, each cut into two
     triangles. Unlike CAD output, it has points inside the face."""
@@ -324,6 +346,7 @@ def main():
     write("flat_square", flat_square())
     write("grid_square", grid_square(10))
     write("notched_plate", notched_plate())
+    write("plate_fan_on_border", fan_on_border(40))
     write("bent_side_plate", bent_side_plate())
     write("cube", box(1.0, 1.0, 1.0))
     write("cube_doubled_point", doubled_point(box(1.0, 1.0, 1.0)))
