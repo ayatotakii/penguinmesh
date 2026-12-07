@@ -39,6 +39,48 @@ impl Place {
         Some(Place::in_triangle(mesh, t, p))
     }
 
+    /// [`Place::near`], with a place closer than `snap` to a point of its
+    /// triangle at that point, the nearest of them, and else one closer
+    /// than `snap` to an edge of its triangle on that edge.
+    pub fn near_within(mesh: &TriMesh, tree: &Bvh, p: Vec3, snap: f64) -> Option<Place> {
+        let (_, _, t) = tree.nearest_triangle(p)?;
+        let place = Place::in_triangle(mesh, t, p);
+        let ids = mesh.triangles[t as usize];
+        let corners = ids.map(|v| mesh.points[v as usize]);
+        let at = match place {
+            Place::Point(_) => return Some(place),
+            Place::Edge(a, b, part) => {
+                let (from, to) = (mesh.points[a as usize], mesh.points[b as usize]);
+                [0, 1, 2].map(|k| from[k] + part * (to[k] - from[k]))
+            }
+            Place::Face(_, at) => at,
+        };
+        let nearest = (0..3)
+            .map(|k| (norm(sub(corners[k], at)), k))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .expect("a triangle has three corners");
+        if nearest.0 < snap {
+            return Some(Place::Point(ids[nearest.1]));
+        }
+        if let Place::Face(..) = place {
+            let mut best: Option<(f64, Place)> = None;
+            for k in 0..3 {
+                let (from, to) = (corners[k], corners[(k + 1) % 3]);
+                let along = sub(to, from);
+                let part = (dot(sub(at, from), along) / dot(along, along)).clamp(0.0, 1.0);
+                let foot = [0, 1, 2].map(|i| from[i] + part * along[i]);
+                let away = norm(sub(at, foot));
+                if away < snap && best.is_none_or(|(least, _)| away < least) {
+                    best = Some((away, Place::Edge(ids[k], ids[(k + 1) % 3], part)));
+                }
+            }
+            if let Some((_, on_edge)) = best {
+                return Some(on_edge);
+            }
+        }
+        Some(place)
+    }
+
     /// The place of triangle `t` of `mesh` nearest to the position `p`: a
     /// corner or an edge of it if `p` is nearest to that, and else the
     /// position in the triangle.
@@ -216,6 +258,21 @@ fn side_of(plane: &[Vec3; 3], at: Vec3) -> f64 {
     if apart { here } else { 0.0 }
 }
 
+/// [`side_of`], with a position closer to the plane than `snap` in it as
+/// well (Botsch and Kobbelt 2001, section 4: a point closer to the plane
+/// than a bound is on it, and no edge at it is cut). The line then goes
+/// through the point, and does not pass beside it so closely that the
+/// triangles between them are left almost without area.
+fn side_within(plane: &[Vec3; 3], at: Vec3, snap: f64) -> f64 {
+    let side = side_of(plane, at);
+    if side == 0.0 || snap.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return side;
+    }
+    let across = crate::math::cross(sub(plane[1], plane[0]), sub(plane[2], plane[0]));
+    let away = dot(across, sub(at, plane[0])).abs() / norm(across);
+    if away < snap { 0.0 } else { side }
+}
+
 fn coord(p: Vec3) -> Coord3D<f64> {
     Coord3D {
         x: p[0],
@@ -265,10 +322,13 @@ struct Work {
     /// The triangles at every point.
     around: Vec<Vec<u32>>,
     splits: Vec<[u32; 3]>,
+    /// A point closer to the plane of a piece of the line than this is in
+    /// the plane.
+    snap: f64,
 }
 
 impl Work {
-    fn new(mesh: &TriMesh) -> Work {
+    fn new(mesh: &TriMesh, snap: f64) -> Work {
         let mut around = vec![Vec::new(); mesh.points.len()];
         for (t, corners) in mesh.triangles.iter().enumerate() {
             for &v in corners {
@@ -281,6 +341,7 @@ impl Work {
             from: (0..mesh.triangles.len() as u32).collect(),
             around,
             splits: Vec::new(),
+            snap,
         }
     }
 
@@ -658,7 +719,8 @@ impl Work {
         eye: Vec3,
         limit: Vec3,
     ) -> Option<u32> {
-        let side = |at: Vec3| side_of(&plane, at);
+        let snap = self.snap;
+        let side = |at: Vec3| side_within(&plane, at, snap);
         let across = crate::math::cross(sub(plane[1], plane[0]), sub(plane[2], plane[0]));
         // How far a position is seen from `p` towards `limit`, as an
         // angle at the eye.
@@ -725,8 +787,16 @@ impl Work {
         along: &impl Fn(Vec3) -> f64,
         line: &mut Vec<u32>,
     ) -> Result<(), String> {
-        let side = |at: Vec3| side_of(&plane, at);
+        let snap = self.snap;
         let whole = along(self.at(end));
+        // A point close to the plane is in it only between the two ends,
+        // as the line is seen: one past the end would be taken for the
+        // way on, and the end missed.
+        let side = |at: Vec3| {
+            let far = along(at);
+            let between = far > 0.0 && far < whole;
+            side_within(&plane, at, if between { snap } else { 0.0 })
+        };
         let mut current = start;
         let mut before = None;
         // On the way: the points of the line, which lie in the plane as
@@ -780,13 +850,25 @@ impl Work {
 /// must go on between its ends without a border or a fold away from the
 /// eye.
 pub fn score(mesh: &TriMesh, places: &[Place], sight: Sight) -> Result<Scored, Error> {
+    score_within(mesh, places, sight, 0.0)
+}
+
+/// [`score`], with the points of the surface closer than `snap` to the
+/// plane of a piece of the line taken to be in it: the line goes through
+/// them.
+pub fn score_within(
+    mesh: &TriMesh,
+    places: &[Place],
+    sight: Sight,
+    snap: f64,
+) -> Result<Scored, Error> {
     if places.len() < 2 {
         return Err(Error::InvalidInput(
             "a line to score needs two places at least".into(),
         ));
     }
     let (points, triangles) = (mesh.points.len(), mesh.triangles.len());
-    let mut work = Work::new(mesh);
+    let mut work = Work::new(mesh, snap);
     let mut line: Vec<u32> = Vec::new();
     for (i, &place) in places.iter().enumerate() {
         let next = work.point_at(place, triangles, points)?;
@@ -862,7 +944,7 @@ pub fn score(mesh: &TriMesh, places: &[Place], sight: Sight) -> Result<Scored, E
 /// one end to the other is left out and counted.
 pub fn score_seen(mesh: &TriMesh, eye: Vec3, pieces: &[Vec<Glance>]) -> Result<Scored, Error> {
     let (points, triangles) = (mesh.points.len(), mesh.triangles.len());
-    let mut work = Work::new(mesh);
+    let mut work = Work::new(mesh, 0.0);
     let mut lines: Vec<Vec<u32>> = Vec::new();
     let mut skipped = 0;
     for piece in pieces {
@@ -996,6 +1078,17 @@ fn lines_along(next: &BTreeMap<u32, Vec<u32>>) -> Vec<Vec<u32>> {
 /// each into the surface with the pieces before it, so that a line that
 /// crosses itself gets a point there.
 pub fn score_through(mesh: &TriMesh, eye: Vec3, corners: &[Glance]) -> Result<Scored, Error> {
+    score_through_within(mesh, eye, corners, 0.0)
+}
+
+/// [`score_through`], with the points of the surface closer than `snap`
+/// to the plane of a piece of the line taken to be in it.
+pub fn score_through_within(
+    mesh: &TriMesh,
+    eye: Vec3,
+    corners: &[Glance],
+    snap: f64,
+) -> Result<Scored, Error> {
     use crate::math::cross;
     if corners.len() < 2 {
         return Err(Error::InvalidInput(
@@ -1003,7 +1096,7 @@ pub fn score_through(mesh: &TriMesh, eye: Vec3, corners: &[Glance]) -> Result<Sc
         ));
     }
     let (points, triangles) = (mesh.points.len(), mesh.triangles.len());
-    let mut work = Work::new(mesh);
+    let mut work = Work::new(mesh, snap);
     let towards = |direction: Vec3| [0, 1, 2].map(|k| eye[k] + direction[k]);
     // The points on the line of sight to each corner, once they are made.
     let mut at_corner: Vec<Option<Vec<u32>>> = vec![None; corners.len()];
@@ -1062,7 +1155,7 @@ pub fn score_through(mesh: &TriMesh, eye: Vec3, corners: &[Glance]) -> Result<Sc
         let side: Vec<f64> = (0..work.points.len() as u32)
             .map(|v| match known.binary_search(&v) {
                 Ok(_) => 0.0,
-                Err(_) => side_of(&plane, work.at(v)),
+                Err(_) => side_within(&plane, work.at(v), work.snap),
             })
             .collect();
         let mut piece: Vec<u32> = known.clone();
@@ -1283,6 +1376,84 @@ mod tests {
 
     // Several places in one triangle, as a line drawn by hand has: the
     // later ones are found in the pieces the earlier ones left.
+    // A line that passes points of the surface closely: on its own it
+    // makes points beside them, with triangles almost without area
+    // between; with a distance to snap within, it goes through them
+    // (Botsch and Kobbelt 2001, section 4).
+    #[test]
+    fn a_line_goes_through_the_points_it_passes_closer_than_the_snap() {
+        let mesh = square(4);
+        // Across the diagonals of the squares, a little beside the points
+        // where they meet.
+        let (from, to) = ([0.1, 0.90001, 0.0], [0.9, 0.10001, 0.0]);
+        let places = [place(&mesh, from), place(&mesh, to)];
+        let sight = Sight::Along([0.0, 0.0, 1.0]);
+        let least = |mesh: &TriMesh| {
+            (mesh.triangles.iter())
+                .map(|t| {
+                    let [a, b, c] = t.map(|v| mesh.points[v as usize]);
+                    0.5 * norm(cross(sub(b, a), sub(c, a)))
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        // The points of the square that the line passes.
+        let passed = [16, 12, 8];
+
+        let beside = score(&mesh, &places, sight).unwrap();
+        assert!(passed.iter().all(|v| !beside.lines[0].contains(v)));
+        assert!(least(&beside.mesh) < 1e-5, "{}", least(&beside.mesh));
+
+        let through = score_within(&mesh, &places, sight, 1e-4).unwrap();
+        let line = &through.lines[0];
+        assert!(passed.iter().all(|v| line.contains(v)), "{line:?}");
+        assert!(is_joined(&through.mesh, line));
+        assert!((area(&through.mesh) - 1.0).abs() < 1e-12);
+        assert!(least(&through.mesh) > 1e-3, "{}", least(&through.mesh));
+        // The two places and the middles of four diagonals are new points.
+        assert_eq!(through.mesh.points.len(), mesh.points.len() + 6);
+    }
+
+    // A point close to the plane of the line, but past its end, is not
+    // taken for the way on: the line ends at its place.
+    #[test]
+    fn a_line_does_not_snap_to_a_point_past_its_end() {
+        let mesh = square(4);
+        let (from, to) = ([0.6, 0.50001, 0.0], [0.7499, 0.50002, 0.0]);
+        let places = [place(&mesh, from), place(&mesh, to)];
+        let scored = score_within(&mesh, &places, Sight::Along([0.0, 0.0, 1.0]), 5e-5).unwrap();
+        let line = &scored.lines[0];
+        assert!(!line.contains(&13), "{line:?}");
+        let end = scored.mesh.points[*line.last().unwrap() as usize];
+        assert!(norm(sub(end, to)) < 1e-12, "{end:?}");
+        assert!(is_joined(&scored.mesh, line));
+    }
+
+    // A place closer to a point than the snap is that point, and else one
+    // closer to an edge is on the edge.
+    #[test]
+    fn a_place_snaps_to_a_point_or_an_edge_near_it() {
+        let mesh = square(4);
+        let tree = Bvh::new(
+            (mesh.triangles.iter())
+                .map(|t| t.map(|v| mesh.points[v as usize]))
+                .collect(),
+        );
+        let near = |p: Vec3, snap: f64| Place::near_within(&mesh, &tree, p, snap).unwrap();
+        let beside_point = [0.50002, 0.50001, 0.0];
+        assert!(matches!(near(beside_point, 0.0), Place::Face(..)));
+        assert_eq!(near(beside_point, 1e-4), Place::Point(12));
+        let beside_edge = [0.6, 0.50001, 0.0];
+        assert!(matches!(near(beside_edge, 0.0), Place::Face(..)));
+        match near(beside_edge, 1e-4) {
+            Place::Edge(a, b, part) => {
+                assert_eq!([a.min(b), a.max(b)], [12, 13]);
+                let part = if a == 12 { part } else { 1.0 - part };
+                assert!((part - 0.4).abs() < 1e-12, "{part}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn places_in_one_triangle_follow_what_was_split() {
         let mesh = square(1);

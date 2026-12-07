@@ -2189,6 +2189,26 @@ fn a_line_is_scored_into_a_part_for_a_ridge() {
     assert!(text.contains("no point 999"), "{text}");
     assert!(fails(&knife, &dir).contains("--from"));
     assert_eq!(json(&["info", project, "--json"]), after);
+    // A place close to a corner of the box: on its own a point is made
+    // beside the corner; with a distance to snap within, the line starts
+    // at the corner, one of the eight points of the box.
+    let first = |project: &str, snap: &[&str]| -> u32 {
+        run(&["project", "add-box", project, "--min=0,0,0", "--max=1,1,1"]);
+        let close = [
+            "project",
+            "knife",
+            project,
+            "--part=0",
+            "--through=0.00001,0.00002,1",
+            "--through=0.6,0.9,1",
+            "--along=0,0,-1",
+        ];
+        let text = run(&[&close[..], snap].concat());
+        let points = text.split("points ").nth(1).unwrap().trim();
+        points.split(',').next().unwrap().parse().unwrap()
+    };
+    assert!(first("beside.pmesh.json", &[]) >= 8);
+    assert!(first("snapped.pmesh.json", &["--snap=0.001"]) < 8);
 }
 
 #[test]

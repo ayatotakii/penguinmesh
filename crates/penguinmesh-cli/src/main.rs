@@ -24,7 +24,9 @@ use penguinmesh_core::ridge::{
     EdgeNet, LayerEndInfo, PathCost, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
     describe_ridges,
 };
-use penguinmesh_core::score::{Glance, Place, Sight, score, score_seen, score_through};
+use penguinmesh_core::score::{
+    Glance, Place, Sight, score_seen, score_through_within, score_within,
+};
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points_by,
     distribute_points_keeping,
@@ -762,10 +764,10 @@ enum ProjectAction {
     /// the places are on the part, and between two of them the line
     /// follows the surface in the plane through both that holds the
     /// direction. The numbers of the points along the line are printed,
-    /// as `pmesh project add-ridge --through` takes them; a line that is
-    /// scored in several, where it leaves the part and comes back or goes
-    /// around it, is printed as several, and one that is closed ends at
-    /// the point it starts at. A part that is
+    /// as `pmesh project add-ridge --shortest --through` takes them; a
+    /// line that is scored in several, where it leaves the part and comes
+    /// back or goes around it, is printed as several, and one that is
+    /// closed ends at the point it starts at. A part that is
     /// scored is kept as it is placed, without its transform, and a box or
     /// sphere as a surface; its points keep their numbers, and its ridges
     /// and the settings of its patches stay.
@@ -813,6 +815,13 @@ enum ProjectAction {
         /// behind what is seen as well.
         #[arg(long)]
         cut_through: bool,
+        /// A point of the part closer to the line than this is taken to be
+        /// on it: the line goes through the point, and a place closer to a
+        /// point than this is that point. Without it, a line that passes a
+        /// point closely leaves triangles almost without area between the
+        /// two. With `--along`, or with `--from` and `--cut-through`.
+        #[arg(long, value_name = "DISTANCE", default_value_t = 0.0)]
+        snap: f64,
     },
     /// List the borders of the surface of all parts: the edges with one
     /// triangle that hang together, as around a hole. Parts whose borders
@@ -2885,6 +2894,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
             along,
             steps,
             cut_through,
+            snap,
         } => {
             let mut project = read_project(&path)?;
             let context = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
@@ -2937,7 +2947,7 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         })
                         .collect();
                     project.score_part(part, &surfaces[part], |mesh| {
-                        score_through(mesh, eye, &corners)
+                        score_through_within(mesh, eye, &corners, snap)
                     })
                 } else {
                     let pieces: Vec<Vec<Glance>> = given
@@ -2957,11 +2967,13 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                     .iter()
                     .map(|&(point, position)| match point {
                         Some(point) => Some(Place::Point(point)),
-                        None => Place::near(&placed, &tree, position),
+                        None => Place::near_within(&placed, &tree, position, snap),
                     })
                     .collect::<Option<_>>()
                     .ok_or("the part has no faces")?;
-                project.score_part(part, &surfaces[part], |mesh| score(mesh, &places, sight))
+                project.score_part(part, &surfaces[part], |mesh| {
+                    score_within(mesh, &places, sight, snap)
+                })
             }
             .map_err(context)?;
             let skipped = match line.skipped {
