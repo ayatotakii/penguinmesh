@@ -1964,7 +1964,12 @@ fn patches_of_a_project_can_have_layers_of_the_volume_mesh() {
     // The file has the prisms as cells of their own kind.
     let written = std::fs::read_to_string(dir.join("v.vtk")).unwrap();
     assert!(written.lines().any(|line| line == "13"), "no prism cells");
+    // Every cell has a scaled Jacobian. The prisms have no angles between
+    // flat faces, so the file has none, and no value that is not a number.
+    assert!(written.contains("SCALARS role"));
     assert!(written.contains("SCALARS scaled_jacobian"));
+    assert!(!written.contains("SCALARS min_dihedral_deg"));
+    assert!(!written.to_lowercase().contains("nan"));
     // Taken away again, nothing is left of them in the file.
     run(&[
         "project",

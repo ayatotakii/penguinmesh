@@ -236,15 +236,29 @@ fn scaled_jacobian(points: &[Vec3], cell: &[u32], corners: &[[usize; 4]]) -> f64
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The scaled Jacobian of a prism, 1 for one with regular triangles and
-/// sides square to them.
+/// The scaled Jacobian of a prism as Verdict defines it (layers 7.2), 1 for
+/// one with regular triangles and sides square to them.
 pub fn prism_scaled_jacobian(points: &[Vec3], prism: &[u32; 6]) -> f64 {
     scaled_jacobian(points, prism, &PRISM_CORNERS) * 2.0 / 3f64.sqrt()
 }
 
-/// The scaled Jacobian of a hexahedron at its corners.
+/// The scaled Jacobian of a hexahedron as Verdict defines it (layers 7.2):
+/// the least of the values at its corners and of the same product of the
+/// directions of its three axes, each the sum of the four edges that run
+/// along it.
 pub fn hexahedron_scaled_jacobian(points: &[Vec3], hexahedron: &[u32; 8]) -> f64 {
-    scaled_jacobian(points, hexahedron, &HEXAHEDRON_CORNERS)
+    let p = hexahedron.map(|v| points[v as usize]);
+    let axis = |edges: [[usize; 2]; 4]| {
+        edges
+            .iter()
+            .fold([0.0; 3], |sum, &[from, to]| add(sum, sub(p[to], p[from])))
+    };
+    let u = axis([[0, 1], [3, 2], [4, 5], [7, 6]]);
+    let v = axis([[0, 3], [1, 2], [4, 7], [5, 6]]);
+    let w = axis([[0, 4], [1, 5], [2, 6], [3, 7]]);
+    // The sign is that of the corners (see `scaled_jacobian`).
+    let middle = -dot(u, cross(v, w)) / (norm(u) * norm(v) * norm(w));
+    scaled_jacobian(points, hexahedron, &HEXAHEDRON_CORNERS).min(middle)
 }
 
 /// The direction that makes the least largest angle with `normals`, unit
@@ -5062,6 +5076,32 @@ mod tests {
             hexahedron_scaled_jacobian(&points, &[0, 1, 6, 2, 3, 4, 7, 5]),
             1.0
         );
+        // The values are those of Verdict: what the Mesh Quality filter of
+        // ParaView (VTK 9.4.2) gives for these cells. For the prism it
+        // gives the value with the two triangles going around the other
+        // way: it counts a prism positive that VTK describes as turned.
+        let prism = [
+            [0.0; 3],
+            [0.4, 0.9, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.1, 0.0, 1.0],
+            [0.4, 0.9, 0.8],
+            [1.0, 0.2, 1.1],
+        ];
+        let value = prism_scaled_jacobian(&prism, &[0, 1, 2, 3, 4, 5]);
+        assert!((value - 0.9213036210472753).abs() < 1e-12, "{value}");
+        let hexahedron = [
+            [0.0; 3],
+            [0.0, 1.0, 0.1],
+            [1.0, 1.2, 0.0],
+            [1.1, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.1, 1.0, 1.0],
+            [1.0, 1.0, 1.3],
+            [1.2, 0.1, 1.0],
+        ];
+        let value = hexahedron_scaled_jacobian(&hexahedron, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!((value - 0.9034533547781205).abs() < 1e-12, "{value}");
         // The upper face through the axis of the lower one.
         let turned: Vec<Vec3> = points
             .iter()

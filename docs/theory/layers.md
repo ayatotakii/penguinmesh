@@ -2,7 +2,7 @@
 type: theory-manual
 title: 層の生成
 status: reviewed
-revision: 18
+revision: 19
 authors:
   - Ayato Takii
   - Claude Opus 5.5 (AI)
@@ -75,16 +75,20 @@ verified:
     at: 2026-12-02
     revision: 18
     scope: "introduction, 7.1, 8.2, 8.3, 8.7, 8.10, 8.11 (borders of the surface mesh on faces of the outer box)"
+  - by: Ayato Takii
+    at: 2026-12-07
+    revision: 19
+    scope: "7.2 (the scaled Jacobian of a prism and of a hexahedron, as Verdict defines them)"
 ---
 
 # 理論マニュアル: 層の生成
 
 | | |
 |---|---|
-| 状態 | 第 18 版 |
+| 状態 | 第 19 版 |
 | 著者 | Ayato Takii、AI(Claude Opus 5.5、Claude Fable 5.2) |
 | 初稿 | AI(Claude Opus 5.5)、2026-11-20 |
-| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-21、第 4 版 2026-11-22。第 2 版と第 3 版の変更は、第 4 版の確認に含む)。第 5 版と第 6 版で改めた 6.6 節、6.9 節、6.10 節は確認済み(Ayato Takii、2026-11-22)。第 7 版で改めた 6.1 節、6.2 節、6.3 節、6.4 節、6.6 節、6.9 節、6.10 節は確認済み(Ayato Takii、2026-11-22)。第 8 版で加えた第 3 部(7 章、8 章)と、3.1 節、3.2 節、4.5 節に足した箇所は確認済み(Ayato Takii、2026-11-23)。第 9 版で改めた 7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.6 節、8.9 節、8.10 節(層を作る段階と埋める段階、不具合)は確認済み(Ayato Takii、2026-11-23)。第 10 版は全体を確認済み(Ayato Takii、2026-11-23)。第 11 版で改めた 6.2 節、6.3 節、6.9 節(層が突き当たる稜線が曲がる場合)は確認済み(Ayato Takii、2026-11-24)。第 12 版で改めた 1.1 節、1.2 節、3 章、5.1 節、6.1 節から 6.9 節、7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.11 節(書き方の見直し、境目の角度 θ_c、面パッチの角ごとの層の終え方)は確認済み(Ayato Takii、2026-11-27)。第 13 版で改めた 6.3 節、6.8 節、6.9 節(層を曲面の上で作ること)は確認済み(Ayato Takii、2026-11-27)。第 14 版で改めた 6.2 節、6.3 節、6.9 節(曲線にする稜線に沿う層: 基準にする円、曲率の円の中心のまわりに回す成長曲線)は確認済み(Ayato Takii、2026-11-27)。第 15 版で改めた前書き、7.3 節、8.1 節、8.2 節、8.5 節、8.7 節、8.10 節、8.11 節(層のない面パッチの隣で開けておく側面、外側に折れた稜線の上の 2 次元の層)は確認済み(Ayato Takii、2026-11-28)。第 16 版で改めた 7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.10 節、8.11 節(設定の違う層が接する稜線、層を作れない面パッチ)は確認済み(Ayato Takii、2026-11-28)。第 17 版で改めた 8.1 節(不具合があっても層の要素を作って返す処置の理由)は未確認。第 18 版で改めた前書き、7.1 節、8.2 節、8.3 節、8.7 節、8.10 節、8.11 節(外部境界の直方体の面の上にある、表面メッシュの縁)は確認済み(Ayato Takii、2026-12-02) |
+| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版 2026-11-21、第 4 版 2026-11-22。第 2 版と第 3 版の変更は、第 4 版の確認に含む)。第 5 版と第 6 版で改めた 6.6 節、6.9 節、6.10 節は確認済み(Ayato Takii、2026-11-22)。第 7 版で改めた 6.1 節、6.2 節、6.3 節、6.4 節、6.6 節、6.9 節、6.10 節は確認済み(Ayato Takii、2026-11-22)。第 8 版で加えた第 3 部(7 章、8 章)と、3.1 節、3.2 節、4.5 節に足した箇所は確認済み(Ayato Takii、2026-11-23)。第 9 版で改めた 7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.6 節、8.9 節、8.10 節(層を作る段階と埋める段階、不具合)は確認済み(Ayato Takii、2026-11-23)。第 10 版は全体を確認済み(Ayato Takii、2026-11-23)。第 11 版で改めた 6.2 節、6.3 節、6.9 節(層が突き当たる稜線が曲がる場合)は確認済み(Ayato Takii、2026-11-24)。第 12 版で改めた 1.1 節、1.2 節、3 章、5.1 節、6.1 節から 6.9 節、7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.11 節(書き方の見直し、境目の角度 θ_c、面パッチの角ごとの層の終え方)は確認済み(Ayato Takii、2026-11-27)。第 13 版で改めた 6.3 節、6.8 節、6.9 節(層を曲面の上で作ること)は確認済み(Ayato Takii、2026-11-27)。第 14 版で改めた 6.2 節、6.3 節、6.9 節(曲線にする稜線に沿う層: 基準にする円、曲率の円の中心のまわりに回す成長曲線)は確認済み(Ayato Takii、2026-11-27)。第 15 版で改めた前書き、7.3 節、8.1 節、8.2 節、8.5 節、8.7 節、8.10 節、8.11 節(層のない面パッチの隣で開けておく側面、外側に折れた稜線の上の 2 次元の層)は確認済み(Ayato Takii、2026-11-28)。第 16 版で改めた 7.1 節、8.1 節、8.2 節、8.3 節、8.5 節、8.10 節、8.11 節(設定の違う層が接する稜線、層を作れない面パッチ)は確認済み(Ayato Takii、2026-11-28)。第 17 版で改めた 8.1 節(不具合があっても層の要素を作って返す処置の理由)は未確認。第 18 版で改めた前書き、7.1 節、8.2 節、8.3 節、8.7 節、8.10 節、8.11 節(外部境界の直方体の面の上にある、表面メッシュの縁)は確認済み(Ayato Takii、2026-12-02)。第 19 版で改めた 7.2 節(プリズムと六面体のスケールドヤコビアンを、Verdict の定義にしたこと)は確認済み(Ayato Takii、2026-12-07) |
 
 境界に層を作る方法について、理論と、採用するアルゴリズムの仕様をまとめる。
 
@@ -687,7 +691,7 @@ Ito ほか [2013] の、進行方向を抑える方法(3.5 節)による。
 - 層の要素である四面体とピラミッドには、体積編 5.2 節と 7.2 節の V2 と V5 を、そのまま当てる。
 - **[独自の処置]** Garimella & Shephard [2000] は、1 つの分け方の四面体を調べる(4.5 節)。ここでは、すべての分け方を調べる。
   - 理由: 層の要素を四面体に分けずに使う(8.6 節)ので、どの分け方も選ばれていない。頂点ごとに、その頂点と、辺でつながる 3 つの頂点で作る四面体だけを調べる方法では、上面が底面に対して半回転した要素を見逃す。そのような要素は、どの頂点でも正になる。
-- 層の要素の $q_J$ は、頂点ごとに、その頂点から出る 3 本の辺の向き(長さ 1 のベクトル)の三重積を求め、その最小値とする。六面体では、Verdict のスケールドヤコビアン [Stimpson ほか 2007] のうち、頂点での値にあたる。プリズムでは、これに $2/\sqrt{3}$ を掛ける。底面が正三角形で、側面が底面に垂直なプリズムで 1 になる。
+- 層の要素の $q_J$ は、Verdict のスケールドヤコビアンとする。頂点ごとに、その頂点から出る 3 本の辺の向き(長さ 1 のベクトル)の三重積を求める。プリズムでは、6 つの頂点での値の最小値に $2/\sqrt{3}$ を掛ける [Verdict のソース]。底面が正三角形で、側面が底面に垂直なプリズムで 1 になる。六面体では、8 つの頂点での値と、中心での値の、最小値とする [Stimpson ほか 2007]。中心での値は、3 本の軸の向きの三重積である。軸は、向かい合う 2 つの面を結ぶ 4 本の辺のベクトルの和とする。
 
 ### 7.3 方法の選択
 
@@ -1085,6 +1089,7 @@ $R$ の端の点 $\mathbf{c}$ について定める。$\mathbf{c}$ のまわり�
 - [Pirzadeh 1996] S. Pirzadeh, "Three-dimensional unstructured viscous grids by the advancing-layers method," AIAA Journal 34(1), pp. 43–49, 1996. [DOI](https://doi.org/10.2514/3.13019)
 - [Sharov & Nakahashi 1998] D. Sharov, K. Nakahashi, "Hybrid prismatic/tetrahedral grid generation for viscous flow applications," AIAA Journal 36(2), pp. 157–162, 1998. [DOI](https://doi.org/10.2514/2.7497)
 - [Stimpson ほか 2007] C. J. Stimpson, C. D. Ernst, P. Knupp, P. P. Pébay, D. Thompson, "The Verdict geometric quality library," Sandia National Laboratories, SAND2007-1751, 2007. [OSTI](https://www.osti.gov/biblio/901967)
+- [Verdict のソース] Verdict geometric quality library のソース, `V_WedgeMetric.cpp` の `wedge_scaled_jacobian`。VTK(Kitware)に含まれる版。[GitHub](https://github.com/Kitware/VTK/tree/master/ThirdParty/verdict/vtkverdict)
 - [Wang & di Mare 2016] F. Wang, L. di Mare, "Hybrid meshing using constrained Delaunay triangulation for viscous flow simulations," International Journal for Numerical Methods in Engineering 108, pp. 1667–1685, 2016. [DOI](https://doi.org/10.1002/nme.5272)
 - [Wang ほか 2008] Y. Wang, F. Guibault, R. Camarero, "Eikonal equation-based front propagation for arbitrary complex configurations," International Journal for Numerical Methods in Engineering 73, pp. 226–247, 2008. [DOI](https://doi.org/10.1002/nme.2063)
 - [Ye ほか 2020] H. Ye, Y. Liu, B. Chen, Z. Liu, J. Zheng, Y. Pang, J. Chen, "Hybrid grid generation for viscous flow simulations in complex geometries," Advances in Aerodynamics 2, 17, 2020. [DOI](https://doi.org/10.1186/s42774-020-00042-x)

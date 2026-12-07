@@ -2,7 +2,7 @@
 type: theory-manual
 title: 体積メッシュ生成
 status: reviewed
-revision: 11
+revision: 12
 authors:
   - Ayato Takii
   - Claude Opus 5.5 (AI)
@@ -51,16 +51,20 @@ verified:
     at: 2026-12-07
     revision: 11
     scope: "6.2 (step 6: where the new point of a divided edge is put when its middle gives a tetrahedron that is not positive)"
+  - by: Ayato Takii
+    at: 2026-12-07
+    revision: 12
+    scope: "1.2, 7.2 (the scaled Jacobian of a tetrahedron and of a pyramid)"
 ---
 
 # 理論マニュアル: 体積メッシュ生成
 
 | | |
 |---|---|
-| 状態 | 第 11 版 |
+| 状態 | 第 12 版 |
 | 著者 | Ayato Takii、AI(Claude Opus 5.5、Claude Fable 5.2) |
 | 初稿 | AI(Claude Opus 5.5)、2026-11-18 |
-| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版から第 3 版 2026-11-19、第 5 版と第 6 版 2026-11-20、第 7 版 2026-11-22。第 4 版で足した 4.6 節と 7 章は、第 5 版の確認に含む)。第 8 版で改めた 3.3 節、6.2 節(手順 3 と 6)、6.4 節、6.5 節は確認済み(Ayato Takii、2026-11-23)。第 9 版で改めた 4.3 節、6.2 節(手順 5、候補と比べる点の範囲)は確認済み(Ayato Takii、2026-11-27)。第 10 版で足した 6.2 節の「品質の改善のかけ直し」は確認済み(Ayato Takii、2026-11-27)。第 11 版で改めた 6.2 節(手順 6、辺の分割で新しい点を置く位置)は確認済み(Ayato Takii、2026-12-07) |
+| 人による確認 | 全体を確認済み(Ayato Takii、第 1 版から第 3 版 2026-11-19、第 5 版と第 6 版 2026-11-20、第 7 版 2026-11-22。第 4 版で足した 4.6 節と 7 章は、第 5 版の確認に含む)。第 8 版で改めた 3.3 節、6.2 節(手順 3 と 6)、6.4 節、6.5 節は確認済み(Ayato Takii、2026-11-23)。第 9 版で改めた 4.3 節、6.2 節(手順 5、候補と比べる点の範囲)は確認済み(Ayato Takii、2026-11-27)。第 10 版で足した 6.2 節の「品質の改善のかけ直し」は確認済み(Ayato Takii、2026-11-27)。第 11 版で改めた 6.2 節(手順 6、辺の分割で新しい点を置く位置)は確認済み(Ayato Takii、2026-12-07)。第 12 版で足した 1.2 節と 7.2 節のスケールドヤコビアンの定義は確認済み(Ayato Takii、2026-12-07) |
 
 閉じた表面メッシュで囲まれた領域を、四面体で埋める方法の理論と、採用するアルゴリズムの仕様をまとめる。表面メッシュの作り方は、理論マニュアル「表面メッシュ生成」(以下「表面編」)で扱う。
 
@@ -104,6 +108,8 @@ verified:
 $$ q = \frac{12\,(3V)^{2/3}}{\sum_{i=1}^{6} \ell_i^2} $$
 
 である($V$ は体積、$\ell_i$ は 6 本の辺の長さ)。正四面体で 1、つぶれた四面体で 0 になる。最小立体角、半径比(内接球の半径の 3 倍 ÷ 外接球の半径)、平均比などの指標は、互いに上下から評価し合う関係にあり、どれか 1 つが 0 に近づけば、ほかも 0 に近づく [Liu & Joe 1994]。
+
+**スケールドヤコビアン**(scaled Jacobian)は、体積の 6 倍を、頂点ごとに求めた「その頂点から出る 3 本の辺の長さの積」の最大値で割り、$\sqrt{2}$ を掛けたものである [Stimpson ほか 2007]。正四面体で 1、つぶれた四面体で 0、裏返った四面体で負になる。裏返っていない四面体では、頂点ごとに、その頂点から出る 3 本の辺の向き(長さ 1 のベクトル)の三重積を求めた、その最小値の $\sqrt{2}$ 倍に等しい。プリズムと六面体にも、頂点での三重積による定義があり(層編 7.2 節)、種類の違う要素を 1 つの量で見るのに使える。
 
 **どの指標を重く見るか**: 補間の誤差に効くのは大きい角(180° に近い二面角)で、方程式の解きやすさ(行列の条件数)に効くのは小さい角である [Shewchuk 2002]。どちらも避けたいので、最小二面角と最大二面角の両方を測る。
 
@@ -602,6 +608,7 @@ $S$ に四角形の面がある場合に、6 章の手順に加えることを�
 | V6 | ピラミッドの側面の辺も、辺の長さに含める | 5.2 節と同じ |
 
 - V2 の 4 つの四面体は、底面を 2 本の対角線のそれぞれで分けてできる四面体である。4 つとも正であれば、どちらの対角線で分けても、ピラミッドの体積は正になる。
+- ピラミッドのスケールドヤコビアンは、V2 の 4 つの四面体のスケールドヤコビアン(1.2 節)の最小値 $m$ から決める [Verdict のソース]。$m \le 0$ なら 0 とする。そうでなければ、$x = \sqrt{2}\,m$ として、$x < 1$ なら $x$、$x \ge 1$ なら $2 - x$ とする。4 つの側面がすべて正三角形のピラミッド(4.6 節の基準の形)で 1 になる。
 - 底面と側面のなす角は、四角形の法線(2 本の対角線の外積)に垂直な平面を底面として測る。
 
 ### 7.3 手順
@@ -766,6 +773,7 @@ $S$ に四角形の面がある場合に、6 章の手順に加えることを�
 ### 四角形の面とのつなぎ(4.6、7章)
 - [Owen & Saigal 2001] S. J. Owen, S. Saigal, "Formation of pyramid elements for hexahedra to tetrahedra transitions," Computer Methods in Applied Mechanics and Engineering 190(34), pp. 4505–4518, 2001. [DOI](https://doi.org/10.1016/S0045-7825(00)00330-3)、[OSTI](https://www.osti.gov/biblio/751546)
 - [Stimpson ほか 2007] C. J. Stimpson, C. D. Ernst, P. Knupp, P. P. Pébay, D. Thompson, "The Verdict geometric quality library," Sandia National Laboratories, SAND2007-1751, 2007. [OSTI](https://www.osti.gov/biblio/901967)
+- [Verdict のソース] Verdict geometric quality library のソース, `V_PyramidMetric.cpp` の `pyramid_scaled_jacobian`。VTK(Kitware)に含まれる版。[GitHub](https://github.com/Kitware/VTK/tree/master/ThirdParty/verdict/vtkverdict)
 - [Netgen] Netgen/NGSolve のソース, `libsrc/meshing/` の `meshfunc.cpp`(`CloseOpenQuads`)と `rules/pyramidrules.rls`、`rules/pyramidrules2.rls`(2026-11-20 閲覧)。[GitHub](https://github.com/NGSolve/netgen)
 - [Gmsh] Gmsh のソース, `src/mesh/meshRelocateVertex.cpp` の `RelocateVerticesOfPyramids`、`relocateVertexOfPyramid`、`relocateVertexGolden`(2026-11-20 閲覧)。[GitHub](https://github.com/live-clones/gmsh)
 - [Ansys PyFluent] Ansys, Inc., "PyFluent documentation: meshing TUI, mesh/pyramid."(メッシュ生成ソフト Fluent Meshing の命令の説明。2026-11-20 閲覧)頂点の位置と倍率の説明は [version 0.13](https://fluent.docs.pyansys.com/version/0.13/api/meshing/tui/mesh/pyramid/index.html)、隣の面との角のしきい値の説明は [stable](https://fluent.docs.pyansys.com/version/stable/api/meshing/tui/mesh/pyramid/controls/controls_contents.html) による。

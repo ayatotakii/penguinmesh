@@ -1658,6 +1658,18 @@ fn flat_face_angles_deg(corners: &[Vec3], faces: &[&[usize]]) -> Vec<f64> {
     angles
 }
 
+/// The angles between the faces of a prism or a hexahedron of a core that
+/// share an edge, in degrees: the faces of these cells are flat.
+pub fn core_cell_angles_deg(points: &[Vec3], cell: &[u32]) -> Vec<f64> {
+    let corners: Vec<Vec3> = cell.iter().map(|&v| points[v as usize]).collect();
+    let faces: &[&[usize]] = if cell.len() == 6 {
+        &PRISM_FACES
+    } else {
+        &HEXAHEDRON_FACES
+    };
+    flat_face_angles_deg(&corners, faces)
+}
+
 /// G9, decided exactly: whether every angle between two faces of a cell
 /// that share an edge is within the bounds, given as [`angle_bounds`]
 /// gives them. The cell is given by

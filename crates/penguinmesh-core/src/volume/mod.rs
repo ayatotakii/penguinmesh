@@ -24,7 +24,7 @@ pub use fill::{
     VolumeMesh, VolumeOptions, VolumeProgress, VolumeStage, check_volume, check_volume_with_quads,
     fill, fill_watched,
 };
-pub use grid::{GridCore, fill_with_grid_watched, grid_core};
+pub use grid::{GridCore, core_cell_angles_deg, fill_with_grid_watched, grid_core};
 pub use layers::{
     DifferingLayers, FanCandidate, HEXAHEDRON_FACES, LayerDefects, Layers, MissingBand, NoFan,
     PRISM_FACES, PYRAMID_FACES, TET_FACES, check_volume_with_layers, fill_layers,

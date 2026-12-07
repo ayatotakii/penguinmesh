@@ -243,16 +243,37 @@ pub enum VolumeRole {
     Core = 2,
 }
 
-/// Write a volume mesh to a `.vtk` file, with the quality of every cell,
-/// the depth of its region and its role ([`VolumeRole`]) as cell data. For a pyramid the angles are
-/// those between its faces, and there is no mean ratio. A prism or a
-/// hexahedron of the layers has its scaled Jacobian alone.
+/// Write a volume mesh to a `.vtk` file, with the role of every cell
+/// ([`VolumeRole`]) and what is measured on its cells as cell data.
+///
+/// - `scaled_jacobian`: of every cell, as Verdict defines it for each kind
+///   of cell (theory guides: volume meshing 1.2 and 7.2, layers 7.2). The
+///   Mesh Quality filter of ParaView computes the same; for prisms it
+///   shows other values, because it counts their points the other way
+///   around than VTK describes them.
+/// - `min_dihedral_deg`, `max_dihedral_deg`: the least and greatest angle
+///   between two faces of the cell that share an edge, for tetrahedra,
+///   pyramids and the cells of a core of cubes, whose faces are flat. The
+///   sides of prisms and hexahedra of layers need not be flat: a mesh with
+///   these has no such cell data.
+/// - `mean_ratio`: of tetrahedra, and of a pyramid the least of its four
+///   tetrahedra; in a mesh of these alone.
+/// - `depth`: the depth of the region, for the tetrahedra filled in and
+///   the pyramids beside them; in a mesh of these alone. Otherwise the
+///   depths of the tetrahedra filled in are the field data
+///   [`FILLED_DEPTH`], for reading the mesh back.
+///
+/// A measure is cell data only if it has a value for every cell of the
+/// mesh: a file holds no value that is not a number.
 pub fn write_volume(
     path: impl AsRef<Path>,
     mesh: &crate::volume::VolumeMesh,
     encoding: vtk::VtkEncoding,
 ) -> Result<(), Error> {
-    use crate::volume::quality::{pyramid_angles_deg, tet_dihedral_angles_deg, tet_mean_ratio};
+    use crate::volume::quality::{
+        pyramid_angles_deg, pyramid_mean_ratio, pyramid_scaled_jacobian, tet_dihedral_angles_deg,
+        tet_mean_ratio, tet_scaled_jacobian,
+    };
     let path = path.as_ref();
     let extension = path
         .extension()
@@ -263,11 +284,8 @@ pub fn write_volume(
             "unsupported volume format '.{extension}' (supported: .vtk)"
         )));
     }
-    let smallest = |angles: &[f64]| angles.iter().copied().fold(f64::INFINITY, f64::min);
-    let largest = |angles: &[f64]| angles.iter().copied().fold(0.0, f64::max);
-    let (mut min_angle, mut max_angle, mut ratio) = (Vec::new(), Vec::new(), Vec::new());
     // The tetrahedra and the pyramids of the layers are written after the
-    // others of their kind, without a depth.
+    // others of their kind; the prisms and hexahedra come last.
     let tets: Vec<[u32; 4]> = mesh.tets.iter().chain(&mesh.layer_tets).copied().collect();
     let pyramids: Vec<[u32; 5]> = mesh
         .pyramids
@@ -275,59 +293,9 @@ pub fn write_volume(
         .chain(&mesh.layer_pyramids)
         .copied()
         .collect();
-    for tet in &tets {
-        let corners = tet.map(|v| mesh.points[v as usize]);
-        let angles = tet_dihedral_angles_deg(&corners);
-        min_angle.push(smallest(&angles));
-        max_angle.push(largest(&angles));
-        ratio.push(tet_mean_ratio(&corners));
-    }
-    let mut depth: Vec<f64> = mesh.depth.iter().map(|&d| f64::from(d)).collect();
-    depth.resize(tets.len(), f64::NAN);
-    // A pyramid is in the region of the tetrahedra at its sides.
-    let mut faces: Vec<([u32; 3], u32)> = Vec::new();
-    if !mesh.pyramids.is_empty() {
-        for (tet, &d) in mesh.tets.iter().zip(&mesh.depth) {
-            for slot in 0..4 {
-                faces.push((crate::volume::work::face_key(*tet, slot), d));
-            }
-        }
-        faces.sort_unstable();
-    }
-    for pyramid in &pyramids {
-        let angles = pyramid_angles_deg(&pyramid.map(|v| mesh.points[v as usize]));
-        min_angle.push(smallest(&angles));
-        max_angle.push(largest(&angles));
-        ratio.push(f64::NAN);
-        // A side another pyramid shares is no face of a tetrahedron.
-        let found = (0..4).find_map(|k| {
-            let mut side = [pyramid[k], pyramid[(k + 1) % 4], pyramid[4]];
-            side.sort_unstable();
-            let at = faces.partition_point(|f| f.0 < side);
-            faces
-                .get(at)
-                .filter(|f| f.0 == side)
-                .map(|f| f64::from(f.1))
-        });
-        depth.push(found.unwrap_or(f64::NAN));
-    }
-    // The cells of the layers come last.
-    let mut jacobian = vec![f64::NAN; depth.len()];
-    for prism in &mesh.prisms {
-        jacobian.push(crate::volume::prism_scaled_jacobian(&mesh.points, prism));
-    }
-    for hexahedron in &mesh.hexahedra {
-        jacobian.push(crate::volume::hexahedron_scaled_jacobian(
-            &mesh.points,
-            hexahedron,
-        ));
-    }
-    for values in [&mut min_angle, &mut max_angle, &mut ratio, &mut depth] {
-        values.resize(jacobian.len(), f64::NAN);
-    }
-    // What every cell is part of, in the order the cells are written (see
-    // [`VolumeRole`]): the cells of a core of cubes are the last of their
-    // kinds among those of the layers.
+    let count = tets.len() + pyramids.len() + mesh.prisms.len() + mesh.hexahedra.len();
+    // The cells of a core of cubes are the last of their kinds among those
+    // of the layers.
     let (core_hexahedra, core_prisms, core_tets, core_pyramids) =
         mesh.core.map_or((0, 0, 0, 0), |core| {
             (
@@ -337,7 +305,98 @@ pub fn write_volume(
                 core.pyramids,
             )
         });
-    let mut role: Vec<f64> = Vec::with_capacity(jacobian.len());
+
+    // The angles between faces: every cell has them unless there are
+    // prisms or hexahedra of layers, whose faces need not be flat.
+    let (mut min_angle, mut max_angle) = (Vec::new(), Vec::new());
+    if mesh.prisms.len() == core_prisms && mesh.hexahedra.len() == core_hexahedra {
+        let mut bounds = |angles: &[f64]| {
+            min_angle.push(angles.iter().copied().fold(f64::INFINITY, f64::min));
+            max_angle.push(angles.iter().copied().fold(0.0, f64::max));
+        };
+        for tet in &tets {
+            bounds(&tet_dihedral_angles_deg(
+                &tet.map(|v| mesh.points[v as usize]),
+            ));
+        }
+        for pyramid in &pyramids {
+            bounds(&pyramid_angles_deg(
+                &pyramid.map(|v| mesh.points[v as usize]),
+            ));
+        }
+        for prism in &mesh.prisms {
+            bounds(&crate::volume::core_cell_angles_deg(&mesh.points, prism));
+        }
+        for hexahedron in &mesh.hexahedra {
+            bounds(&crate::volume::core_cell_angles_deg(
+                &mesh.points,
+                hexahedron,
+            ));
+        }
+    }
+    // The mean ratio: of tetrahedra, and of a pyramid the least of its
+    // four tetrahedra.
+    let mut ratio = Vec::new();
+    if tets.len() + pyramids.len() == count {
+        ratio
+            .extend((tets.iter()).map(|tet| tet_mean_ratio(&tet.map(|v| mesh.points[v as usize]))));
+        ratio.extend(
+            (pyramids.iter())
+                .map(|pyramid| pyramid_mean_ratio(&pyramid.map(|v| mesh.points[v as usize]))),
+        );
+    }
+    // The scaled Jacobian: of every cell.
+    let mut jacobian: Vec<f64> = Vec::with_capacity(count);
+    jacobian.extend(
+        (tets.iter()).map(|tet| tet_scaled_jacobian(&tet.map(|v| mesh.points[v as usize]))),
+    );
+    jacobian.extend(
+        (pyramids.iter())
+            .map(|pyramid| pyramid_scaled_jacobian(&pyramid.map(|v| mesh.points[v as usize]))),
+    );
+    jacobian.extend(
+        (mesh.prisms.iter()).map(|prism| crate::volume::prism_scaled_jacobian(&mesh.points, prism)),
+    );
+    jacobian.extend(
+        (mesh.hexahedra.iter())
+            .map(|hexahedron| crate::volume::hexahedron_scaled_jacobian(&mesh.points, hexahedron)),
+    );
+    // The depth of the region: of the tetrahedra filled in, and of a
+    // pyramid that of the tetrahedra at its sides.
+    let mut depth: Vec<f64> = Vec::new();
+    if mesh.tets.len() + pyramids.len() == count {
+        depth.extend(mesh.depth.iter().map(|&d| f64::from(d)));
+        let mut faces: Vec<([u32; 3], u32)> = Vec::new();
+        if !pyramids.is_empty() {
+            for (tet, &d) in mesh.tets.iter().zip(&mesh.depth) {
+                for slot in 0..4 {
+                    faces.push((crate::volume::work::face_key(*tet, slot), d));
+                }
+            }
+            faces.sort_unstable();
+        }
+        // A side another pyramid shares is no face of a tetrahedron.
+        let beside = |pyramid: &[u32; 5]| {
+            (0..4).find_map(|k| {
+                let mut side = [pyramid[k], pyramid[(k + 1) % 4], pyramid[4]];
+                side.sort_unstable();
+                let at = faces.partition_point(|f| f.0 < side);
+                faces
+                    .get(at)
+                    .filter(|f| f.0 == side)
+                    .map(|f| f64::from(f.1))
+            })
+        };
+        depth.extend(pyramids.iter().map_while(beside));
+    }
+    let filled_depth: Vec<f64> = if depth.len() == count {
+        Vec::new()
+    } else {
+        mesh.depth.iter().map(|&d| f64::from(d)).collect()
+    };
+    // What every cell is part of, in the order the cells are written (see
+    // [`VolumeRole`]).
+    let mut role: Vec<f64> = Vec::with_capacity(count);
     let mut part = |filled: usize, others: usize, of_core: usize| {
         role.extend(std::iter::repeat_n(VolumeRole::Filled as u8 as f64, filled));
         role.extend(std::iter::repeat_n(
@@ -354,32 +413,18 @@ pub fn write_volume(
     );
     part(0, mesh.prisms.len(), core_prisms);
     part(0, mesh.hexahedra.len(), core_hexahedra);
-    let cell_data = [
-        vtk::CellData {
-            name: "scaled_jacobian",
-            values: &jacobian,
-        },
-        vtk::CellData {
-            name: "min_dihedral_deg",
-            values: &min_angle,
-        },
-        vtk::CellData {
-            name: "max_dihedral_deg",
-            values: &max_angle,
-        },
-        vtk::CellData {
-            name: "mean_ratio",
-            values: &ratio,
-        },
-        vtk::CellData {
-            name: "depth",
-            values: &depth,
-        },
-        vtk::CellData {
-            name: "role",
-            values: &role,
-        },
-    ];
+    let cell_data: Vec<vtk::CellData> = [
+        ("scaled_jacobian", &jacobian),
+        ("min_dihedral_deg", &min_angle),
+        ("max_dihedral_deg", &max_angle),
+        ("mean_ratio", &ratio),
+        ("depth", &depth),
+        ("role", &role),
+    ]
+    .into_iter()
+    .filter(|(_, values)| values.len() == count)
+    .map(|(name, values)| vtk::CellData { name, values })
+    .collect();
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     let cells = vtk::VolumeCells {
         tets: &tets,
@@ -411,6 +456,12 @@ pub fn write_volume(
             values: far,
         });
     }
+    if !filled_depth.is_empty() {
+        field.push(vtk::CellData {
+            name: FILLED_DEPTH,
+            values: &filled_depth,
+        });
+    }
     vtk::write_vtk_cells_with_field(&mut w, &mesh.points, cells, &cell_data, &field, encoding)?;
     std::io::Write::flush(&mut w)?;
     Ok(())
@@ -426,10 +477,15 @@ const CORE_LATTICE: &str = "core_lattice";
 /// core of cubes (see [`crate::volume::CoreCells::far`]).
 const CORE_FAR: &str = "core_far";
 
+/// The name of the field data with the depths of the regions of the
+/// tetrahedra filled in, in their order, where they are no cell data (see
+/// [`write_volume`]).
+pub const FILLED_DEPTH: &str = "filled_depth";
+
 /// Read a volume mesh from a `.vtk` file that [`write_volume`] wrote: its
 /// cells by their roles (cell data `role`, see [`VolumeRole`]), the depths
-/// of the regions of the tetrahedra filled in (cell data `depth`), and the
-/// lattice of a core of cubes. A file without roles is refused: which
+/// of the regions of the tetrahedra filled in (cell data `depth`, or field
+/// data [`FILLED_DEPTH`]), and the lattice of a core of cubes. A file without roles is refused: which
 /// cells the quality improvement may change could not be told.
 pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, Error> {
     use crate::volume::{CoreCells, Joining, VolumeMesh};
@@ -464,6 +520,9 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
         )));
     }
     let depth = named("depth");
+    let filled_depth = (read.field_data.iter())
+        .find(|(n, _)| n == FILLED_DEPTH)
+        .map(|(_, values)| values);
     let mut mesh = VolumeMesh {
         points: read.points,
         tets: Vec::new(),
@@ -489,7 +548,11 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
         match (kind, role) {
             (cells::CellKind::Tetra, VolumeRole::Filled) => {
                 mesh.tets.push([c[1], c[0], c[2], c[3]]);
-                let d = depth.map_or(1.0, |d| d[i]);
+                let d = match (depth, filled_depth) {
+                    (Some(depth), _) => depth[i],
+                    (None, Some(depth)) => depth.get(mesh.depth.len()).copied().unwrap_or(1.0),
+                    (None, None) => 1.0,
+                };
                 mesh.depth.push(if d.is_finite() && d >= 0.0 {
                     d as u32
                 } else {
@@ -653,6 +716,104 @@ mod tests {
         let path = folder.join("s.vtk");
         write_surface(&path, &cube(), None, VtkEncoding::Ascii).unwrap();
         assert!(read_volume(&path).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    // A volume file has a measure as cell data only if every cell of the
+    // mesh has a value of it, and holds no value that is not a number.
+    #[test]
+    fn a_volume_file_has_only_measures_that_every_cell_has() {
+        use crate::volume::{CoreCells, Joining, VolumeMesh};
+        let mut points: Vec<crate::math::Vec3> = (0..8)
+            .map(|n| [0, 1, 2].map(|k| f64::from(n >> k & 1)))
+            .collect();
+        points.extend([[0.5, 0.5, 2.0], [0.5, -1.0, 1.5]]);
+        // The unit cube, its lower face going around, then the upper one.
+        let cube = [0, 1, 3, 2, 4, 5, 7, 6];
+        let tets = VolumeMesh {
+            points,
+            tets: vec![[0, 1, 2, 4], [1, 3, 2, 7]],
+            depth: vec![1, 3],
+            pyramids: Vec::new(),
+            prisms: Vec::new(),
+            hexahedra: Vec::new(),
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
+            core: None,
+        };
+        let with_prism = VolumeMesh {
+            prisms: vec![[0, 1, 2, 4, 5, 6]],
+            ..tets.clone()
+        };
+        let layers = VolumeMesh {
+            tets: Vec::new(),
+            depth: Vec::new(),
+            hexahedra: vec![cube],
+            ..with_prism.clone()
+        };
+        // A pyramid on the upper face of a cube of a core, and a
+        // tetrahedron on a side of the pyramid.
+        let with_cube = VolumeMesh {
+            tets: vec![[4, 5, 8, 9]],
+            depth: vec![3],
+            pyramids: vec![[4, 5, 7, 6, 8]],
+            hexahedra: vec![cube],
+            core: Some(CoreCells {
+                cubes: 1,
+                hexahedra: 0,
+                prisms: 0,
+                joining: Joining::FacePoints,
+                tets: 0,
+                pyramids: 0,
+                origin: [0.0; 3],
+                unit: 0.5,
+                far: None,
+            }),
+            ..tets.clone()
+        };
+        let pyramid = VolumeMesh {
+            hexahedra: Vec::new(),
+            core: None,
+            ..with_cube.clone()
+        };
+        let folder = std::env::temp_dir().join(format!("pmesh-io-measures-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let all = [
+            "scaled_jacobian",
+            "min_dihedral_deg",
+            "max_dihedral_deg",
+            "mean_ratio",
+            "depth",
+            "role",
+        ];
+        let angles = ["min_dihedral_deg", "max_dihedral_deg"];
+        let jacobian = "scaled_jacobian";
+        for (mesh, expected, field) in [
+            (&tets, &all[..], false),
+            (&with_prism, &[jacobian, "role"][..], true),
+            (&layers, &[jacobian, "role"][..], false),
+            (
+                &with_cube,
+                &[jacobian, angles[0], angles[1], "role"][..],
+                true,
+            ),
+            (&pyramid, &all[..], false),
+        ] {
+            let path = folder.join("m.vtk");
+            write_volume(&path, mesh, VtkEncoding::Ascii).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            for name in all {
+                assert_eq!(
+                    written.contains(&format!("SCALARS {name} ")),
+                    expected.contains(&name),
+                    "{name}"
+                );
+            }
+            assert_eq!(written.contains(FILLED_DEPTH), field);
+            assert!(!written.to_lowercase().contains("nan"));
+            // The depths of the regions come back either way.
+            assert_eq!(&read_volume(&path).unwrap(), mesh);
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 

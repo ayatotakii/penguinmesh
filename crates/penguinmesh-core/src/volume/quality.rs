@@ -88,6 +88,66 @@ pub fn tet_mean_ratio(p: &[Vec3; 4]) -> f64 {
     12.0 * v.signum() * v.abs().powf(2.0 / 3.0) / sum_sq
 }
 
+/// The scaled Jacobian of a tetrahedron as Verdict defines it (theory
+/// guide, volume meshing 1.2): six times its volume, divided by the
+/// greatest product of the lengths of the three edges at a corner, times
+/// the square root of 2. 1 for a regular tetrahedron, 0 for a flat one,
+/// negative for an inverted one. For a tetrahedron that is not inverted
+/// it is the least, over the corners, of the triple product of the
+/// directions of the three edges at the corner, times the square root of
+/// 2.
+pub fn tet_scaled_jacobian(p: &[Vec3; 4]) -> f64 {
+    let jacobian = 6.0 * tet_volume(p);
+    let greatest = (0..4)
+        .map(|i| {
+            (0..4)
+                .filter(|&j| j != i)
+                .map(|j| norm(sub(p[j], p[i])))
+                .product::<f64>()
+        })
+        .fold(jacobian, f64::max);
+    if greatest > 0.0 {
+        jacobian * 2f64.sqrt() / greatest
+    } else {
+        0.0
+    }
+}
+
+/// The four tetrahedra of a pyramid (theory guide, volume meshing 7.2):
+/// those its base makes with the apex when it is divided along either
+/// diagonal. `p` is the four corners of the base, going around, and the
+/// apex.
+pub fn pyramid_tetrahedra(p: &[Vec3; 5]) -> [[Vec3; 4]; 4] {
+    [0, 1, 2, 3].map(|k| [p[k], p[(k + 1) % 4], p[(k + 2) % 4], p[4]])
+}
+
+/// The scaled Jacobian of a pyramid as Verdict defines it (theory guide,
+/// volume meshing 7.2): the least scaled Jacobian of its four tetrahedra
+/// times the square root of 2, which is 1 for a pyramid with sides of
+/// regular triangles; a value above 1 counts as that much below 1, and one
+/// of a tetrahedron that is not positive as 0.
+pub fn pyramid_scaled_jacobian(p: &[Vec3; 5]) -> f64 {
+    let least = (pyramid_tetrahedra(p).iter())
+        .map(tet_scaled_jacobian)
+        .fold(f64::INFINITY, f64::min);
+    let scaled = least * 2f64.sqrt();
+    if least <= 0.0 {
+        0.0
+    } else if scaled < 1.0 {
+        scaled
+    } else {
+        2.0 - scaled
+    }
+}
+
+/// The shape of a pyramid (theory guide, volume meshing 7.2): the least
+/// mean ratio of its four tetrahedra.
+pub fn pyramid_mean_ratio(p: &[Vec3; 5]) -> f64 {
+    (pyramid_tetrahedra(p).iter())
+        .map(tet_mean_ratio)
+        .fold(f64::INFINITY, f64::min)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +232,68 @@ mod tests {
         t.swap(0, 1);
         assert!(tet_volume(&t) < 0.0);
         assert!((tet_mean_ratio(&t) + 1.0).abs() < 1e-12);
+    }
+    // The scaled Jacobian of tetrahedra and pyramids is that of Verdict:
+    // the values are those that the Mesh Quality filter of ParaView (VTK
+    // 9.4.2) gives for these cells.
+    #[test]
+    fn scaled_jacobians_are_those_of_verdict() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(tet_scaled_jacobian(&regular()), 1.0));
+        for (tet, expected) in [
+            (
+                [[1.0, 0.0, 0.0], [0.0; 3], [0.3, 0.9, 0.0], [0.4, 0.2, 0.8]],
+                0.8757076597389359,
+            ),
+            (
+                [[2.0, 0.0, 0.0], [0.0; 3], [0.1, 0.3, 0.0], [0.5, 0.1, 0.05]],
+                0.007331808294782058,
+            ),
+        ] {
+            assert!(tet_volume(&tet) > 0.0);
+            assert!(close(tet_scaled_jacobian(&tet), expected));
+            // Turned inside out, it has the same value below zero.
+            let turned = [tet[1], tet[0], tet[2], tet[3]];
+            assert!(close(tet_scaled_jacobian(&turned), -expected));
+        }
+        // A flat tetrahedron, and one of a single point.
+        let flat = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
+        assert_eq!(tet_scaled_jacobian(&flat), 0.0);
+        assert_eq!(tet_scaled_jacobian(&[[1.0; 3]; 4]), 0.0);
+
+        let base = [[0.0; 3], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+        let on = |apex: Vec3| [base[0], base[1], base[2], base[3], apex];
+        // Sides of regular triangles.
+        assert!(close(
+            pyramid_scaled_jacobian(&on([0.5, 0.5, 0.5f64.sqrt()])),
+            1.0
+        ));
+        for (pyramid, expected) in [
+            (
+                [
+                    [0.0; 3],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 1.1, 0.0],
+                    [1.1, 0.0, 0.05],
+                    [0.5, 0.5, 0.6],
+                ],
+                0.8117172419764722,
+            ),
+            (on([0.2, 0.3, 1.5]), 0.5669338321630443),
+            // Higher than with regular triangles: counted down from 1.
+            (on([0.5, 0.5, 0.75]), 0.9710084891449469),
+            (on([0.45, 0.55, 0.72]), 0.9606833957085452),
+        ] {
+            assert!(close(pyramid_scaled_jacobian(&pyramid), expected));
+        }
+        // The apex in the base, and below it.
+        assert_eq!(pyramid_scaled_jacobian(&on([0.5, 0.5, 0.0])), 0.0);
+        assert_eq!(pyramid_scaled_jacobian(&on([0.5, 0.5, -1.0])), 0.0);
+        // The mean ratio of a pyramid is the least of its four tetrahedra.
+        let pyramid = on([0.2, 0.3, 1.5]);
+        let least = (pyramid_tetrahedra(&pyramid).iter())
+            .map(tet_mean_ratio)
+            .fold(f64::INFINITY, f64::min);
+        assert!(least > 0.0 && pyramid_mean_ratio(&pyramid) == least);
     }
 }

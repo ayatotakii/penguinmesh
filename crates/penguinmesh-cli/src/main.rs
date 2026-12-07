@@ -229,8 +229,11 @@ enum Command {
         /// whatever the number.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
         threads: usize,
-        /// Write the mesh to this .vtk file, with the quality of every
-        /// tetrahedron as cell data.
+        /// Write the mesh to this .vtk file. Its cell data are the role
+        /// and the scaled Jacobian of every cell, the least and greatest
+        /// angle between faces (not with prisms or hexahedra of layers)
+        /// and, in a mesh of tetrahedra and pyramids alone, the mean ratio
+        /// and the depth of the region.
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
