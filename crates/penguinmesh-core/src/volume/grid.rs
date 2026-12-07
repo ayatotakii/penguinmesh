@@ -117,6 +117,16 @@ impl Tree {
         ]
     }
 
+    /// The far corner of a cell: where the cells beside it begin, so that
+    /// a cell and those beside it have the same numbers for a shared face.
+    fn high(&self, (level, i, j, k): Key) -> Vec3 {
+        let next = self.low((level, i + 1, j + 1, k + 1));
+        [0, 1, 2].map(|axis| match self.far {
+            Some(far) if [i, j, k][axis] + 1 == self.roots[axis] << level => far[axis],
+            _ => next[axis],
+        })
+    }
+
     fn children((level, i, j, k): Key) -> [Key; 8] {
         let mut children = [(0, 0, 0, 0); 8];
         for (n, child) in children.iter_mut().enumerate() {
@@ -245,8 +255,14 @@ fn least_size(tree: &Tree, key: Key, field: &SizeField, gradation: f64) -> f64 {
 /// than the target size allows, balanced as the way the leaves are joined
 /// needs. With an outer box, its cells of level 0 fill the box; without,
 /// there is one, a cube about the surface.
+///
+/// A leaf outside the region (one that has no point in common with the
+/// surface and whose middle is not in the region) is not divided for the
+/// target size, only for the balance. `rays` are those of the surface as
+/// it bounds the region (see [`kept_leaves`]).
 fn octree(
     surface: &TriMesh,
+    rays: &Rays,
     field: &SizeField,
     gradation: f64,
     joining: Joining,
@@ -289,23 +305,98 @@ fn octree(
             }
         }
     };
-    let mut open = tree.first();
-    tree.nodes.extend(open.iter().map(|&key| (key, true)));
-    // Step 1.
-    while let Some(key) = open.pop() {
-        if tree.size(key.0) > least_size(&tree, key, field, gradation) {
-            if key.0 == MOST_LEVELS {
-                return Err(Error::Failed(format!(
-                    "the cubes would be smaller than the first one divided {MOST_LEVELS} times: \
-                     the target size is too small for the size of the shape"
-                )));
-            }
-            tree.divide(key);
-            open.extend(Tree::children(key));
+    let first = tree.first();
+    tree.nodes.extend(first.iter().map(|&key| (key, true)));
+    // Step 1. A cell that is open is yet to be looked at: it comes with
+    // the triangles of the surface it has a point in common with and, if
+    // the cell it is part of had none, with whether that one is in the
+    // region, which holds for all of it.
+    let mut open: Vec<(Key, Vec<u32>, Option<bool>)> = (first_meeting(&tree, surface).into_iter())
+        .map(|(key, meeting)| (key, meeting, None))
+        .collect();
+    while let Some((key, meeting, within)) = open.pop() {
+        if tree.size(key.0) <= least_size(&tree, key, field, gradation) {
+            continue;
+        }
+        let within = match within {
+            _ if !meeting.is_empty() => None,
+            Some(within) => Some(within),
+            None => Some(in_region(&tree, key, rays)),
+        };
+        if within == Some(false) {
+            continue;
+        }
+        if key.0 == MOST_LEVELS {
+            return Err(Error::Failed(format!(
+                "the cubes would be smaller than the first one divided {MOST_LEVELS} times: \
+                 the target size is too small for the size of the shape"
+            )));
+        }
+        tree.divide(key);
+        for child in Tree::children(key) {
+            let (low, high) = (tree.low(child), tree.high(child));
+            let meeting: Vec<u32> = (meeting.iter().copied())
+                .filter(|&t| box_meets_triangle(low, high, &corners_of(surface, t)))
+                .collect();
+            open.push((child, meeting, within));
         }
     }
     balance(&mut tree, joining);
     Ok(tree)
+}
+
+fn corners_of(surface: &TriMesh, triangle: u32) -> [Vec3; 3] {
+    surface.triangles[triangle as usize].map(|v| surface.points[v as usize])
+}
+
+/// Whether the middle of a cell is in the region to fill (guide 5.2 step
+/// 3, 2): inside an odd number of surfaces or, in an outer box, which
+/// counts as the outermost surface, an even number.
+fn in_region(tree: &Tree, key: Key, rays: &Rays) -> bool {
+    let middle = tree.low(key).map(|x| x + 0.5 * tree.size(key.0));
+    rays.crossings(middle) % 2 == usize::from(!tree.bounded)
+}
+
+/// The cells of level 0, each with the triangles of the surface that it
+/// has a point in common with.
+fn first_meeting(tree: &Tree, surface: &TriMesh) -> Vec<(Key, Vec<u32>)> {
+    let [nx, ny, nz] = tree.roots;
+    let number = |i: u32, j: u32, k: u32| ((i * ny + j) * nz + k) as usize;
+    let mut meeting = vec![Vec::new(); (nx * ny * nz) as usize];
+    for t in 0..surface.triangles.len() as u32 {
+        let corners = corners_of(surface, t);
+        // The cells it can meet: those from the one that holds its least
+        // coordinates to the one that holds its greatest, and one more on
+        // either side, since these are reckoned with rounding.
+        let range = |axis: usize| {
+            let along = |x: f64| ((x - tree.origin[axis]) / tree.side).floor();
+            let least = corners
+                .iter()
+                .map(|p| along(p[axis]))
+                .fold(f64::INFINITY, f64::min);
+            let most = (corners.iter().map(|p| along(p[axis]))).fold(f64::NEG_INFINITY, f64::max);
+            let last = f64::from(tree.roots[axis] - 1);
+            ((least - 1.0).clamp(0.0, last) as u32)..=((most + 1.0).clamp(0.0, last) as u32)
+        };
+        for i in range(0) {
+            for j in range(1) {
+                for k in range(2) {
+                    let key = (0, i, j, k);
+                    if box_meets_triangle(tree.low(key), tree.high(key), &corners) {
+                        meeting[number(i, j, k)].push(t);
+                    }
+                }
+            }
+        }
+    }
+    (tree.first().into_iter())
+        .map(|key| {
+            (
+                key,
+                std::mem::take(&mut meeting[number(key.1, key.2, key.3)]),
+            )
+        })
+        .collect()
 }
 
 /// Guide 5.2 step 2: divide leaves until no two that have a point in
@@ -313,24 +404,42 @@ fn octree(
 /// two that have an edge in common. The coarsest such tree does not depend
 /// on the order (guide 1.3).
 fn balance(tree: &mut Tree, joining: Joining) {
+    // After the first round, a leaf can only be too coarse beside a leaf
+    // that is new, or beside one that found a leaf too coarse the round
+    // before: the leaves that leaf was divided into may still be.
+    let mut finer = tree.leaves();
     loop {
-        let coarse = too_coarse(tree, joining);
+        let (coarse, found) = too_coarse_beside(tree, joining, &finer);
         if coarse.is_empty() {
             return;
         }
+        finer = found;
         for key in coarse {
             tree.divide(key);
+            finer.extend(Tree::children(key));
         }
     }
 }
 
 /// G7: the leaves that have a point in common with a leaf two or more
-/// levels finer; with [`Joining::TransitionPatterns`], an edge. The finer leaf finds
-/// the coarser one in the cell of its own size beside it, in one of the 26
-/// directions, or of the 18 that are not towards a corner.
+/// levels finer; with [`Joining::TransitionPatterns`], an edge.
 fn too_coarse(tree: &Tree, joining: Joining) -> BTreeSet<Key> {
+    too_coarse_beside(tree, joining, &tree.leaves()).0
+}
+
+/// The leaves that are too coarse (see [`too_coarse`]) beside one of the
+/// leaves of `finer`, and the leaves of `finer` that have one beside them.
+/// The finer leaf finds the coarser one in the cell of its own size beside
+/// it, in one of the 26 directions, or of the 18 that are not towards a
+/// corner. What is in `finer` and is no leaf any more is passed over.
+fn too_coarse_beside(tree: &Tree, joining: Joining, finer: &[Key]) -> (BTreeSet<Key>, Vec<Key>) {
     let mut coarse = BTreeSet::new();
-    for leaf in tree.leaves() {
+    let mut found = Vec::new();
+    for &leaf in finer {
+        if tree.nodes.get(&leaf) != Some(&true) {
+            continue;
+        }
+        let mut any = false;
         for n in 0..27 {
             let step = [n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1];
             if joining == Joining::TransitionPatterns && step.iter().all(|&by| by != 0) {
@@ -343,17 +452,20 @@ fn too_coarse(tree: &Tree, joining: Joining) -> BTreeSet<Key> {
                 && other.0 + 1 < leaf.0
             {
                 coarse.insert(other);
+                any = true;
             }
         }
+        if any {
+            found.push(leaf);
+        }
     }
-    coarse
+    (coarse, found)
 }
 
-/// G8: the leaves larger than the target size allows somewhere in them.
-fn too_large(tree: &Tree, field: &SizeField, gradation: f64) -> Vec<Key> {
-    (tree.leaves().into_iter())
-        .filter(|&key| tree.size(key.0) > least_size(tree, key, field, gradation))
-        .collect()
+/// G8: the leaves of the core that are larger than the target size allows
+/// somewhere in them.
+fn too_large(tree: &Tree, kept: &BTreeSet<Key>, field: &SizeField, gradation: f64) -> Option<Key> {
+    (kept.iter().copied()).find(|&key| tree.size(key.0) > least_size(tree, key, field, gradation))
 }
 
 /// The lattice of a tree: its points are the corners, the middles of the
@@ -405,32 +517,129 @@ fn box_meets_triangle(low: Vec3, high: Vec3, triangle: &[Vec3; 3]) -> bool {
 /// one side of it only: seen along the ray, a triangle holds the points
 /// that a line from them crosses its outline an odd number of times.
 pub(super) fn crossings(p: Vec3, surface: &TriMesh) -> usize {
+    (surface.triangles.iter())
+        .filter(|triangle| ray_meets(p, triangle.map(|v| surface.points[v as usize])))
+        .count()
+}
+
+/// Whether the ray from `p` along x passes through a triangle, as
+/// [`crossings`] counts.
+fn ray_meets(p: Vec3, [a, b, c]: [Vec3; 3]) -> bool {
     use robust::{Coord, orient2d};
     let flat = |q: Vec3| Coord { x: q[1], y: q[2] };
-    (surface.triangles.iter())
-        .filter(|triangle| {
-            let [a, b, c] = triangle.map(|v| surface.points[v as usize]);
-            let mut odd = false;
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                if (u[2] > p[2]) != (v[2] > p[2]) {
-                    let side = orient2d(flat(u), flat(v), flat(p));
-                    if (v[2] > u[2] && side > 0.0) || (v[2] < u[2] && side < 0.0) {
-                        odd = !odd;
-                    }
+    let mut odd = false;
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+        if (u[2] > p[2]) != (v[2] > p[2]) {
+            let side = orient2d(flat(u), flat(v), flat(p));
+            if (v[2] > u[2] && side > 0.0) || (v[2] < u[2] && side < 0.0) {
+                odd = !odd;
+            }
+        }
+    }
+    if !odd {
+        return false;
+    }
+    // Ahead of `p`, not behind it.
+    let facing = orient2d(flat(a), flat(b), flat(c));
+    match orient(a, b, c, p) {
+        Ordering::Greater => facing > 0.0,
+        Ordering::Less => facing < 0.0,
+        Ordering::Equal => false,
+    }
+}
+
+/// The triangles of a surface, sorted by where a ray along x can pass
+/// through them: [`crossings`] for many points. Seen along x, the box of
+/// the surface is divided into bins, about as many as there are
+/// triangles, and each bin has the triangles whose own boxes reach into
+/// it. A ray passes through none but those of the bin it is seen in, so
+/// the count is the same as over all the triangles.
+struct Rays<'a> {
+    surface: &'a TriMesh,
+    low: [f64; 2],
+    high: [f64; 2],
+    /// The size of a bin along y and z, and how many there are.
+    step: [f64; 2],
+    count: [usize; 2],
+    bins: Vec<Vec<u32>>,
+}
+
+impl<'a> Rays<'a> {
+    fn new(surface: &'a TriMesh) -> Self {
+        let seen = |t: &[u32; 3]| t.map(|v| [1, 2].map(|k| surface.points[v as usize][k]));
+        let bounds = |corners: &[[f64; 2]]| {
+            let least = |k: usize| corners.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+            let most = |k: usize| (corners.iter().map(|p| p[k])).fold(f64::NEG_INFINITY, f64::max);
+            ([least(0), least(1)], [most(0), most(1)])
+        };
+        let boxes: Vec<_> = (surface.triangles.iter())
+            .map(|t| bounds(&seen(t)))
+            .collect();
+        let lows: Vec<[f64; 2]> = boxes.iter().map(|b| b.0).collect();
+        let highs: Vec<[f64; 2]> = boxes.iter().map(|b| b.1).collect();
+        let (low, high) = (bounds(&lows).0, bounds(&highs).1);
+        // Bins about as large as the triangles, and no more of them than
+        // triangles.
+        let n = boxes.len().max(1) as f64;
+        let extent = [0, 1].map(|k| (high[k] - low[k]).max(0.0));
+        let mean = (boxes.iter())
+            .map(|(low, high)| (high[0] - low[0]).max(high[1] - low[1]))
+            .sum::<f64>()
+            / n;
+        let size = (extent[0] * extent[1] / n).sqrt().max(mean);
+        let count = extent.map(|e| {
+            if size > 0.0 && (e / size).is_finite() {
+                ((e / size).ceil() as usize).clamp(1, 4096)
+            } else {
+                1
+            }
+        });
+        let mut rays = Rays {
+            surface,
+            low,
+            high,
+            step: [0, 1].map(|k| extent[k] / count[k] as f64),
+            count,
+            bins: vec![Vec::new(); count[0] * count[1]],
+        };
+        for (t, (low, high)) in boxes.iter().enumerate() {
+            let (Some(from), Some(to)) = (rays.bin(*low), rays.bin(*high)) else {
+                continue;
+            };
+            for i in from[0]..=to[0] {
+                for j in from[1]..=to[1] {
+                    rays.bins[i * count[1] + j].push(t as u32);
                 }
             }
-            if !odd {
-                return false;
+        }
+        rays
+    }
+
+    /// The bin a point is seen in, if it is within the box of the surface.
+    /// A greater coordinate never gives a lesser bin.
+    fn bin(&self, seen: [f64; 2]) -> Option<[usize; 2]> {
+        let mut bin = [0; 2];
+        for k in 0..2 {
+            if !(self.low[k] <= seen[k] && seen[k] <= self.high[k]) {
+                return None;
             }
-            // Ahead of `p`, not behind it.
-            let facing = orient2d(flat(a), flat(b), flat(c));
-            match orient(a, b, c, p) {
-                Ordering::Greater => facing > 0.0,
-                Ordering::Less => facing < 0.0,
-                Ordering::Equal => false,
+            if self.count[k] > 1 {
+                let along = ((seen[k] - self.low[k]) / self.step[k]).floor() as usize;
+                bin[k] = along.min(self.count[k] - 1);
             }
-        })
-        .count()
+        }
+        Some(bin)
+    }
+
+    /// [`crossings`] of the surface.
+    fn crossings(&self, p: Vec3) -> usize {
+        let Some([i, j]) = self.bin([p[1], p[2]]) else {
+            return 0;
+        };
+        (self.bins[i * self.count[1] + j].iter())
+            .filter(|&&t| ray_meets(p, corners_of(self.surface, t)))
+            .count()
+    }
 }
 
 /// The lattice of a tree whose finest leaves are of the level `finest`.
@@ -817,28 +1026,32 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
         _ => options,
     };
     let (field, _) = target_sizes(surface, options);
+    let closed = closed_by_box(surface, options.outer_box.as_ref())?;
+    let rays = Rays::new(closed.as_ref().map_or(surface, |closed| &closed.mesh));
     let tree = octree(
         surface,
+        &rays,
         &field,
         options.gradation,
         options.joining,
         options.outer_box.as_ref(),
     )?;
-    // Step 7, for the tree: G7 and G8. G7 was measured on this tree by
-    // the balancing of step 2, which stops only when it finds no leaf.
+    let lattice = lattice_of(&tree);
+    let kept = kept_leaves(&tree, surface, &rays);
+    // Step 7, for the tree: G7 and G8.
     let middle = |key: Key| tree.low(key).map(|x| x + 0.5 * tree.size(key.0));
-    if let Some(&leaf) = too_large(&tree, &field, options.gradation).first() {
+    if let Some(&leaf) = too_coarse(&tree, options.joining).first() {
+        return Err(Error::Failed(format!(
+            "a cube is beside one less than half its size, at {:?} (G7)",
+            middle(leaf)
+        )));
+    }
+    if let Some(leaf) = too_large(&tree, &kept, &field, options.gradation) {
         return Err(Error::Failed(format!(
             "a cube is larger than the target size allows, at {:?} (G8)",
             middle(leaf)
         )));
     }
-    let lattice = lattice_of(&tree);
-    let closed = closed_by_box(surface, options.outer_box.as_ref())?;
-    let kept = match &closed {
-        Some(closed) => kept_leaves(&tree, surface, &closed.mesh),
-        None => kept_leaves(&tree, surface, surface),
-    };
     let reached = closed.map(|closed| closed.faces).unwrap_or_default();
     core_with_kept(&tree, &lattice, kept, options.joining, &reached).map(|(core, _)| core)
 }
@@ -940,9 +1153,9 @@ pub(super) fn closed_by_box(
 
 /// Guide 5.2 step 3: the leaves to keep, those that are not near the
 /// boundary and lie in the region it encloses.
-/// `closed` is the surface as it bounds the region: with the faces that
-/// close it where it is open on an outer box.
-fn kept_leaves(tree: &Tree, surface: &TriMesh, closed: &TriMesh) -> BTreeSet<Key> {
+/// `rays` are those of the surface as it bounds the region: with the
+/// faces that close it where it is open on an outer box.
+fn kept_leaves(tree: &Tree, surface: &TriMesh, rays: &Rays) -> BTreeSet<Key> {
     let leaves = tree.leaves();
     // Step 3, 1: the leaves near the boundary.
     let mut near: QuickSet<Key> = QuickSet::default();
@@ -1004,10 +1217,7 @@ fn kept_leaves(tree: &Tree, surface: &TriMesh, closed: &TriMesh) -> BTreeSet<Key
         }
         // `first` is the least of its group: the leaves are gone through
         // in their order.
-        // In an outer box, what lies outside every surface is filled:
-        // the box counts as the outermost surface (guide 5.2 step 3).
-        let middle = tree.low(first).map(|x| x + 0.5 * tree.size(first.0));
-        if crossings(middle, closed) % 2 == usize::from(!tree.bounded) {
+        if in_region(tree, first, rays) {
             kept.extend(group);
         }
     }
@@ -2058,6 +2268,73 @@ mod tests {
         }
     }
 
+    // Guide 5.5: a slender box with one target size. Outside the region
+    // the leaves are divided for the balance alone (step 1): those of the
+    // finest level all come from a cell that meets the surface. The mesh
+    // is sound, and its cubes are no larger than the target size allows.
+    #[test]
+    fn leaves_outside_a_slender_box_are_not_divided_for_the_size() {
+        let surface = tiled_box([0.0; 3], [8.0, 1.0, 0.5], 0.125);
+        for joining in Joining::ALL {
+            let options = VolumeOptions {
+                max_size: Some(0.125),
+                joining,
+                ..VolumeOptions::default()
+            };
+            let (field, _) = target_sizes(&surface, &options);
+            let rays = Rays::new(&surface);
+            let tree = octree(&surface, &rays, &field, options.gradation, joining, None).unwrap();
+            let meets = |key: Key| {
+                (0..surface.triangles.len() as u32).any(|t| {
+                    box_meets_triangle(tree.low(key), tree.high(key), &corners_of(&surface, t))
+                })
+            };
+            let leaves = tree.leaves();
+            let finest = leaves.iter().map(|leaf| leaf.0).max().unwrap();
+            let mut outside = 0;
+            for &leaf in leaves.iter().filter(|leaf| leaf.0 == finest) {
+                if !in_region(&tree, leaf, &rays) && !meets(leaf) {
+                    outside += 1;
+                    assert!(meets((leaf.0 - 1, leaf.1 / 2, leaf.2 / 2, leaf.3 / 2)));
+                }
+            }
+            assert!(outside > 0);
+            // Far fewer leaves than the cube about the box has of that size.
+            assert!(leaves.len() < (1 << (3 * finest)) / 20, "{}", leaves.len());
+            assert!(too_coarse(&tree, joining).is_empty());
+
+            let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                .unwrap();
+            assert!(mesh.core.unwrap().cubes > 100);
+            assert_sound(&mesh, &surface, 4.0);
+            for cube in &mesh.hexahedra[mesh.hexahedra.len() - mesh.core.unwrap().cubes..] {
+                let p = cube.map(|v| mesh.points[v as usize]);
+                assert!(p[4][2] - p[0][2] <= 0.125);
+            }
+        }
+    }
+
+    // Counting the rays through the triangles of a bin gives what counting
+    // them through all the triangles does.
+    #[test]
+    fn rays_by_bins_count_as_rays_over_all_triangles() {
+        let ball = sphere_surface([0.3, -0.2, 0.1], 1.0, 3).unwrap();
+        let surface = together(&ball, &tiled_box([-0.4; 3], [0.5, 0.2, 0.3], 0.1));
+        let rays = Rays::new(&surface);
+        assert!(rays.bins.len() > 100);
+        let mut random = Random(7);
+        for _ in 0..2000 {
+            let p = [0, 1, 2].map(|_| 3.0 * random.fraction() - 1.5);
+            assert_eq!(rays.crossings(p), crossings(p, &surface), "{p:?}");
+        }
+        // Points level with points of the surface, and on the box of it.
+        for &q in surface.points.iter().step_by(7) {
+            for p in [[-2.0, q[1], q[2]], [q[0] + 1e-3, q[1], q[2] + 1e-3]] {
+                assert_eq!(rays.crossings(p), crossings(p, &surface), "{p:?}");
+            }
+        }
+    }
+
     // Guide 5.5: without room for a cube, the result is that of the fill
     // alone.
     #[test]
@@ -2951,7 +3228,7 @@ mod tests {
                 let radius = 0.3 + 0.12 * random.fraction();
                 let surface = sphere_surface(center, radius, 3).unwrap();
                 let lattice = lattice_of(&tree);
-                let kept = kept_leaves(&tree, &surface, &surface);
+                let kept = kept_leaves(&tree, &surface, &Rays::new(&surface));
                 let levels: BTreeSet<u8> = kept.iter().map(|leaf| leaf.0).collect();
                 if levels.len() > 1 {
                     mixed += 1;
