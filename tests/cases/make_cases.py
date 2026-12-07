@@ -280,12 +280,29 @@ def twisted_prism(across, up, twist, height):
     return tris
 
 
+def doubled_point(tris):
+    """The shape with one of its points twice, as files have it where two of
+    their points coincide: the two triangles at the first edge of the first
+    triangle, each with that point between the ends of the edge, which
+    makes two triangles without area, with two corners at one point.
+    """
+    a, b = tris[0][0], tris[0][1]
+    extra = []
+    for tri in tris:
+        for k in range(3):
+            p, q = tri[k], tri[(k + 1) % 3]
+            if {p, q} == {a, b}:
+                extra.append((p, a, q))
+    return tris + extra
+
+
 def normal(a, b, c):
     u = [b[k] - a[k] for k in range(3)]
     v = [c[k] - a[k] for k in range(3)]
     n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
     length = math.sqrt(sum(x * x for x in n))
-    return [x / length + 0.0 for x in n]
+    # A triangle without area has no normal: files have zeros there.
+    return [x / length + 0.0 for x in n] if length > 0.0 else [0.0, 0.0, 0.0]
 
 
 def write(name, tris):
@@ -309,6 +326,7 @@ def main():
     write("notched_plate", notched_plate())
     write("bent_side_plate", bent_side_plate())
     write("cube", box(1.0, 1.0, 1.0))
+    write("cube_doubled_point", doubled_point(box(1.0, 1.0, 1.0)))
     write("sphere", sphere(2))
     write("thin_plate", box(1.0, 1.0, 0.02))
     write("slender_plane", slender_plane(50))

@@ -95,18 +95,25 @@ fn parse_ascii(bytes: &[u8]) -> Result<Vec<Vec3>, Error> {
 
 /// Merge corners with identical coordinates. Points are numbered in order of
 /// first appearance, so the result does not depend on hash iteration order.
+///
+/// A triangle with two corners at one point is left out: it is a line, not
+/// a face. Files have such triangles where two of their points coincide,
+/// on both sides of the edge between the two.
 pub(crate) fn weld(corners: &[Vec3]) -> Result<TriMesh, Error> {
     let mut index: HashMap<[u64; 3], u32> = HashMap::new();
     let mut points = Vec::new();
     let mut triangles = Vec::with_capacity(corners.len() / 3);
     for tri in corners.as_chunks::<3>().0 {
+        if !tri.iter().flatten().all(|c| c.is_finite()) {
+            return Err(Error::Format("STL has a non-finite coordinate".into()));
+        }
+        // Adding 0.0 turns -0.0 into +0.0 so both map to the same point.
+        let tri = tri.map(|p| p.map(|c| c + 0.0));
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+            continue;
+        }
         let mut ids = [0u32; 3];
         for (id, p) in ids.iter_mut().zip(tri) {
-            if !p.iter().all(|c| c.is_finite()) {
-                return Err(Error::Format("STL has a non-finite coordinate".into()));
-            }
-            // Adding 0.0 turns -0.0 into +0.0 so both map to the same point.
-            let p = p.map(|c| c + 0.0);
             *id = match index.entry(p.map(f64::to_bits)) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
@@ -173,6 +180,24 @@ endsolid demo
         assert_eq!(mesh.points.len(), 4);
         assert_eq!(mesh.triangles, vec![[0, 1, 2], [1, 3, 2]]);
         assert_eq!(mesh.points[3], [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_triangle_with_two_corners_at_one_point_is_left_out() {
+        // Two points of a file coincide: the two triangles at the edge
+        // between them are lines. Without them the square is as it is
+        // without the doubled point.
+        let (a, b, c, d) = (
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        let doubled = [-0.0, 1.0, 0.0];
+        let corners = [a, b, c, d, doubled, c, a, c, d, doubled, d, a];
+        let mesh = weld(&corners).unwrap();
+        assert_eq!(mesh.points, vec![a, b, c, d]);
+        assert_eq!(mesh.triangles, vec![[0, 1, 2], [0, 2, 3]]);
     }
 
     #[test]
