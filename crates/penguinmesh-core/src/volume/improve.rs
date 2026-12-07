@@ -410,8 +410,43 @@ impl Refiner<'_> {
         let (pu, pv) = (self.mesh.point(u), self.mesh.point(v));
         let middle: Vec3 = std::array::from_fn(|k| 0.5 * (pu[k] + pv[k]));
         let before_tets: Vec<[u32; 4]> = ring.iter().map(|&t| self.mesh.tets[t as usize]).collect();
-        let number = self.mesh.add_point(middle);
-        self.size.push(self.field.at(middle));
+        // Where the new point starts: at the middle of the edge. The middle,
+        // as it is rounded, can lie in the plane of a face of a flat
+        // tetrahedron or beyond it, so that a tetrahedron made with it
+        // would not be positive: the point then starts towards the middle
+        // of the points around the edge, by a step that is halved until
+        // all are positive (theory guide, volume meshing 6.2 step 6).
+        let positive_at = |p: Vec3| {
+            before_tets.iter().all(|tet| {
+                [u, v].iter().all(|&end| {
+                    let [a, b, c, d] = tet.map(|w| if w == end { p } else { self.mesh.point(w) });
+                    orient(a, b, c, d) == Ordering::Greater
+                })
+            })
+        };
+        let start = if positive_at(middle) {
+            middle
+        } else {
+            let around: Vec<Vec3> = (before_tets.iter().flatten())
+                .filter(|&&w| w != u && w != v)
+                .map(|&w| self.mesh.point(w))
+                .collect();
+            let towards: Vec3 = std::array::from_fn(|k| {
+                around.iter().map(|p| p[k]).sum::<f64>() / around.len() as f64 - middle[k]
+            });
+            let found = (0..HALVINGS)
+                .map(|n| {
+                    let step = 0.5f64.powi(n as i32);
+                    std::array::from_fn(|k| middle[k] + step * towards[k])
+                })
+                .find(|&p| positive_at(p));
+            let Some(found) = found else {
+                return Ok(false);
+            };
+            found
+        };
+        let number = self.mesh.add_point(start);
+        self.size.push(self.field.at(start));
         let mut new = Vec::new();
         for tet in &before_tets {
             new.push(tet.map(|w| if w == u { number } else { w }));
@@ -423,7 +458,7 @@ impl Refiner<'_> {
             return Ok(true);
         }
         // Not better: put the tetrahedra back. The point stays unused.
-        self.mesh.points[number as usize] = middle;
+        self.mesh.points[number as usize] = start;
         self.mesh.replace(&ids, &before_tets)?;
         Ok(false)
     }

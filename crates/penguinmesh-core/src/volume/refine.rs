@@ -419,7 +419,9 @@ impl Refiner<'_> {
         let progress = VolumeProgress {
             stage,
             fraction: self.reported,
-            points: self.mesh.points.len() - BOX_CORNERS,
+            // A mesh that is improved again has no corners of a box, and
+            // can have fewer points than a box has corners.
+            points: self.mesh.points.len().saturating_sub(BOX_CORNERS),
             tetrahedra: self.mesh.live().count(),
         };
         if (self.watch)(progress) {

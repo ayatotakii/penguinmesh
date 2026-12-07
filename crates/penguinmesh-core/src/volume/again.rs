@@ -299,4 +299,48 @@ mod tests {
         assert_eq!(bases(&again), bases(&made));
         assert!(smallest(&again) >= smallest(&made));
     }
+    // Volume meshing 6.2 step 6 (required): four points of the lattice of
+    // a core of cubes that would lie in one plane make a tetrahedron with
+    // next to no volume. Two of its edges that do not meet cross, as far
+    // as the numbers can tell, so the middle of one lies on the other, and
+    // neither that edge nor the tetrahedron can be taken out by other
+    // tetrahedra on the same points: these are flat too. The edge is
+    // divided all the same, at a point off its middle, and the tetrahedron
+    // is gone. The points are those of a mesh of a ship's hull.
+    #[test]
+    fn an_edge_whose_middle_lies_on_another_edge_is_divided_beside_it() {
+        let points = vec![
+            [1.3175030302734376, -0.4014393487809671, 0.3014822739381673],
+            [1.3236315400390626, -0.4014393487809671, 0.29535376417254255],
+            [1.3205672851562502, -0.39224658413252955, 0.2984180190553549],
+            [1.3205672851562502, -0.40450360366377947, 0.2984180190553549],
+            [1.3144387753906253, -0.40450360366377947, 0.2984180190553549],
+            [1.3144387753906253, -0.39837509389815473, 0.2922895092897302],
+        ];
+        // Around the edge from point 0 to point 1; the third is the flat one.
+        let made = VolumeMesh {
+            points,
+            tets: vec![[4, 1, 0, 5], [1, 0, 5, 2], [1, 0, 2, 3], [4, 1, 3, 0]],
+            depth: vec![1; 4],
+            pyramids: Vec::new(),
+            prisms: Vec::new(),
+            hexahedra: Vec::new(),
+            layer_tets: Vec::new(),
+            layer_pyramids: Vec::new(),
+            core: None,
+        };
+        assert!(smallest(&made) < 1e-9);
+        let volume = |mesh: &VolumeMesh| {
+            (mesh.tets.iter())
+                .map(|t| {
+                    crate::volume::quality::tet_volume(&t.map(|v| mesh.points[v as usize])).abs()
+                })
+                .sum::<f64>()
+        };
+        let improved = improve_volume(&made, &VolumeOptions::default(), &mut |_| true).unwrap();
+        assert!(smallest(&improved) > 10.0, "{}", smallest(&improved));
+        assert_eq!(improved.points[..6], made.points[..]);
+        assert_eq!(improved.points.len(), 7);
+        assert!((volume(&improved) - volume(&made)).abs() < 1e-12 * volume(&made));
+    }
 }
