@@ -241,14 +241,18 @@ impl Tree {
     }
 }
 
-/// The least the target size can be in a cell (guide 5.2 step 1): it
-/// falls by no more than the gradation times the distance, so that it is
-/// nowhere in the cell below its value at the middle less that much over
-/// half the diagonal.
-fn least_size(tree: &Tree, key: Key, field: &SizeField, gradation: f64) -> f64 {
+/// Guide 5.2 step 1: the side of a leaf may be this many times the target
+/// size. The sides there are differ by factors of two, so with the square
+/// root of two a side is as far above the target size at most as below it.
+const SIDE_OVER_TARGET: f64 = std::f64::consts::SQRT_2;
+
+/// The longest a side may be in a cell (guide 5.2 step 1): the least the
+/// target size can be anywhere in the cell, which lies within half its
+/// diagonal of its middle, times [`SIDE_OVER_TARGET`].
+fn longest_side(tree: &Tree, key: Key, field: &SizeField) -> f64 {
     let a = tree.size(key.0);
     let middle = tree.low(key).map(|x| x + 0.5 * a);
-    field.at(middle) - gradation * 0.5 * 3f64.sqrt() * a
+    SIDE_OVER_TARGET * field.least_within(middle, 0.5 * 3f64.sqrt() * a)
 }
 
 /// Guide 5.2 steps 1 and 2: the octree whose leaves are nowhere larger
@@ -264,7 +268,6 @@ fn octree(
     surface: &TriMesh,
     rays: &Rays,
     field: &SizeField,
-    gradation: f64,
     joining: Joining,
     outer: Option<&OuterBox>,
 ) -> Result<Tree, Error> {
@@ -315,7 +318,7 @@ fn octree(
         .map(|(key, meeting)| (key, meeting, None))
         .collect();
     while let Some((key, meeting, within)) = open.pop() {
-        if tree.size(key.0) <= least_size(&tree, key, field, gradation) {
+        if tree.size(key.0) <= longest_side(&tree, key, field) {
             continue;
         }
         let within = match within {
@@ -464,8 +467,8 @@ fn too_coarse_beside(tree: &Tree, joining: Joining, finer: &[Key]) -> (BTreeSet<
 
 /// G8: the leaves of the core that are larger than the target size allows
 /// somewhere in them.
-fn too_large(tree: &Tree, kept: &BTreeSet<Key>, field: &SizeField, gradation: f64) -> Option<Key> {
-    (kept.iter().copied()).find(|&key| tree.size(key.0) > least_size(tree, key, field, gradation))
+fn too_large(tree: &Tree, kept: &BTreeSet<Key>, field: &SizeField) -> Option<Key> {
+    (kept.iter().copied()).find(|&key| tree.size(key.0) > longest_side(tree, key, field))
 }
 
 /// The lattice of a tree: its points are the corners, the middles of the
@@ -1010,9 +1013,7 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
     check_options(options)?;
     // With an outer box, the cubes grow to those of its level 0 away from
     // the surface, unless a largest edge length is set: the target size
-    // reaches so far above their side that its least value in a cube,
-    // which is reckoned from its middle with the gradation over half the
-    // diagonal, allows the side with room to spare.
+    // reaches above their side.
     let grown;
     let options = match (&options.outer_box, options.max_size) {
         (Some(outer), None) => {
@@ -1032,7 +1033,6 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
         surface,
         &rays,
         &field,
-        options.gradation,
         options.joining,
         options.outer_box.as_ref(),
     )?;
@@ -1046,7 +1046,7 @@ pub fn grid_core(surface: &TriMesh, options: &VolumeOptions) -> Result<GridCore,
             middle(leaf)
         )));
     }
-    if let Some(leaf) = too_large(&tree, &kept, &field, options.gradation) {
+    if let Some(leaf) = too_large(&tree, &kept, &field) {
         return Err(Error::Failed(format!(
             "a cube is larger than the target size allows, at {:?} (G8)",
             middle(leaf)
@@ -2197,11 +2197,11 @@ mod tests {
             let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
                 .unwrap();
             let core = mesh.core.unwrap();
-            // Leaves of side 1/2 from 1.5 to 6.5 along each axis: those nearer
-            // the faces are within the longest edge of a triangle of them.
-            assert_eq!(core.cubes, 1000);
+            // Leaves of side 1 from 2 to 6 along each axis: those nearer the
+            // faces are within the longest edge of a triangle of them.
+            assert_eq!(core.cubes, 64);
             assert_eq!(core.tets, 0);
-            assert_eq!(core.pyramids, 6 * 10 * 10);
+            assert_eq!(core.pyramids, 6 * 4 * 4);
             let sides: BTreeSet<u64> = (mesh.hexahedra.iter())
                 .map(|c| (mesh.points[c[4] as usize][2] - mesh.points[c[0] as usize][2]).to_bits())
                 .collect();
@@ -2209,7 +2209,36 @@ mod tests {
             assert_sound(&mesh, &surface, 512.0);
             let measured = measure_core(&mesh).unwrap();
             assert!(measured.not_on_lattice.is_empty() && measured.angles_outside.is_empty());
-            assert_eq!(measured.cube_volume, 125.0);
+            assert_eq!(measured.cube_volume, 64.0);
+        }
+    }
+
+    // Guide 5.5: the side of a leaf is the longest there is that is at most
+    // the square root of two times the target size (step 1). Of the sides
+    // a cube of side 5 can be divided into, 0.625 is 1.25 times a target
+    // size of 0.5 and is kept; of those of a cube of side 6, 0.75 is 1.5
+    // times it and is halved.
+    #[test]
+    fn a_side_is_at_most_the_square_root_of_two_times_the_target_size() {
+        for joining in Joining::ALL {
+            for (width, side) in [(5.0, 0.625), (6.0, 0.375)] {
+                let surface = tiled_box([0.0; 3], [width; 3], 0.5);
+                let options = VolumeOptions {
+                    max_size: Some(0.5),
+                    joining,
+                    ..VolumeOptions::default()
+                };
+                let mesh =
+                    fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
+                        .unwrap();
+                let core = mesh.core.unwrap();
+                assert!(core.cubes >= 64, "{}", core.cubes);
+                for cube in &mesh.hexahedra[mesh.hexahedra.len() - core.cubes..] {
+                    let p = cube.map(|v| mesh.points[v as usize]);
+                    assert_eq!(p[4][2] - p[0][2], side);
+                }
+                assert_sound(&mesh, &surface, width * width * width);
+            }
         }
     }
 
@@ -2286,7 +2315,7 @@ mod tests {
     // is sound, and its cubes are no larger than the target size allows.
     #[test]
     fn leaves_outside_a_slender_box_are_not_divided_for_the_size() {
-        let surface = tiled_box([0.0; 3], [8.0, 1.0, 0.5], 0.125);
+        let surface = tiled_box([0.0; 3], [8.0, 1.0, 1.0], 0.125);
         for joining in Joining::ALL {
             let options = VolumeOptions {
                 max_size: Some(0.125),
@@ -2295,7 +2324,7 @@ mod tests {
             };
             let (field, _) = target_sizes(&surface, &options);
             let rays = Rays::new(&surface);
-            let tree = octree(&surface, &rays, &field, options.gradation, joining, None).unwrap();
+            let tree = octree(&surface, &rays, &field, joining, None).unwrap();
             let meets = |key: Key| {
                 (0..surface.triangles.len() as u32).any(|t| {
                     box_meets_triangle(tree.low(key), tree.high(key), &corners_of(&surface, t))
@@ -2318,10 +2347,10 @@ mod tests {
             let mesh = fill_with_grid_watched(&surface, &Quads::default(), &options, &mut |_| true)
                 .unwrap();
             assert!(mesh.core.unwrap().cubes > 100);
-            assert_sound(&mesh, &surface, 4.0);
+            assert_sound(&mesh, &surface, 8.0);
             for cube in &mesh.hexahedra[mesh.hexahedra.len() - mesh.core.unwrap().cubes..] {
                 let p = cube.map(|v| mesh.points[v as usize]);
-                assert!(p[4][2] - p[0][2] <= 0.125);
+                assert!(p[4][2] - p[0][2] <= SIDE_OVER_TARGET * 0.125);
             }
         }
     }

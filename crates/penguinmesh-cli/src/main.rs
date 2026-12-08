@@ -193,9 +193,10 @@ enum Command {
         growth: Option<f64>,
         /// Make the inside of cubes of several sizes, along the axes, and
         /// fill only what is left between them and the surface with
-        /// tetrahedra. The cubes are as large as the edge length allows
-        /// where they are; where two sizes meet, the larger cubes are
-        /// divided into pyramids and tetrahedra, so that all cells fit.
+        /// tetrahedra. The sides of the cubes differ by factors of two: a
+        /// cube has the longest side that is nowhere in it above 1.41
+        /// times the target edge length. Where two sizes meet, the larger
+        /// cubes are divided, so that all cells fit (see `--joining`).
         /// A project can have this set (`pmesh project set
         /// --volume-cubes`).
         #[arg(long)]

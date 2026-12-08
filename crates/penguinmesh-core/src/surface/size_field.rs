@@ -1,6 +1,7 @@
 //! The size field of a patch (guide 6.3) and the borders it follows from.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use super::SurfaceOptions;
 use super::working_mesh::{EdgeKey, distance, key};
@@ -24,6 +25,9 @@ pub(crate) struct SizeField {
     /// Size regions, which bound the size from above (see
     /// [`crate::region`]). None for the size field of a patch.
     regions: Vec<SizeRegion>,
+    /// All border points sorted into boxes, made when
+    /// [`SizeField::least_within`] first needs them and `lookup` is a grid.
+    sorted: OnceLock<Option<Tree>>,
 }
 
 /// Two ways of finding the border points that matter, which give the same
@@ -363,6 +367,7 @@ impl SizeField {
             gradation,
             max_size,
             regions: Vec::new(),
+            sorted: OnceLock::new(),
         }
     }
 
@@ -376,6 +381,48 @@ impl SizeField {
         (self.regions.iter()).fold(self.by_border(x), |size, region| {
             size.min(region.size_at(x, self.gradation))
         })
+    }
+
+    /// A value that the size is nowhere below within the distance `radius`
+    /// of `x` (hierarchical grid guide 5.2 step 1). The size is the smaller
+    /// of two values, neither of which changes by more than the gradation
+    /// times the distance: the level `H`, which is nowhere below
+    /// `max_size`, and what grows from the border points and the size
+    /// regions. So where nothing but the level bounds the size that near,
+    /// the value is that of the level, not less.
+    pub(crate) fn least_within(&self, x: Vec3, radius: f64) -> f64 {
+        let fall = self.gradation * radius;
+        let by_regions = (self.regions.iter())
+            .map(|region| {
+                let beyond = (region.shape.distance(x) - radius).max(0.0);
+                if beyond == 0.0 {
+                    region.size
+                } else if self.gradation > 0.0 {
+                    region.size + self.gradation * beyond
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .fold(f64::INFINITY, f64::min);
+        if self.gradation == 0.0 {
+            return self.far.min(by_regions);
+        }
+        let tree = match &self.lookup {
+            Lookup::None => None,
+            Lookup::Tree(tree) => Some(tree),
+            Lookup::Grid { .. } => self.sorted.get_or_init(|| Tree::new(&self.border)).as_ref(),
+        };
+        let Some(tree) = tree else {
+            return self.max_size.min(by_regions);
+        };
+        let level = if tree.nodes[0].coarsest > self.max_size {
+            tree.most(&self.border, self.gradation, x, self.max_size)
+        } else {
+            self.max_size
+        };
+        let floor = self.max_size.max(level - fall);
+        let grown = tree.least(&self.border, self.gradation, x, floor + fall);
+        floor.min(grown - fall).min(by_regions)
     }
 
     fn lookup(border: &[(Vec3, f64)], gradation: f64, max_size: f64) -> Lookup {
@@ -603,6 +650,57 @@ mod tests {
                     .map(|&(p, h)| h + gradation * distance(x, p))
                     .fold(level, f64::min);
                 assert_eq!(field.at(x), every);
+            }
+        }
+    }
+
+    #[test]
+    fn the_least_size_within_a_distance_is_below_the_sizes_there() {
+        // Border points on a square, some finer and some coarser than the
+        // limit, and a size region.
+        let border: Vec<(Vec3, f64)> = (0..40)
+            .map(|i| {
+                let t = i as f64 / 40.0 * std::f64::consts::TAU;
+                ([t.cos(), t.sin(), 0.0], 0.05 + 0.02 * (i % 7) as f64)
+            })
+            .collect();
+        let region = SizeRegion {
+            shape: crate::region::RegionShape::Sphere {
+                center: [0.3, 0.2, 0.4],
+                radius: 0.2,
+            },
+            size: 0.04,
+        };
+        for (gradation, max_size) in [(0.25, 0.3), (0.25, 0.08), (0.5, 5.0), (0.0, 0.1)] {
+            for regions in [vec![], vec![region]] {
+                let field =
+                    SizeField::new(border.clone(), gradation, max_size).with_regions(&regions);
+                for n in 0..60 {
+                    let s = n as f64;
+                    let x = [
+                        (s * 0.37).sin() * 1.5,
+                        (s * 0.61).cos() * 1.5,
+                        (s * 0.23).sin(),
+                    ];
+                    let radius = 0.02 + 0.03 * (n % 9) as f64;
+                    let least = field.least_within(x, radius);
+                    assert!(least <= field.at(x) + 1e-12);
+                    for m in 0..40 {
+                        let t = m as f64;
+                        let d = [(t * 1.1).sin(), (t * 0.7).cos(), (t * 0.3).sin()];
+                        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                        let reach = radius * (m % 5) as f64 / 4.0;
+                        let y = [0, 1, 2].map(|k| x[k] + d[k] / length * reach);
+                        assert!(
+                            least <= field.at(y) + 1e-12,
+                            "{gradation} {max_size} {x:?} {y:?}"
+                        );
+                    }
+                }
+                // Far from the border and the region, the limit itself.
+                if gradation > 0.0 && max_size < 1.0 {
+                    assert_eq!(field.least_within([0.0, 0.0, 30.0], 5.0), max_size);
+                }
             }
         }
     }
