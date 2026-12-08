@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use penguinmesh_core::TriMesh;
+use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::cap::{Border, borders};
 use penguinmesh_core::io::vtk::VtkEncoding;
 use penguinmesh_core::io::write_volume;
@@ -24,7 +25,9 @@ use penguinmesh_core::ridge::{
     Edge, EdgeNet, PathCost, PathSearch, RidgeGraph, RidgeOptions, RidgeReport, RidgeSet,
     describe_ridges,
 };
-use penguinmesh_core::score::{Glance, Place, score_seen, score_through};
+use penguinmesh_core::score::{
+    Glance, Place, Scored, Sight, score_seen, score_through_within, score_within,
+};
 use penguinmesh_core::spacing::{
     PointsReport, RidgePoints, RidgeRule, describe_points, distribute_points,
     distribute_points_keeping,
@@ -49,7 +52,7 @@ use penguinmesh_core::volume::{
     check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_in_watched,
 };
 
-use crate::action::Action;
+use crate::action::{Action, Spot};
 use crate::clip::{Bounds, Clip, Plane, bounds_of};
 use crate::journal::Journal;
 use crate::scene::Scene;
@@ -2236,8 +2239,17 @@ impl Document {
                 eye,
                 pieces,
                 through,
+                snap,
             } => {
-                self.score(self.has_part(*part)?, *eye, pieces, *through)?;
+                self.score(self.has_part(*part)?, *eye, pieces, *through, *snap)?;
+            }
+            KnifeAlong {
+                part,
+                along,
+                places,
+                snap,
+            } => {
+                self.score_along(self.has_part(*part)?, *along, places, *snap)?;
             }
             RenamePart(part, name) => self.rename_part(self.has_part(*part)?, name)?,
             PartMeshSize(part, size) => self.set_part_mesh_size(self.has_part(*part)?, *size),
@@ -2537,7 +2549,9 @@ impl Document {
                     number(*at)
                 )
             }
-            Knife { part: at, .. } => format!("Cut a line into {}", part(at)),
+            Knife { part: at, .. } | KnifeAlong { part: at, .. } => {
+                format!("Cut a line into {}", part(at))
+            }
             FillBorders(numbers) if numbers.is_empty() => {
                 "Close all borders that lie in planes".into()
             }
@@ -3952,33 +3966,102 @@ impl Document {
     /// in straight `pieces`, each as looks along it, with places told by
     /// the points and triangles of the part. The part gets points along
     /// the line wherever it is seen under it, joined by edges, and keeps
-    /// its shape, its ridges and the settings of its patches. This can be
-    /// undone. Returns what was done, in words.
+    /// its shape, its ridges and the settings of its patches. With
+    /// `through`, a point of the part closer to the line than `snap` is
+    /// taken to be on it. This can be undone. Returns what was done, in
+    /// words.
     pub fn score(
         &mut self,
         part: usize,
         eye: [f64; 3],
         pieces: &[Vec<Glance>],
         through: bool,
+        snap: f64,
     ) -> Result<String, String> {
+        let snap = if through { snap } else { 0.0 };
         self.log(&Action::Knife {
             part,
             eye,
             pieces: pieces.to_vec(),
             through,
+            snap,
         });
+        self.scored(part, |mesh| {
+            if through {
+                let corners = pieces.first().map_or(&[][..], |corners| corners);
+                score_through_within(mesh, eye, corners, snap)
+            } else {
+                score_seen(mesh, eye, pieces)
+            }
+        })
+    }
+
+    /// Score a line into a part along its surface, through `places` on
+    /// it: between two of them the line follows the surface in the plane
+    /// through both that holds the direction `along` (see
+    /// [`score_within`]). A position is put on the nearest place of the
+    /// surface of the part as it is placed; one closer to a point than
+    /// `snap` is that point, and a point of the part closer to the line
+    /// than `snap` is taken to be on it. This can be undone. Returns what
+    /// was done, in words.
+    pub fn score_along(
+        &mut self,
+        part: usize,
+        along: [f64; 3],
+        places: &[Spot],
+        snap: f64,
+    ) -> Result<String, String> {
+        self.log(&Action::KnifeAlong {
+            part,
+            along,
+            places: places.to_vec(),
+            snap,
+        });
+        let placed = self.state.project.parts[part]
+            .transform
+            .apply(&self.state.surfaces[part].mesh);
+        let tree = Bvh::new(
+            (placed.triangles.iter())
+                .map(|t| t.map(|v| placed.points[v as usize]))
+                .collect(),
+        );
+        let places: Vec<Place> = places
+            .iter()
+            .map(|&place| match place {
+                Spot::Point(point) if (point as usize) < placed.points.len() => {
+                    Ok(Place::Point(point))
+                }
+                Spot::Point(point) => Err(format!("the part has no point {point}")),
+                Spot::At(at) => Place::near_within(&placed, &tree, at, snap)
+                    .ok_or_else(|| "the part has no faces".to_string()),
+            })
+            .collect::<Result<_, _>>()?;
+        self.scored(part, |mesh| {
+            score_within(mesh, &places, Sight::Along(along), snap)
+        })
+    }
+
+    /// Put the line that `score` cuts into the surface of a part in place
+    /// of the part, as one step that can be undone, and note the numbers
+    /// of the points along the line, as ridges are drawn through them.
+    fn scored(
+        &mut self,
+        part: usize,
+        score: impl FnOnce(&TriMesh) -> Result<Scored, penguinmesh_core::Error>,
+    ) -> Result<String, String> {
         let mut state = self.state.clone();
         let surface = Arc::clone(&state.surfaces[part]);
         let (scored, line) = state
             .project
-            .score_part(part, &surface, |mesh| {
-                if through {
-                    score_through(mesh, eye, pieces.first().map_or(&[], |corners| corners))
-                } else {
-                    score_seen(mesh, eye, pieces)
-                }
-            })
+            .score_part(part, &surface, score)
             .map_err(|e| e.to_string())?;
+        let numbers: Vec<String> = (line.lines.iter())
+            .map(|line| {
+                let numbers: Vec<String> = line.iter().map(u32::to_string).collect();
+                format!("points {}", numbers.join(","))
+            })
+            .collect();
+        self.journal.note(&format!("line: {}", numbers.join("; ")));
         let name = &state.project.parts[part].name;
         let Some(scored) = scored else {
             return Ok(format!(

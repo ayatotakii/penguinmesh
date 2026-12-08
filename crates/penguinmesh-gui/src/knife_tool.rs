@@ -59,6 +59,9 @@ pub struct KnifeTool {
     /// Whether the line is cut through all of the part under it, behind
     /// what is seen as well.
     pub through: bool,
+    /// With `through`: a point of the part closer to the line than this
+    /// is taken to be on it.
+    pub snap: f64,
     /// The line being drawn, as the pointer went.
     line: Option<Vec<Vec2>>,
 }
@@ -259,7 +262,7 @@ impl KnifeTool {
                 .map(|piece| piece.iter().map(glance).collect())
                 .collect()
         };
-        Some(document.score(part, eye.to_array(), &pieces, self.through))
+        Some(document.score(part, eye.to_array(), &pieces, self.through, self.snap))
     }
 }
 

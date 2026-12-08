@@ -268,6 +268,44 @@ mod tests {
         assert_eq!(document.undo_steps().0, steps);
     }
 
+    // The knife along the surface, as `pmesh project knife --along`: the
+    // numbers of the points along the line are noted, and with a distance
+    // to snap within, a place close to a point of the part is that point.
+    // The sample has 72 points, and its bottom is flat.
+    #[test]
+    fn a_line_along_the_surface_tells_its_points() {
+        let first = |line: &str| -> u32 {
+            let mut document = sample();
+            let before = document.project().clone();
+            let mut act = Act::read(&lines(&[line])).unwrap();
+            let answer = run(&mut document, &mut act);
+            assert_eq!(answer["done"], 1, "{answer}");
+            let noted = answer["lines"][0]["noted"][0].as_str().unwrap().to_string();
+            let points = noted.strip_prefix("line: points ").expect(&noted);
+            assert!(points.split(',').count() >= 2, "{noted}");
+            document.undo();
+            assert_eq!(document.project(), &before);
+            points.split(',').next().unwrap().parse().unwrap()
+        };
+        assert!(first("knife-along 0 0,0,1 0.00001,0.00002,0 1.5,0.7,0") >= 72);
+        assert!(first("knife-along 0 0,0,1 s0.001 0.00001,0.00002,0 1.5,0.7,0") < 72);
+        // Through all of the part: the line goes all around it.
+        let mut document = sample();
+        let through = lines(&["knife-through 0 1,0.5,9 s0.001 / d-2,-0.2,-8 d2,0.1,-8"]);
+        let answer = run(&mut document, &mut Act::read(&through).unwrap());
+        assert_eq!(answer["done"], 1, "{answer}");
+        let noted = answer["lines"][0]["noted"][0].as_str().unwrap();
+        assert!(noted.starts_with("line: points "), "{noted}");
+        // A distance to snap within is not taken for a line that is cut
+        // into what is seen alone.
+        assert!(
+            Act::read(&lines(&[
+                "knife 0 1,0.5,9 s0.001 / d-0.4,-0.2,-8 d0.4,0.1,-8"
+            ]))
+            .is_err()
+        );
+    }
+
     // 4.7: a line that cannot be done stops the lines; those before it
     // stay done.
     #[test]

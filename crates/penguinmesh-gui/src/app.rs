@@ -2717,6 +2717,26 @@ impl App {
                  around it. Without this, only the faces that are seen are cut. Key C \
                  in the view switches it on and off.",
             );
+        let extent = (self.document.as_ref()).map_or(1.0, |document| document.scene.radius as f64);
+        ui.add_enabled_ui(self.knife.through, |ui| {
+            ui.label("Snap");
+            ui.add(
+                egui::DragValue::new(&mut self.knife.snap)
+                    .speed(1e-4 * extent)
+                    .range(0.0..=f64::MAX)
+                    .custom_formatter(|x, _| match x == 0.0 {
+                        true => "0".to_string(),
+                        false => format!("{x:e}"),
+                    })
+                    .custom_parser(|text| text.trim().parse().ok()),
+            )
+            .on_hover_text(
+                "With Cut through: a point of the part that lies this far from the line \
+                 or nearer is taken to be on it, and the line goes through the point. \
+                 Without it, a line that passes a point closely leaves triangles almost \
+                 without area between the two. 0 takes none.",
+            );
+        });
     }
 
     /// The tools of the step, as icons in a strip over the 3D view: what

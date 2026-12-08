@@ -103,12 +103,26 @@ pub enum Action {
     /// position: in straight pieces, each as looks along it, with places
     /// told by the points and triangles of the part. With `through`, the
     /// line is cut through all of the part under it, and there is one
-    /// piece, which holds the corners of the line.
+    /// piece, which holds the corners of the line; a point of the part
+    /// closer to the line than `snap` is then taken to be on it.
     Knife {
         part: usize,
         eye: [f64; 3],
         pieces: Vec<Vec<Glance>>,
         through: bool,
+        snap: f64,
+    },
+    /// Score a line into a part along its surface, through places on it:
+    /// between two of them the line follows the surface in the plane
+    /// through both that holds the direction `along` (`pmesh project
+    /// knife --along`). A point of the part closer to the line than
+    /// `snap` is taken to be on it, and a place closer to a point than
+    /// that is the point.
+    KnifeAlong {
+        part: usize,
+        along: [f64; 3],
+        places: Vec<Spot>,
+        snap: f64,
     },
     /// Close borders of the surface of all parts with faces, by their
     /// numbers; without numbers, all that lie in a plane across an axis.
@@ -185,6 +199,15 @@ pub enum Action {
 }
 
 /// Three numbers, as a position has.
+/// A place a line along the surface of a part goes through: a point of
+/// the part, or a position, which is put on the nearest place of the
+/// surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spot {
+    Point(u32),
+    At([f64; 3]),
+}
+
 fn three(numbers: &[f64]) -> Result<[f64; 3], String> {
     <[f64; 3]>::try_from(numbers).map_err(|_| "a position has three numbers".to_string())
 }
@@ -379,9 +402,13 @@ impl fmt::Display for Action {
                 eye,
                 pieces,
                 through,
+                snap,
             } => {
                 let word = if *through { "knife-through" } else { "knife" };
                 write!(f, "{word} {part} {}", list(eye))?;
+                if *snap != 0.0 {
+                    write!(f, " s{snap}")?;
+                }
                 for piece in pieces {
                     write!(f, " /")?;
                     for glance in piece {
@@ -392,6 +419,24 @@ impl fmt::Display for Action {
                             Some(Place::Face(t, at)) => write!(f, " f{t},{}", list(&at))?,
                             None => {}
                         }
+                    }
+                }
+                Ok(())
+            }
+            KnifeAlong {
+                part,
+                along,
+                places,
+                snap,
+            } => {
+                write!(f, "knife-along {part} {}", list(along))?;
+                if *snap != 0.0 {
+                    write!(f, " s{snap}")?;
+                }
+                for place in places {
+                    match place {
+                        Spot::Point(v) => write!(f, " p{v}")?,
+                        Spot::At(at) => write!(f, " {}", list(at))?,
                     }
                 }
                 Ok(())
@@ -704,16 +749,33 @@ pub fn told() -> Vec<Told> {
              by edges, for ridges to run through. After every `/` comes a straight piece of \
              the line, as directions of sight from that position, each `d` followed by three \
              numbers; two or more a piece. The window writes more after a direction: the place \
-             it was taken to.",
+             it was taken to. The numbers of the points along the line are noted (`line: \
+             points 5,9,12`), as `add-ridge` takes them; a line cut in several is noted as \
+             several, with `;` between.",
             "knife 0 0.5,0.5,9 / d-0.4,-0.2,-8 d0.4,0.1,-8",
         ),
         told(
             "knife-through",
-            "PART X,Y,Z / dX,Y,Z dX,Y,Z ...",
+            "PART X,Y,Z [sDISTANCE] / dX,Y,Z dX,Y,Z ...",
             "The same, cut into all of the part under the line, behind what is seen as well: a \
              line across a body goes all around it. One piece, which holds the corners of the \
-             line.",
-            "knife-through 0 0.5,0.5,9 / d-2,-0.2,-8 d2,0.1,-8",
+             line. With `s` and a distance before the `/`, a point of the part closer to the \
+             line than the distance is taken to be on it, and the line goes through the point: \
+             without it, a line that passes a point closely leaves triangles almost without \
+             area between the two.",
+            "knife-through 0 0.5,0.5,9 s0.001 / d-2,-0.2,-8 d2,0.1,-8",
+        ),
+        told(
+            "knife-along",
+            "PART DX,DY,DZ [sDISTANCE] PLACE PLACE ...",
+            "Cut a line into the faces of a part along its surface, through two or more \
+             places: a place is `p` and the number of a point of the part, or a position \
+             X,Y,Z, which is put on the nearest place of the surface. Between two places the \
+             line follows the surface in the plane through both that holds the direction \
+             DX,DY,DZ. With `s` and a distance, a point of the part closer to the line than \
+             the distance is taken to be on it, and a place closer to a point than that is \
+             the point. The points along the line are noted as for `knife`.",
+            "knife-along 0 0,0,-1 s0.001 0.2,0.3,1 0.9,0.6,1",
         ),
         told(
             "detect",
@@ -1228,6 +1290,7 @@ impl std::str::FromStr for Action {
                 let part = a.value()?;
                 let eye = three(&a.list::<f64>()?)?;
                 let mut pieces: Vec<Vec<Glance>> = Vec::new();
+                let mut snap = 0.0;
                 while let Ok(word) = a.text() {
                     let unknown = || format!("'{word}' is not understood");
                     if word == "/" {
@@ -1244,6 +1307,15 @@ impl std::str::FromStr for Action {
                             .and_then(|x| x.parse().ok())
                             .ok_or_else(unknown)
                     };
+                    if pieces.is_empty() && word.starts_with('s') {
+                        if !through {
+                            return Err(format!(
+                                "'{word}': a distance to snap within is for knife-through"
+                            ));
+                        }
+                        snap = word[1..].parse().map_err(|_| unknown())?;
+                        continue;
+                    }
                     let piece = pieces.last_mut().ok_or_else(unknown)?;
                     let place = match word.chars().next() {
                         Some('d') => {
@@ -1268,6 +1340,30 @@ impl std::str::FromStr for Action {
                     eye,
                     pieces,
                     through,
+                    snap,
+                }
+            }
+            "knife-along" => {
+                let part = a.value()?;
+                let along = three(&a.list::<f64>()?)?;
+                let (mut places, mut snap) = (Vec::new(), 0.0);
+                while let Ok(word) = a.text() {
+                    let unknown = || format!("'{word}' is not understood");
+                    if let Some(distance) = word.strip_prefix('s') {
+                        snap = distance.parse().map_err(|_| unknown())?;
+                    } else if let Some(point) = word.strip_prefix('p') {
+                        places.push(Spot::Point(point.parse().map_err(|_| unknown())?));
+                    } else {
+                        let numbers: Result<Vec<f64>, _> =
+                            word.split(',').map(str::parse).collect();
+                        places.push(Spot::At(three(&numbers.map_err(|_| unknown())?)?));
+                    }
+                }
+                KnifeAlong {
+                    part,
+                    along,
+                    places,
+                    snap,
                 }
             }
             "fill-borders" => {
@@ -1594,6 +1690,23 @@ mod tests {
                     ],
                 ],
                 through: false,
+                snap: 0.0,
+            },
+            KnifeAlong {
+                part: 1,
+                along: [0.0, 0.5, -1.0],
+                places: vec![Spot::Point(7), Spot::At([0.25, -0.5, 1e-3])],
+                snap: 0.0,
+            },
+            KnifeAlong {
+                part: 0,
+                along: [0.0, 0.0, 1.0],
+                places: vec![
+                    Spot::At([0.25, -0.5, 1e-3]),
+                    Spot::Point(12),
+                    Spot::Point(3),
+                ],
+                snap: 2e-6,
             },
             Knife {
                 part: 0,
@@ -1609,6 +1722,7 @@ mod tests {
                     },
                 ]],
                 through: true,
+                snap: 2e-6,
             },
             FillBorders(vec![0, 3]),
             FillBorders(Vec::new()),
