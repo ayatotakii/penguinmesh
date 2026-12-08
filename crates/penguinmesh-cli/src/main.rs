@@ -1559,9 +1559,19 @@ fn run(cli: Cli) -> Result<()> {
                 name,
             } = read_surface_mesh(&file)?;
             // In an outer box, the layers grow into what is outside the
-            // parts.
+            // parts. The box is made of cubes: a project that is not set
+            // to cubes is refused, as `pmesh volume` refuses it, and the
+            // layers are not made on the other side of the parts.
             let project = read_project(&file)?;
-            let outside = project.volume_cubes && project.volume_outer_box.is_some();
+            let outside = project.volume_outer_box.is_some();
+            if outside && !project.volume_cubes {
+                return Err(
+                    "the project has an outer box, which is made of cubes: set the \
+                     project to cubes (pmesh project set --volume-cubes true), or \
+                     take the box away (pmesh project outer-box --none)"
+                        .into(),
+                );
+            }
             let layers = make_layers_in(&surface, &settings, &fans, outside)
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             if let Some(path) = &output {

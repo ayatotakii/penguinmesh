@@ -1502,6 +1502,21 @@ fn a_volume_mesh_can_have_cubes_inside() {
         "{with_layers} {outside}"
     );
     assert_eq!(layered["cubes"]["box_uncovered"], 0.0, "{layered}");
+    // `pmesh layers` has no `--cubes`: while the project is not set to
+    // cubes, it refuses the outer box as `pmesh volume` does, and does
+    // not make the layers inside the ball.
+    let refused = fails(&["layers", "p.pmesh.json"], &dir);
+    assert!(refused.contains("outer box"), "{refused}");
+    ok(
+        &["project", "set", "p.pmesh.json", "--volume-cubes", "true"],
+        &dir,
+    );
+    let alone = report(&["layers", "p.pmesh.json", "--json"]);
+    assert_eq!(alone["prisms"], layered["layers"]["prisms"], "{alone}");
+    ok(
+        &["project", "set", "p.pmesh.json", "--volume-cubes", "false"],
+        &dir,
+    );
     ok(
         &[
             "project",
