@@ -13,7 +13,6 @@ use super::fill::{
 use super::grid::{fill_with_grid_watched, measure_core};
 use super::predicates::orient;
 use super::pyramids::{fill_with_quads_watched, triangle_sides};
-use super::quality::tet_volume;
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::surface::{Face, LayerSetting, MOST_PLACES, Quads, SurfaceMesh, intersecting_triangles};
 use crate::words::{count, noun};
@@ -100,6 +99,26 @@ fn face_key(corners: &[u32]) -> [u32; 4] {
     key[..corners.len()].copy_from_slice(corners);
     key.sort_unstable();
     key
+}
+
+/// Layers 7.2: whether a face of four corners that is no quadrilateral of
+/// the surface is split by the diagonal through its first corner. It is
+/// split by the shorter diagonal, and where the two are of one length, by
+/// the one through the corner of the least number. This is the same from
+/// whichever cell the face is taken, and wherever its corners start.
+fn splits_through_first(at: impl Fn(u32) -> Vec3, [a, b, c, d]: [u32; 4]) -> bool {
+    let squared = |u: u32, v: u32| {
+        let w = sub(at(u), at(v));
+        dot(w, w)
+    };
+    match squared(a, c).partial_cmp(&squared(b, d)) {
+        Some(Ordering::Less) => true,
+        Some(Ordering::Greater) => false,
+        _ => {
+            let least = a.min(b).min(c).min(d);
+            least == a || least == c
+        }
+    }
 }
 
 /// The faces of a prism and of a hexahedron, by the places of their
@@ -3041,11 +3060,10 @@ fn outer_surface(
         let [a, b, c, d] = corners[..] else {
             unreachable!("a face has three or four corners");
         };
-        let at = |v: u32| points[v as usize];
         let first = triangles.len() as u32;
-        // Along the shorter diagonal, as the quadrilaterals of a surface
-        // are split.
-        if norm(sub(at(a), at(c))) <= norm(sub(at(b), at(d))) {
+        // Layers 8.7: split by the diagonal that the volumes of the cells
+        // are measured with (layers 7.2).
+        if splits_through_first(|v| points[v as usize], [a, b, c, d]) {
             triangles.extend([[a, b, c], [a, c, d]]);
         } else {
             triangles.extend([[a, b, d], [b, c, d]]);
@@ -3713,23 +3731,47 @@ pub fn check_volume_with_layers(
                 .map(|h| hexahedron_scaled_jacobian(&mesh.points, h)),
         )
         .fold(f64::INFINITY, f64::min);
-    // The volume of the layers, each cell as tetrahedra.
+    // Layers 7.2: the volume of the layers, each cell as what its faces
+    // bound, with every face of four corners split by one diagonal: that
+    // of the surface where it is a quadrilateral of the surface.
     let at = |v: u32| mesh.points[v as usize];
-    let tet = |a: u32, b: u32, c: u32, d: u32| tet_volume(&[at(a), at(b), at(c), at(d)]);
-    let layer_volume: f64 = mesh
-        .prisms
-        .iter()
-        .map(|&[a, b, c, d, e, f]| tet(a, b, c, d) + tet(b, c, d, e) + tet(c, d, e, f))
-        .chain(mesh.hexahedra.iter().map(|&[a, b, c, d, e, f, g, h]| {
-            tet(a, b, d, e) + tet(b, c, d, g) + tet(b, d, e, g) + tet(e, g, f, b) + tet(e, h, g, d)
-        }))
-        .chain(mesh.layer_tets.iter().map(|&[a, b, c, d]| tet(a, b, c, d)))
-        .chain(
-            mesh.layer_pyramids
+    let of_surface: HashMap<[u32; 4], [u32; 2]> = (surface.quads.corners.iter())
+        .zip(&surface.quads.triangles)
+        .map(|(corners, halves)| {
+            let [s, t] = halves.map(|t| surface.mesh.triangles[t as usize]);
+            let mut ends = s.into_iter().filter(|v| t.contains(v));
+            let diagonal = [ends.next(), ends.next()].map(|v| v.expect("two shared corners"));
+            (face_key(corners), diagonal)
+        })
+        .collect();
+    let layer_volume: f64 = Cells::of(mesh)
+        .all()
+        .map(|(cell, faces)| {
+            let origin = at(cell[0]);
+            let from = |v: u32| sub(at(v), origin);
+            let part = |a: u32, b: u32, c: u32| dot(from(a), cross(from(b), from(c))) / 6.0;
+            let volume: f64 = faces
                 .iter()
-                .map(|&[a, b, c, d, e]| tet(a, b, c, e) + tet(a, c, d, e)),
-        )
-        .map(f64::abs)
+                .map(
+                    |face| match face.iter().map(|&k| cell[k]).collect::<Vec<_>>()[..] {
+                        [a, b, c] => part(a, b, c),
+                        [a, b, c, d] => {
+                            let through_first = match of_surface.get(&face_key(&[a, b, c, d])) {
+                                Some(diagonal) => diagonal.contains(&a),
+                                None => splits_through_first(at, [a, b, c, d]),
+                            };
+                            if through_first {
+                                part(a, b, c) + part(a, c, d)
+                            } else {
+                                part(a, b, d) + part(b, c, d)
+                            }
+                        }
+                        _ => unreachable!("a face has three or four corners"),
+                    },
+                )
+                .sum();
+            volume.abs()
+        })
         .sum();
     check.points = mesh.points.len();
     check.cells = mesh.cells();
@@ -3796,6 +3838,7 @@ pub fn check_volume_with_layers(
 
 #[cfg(test)]
 mod tests {
+    use super::super::quality::tet_volume;
     use super::*;
     use crate::ridge::{RidgeGraph, RidgeOptions, RidgeSet};
     use crate::spacing::distribute_points;
@@ -4026,7 +4069,7 @@ mod tests {
         }
         let (region, enclosed) = check.region_volume.unwrap();
         assert!((region - (64.0 - enclosed)).abs() < 1e-9);
-        assert!((check.volume - region).abs() < 1e-3 * enclosed);
+        assert!((check.volume - region).abs() < 1e-9 * region);
         // The layers on the inside of the ball, and the box filled about
         // them: the cells overlap, and their volume is not the region's.
         let inside = make_layers(&surface, &case.layers, &case.fans).unwrap();
@@ -4301,6 +4344,107 @@ mod tests {
         assert_eq!(
             mesh.pyramids.len(),
             surface.quads.corners.len() - surface.layers.quads.len()
+        );
+    }
+
+    /// A square prism of side 1, `height` high along z, whose square turns
+    /// by `twist` (radians) about the z axis from the bottom to the top.
+    /// Its four sides are not flat; each is `across` by `up` cells of two
+    /// triangles. The top and the bottom are fans of triangles from their
+    /// centers.
+    fn twisted_prism(across: usize, up: usize, twist: f64, height: f64) -> TriMesh {
+        let corners = [[0.5, 0.5], [-0.5, 0.5], [-0.5, -0.5], [0.5, -0.5]];
+        let ring = 4 * across;
+        let mut mesh = TriMesh::default();
+        for j in 0..=up {
+            let (sin, cos) = (twist * j as f64 / up as f64).sin_cos();
+            for k in 0..ring {
+                let (from, to) = (corners[k / across], corners[(k / across + 1) % 4]);
+                let u = (k % across) as f64 / across as f64;
+                let (x, y) = (
+                    from[0] + u * (to[0] - from[0]),
+                    from[1] + u * (to[1] - from[1]),
+                );
+                mesh.points.push([
+                    x * cos - y * sin,
+                    x * sin + y * cos,
+                    height * j as f64 / up as f64,
+                ]);
+            }
+        }
+        let at = |k: usize, j: usize| (j * ring + k % ring) as u32;
+        for j in 0..up {
+            for k in 0..ring {
+                mesh.triangles
+                    .push([at(k, j), at(k + 1, j), at(k + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(k, j), at(k + 1, j + 1), at(k, j + 1)]);
+            }
+        }
+        for (j, upward) in [(0, false), (up, true)] {
+            let center = mesh.points.len() as u32;
+            mesh.points.push([0.0, 0.0, height * j as f64 / up as f64]);
+            for k in 0..ring {
+                let (a, b) = (at(k, j), at(k + 1, j));
+                mesh.triangles.push(if upward {
+                    [center, a, b]
+                } else {
+                    [center, b, a]
+                });
+            }
+        }
+        mesh
+    }
+
+    // Layers 8.10 (required): layers on the sides of a twisted prism, made
+    // as structured grids. The faces of the hexahedra are not flat, and
+    // the volumes of the cells, each face split by its one diagonal
+    // (layers 7.2), are together the volume that the surface mesh
+    // encloses (V3). As five tetrahedra each, they are not.
+    #[test]
+    fn the_cells_of_layers_on_a_curved_grid_fill_the_region() {
+        let mut case = Case::new(twisted_prism(4, 8, 60f64.to_radians(), 2.0), 0.2);
+        case.grids = true;
+        let layers = setting(0.02, 1.5, 3);
+        let flat = [case.patch(|p| p[2] == 0.0), case.patch(|p| p[2] == 2.0)];
+        for patch in 0..case.layers.len() as u32 {
+            if !flat.contains(&patch) {
+                case.layers[patch as usize] = Some(layers);
+                case.bands_around(patch, layers);
+            }
+        }
+        let (_, mesh, check) = case.fill().unwrap();
+        assert_sound(&check);
+        assert!(mesh.prisms.is_empty() && !mesh.hexahedra.is_empty());
+        let (region, _) = check.region_volume.unwrap();
+        assert!(
+            (check.volume - region).abs() <= 1e-12 * region,
+            "{} {region}",
+            check.volume
+        );
+        let at = |v: u32| mesh.points[v as usize];
+        let tet = |a: u32, b: u32, c: u32, d: u32| tet_volume(&[at(a), at(b), at(c), at(d)]);
+        let rest: f64 = (mesh.tets.iter())
+            .map(|&[a, b, c, d]| tet(a, b, c, d).abs())
+            .chain(
+                mesh.pyramids
+                    .iter()
+                    .map(|&[a, b, c, d, e]| (tet(a, b, c, e) + tet(a, c, d, e)).abs()),
+            )
+            .sum();
+        let as_five: f64 = (mesh.hexahedra.iter())
+            .map(|&[a, b, c, d, e, f, g, h]| {
+                tet(a, b, d, e)
+                    + tet(b, c, d, g)
+                    + tet(b, d, e, g)
+                    + tet(e, g, f, b)
+                    + tet(e, h, g, d)
+            })
+            .sum();
+        assert!(
+            (rest + as_five - region).abs() > 1e-6 * region,
+            "{} {region}",
+            rest + as_five
         );
     }
 

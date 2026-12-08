@@ -786,12 +786,11 @@ pub struct VolumeCheck {
     /// region that is filled, reckoned from that surface alone, and the
     /// sum of the volumes that its closed parts enclose
     /// ([`region_volume`]). The volume of the cells must be that of the
-    /// region, within [`VolumeCheck::REGION_SHARE`] of what is enclosed:
-    /// the cells of layers on a curved surface are measured as
-    /// tetrahedra, which is not exact. It tells of layers made on the
-    /// wrong side of the surface, which `boundary_volume` does not, as
-    /// that is reckoned from the outer faces of the layers. `None` where
-    /// the surface has an edge without two triangles.
+    /// region: the cells of layers are measured with one diagonal for
+    /// every face of four corners (layers 7.2). It tells of layers made
+    /// on the wrong side of the surface, which `boundary_volume` does
+    /// not, as that is reckoned from the outer faces of the layers.
+    /// `None` where the surface has an edge without two triangles.
     pub region_volume: Option<(f64, f64)>,
     /// V4: the depths of the regions that were filled.
     pub depths: Vec<u32>,
@@ -894,15 +893,11 @@ pub struct PyramidCheck {
 }
 
 impl VolumeCheck {
-    /// The most the volume of the cells may differ from that of the
-    /// region, as a share of the volume that the surface encloses.
-    pub const REGION_SHARE: f64 = 1e-3;
-
     /// Whether the cells fill the region that the surface tells
     /// ([`VolumeCheck::region_volume`]).
     pub fn fills_the_region(&self) -> bool {
-        self.region_volume.is_none_or(|(region, enclosed)| {
-            (self.volume - region).abs() <= Self::REGION_SHARE * enclosed
+        self.region_volume.is_none_or(|(region, _)| {
+            (self.volume - region).abs() <= 1e-9 * self.volume.abs().max(region.abs())
         })
     }
 

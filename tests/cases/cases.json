@@ -584,6 +584,32 @@
     }
   },
   {
+    "name": "volume_layers_twisted_prism",
+    "file": "twisted_prism.stl",
+    "size": 0.1,
+    "quads": [0, 1, 2, 3, 4, 5],
+    "layers": { "first_height": 0.005, "growth": 1.25, "layers": 6 },
+    "volume_layers": { "first_height": 0.005, "growth": 1.25, "layers": 6, "min_scaled_jacobian": 0.3 },
+    "checks": "layers of the volume mesh inside a prism twisted by 90 degrees whose faces are structured grids: the faces of the hexahedra on its sides are not flat, and the volumes of the cells, with every such face split by its one diagonal, are together that of the region (layers 7.2, V3)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.5]
+    },
+    "quad_limits": {
+      "min_scaled_jacobian": 0.9,
+      "max_warp_deg": 10.0
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.9,
+      "max_fewer": 0
+    },
+    "volume": {
+      "dihedral_deg": [15.0, 160.0],
+      "size_ratio": [0.2, 3.0],
+      "pyramid_deg": [15.0, 160.0]
+    }
+  },
+  {
     "name": "volume_layers_sphere",
     "file": "sphere.stl",
     "size": 0.1,
