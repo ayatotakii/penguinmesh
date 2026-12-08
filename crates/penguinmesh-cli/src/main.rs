@@ -202,14 +202,15 @@ enum Command {
         #[arg(long)]
         cubes: bool,
         /// With `--cubes`, how the cubes beside smaller ones are divided
-        /// so that all cells fit. `face-points`: with points on their
-        /// faces, into pyramids and tetrahedra with angles between their
-        /// faces from 45 to 120 degrees; cubes that touch smaller ones at
-        /// a corner alone are divided too. `transition-patterns`: by those of
-        /// González and Lobos, into fewer cells (tetrahedra, pyramids,
-        /// prisms and hexahedra) with angles from 12.6 to 157.8 degrees;
-        /// more cubes stay. Default: the project's, or face-points.
-        #[arg(long, value_name = "face-points|transition-patterns")]
+        /// so that all cells fit. `transition-patterns`: by those of
+        /// González and Lobos, into tetrahedra, pyramids, prisms and
+        /// hexahedra with angles between their faces from 12.6 to 157.8
+        /// degrees. `face-points`: with points on their faces, into
+        /// pyramids and tetrahedra with angles from 45 to 120 degrees;
+        /// these are more cells, and cubes that touch smaller ones at a
+        /// corner alone are divided too. Default: the project's, or
+        /// transition-patterns.
+        #[arg(long, value_name = "transition-patterns|face-points")]
         joining: Option<Joining>,
         /// Add no points inside: join the points of the surface alone.
         #[arg(long)]
@@ -1183,7 +1184,7 @@ enum ProjectAction {
         volume_cubes: Option<bool>,
         /// How the cubes beside smaller ones are divided (see `pmesh
         /// volume --joining`).
-        #[arg(long, value_name = "face-points|transition-patterns")]
+        #[arg(long, value_name = "transition-patterns|face-points")]
         volume_joining: Option<Joining>,
         /// The angle below which the quality improvement of the volume
         /// mesh treats tetrahedra (see `pmesh volume --improve-angle`).

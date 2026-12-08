@@ -498,8 +498,8 @@ impl fmt::Display for Action {
             } => {
                 write!(f, "generate-volume {} {growth}", optional(max_size))?;
                 match cubes {
-                    Some(Joining::FacePoints) => write!(f, " cubes")?,
                     Some(Joining::TransitionPatterns) => write!(f, " cubes-transition-patterns")?,
+                    Some(Joining::FacePoints) => write!(f, " cubes-face-points")?,
                     None => {}
                 }
                 write!(f, " {improve_angle} {improve_rounds}")
@@ -954,14 +954,14 @@ pub fn told() -> Vec<Told> {
         ),
         told(
             "generate-volume",
-            "MAX_SIZE|none GROWTH [cubes|cubes-transition-patterns] [ANGLE ROUNDS]",
+            "MAX_SIZE|none GROWTH [cubes-transition-patterns|cubes-face-points] [ANGLE ROUNDS]",
             "Generate the volume mesh in the region enclosed by the surface mesh, which must be \
              there: MAX_SIZE is the largest edge length inside (none: as coarse as the \
              coarsest part of the surface mesh), GROWTH how fast the edge length may grow away \
-             from the surface. With `cubes`, the inside is made of cubes of several sizes \
-             first, and only what is left between them and the surface is filled with \
-             tetrahedra; the cubes beside smaller ones are divided with points on their \
-             faces, or, with `cubes-transition-patterns`, by transition patterns. The quality \
+             from the surface. With `cubes-transition-patterns` or `cubes-face-points`, the \
+             inside is made of cubes of several sizes first, and only what is left between \
+             them and the surface is filled with tetrahedra; the cubes beside smaller ones \
+             are divided by transition patterns, or with points on their faces. The quality \
              improvement at the end treats the tetrahedra with a \
              dihedral angle below ANGLE degrees, or above 180 less it, in up to ROUNDS rounds \
              (30 and 30 if not given; 0 rounds leaves the tetrahedra as they are filled). It \
@@ -1463,8 +1463,9 @@ impl std::str::FromStr for Action {
                 let max_size = a.optional()?;
                 let growth = a.value()?;
                 let cubes = match a.words.as_slice().first().map(String::as_str) {
-                    Some("cubes") => Some(Joining::FacePoints),
                     Some("cubes-transition-patterns") => Some(Joining::TransitionPatterns),
+                    // `cubes` alone: a log from before the way of joining was named.
+                    Some("cubes-face-points" | "cubes") => Some(Joining::FacePoints),
                     _ => None,
                 };
                 if cubes.is_some() {

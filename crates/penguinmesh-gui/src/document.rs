@@ -6142,11 +6142,11 @@ mod tests {
         assert!(doc.volume_is_stale());
         assert!(doc.why_not_improve().is_some());
         // How the cubes are joined matters while there are cubes alone.
-        doc.volume_joining = Joining::TransitionPatterns;
+        doc.volume_joining = Joining::FacePoints;
         assert!(doc.volume_is_stale());
         doc.volume_cubes = false;
         assert!(!doc.volume_is_stale());
-        doc.volume_joining = Joining::FacePoints;
+        doc.volume_joining = Joining::default();
         // A size region leaves the volume mesh out of date, and the
         // surface mesh as it is; undo takes it away again.
         let region = doc.default_size_region();

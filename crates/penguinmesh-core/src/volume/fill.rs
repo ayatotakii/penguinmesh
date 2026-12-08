@@ -69,17 +69,17 @@ pub enum Joining {
     /// With points added on their faces and in their middles: pyramids and
     /// tetrahedra with angles between their faces from 45 to 120 degrees
     /// (theory: hierarchical grid 2.5).
-    #[default]
     FacePoints,
     /// By the transition patterns of González & Lobos [2014], one for
     /// every arrangement of hanging nodes: fewer cells, tetrahedra,
     /// pyramids, prisms and hexahedra, with angles from 12.6 to 157.8
     /// degrees, and fewer leaves divided (theory: hierarchical grid 2.4).
+    #[default]
     TransitionPatterns,
 }
 
 impl Joining {
-    pub const ALL: [Joining; 2] = [Joining::FacePoints, Joining::TransitionPatterns];
+    pub const ALL: [Joining; 2] = [Joining::TransitionPatterns, Joining::FacePoints];
 
     /// The name on the command line and in the log of the window.
     pub fn name(self) -> &'static str {
@@ -102,7 +102,7 @@ impl std::str::FromStr for Joining {
     fn from_str(text: &str) -> Result<Self, String> {
         (Joining::ALL.into_iter())
             .find(|joining| joining.name() == text)
-            .ok_or_else(|| format!("'{text}' is not face-points or transition-patterns"))
+            .ok_or_else(|| format!("'{text}' is not transition-patterns or face-points"))
     }
 }
 

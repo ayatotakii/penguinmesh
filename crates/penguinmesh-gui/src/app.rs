@@ -3696,14 +3696,14 @@ impl App {
                                         "Pyramids and tetrahedra about a point in the middle \
                                          of the cube, with points added on its faces: the \
                                          angles between their faces are from 45° to 120°. \
-                                         Cubes that touch smaller ones at a corner alone are \
+                                         More cells than with transition patterns: cubes \
+                                         that touch smaller ones at a corner alone are \
                                          divided too."
                                     }
                                     Joining::TransitionPatterns => {
                                         "By the transition patterns of González and Lobos: \
-                                         fewer cells, tetrahedra, pyramids, prisms and \
-                                         hexahedra, with angles between their faces from \
-                                         12.6° to 157.8°. More cubes stay."
+                                         tetrahedra, pyramids, prisms and hexahedra, with \
+                                         angles between their faces from 12.6° to 157.8°."
                                     }
                                 };
                                 ui.selectable_value(

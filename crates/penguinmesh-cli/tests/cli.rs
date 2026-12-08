@@ -1324,7 +1324,7 @@ fn a_volume_mesh_can_have_cubes_inside() {
             .sum();
         assert_eq!(all, count(&report["cells"]), "{report}");
     }
-    assert_eq!(asked["kinds"]["hexahedra"], cubes["cubes"]);
+    assert!(count(&asked["kinds"]["hexahedra"]) >= count(&cubes["cubes"]));
     assert_eq!(asked["layers"]["hexahedra"], 0);
     assert_eq!(asked["layers"]["prisms"], 0);
     assert_eq!(asked["layers"]["faces_wrong"], 0);
@@ -1333,8 +1333,12 @@ fn a_volume_mesh_can_have_cubes_inside() {
     assert_eq!(cubes["angles_outside"], 0);
     let share = cubes["share_of_volume"].as_f64().unwrap();
     assert!(share > 0.0 && share < 1.0, "{share}");
-    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 45.0 - 1e-9);
-    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 120.0 + 1e-9);
+    // The cubes are joined by transition patterns unless asked otherwise:
+    // the angles of the cells that join them have the bounds of the
+    // patterns.
+    assert_eq!(cubes["joining"], "transition-patterns");
+    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 12.6);
+    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 157.8);
     assert!(plain["cubes"].is_null(), "{plain}");
     assert!(asked["tetrahedra"].as_u64().unwrap() < plain["tetrahedra"].as_u64().unwrap());
     // The file has the cubes as hexahedra.
@@ -1350,26 +1354,26 @@ fn a_volume_mesh_can_have_cubes_inside() {
         &dir,
     );
     assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), plain);
-    // The cubes joined by transition patterns, asked for at the command or set in
-    // the project: the angles of the cells that join them have the bounds
-    // of the patterns.
-    assert_eq!(asked["cubes"]["joining"], "face-points");
-    let patterns = report(&[
+    // Joined with points on faces, asked for at the command or set in the
+    // project: the cubes are the only hexahedra, and the angles of the
+    // cells that join them have the bounds of that way.
+    let points = report(&[
         "volume",
         "p.pmesh.json",
         "--cubes",
         "--joining",
-        "transition-patterns",
+        "face-points",
         "--json",
     ]);
-    let cubes = &patterns["cubes"];
-    assert_eq!(cubes["joining"], "transition-patterns");
-    assert!(count(&cubes["cubes"]) > 20, "{patterns}");
+    let cubes = &points["cubes"];
+    assert_eq!(cubes["joining"], "face-points");
+    assert!(count(&cubes["cubes"]) > 20, "{points}");
+    assert_eq!(points["kinds"]["hexahedra"], cubes["cubes"]);
     for wrong in ["inverted", "not_on_lattice", "angles_outside"] {
-        assert_eq!(cubes[wrong], 0, "{patterns}");
+        assert_eq!(cubes[wrong], 0, "{points}");
     }
-    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 12.6);
-    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 157.8);
+    assert!(cubes["min_angle_deg"].as_f64().unwrap() >= 45.0 - 1e-9);
+    assert!(cubes["max_angle_deg"].as_f64().unwrap() <= 120.0 + 1e-9);
     ok(
         &[
             "project",
@@ -1378,11 +1382,11 @@ fn a_volume_mesh_can_have_cubes_inside() {
             "--volume-cubes",
             "true",
             "--volume-joining",
-            "transition-patterns",
+            "face-points",
         ],
         &dir,
     );
-    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), patterns);
+    assert_eq!(report(&["volume", "p.pmesh.json", "--json"]), points);
     // A size region: the volume mesh is finer in it, with and without
     // cubes; the surface mesh is as it was. Removed, the meshes are as
     // before.

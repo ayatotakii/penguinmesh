@@ -13,7 +13,7 @@ PenguinMesh aims to be easy to use and to produce high-quality meshes. Every fea
 - **Surfaces.** Reads `.stl`, `.obj`, `.vtk` and `.vtp` files and reports their defects: holes, non-manifold edges, inconsistent orientation.
 - **Ridges.** Detects the feature lines of a surface, or takes lines drawn by hand, and keeps them as mesh edges, divided as you specify.
 - **Surface mesh.** Triangles, structured grids of quadrilaterals, or mostly quadrilaterals (quad-dominant), chosen patch by patch. Layers of thin quadrilaterals can be added along ridges.
-- **Volume mesh.** Tetrahedra that fill the inside without changing the surface mesh; layers of prisms and hexahedra on the surface; and, optionally, cubes of several sizes inside, joined to the rest by pyramids and tetrahedra, so that all cells meet face to face (no hanging nodes).
+- **Volume mesh.** Tetrahedra that fill the inside without changing the surface mesh; layers of prisms and hexahedra on the surface; and, optionally, cubes of several sizes inside, joined to each other and to the rest so that all cells meet face to face (no hanging nodes).
 - **Three ways to use it.** A command line (`pmesh`), a 3D window (`pmesh-gui`), and an MCP server (`pmesh-mcp`) that lets an AI client operate the window you have open. What the window does, the command line does too.
 
 ## Build
