@@ -1786,6 +1786,33 @@ impl<'a> Builder<'a> {
         Some((p, lifted))
     }
 
+    /// Layers 6.3: where a growth curve goes from its point `from`. It
+    /// goes by `first` and is projected. Then, `RETAKE_ROUNDS` times, its
+    /// direction is taken again from the vector from `from` to where it
+    /// came, of which `again` gives the step to go by instead, and it
+    /// goes and is projected anew. Where `again` gives no step, the point
+    /// stays as it is.
+    fn land(
+        &self,
+        from: CurvePoint,
+        first: Vec3,
+        mut again: impl FnMut(Vec3) -> Option<Vec3>,
+    ) -> Option<(Projected, Vec3)> {
+        let mut step = first;
+        let mut landed = self.project(add(from.lifted, step), from.triangle)?;
+        for _ in 0..RETAKE_ROUNDS {
+            let Some(renewed) = again(sub(landed.1, from.lifted)) else {
+                break;
+            };
+            if renewed == step {
+                break;
+            }
+            step = renewed;
+            landed = self.project(add(from.lifted, step), from.triangle)?;
+        }
+        Some(landed)
+    }
+
     fn point_of(g: GridPoint) -> CurvePoint {
         CurvePoint {
             at: g.at,
@@ -1898,7 +1925,8 @@ impl<'a> Builder<'a> {
     /// the ridge and turns about the center by `kappa c_k h_k`: it goes
     /// `c_k h_k` along the ridge. `m` (away from the ridge) and `t` (along
     /// it) turn with it, and are projected on the triangle of the point
-    /// before.
+    /// before. `m` is taken again from where the step came
+    /// ([`Builder::land`]).
     fn grow_turning(
         &self,
         curve: &mut Curve,
@@ -1926,11 +1954,19 @@ impl<'a> Builder<'a> {
             let turn = kappa * c * height;
             let radius = 1.0 / kappa + above;
             let half = (turn / 2.0).sin();
-            let step = add(
-                scale(m, height - 2.0 * radius * half * half),
-                scale(t, radius * turn.sin()),
-            );
-            let Some((p, lifted)) = self.project(add(from.lifted, step), from.triangle) else {
+            let chord = |m: Vec3| {
+                add(
+                    scale(m, height - 2.0 * radius * half * half),
+                    scale(t, radius * turn.sin()),
+                )
+            };
+            // The direction away from the ridge, taken again from where
+            // the step came.
+            let landed = self.land(from, chord(m), |reached| {
+                m = unit(sub(reached, scale(t, dot(reached, t))))?;
+                Some(chord(m))
+            });
+            let Some((p, lifted)) = landed else {
                 break;
             };
             if p.on_border {
@@ -1956,7 +1992,9 @@ impl<'a> Builder<'a> {
     /// tilt `tilts[k - 1]` in layer `k`, each `heights[k - 1]` further from
     /// the ridge: first towards `m + c_1 t`, then towards the direction of
     /// the layer before, projected on the triangle of the point before and
-    /// turned by the change of the tilt. It ends as [`Builder::grow`] does.
+    /// turned by the change of the tilt. The direction of each layer is
+    /// taken again from where its step came ([`Builder::land`]). It ends
+    /// as [`Builder::grow`] does.
     fn grow_tilted(
         &self,
         curve: &mut Curve,
@@ -1998,8 +2036,14 @@ impl<'a> Builder<'a> {
             }
             // Each step goes h_k away from the ridge, whatever the tilt.
             let step = height * (1.0 + c * c).sqrt();
-            let Some((p, lifted)) = self.project(add(from.lifted, scale(d, step)), from.triangle)
-            else {
+            // The direction, taken again from where the step came: away
+            // from the ridge as the step went, with the tilt of the layer.
+            let landed = self.land(from, scale(d, step), |reached| {
+                let away = unit(sub(reached, scale(t, dot(reached, t))))?;
+                d = unit(add(away, scale(t, c)))?;
+                Some(scale(d, step))
+            });
+            let Some((p, lifted)) = landed else {
                 break;
             };
             if p.on_border {
@@ -2017,7 +2061,9 @@ impl<'a> Builder<'a> {
 
     /// Layers 6.3: add points to `curve` (its grid point, so far), first
     /// towards `d` and then towards `d` projected on the triangle of the
-    /// point before, the given lengths apart. It ends where a point falls
+    /// point before, the given lengths apart. The direction of each step
+    /// is taken again as that to where it came ([`Builder::land`]). It
+    /// ends where a point falls
     /// on the border of the patch or the direction is lost (layers 6.4,
     /// condition 1).
     fn grow(&self, curve: &mut Curve, key: CurveKey, mut d: Vec3, steps: &[f64]) {
@@ -2032,8 +2078,12 @@ impl<'a> Builder<'a> {
                 };
                 d = renewed;
             }
-            let Some((p, lifted)) = self.project(add(from.lifted, scale(d, step)), from.triangle)
-            else {
+            // The direction, taken again as that to where the step came.
+            let landed = self.land(from, scale(d, step), |reached| {
+                d = unit(reached)?;
+                Some(scale(d, step))
+            });
+            let Some((p, lifted)) = landed else {
                 break;
             };
             if p.on_border {
@@ -3277,6 +3327,11 @@ fn walk_points(
 /// Layers 6.8, `N_l`: how many times a point of the layers is moved
 /// towards its place on the curved surface (layers 6.3).
 const LIFT_ROUNDS: usize = 8;
+
+/// Layers 6.8, `N_r`: how many times the direction of a growth curve is
+/// taken again from where its step came, and the step made anew (layers
+/// 6.3).
+const RETAKE_ROUNDS: usize = 3;
 
 /// Most attempts at cutting the outer edge of a patch. Every failed one
 /// lowers the number of layers somewhere, so this is reached only when
@@ -4690,6 +4745,77 @@ mod tilt_tests {
             (layers_check.min_scaled_jacobian - sine).abs() < 1e-9,
             "{layers_check:#?}"
         );
+    }
+
+    /// A plate over the segment from (0, 0) to (1, 0), facing +z, that is
+    /// 1 wide from that segment as measured along it: flat in z = 0 up to
+    /// `strip` from the segment, and folded up by `fold` (radians) from
+    /// there on. Its left and right sides lean `lean` along x for every
+    /// unit of the width. The first row of triangles is `strip` wide.
+    fn folded(n: usize, strip: f64, fold: f64, lean: f64) -> TriMesh {
+        let mut mesh = TriMesh::default();
+        let rows = [0.0, strip, 0.25, 0.5, 0.75, 1.0];
+        for u in rows {
+            let beyond = (u - strip).max(0.0);
+            let (y, z) = (u.min(strip) + beyond * fold.cos(), beyond * fold.sin());
+            for i in 0..=n {
+                mesh.points.push([lean * u + i as f64 / n as f64, y, z]);
+            }
+        }
+        let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+        for j in 0..rows.len() - 1 {
+            for i in 0..n {
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                mesh.triangles
+                    .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        mesh
+    }
+
+    // Layers 6.9 (required): along the ridge with the layers lie triangles
+    // narrower than the first layer is high, and the patch folds by 25
+    // degrees past them. The direction of a growth curve at its grid point
+    // is in the plane of those triangles, and a step that way, projected,
+    // would come 9 % short of the height. With the direction taken again
+    // from where the step came, the points of the layers are s_k from the
+    // ridge as measured along the patch, with growth curves that lean as
+    // well as with ones that do not. The first step is as long as the
+    // height in a straight line, which is 0.4 % of it more along the patch.
+    #[test]
+    fn layers_keep_their_heights_past_narrow_triangles_and_a_fold() {
+        let (strip, fold) = (0.0004, 25f64.to_radians());
+        let layers = setting(0.01, 1.2, 5);
+        let s = layers.distances();
+        for lean in [0.0, 60f64.to_radians().cos() / 60f64.to_radians().sin()] {
+            let mut case = Case::new(folded(4, strip, fold, lean), 0.1);
+            case.curved = false;
+            let bottom = case.ridge(|p| p[1] == 0.0);
+            case.layer(bottom, layers);
+            let (result, check, _) = case.run();
+            assert!(check.required_hold(), "{check:#?}");
+            let layers_check = check.layers.expect("layers");
+            assert_eq!(layers_check.quads, 10 * 5, "{layers_check:#?}");
+            for &q in &result.layers.quads {
+                for v in result.quads.corners[q as usize] {
+                    let p = result.mesh.points[v as usize];
+                    let along = if p[2] == 0.0 {
+                        p[1]
+                    } else {
+                        strip + (p[1] - strip).hypot(p[2])
+                    };
+                    let off = s
+                        .iter()
+                        .map(|&d| (along - d).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        off < 1e-4,
+                        "lean {lean}: a point {along} from the ridge, {off} from a height"
+                    );
+                }
+            }
+        }
     }
 
     // Layers 6.9 (required): on a flat trapezium, whose ends are at 60 and

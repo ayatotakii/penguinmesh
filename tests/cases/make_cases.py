@@ -62,6 +62,29 @@ def bent_side_plate():
     return tris
 
 
+def folded_plate():
+    """A plate over the segment from (0, 0) to (1, 0), facing +z, 1 wide
+    from that segment as measured along it: flat in z = 0 up to 0.0004
+    from the segment and folded up by 25 degrees from there on. The row of
+    triangles along the segment is 0.0004 wide: layers along the segment
+    that are higher than that start in the plane of these triangles and
+    reach past the fold.
+    """
+    strip, fold = 0.0004, math.radians(25.0)
+    rows, n = [0.0, strip, 0.25, 0.5, 0.75, 1.0], 4
+
+    def p(i, j):
+        beyond = max(rows[j] - strip, 0.0)
+        return (i / n, min(rows[j], strip) + beyond * math.cos(fold), beyond * math.sin(fold))
+
+    tris = []
+    for j in range(len(rows) - 1):
+        for i in range(n):
+            tris.append((p(i, j), p(i + 1, j), p(i + 1, j + 1)))
+            tris.append((p(i, j), p(i + 1, j + 1), p(i, j + 1)))
+    return tris
+
+
 def fan_on_border(around, radius=0.05, at=0.2):
     """A plate in z = 0, facing +z, 4 wide and 2 high. Its lower border has
     one point between its ends, with `around` small triangles about it:
@@ -348,6 +371,7 @@ def main():
     write("notched_plate", notched_plate())
     write("plate_fan_on_border", fan_on_border(40))
     write("bent_side_plate", bent_side_plate())
+    write("folded_plate", folded_plate())
     write("cube", box(1.0, 1.0, 1.0))
     write("cube_doubled_point", doubled_point(box(1.0, 1.0, 1.0)))
     write("sphere", sphere(2))
