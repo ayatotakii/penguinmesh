@@ -1,11 +1,14 @@
 # Checks every change to main and every pull request: the format, the linter
-# and the tests, as CONTRIBUTING.md asks of main.
+# and the tests, as CONTRIBUTING.md asks of main. The linter and the tests
+# run on Linux, Windows and macOS.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  # Started by hand from the Actions page, on any branch.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,15 +18,23 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    strategy:
+      # A failure on one system does not stop the others: each tells what
+      # fails there.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
+      # The format does not depend on the system.
       - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings

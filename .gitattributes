@@ -1,0 +1,4 @@
+# Text files have the same line endings on every system. Without this, Git
+# on Windows checks them out with CRLF, and the files that the tests read
+# (shapes, tables) differ from the ones on Linux and macOS.
+* text=auto eol=lf
