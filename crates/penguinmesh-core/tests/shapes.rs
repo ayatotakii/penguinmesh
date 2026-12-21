@@ -42,6 +42,7 @@
 //! list of such planes is cut at one after the other.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::cap;
@@ -154,24 +155,37 @@ fn joined_parts(name: &str, case: &Value, parts: &[Value]) -> (TriMesh, RidgeSet
     (assembly.mesh, ridges, assembly.seams)
 }
 
-#[test]
-fn every_test_shape_is_meshed_with_the_required_properties() {
-    let text = std::fs::read_to_string(cases_dir().join("cases.json")).unwrap();
-    let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
-    let mut failures = Vec::new();
-    let mut volumes = Vec::new();
-    let mut quads = Vec::new();
-    let mut pyramids = Vec::new();
-    let mut volume_layers = Vec::new();
-    let mut cubes = Vec::new();
-    let mut dominant = Vec::new();
-    let mut layers = Vec::new();
-    let mut exact = Vec::new();
-    println!(
-        "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
-        "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
-    );
-    for case in &cases {
+/// What one test shape gives: its lines of the tables, and what fails.
+#[derive(Default)]
+struct Report {
+    surface: Option<String>,
+    failures: Vec<String>,
+    volumes: Vec<String>,
+    quads: Vec<String>,
+    pyramids: Vec<String>,
+    volume_layers: Vec<String>,
+    cubes: Vec<String>,
+    dominant: Vec<String>,
+    layers: Vec<String>,
+    exact: Vec<String>,
+}
+
+/// Mesh one test shape from end to end and check it.
+fn run_case(case: &Value) -> Report {
+    let mut report = Report::default();
+    let Report {
+        surface,
+        failures,
+        volumes,
+        quads,
+        pyramids,
+        volume_layers,
+        cubes,
+        dominant,
+        layers,
+        exact,
+    } = &mut report;
+    {
         let name = case["name"].as_str().unwrap();
         let size = case["size"].as_f64().unwrap();
         let (mesh, mut ridges, seams) = match case["parts"].as_array() {
@@ -308,7 +322,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             Ok(result) => result,
             Err(error) => {
                 failures.push(format!("{name}: {error}"));
-                continue;
+                return report;
             }
         };
         let check = check_surface(&mesh, &graph, &grid, &options, &result);
@@ -333,7 +347,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             }
             exact.push(format!("{name:<14} {worst:>9.2e}"));
         }
-        println!(
+        *surface = Some(format!(
             "{name:<14} {:>7} {:>9.2} {:>9.2} {:>9.3} {:>9.3} {:>9.2e}",
             check.triangles,
             check.min_angle_deg,
@@ -341,7 +355,7 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             check.min_size_ratio,
             check.max_size_ratio,
             check.deviation
-        );
+        ));
         // R1 and R5 (required).
         if !check.required_hold() {
             failures.push(format!(
@@ -661,58 +675,104 @@ fn every_test_shape_is_meshed_with_the_required_properties() {
             failures.push(format!("{name}: a second run gave a different mesh"));
         }
     }
-    println!("\n{:<14} {:>9}", "true shape", "distance");
-    for line in &exact {
+    report
+}
+
+#[test]
+fn every_test_shape_is_meshed_with_the_required_properties() {
+    let text = std::fs::read_to_string(cases_dir().join("cases.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(&text).unwrap();
+    // The shapes do not depend on each other: they are meshed side by
+    // side, each worker taking the next one that is left, and reported in
+    // the order of the file.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(cases.len());
+    let next = AtomicUsize::new(0);
+    let mut reports: Vec<(usize, Report)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(case) = cases.get(at) else {
+                            break;
+                        };
+                        done.push((at, run_case(case)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| match handle.join() {
+                Ok(done) => done,
+                // What a shape panicked with is what the test fails with.
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
+    reports.sort_by_key(|(at, _)| *at);
+    let table = |lines: fn(&Report) -> &Vec<String>| {
+        for (_, report) in &reports {
+            for line in lines(report) {
+                println!("{line}");
+            }
+        }
+    };
+    println!(
+        "{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "case", "tris", "min ang", "mean ang", "min L", "max L", "deviation"
+    );
+    for line in reports
+        .iter()
+        .filter_map(|(_, report)| report.surface.as_ref())
+    {
         println!("{line}");
     }
+    println!("\n{:<14} {:>9}", "true shape", "distance");
+    table(|report| &report.exact);
     println!(
         "\n{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "volume", "tets", "min dih", "max dih", "ratio", "min L", "max L"
     );
-    for line in &volumes {
-        println!("{line}");
-    }
+    table(|report| &report.volumes);
     println!(
         "\n{:<14} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "quads", "quads", "min q_J", "min q_C", "min eta", "max ang", "max warp", "max L/l"
     );
-    for line in &quads {
-        println!("{line}");
-    }
+    table(|report| &report.quads);
     println!(
         "\n{:<14} {:>7} {:>7} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9}",
         "layers", "quads", "tris", "least", "fewer", "min q_J", "min h/l", "max h/l", "tri ang"
     );
-    for line in &layers {
-        println!("{line}");
-    }
+    table(|report| &report.layers);
     println!(
         "\n{:<14} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "dominant", "quads", "tris", "share", "min eta", "mean eta", "min q_C", "tri ang", "deg 4"
     );
-    for line in &dominant {
-        println!("{line}");
-    }
+    table(|report| &report.dominant);
     println!(
         "\n{:<14} {:>7} {:>9} {:>9}",
         "pyramids", "number", "min ang", "max ang"
     );
-    for line in &pyramids {
-        println!("{line}");
-    }
+    table(|report| &report.pyramids);
     println!(
         "\n{:<14} {:>7} {:>9} {:>9}",
         "vol. layers", "prisms", "hexahedra", "min q_J"
     );
-    for line in &volume_layers {
-        println!("{line}");
-    }
+    table(|report| &report.volume_layers);
     println!(
         "\n{:<24} {:<11} {:>9} {:>9} {:>9} {:>8} {:>8}",
         "with cubes", "joined by", "hexahedra", "tets", "pyramids", "min dih", "max dih"
     );
-    for line in &cubes {
-        println!("{line}");
-    }
+    table(|report| &report.cubes);
+    let failures: Vec<&str> = reports
+        .iter()
+        .flat_map(|(_, report)| &report.failures)
+        .map(String::as_str)
+        .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
