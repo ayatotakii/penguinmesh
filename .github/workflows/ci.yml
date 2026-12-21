@@ -40,5 +40,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
+      # Every test program runs, also after one of them has failed: a
+      # system tells all that fails there at once.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
