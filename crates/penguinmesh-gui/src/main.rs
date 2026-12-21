@@ -1,5 +1,9 @@
 //! `pmesh-gui`: the PenguinMesh window.
 
+// On Windows the window opens without a console window behind it. The
+// tests of this program stay programs of the console.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod act;
 mod action;
 mod app;
@@ -155,6 +159,7 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
 }
 
 fn main() -> ExitCode {
+    use_console_of_parent();
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -163,6 +168,27 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// On Windows, a program that opens no console window has nowhere to
+/// write: what it prints (the help, an error) goes to the console it was
+/// started from, if there is one. Started by a double click, there is
+/// none and nothing is printed.
+#[cfg(windows)]
+fn use_console_of_parent() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    // SAFETY: a call of the system with a constant; it fails without any
+    // effect where the parent has no console.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn use_console_of_parent() {}
 
 /// The document to begin with: the file given, or what the log to replay
 /// leaves. What is done is written to `journal`.
