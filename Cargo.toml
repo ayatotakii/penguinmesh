@@ -19,3 +19,31 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # The tests mesh whole shapes: without optimization they take minutes.
 [profile.test]
 opt-level = 2
+
+# The packages from outside are not optimized and have no debug information
+# in the tests: most of them draw the window, and building them so took most
+# of the time of a test build. A backtrace does not give the lines inside
+# them.
+[profile.test.package."*"]
+opt-level = 0
+debug = false
+
+# The ones the mesh generation calls are optimized as it is.
+[profile.test.package.robust]
+opt-level = 2
+[profile.test.package.miniz_oxide]
+opt-level = 2
+[profile.test.package.serde]
+opt-level = 2
+[profile.test.package.serde_json]
+opt-level = 2
+[profile.test.package.memchr]
+opt-level = 2
+[profile.test.package.itoa]
+opt-level = 2
+[profile.test.package.zmij]
+opt-level = 2
+[profile.test.package.serde_core]
+opt-level = 2
+[profile.test.package.adler2]
+opt-level = 2
