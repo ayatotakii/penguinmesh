@@ -156,10 +156,13 @@ impl RidgeRule {
             // Lengths that grow evenly from `start` to `end` have the mean
             // (end - start) / ln(end / start): the ridge then has as many
             // segments as fit. Written so that lengths that are nearly
-            // the same lose no digits.
+            // the same lose no digits. The mean lies between the two
+            // lengths; the logarithm of a system may be off in the last
+            // digit and put it just outside, so it is kept between them.
             (Some(start), Some(end)) => {
                 let more = (end - start) / start;
-                sized(start * more / more.ln_1p(), end / start)
+                let mean = start * more / more.ln_1p();
+                sized(mean.clamp(start.min(end), start.max(end)), end / start)
             }
         }
     }
