@@ -260,6 +260,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
+            .with_icon(window_icon())
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
@@ -292,4 +293,33 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+/// The icon of the window: the picture in `assets/icon.png`, which is
+/// part of the executable.
+fn window_icon() -> egui::IconData {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(
+        &include_bytes!("../assets/icon.png")[..],
+    ))
+    .read_info()
+    .expect("the icon is a PNG file");
+    let mut rgba = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("the icon fits in memory")
+    ];
+    let info = reader
+        .next_frame(&mut rgba)
+        .expect("the icon is a PNG file");
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (png::ColorType::Rgba, png::BitDepth::Eight)
+    );
+    rgba.truncate(info.buffer_size());
+    egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    }
 }
