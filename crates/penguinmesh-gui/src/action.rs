@@ -1539,7 +1539,10 @@ mod tests {
     #[test]
     fn every_action_reads_back_as_it_was_written() {
         use Action::*;
-        let file = || PathBuf::from("/tmp/it's a case/wing.stl");
+        // Paths are written in full: these are, on every system (on
+        // Windows a path is full only with its drive).
+        let full = |path: &str| std::path::absolute(path).unwrap();
+        let file = || full("/tmp/it's a case/wing.stl");
         let shapes = [
             Source::Box {
                 min: [-1.0, 0.1, 1e-9],
@@ -1563,7 +1566,7 @@ mod tests {
             Import {
                 feature_angle: 30.0,
                 corner_angle: 45.5,
-                files: vec![file(), PathBuf::from("/tmp/b.obj")],
+                files: vec![file(), full("/tmp/b.obj")],
             },
             RemovePart(2),
             RestorePart(0),
