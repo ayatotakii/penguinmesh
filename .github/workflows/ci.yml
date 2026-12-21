@@ -5,7 +5,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # ci/cross-platform: only while the checks on Windows and macOS are
+    # tried out on that branch. Not for main.
+    branches: [main, ci/cross-platform]
   pull_request:
   # Started by hand from the Actions page, on any branch.
   workflow_dispatch:
