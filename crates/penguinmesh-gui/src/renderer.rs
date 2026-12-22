@@ -172,10 +172,11 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     bind_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
-    /// One bit for every patch, set for the selected ones, and how many
-    /// words of 32 bits the buffer holds.
-    selection: wgpu::Buffer,
-    selection_words: u64,
+    /// One bit for every patch, set for the selected ones: the words of
+    /// 32 bits are the texels of the texture, row by row. With it, how
+    /// many rows it has.
+    selection: wgpu::Texture,
+    selection_rows: u32,
     /// The cells of the volume mesh and of the layers.
     cells: Option<Batch>,
     /// The faces of the patches (of the parts or of the surface mesh).
@@ -225,17 +226,17 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
             ],
         });
-        let selection_words = 1;
-        let selection = selection_buffer(device, selection_words);
+        let selection_rows = 1;
+        let selection = selection_texture(device, selection_rows);
         let bind_group = bind_group_of(device, &bind_layout, &globals, &selection);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("view"),
@@ -365,7 +366,7 @@ impl Renderer {
             bind_layout,
             bind_group,
             selection,
-            selection_words,
+            selection_rows,
             cells: None,
             surface: None,
             transparent: None,
@@ -415,17 +416,26 @@ impl Renderer {
         queue: &wgpu::Queue,
         words: &[u32],
     ) {
-        let needed = (words.len() as u64).max(1);
-        if needed > self.selection_words {
-            self.selection = selection_buffer(device, needed);
-            self.selection_words = needed;
+        let needed = (words.len() as u32).div_ceil(SELECTION_WIDTH).max(1);
+        if needed > self.selection_rows {
+            self.selection = selection_texture(device, needed);
+            self.selection_rows = needed;
             self.bind_group =
                 bind_group_of(device, &self.bind_layout, &self.globals, &self.selection);
         }
         // Words past the end of the given ones are cleared.
-        let mut all = vec![0u32; self.selection_words as usize];
+        let mut all = vec![0u32; (SELECTION_WIDTH * self.selection_rows) as usize];
         all[..words.len()].copy_from_slice(words);
-        queue.write_buffer(&self.selection, 0, bytemuck::cast_slice(&all));
+        queue.write_texture(
+            self.selection.as_image_copy(),
+            bytemuck::cast_slice(&all),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * SELECTION_WIDTH),
+                rows_per_image: None,
+            },
+            self.selection.size(),
+        );
         self.selected_bits = words.to_vec();
         self.selection_border = Batch::new(
             device,
@@ -558,12 +568,24 @@ impl Renderer {
     }
 }
 
-fn selection_buffer(device: &wgpu::Device, words: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+/// How many words of 32 bits a row of the texture of the selected patches
+/// holds: the bits of 2048 patches.
+const SELECTION_WIDTH: u32 = 64;
+
+fn selection_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some("selected patches"),
-        size: 4 * words,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        size: wgpu::Extent3d {
+            width: SELECTION_WIDTH,
+            height: rows,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
     })
 }
 
@@ -571,7 +593,7 @@ fn bind_group_of(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     globals: &wgpu::Buffer,
-    selection: &wgpu::Buffer,
+    selection: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("view globals"),
@@ -583,7 +605,9 @@ fn bind_group_of(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: selection.as_entire_binding(),
+                resource: wgpu::BindingResource::TextureView(
+                    &selection.create_view(&wgpu::TextureViewDescriptor::default()),
+                ),
             },
         ],
     })

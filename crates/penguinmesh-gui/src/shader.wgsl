@@ -27,8 +27,10 @@ struct Globals {
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;
-// One bit for every patch, set for the selected ones.
-@group(0) @binding(1) var<storage, read> selected: array<u32>;
+// One bit for every patch, set for the selected ones: the words of 32
+// bits are the texels of a texture, row by row. (A texture, and not a
+// storage buffer, which WebGL does not have.)
+@group(0) @binding(1) var selected: texture_2d<u32>;
 
 fn is_selected(patch_id: f32) -> bool {
     if (patch_id < 0.0) {
@@ -36,10 +38,12 @@ fn is_selected(patch_id: f32) -> bool {
     }
     let i = u32(patch_id + 0.5);
     let word = i / 32u;
-    if (word >= arrayLength(&selected)) {
+    let size = textureDimensions(selected);
+    if (word >= size.x * size.y) {
         return false;
     }
-    return ((selected[word] >> (i % 32u)) & 1u) == 1u;
+    let texel = textureLoad(selected, vec2<u32>(word % size.x, word / size.x), 0);
+    return ((texel.r >> (i % 32u)) & 1u) == 1u;
 }
 
 // Lines and points lie exactly on the surface. Pulling them slightly towards
@@ -163,8 +167,12 @@ struct LineOut {
     @location(0) color: vec3<f32>,
     @location(1) world: vec3<f32>,
     // Pixels along the segment from its start, and the length of a dash
-    // and the gap after it: 0 for a line drawn whole.
-    @location(2) @interpolate(linear) dash: f32,
+    // and the gap after it: 0 for a line drawn whole. The pixels are to
+    // grow evenly across the screen, not with the depth: they are given
+    // multiplied by the w of the position (x) with that w (y), and x / y
+    // is the number of pixels. (WebGL has no interpolation that leaves
+    // out the depth.)
+    @location(2) dash: vec2<f32>,
     @location(3) @interpolate(flat) period: f32,
 }
 
@@ -295,7 +303,7 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         + normal * side * 0.5 * width
         + dir * (along * 2.0 - 1.0) * 0.5 * width;
     out.clip = vec4<f32>(pixel / half_viewport * c.w, c.z, c.w);
-    out.dash = along * len;
+    out.dash = vec2<f32>(along * len * c.w, c.w);
     return out;
 }
 
@@ -304,7 +312,7 @@ fn line_fs(in: LineOut) -> @location(0) vec4<f32> {
     if (cut_away(in.world)) {
         discard;
     }
-    if (in.period > 0.0 && fract(in.dash / in.period) > 0.6) {
+    if (in.period > 0.0 && fract(in.dash.x / in.dash.y / in.period) > 0.6) {
         discard;
     }
     return encode(in.color);
