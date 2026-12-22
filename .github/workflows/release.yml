@@ -199,8 +199,13 @@ jobs:
           cargo install cargo-packager --locked --version "$CARGO_PACKAGER"
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      # The programs are signed (ad hoc) before they are packaged: codesign
+      # refuses to sign the main program of an app while another program
+      # beside it has no signature, and cargo-packager signs them in an
+      # order of its own. Those for Intel come from the linker unsigned.
       - name: Package
         run: |
+          codesign --force -s - target/${{ matrix.target }}/release/{pmesh,pmesh-gui,pmesh-mcp}
           cargo packager -p penguinmesh --release --target ${{ matrix.target }} -f app,dmg
           name=penguinmesh-${{ needs.prepare.outputs.version }}
           mkdir "$name" dist
