@@ -16,9 +16,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    # ci/cross-platform: only while the workflow is tried out on that
-    # branch. Not for main.
-    branches: [ci/cross-platform]
   # Started by hand from the Actions page: builds everything without
   # making a release. The files are kept with the run.
   workflow_dispatch:
