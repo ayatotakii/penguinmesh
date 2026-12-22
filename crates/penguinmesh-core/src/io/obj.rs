@@ -14,7 +14,7 @@ use crate::{Error, TriMesh};
 /// Read an OBJ file. Points at exactly the same position are merged, as
 /// for STL: exporters often repeat points along texture seams.
 pub fn read_obj(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
-    parse_obj(&std::fs::read_to_string(path)?)
+    parse_obj(&crate::files::read_to_string(path)?)
 }
 
 /// Write a surface as OBJ: its points and triangles, nothing else. The

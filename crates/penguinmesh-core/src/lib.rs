@@ -6,6 +6,7 @@
 pub mod bvh;
 pub mod cap;
 mod exact;
+pub mod files;
 pub mod geom;
 pub mod io;
 pub mod knife;
@@ -26,6 +27,7 @@ pub mod topology;
 pub mod transform;
 pub mod volume;
 pub mod words;
+mod workers;
 
 pub use mesh::{BoundingBox, TriMesh};
 

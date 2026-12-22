@@ -817,11 +817,11 @@ impl Project {
     }
 
     pub fn read(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::from_json(&std::fs::read_to_string(path)?)
+        Self::from_json(&crate::files::read_to_string(path)?)
     }
 
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        Ok(std::fs::write(path, self.to_json())?)
+        Ok(crate::files::write(path, self.to_json())?)
     }
 
     /// The position of the part that `key` names: its name, or its number
@@ -1002,7 +1002,7 @@ impl Project {
                 "part '{name}' is made from its dimensions, not read from a file"
             )));
         };
-        if !from.is_file() {
+        if !crate::files::is_file(from) {
             return Err(Error::InvalidInput(format!(
                 "part '{name}': there is no file {} to read it from again",
                 from.display()

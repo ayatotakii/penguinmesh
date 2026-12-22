@@ -164,8 +164,8 @@ pub fn write(
     }
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".part");
-    std::fs::write(&temporary, &bytes)?;
-    std::fs::rename(&temporary, path)?;
+    crate::files::write(&temporary, &bytes)?;
+    crate::files::rename(&temporary, path)?;
     Ok(())
 }
 
@@ -183,7 +183,7 @@ fn read_all(
     path: &Path,
     with_mesh: bool,
 ) -> Result<(BTreeMap<u32, PartSurface>, Option<StoredMesh>), Error> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::files::read(path)?;
     let bad = |what: &str| Error::Format(format!("{}: {what}", path.display()));
     let mut r = Reader {
         bytes: &bytes,
@@ -344,17 +344,17 @@ impl Reader<'_> {
             mesh.points.push([self.f64()?, self.f64()?, self.f64()?]);
         }
         let mut fine = true;
-        let corners = self.u32s(3 * triangles)?;
+        let corners = self.u32s(triangles.checked_mul(3)?)?;
         fine &= corners.iter().all(|&v| (v as usize) < points);
         mesh.triangles = corners.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
         let mut quad = Quads::default();
-        let corners = self.u32s(4 * quads)?;
+        let corners = self.u32s(quads.checked_mul(4)?)?;
         fine &= corners.iter().all(|&v| (v as usize) < points);
         quad.corners = corners
             .chunks(4)
             .map(|c| [c[0], c[1], c[2], c[3]])
             .collect();
-        let halves = self.u32s(2 * quads)?;
+        let halves = self.u32s(quads.checked_mul(2)?)?;
         fine &= halves.iter().all(|&t| (t as usize) < triangles);
         quad.triangles = halves.chunks(2).map(|c| [c[0], c[1]]).collect();
         Some(fine.then_some((mesh, quad)))

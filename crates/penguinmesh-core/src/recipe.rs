@@ -113,11 +113,11 @@ impl Recipe {
     }
 
     pub fn read(path: impl AsRef<Path>, mesh: &TriMesh) -> Result<Self, Error> {
-        Self::from_json(&std::fs::read_to_string(path)?, mesh)
+        Self::from_json(&crate::files::read_to_string(path)?, mesh)
     }
 
     pub fn write(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        Ok(std::fs::write(path, self.to_json())?)
+        Ok(crate::files::write(path, self.to_json())?)
     }
 }
 

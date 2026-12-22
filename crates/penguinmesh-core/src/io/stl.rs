@@ -18,7 +18,7 @@ const FACET_LEN: usize = 50;
 
 /// Read an STL file, ASCII or binary.
 pub fn read_stl(path: impl AsRef<Path>) -> Result<TriMesh, Error> {
-    parse_stl(&std::fs::read(path)?)
+    parse_stl(&crate::files::read(path)?)
 }
 
 /// Parse the contents of an STL file, ASCII or binary.

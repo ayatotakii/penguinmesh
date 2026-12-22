@@ -493,21 +493,21 @@ pub fn generate_surface_watched(
             n => n,
         }
         .clamp(1, parts.len());
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    let count = AtomicUsize::new(0);
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = parts.get(i) else { break };
-                        let mut part = slot.lock().unwrap().take().expect("each patch once");
-                        let patch = plan.patches[i] as usize;
-                        part.remesh(&plain[patch], &surface[patch], options, &stop, &count);
-                        *slot.lock().unwrap() = Some(part);
-                    }
-                });
-            }
-        });
+        crate::workers::run(
+            threads,
+            || {
+                let count = AtomicUsize::new(0);
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = parts.get(i) else { break };
+                    let mut part = slot.lock().unwrap().take().expect("each patch once");
+                    let patch = plan.patches[i] as usize;
+                    part.remesh(&plain[patch], &surface[patch], options, &stop, &count);
+                    *slot.lock().unwrap() = Some(part);
+                }
+            },
+            || {},
+        );
         for (slot, &patch) in parts.into_iter().zip(&plan.patches) {
             let part = slot.into_inner().unwrap().expect("every patch finished");
             part.put_back(&mut work, patch);
@@ -663,73 +663,74 @@ pub fn generate_surface_watched(
     if !watch(progress()) {
         return Err(Error::Cancelled);
     }
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&patch) = order.get(i) else { break };
-                    let mut job = jobs[patch]
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("each patch is taken once");
-                    if quad_patches[patch] {
-                        // quad-surface-meshing 6.3, step 1: the patch is
-                        // made of triangles first, and those are laid flat.
-                        if job.remesh(
-                            &sizes[patch],
-                            &surface[patch],
-                            options,
-                            &stop,
-                            &counts[patch],
-                        ) {
-                            let input = job.background(&grid_edges, &grid_point);
-                            let result =
-                                structured_grid(&input, &surface[patch], options.quad_smoothing);
-                            if let Ok(grid) = &result {
-                                counts[patch].store(2 * grid.quads.len(), Ordering::Relaxed);
-                            }
-                            *grids[patch].lock().unwrap() = Some(result);
-                            *jobs[patch].lock().unwrap() = Some(job);
+    crate::workers::run(
+        threads,
+        || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&patch) = order.get(i) else { break };
+                let mut job = jobs[patch]
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("each patch is taken once");
+                if quad_patches[patch] {
+                    // quad-surface-meshing 6.3, step 1: the patch is
+                    // made of triangles first, and those are laid flat.
+                    if job.remesh(
+                        &sizes[patch],
+                        &surface[patch],
+                        options,
+                        &stop,
+                        &counts[patch],
+                    ) {
+                        let input = job.background(&grid_edges, &grid_point);
+                        let result =
+                            structured_grid(&input, &surface[patch], options.quad_smoothing);
+                        if let Ok(grid) = &result {
+                            counts[patch].store(2 * grid.quads.len(), Ordering::Relaxed);
                         }
-                        done.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    // A patch that is kept as it is needs no work.
-                    let finished = options.is_kept(patch)
-                        || job.remesh(
-                            &sizes[patch],
-                            &surface[patch],
-                            options,
-                            &stop,
-                            &counts[patch],
-                        );
-                    if finished && options.method_of(patch) == PatchMethod::QuadDominant {
-                        // quad-surface-meshing 7, steps 2 to 5, on the
-                        // triangles made in step 1.
-                        job.merged = dominant::quad_dominant(
-                            &mut job.work,
-                            &surface[patch],
-                            options.quad_threshold,
-                            options.dominant_smoothing,
-                        );
-                    }
-                    if finished {
+                        *grids[patch].lock().unwrap() = Some(result);
                         *jobs[patch].lock().unwrap() = Some(job);
                     }
                     done.fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
-            });
-        }
-        // Meanwhile, tell the caller how far it is and ask whether to go on.
-        while done.load(Ordering::Relaxed) < jobs.len() {
-            if !watch(progress()) {
-                stop.store(true, Ordering::Relaxed);
+                // A patch that is kept as it is needs no work.
+                let finished = options.is_kept(patch)
+                    || job.remesh(
+                        &sizes[patch],
+                        &surface[patch],
+                        options,
+                        &stop,
+                        &counts[patch],
+                    );
+                if finished && options.method_of(patch) == PatchMethod::QuadDominant {
+                    // quad-surface-meshing 7, steps 2 to 5, on the
+                    // triangles made in step 1.
+                    job.merged = dominant::quad_dominant(
+                        &mut job.work,
+                        &surface[patch],
+                        options.quad_threshold,
+                        options.dominant_smoothing,
+                    );
+                }
+                if finished {
+                    *jobs[patch].lock().unwrap() = Some(job);
+                }
+                done.fetch_add(1, Ordering::Relaxed);
             }
-            std::thread::sleep(WATCH_EVERY);
-        }
-    });
+        },
+        || {
+            // Meanwhile, tell the caller how far it is and ask whether to go on.
+            while done.load(Ordering::Relaxed) < jobs.len() {
+                if !watch(progress()) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(WATCH_EVERY);
+            }
+        },
+    );
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }

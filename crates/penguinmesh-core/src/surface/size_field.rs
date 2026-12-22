@@ -272,11 +272,14 @@ impl Grid {
             }
         }
         let mut cell = reach;
-        let count = |cell: f64| [0, 1, 2].map(|k| ((max[k] - min[k]) / cell).floor() as usize + 1);
-        while count(cell).iter().map(|&n| n as f64).product::<f64>() > MAX_GRID_CELLS as f64 {
+        // The numbers of cells are counted as f64 until they are known to
+        // be few: a small `reach` gives more than a usize of 32 bits holds.
+        let count =
+            |cell: f64| [0, 1, 2].map(|k| ((max[k] - min[k]) / cell).floor().max(0.0) + 1.0);
+        while count(cell).iter().product::<f64>() > MAX_GRID_CELLS as f64 {
             cell *= 2.0;
         }
-        let cells = count(cell);
+        let cells = count(cell).map(|n| n as usize);
         let mut grid = Grid {
             origin: min,
             cell,

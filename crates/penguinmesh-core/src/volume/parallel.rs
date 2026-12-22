@@ -9,6 +9,10 @@ const SMALLEST_SHARE: usize = 4096;
 
 /// The number of threads to use: `0` for one on every processor.
 pub(super) fn thread_count(threads: usize) -> usize {
+    // A program in a web browser cannot start threads.
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
     match threads {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,

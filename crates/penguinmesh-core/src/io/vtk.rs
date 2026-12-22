@@ -369,7 +369,7 @@ pub fn read_vtk_cells(bytes: &[u8]) -> Result<VtkCells, Error> {
                     let [name, components, tuples, kind] = parts[..] else {
                         return Err(bad(format!("cannot read the field array '{header}'")));
                     };
-                    let count = number::<usize>(components)? * number::<usize>(tuples)?;
+                    let count = times(number(components)?, number(tuples)?)?;
                     let values = r.reals(count, kind, binary)?;
                     field_data.push((name.to_string(), values));
                 }
@@ -377,7 +377,7 @@ pub fn read_vtk_cells(bytes: &[u8]) -> Result<VtkCells, Error> {
             [] => {}
             ["POINTS", n, kind] => {
                 let n: usize = number(n)?;
-                let values = r.reals(3 * n, kind, binary)?;
+                let values = r.reals(times(3, n)?, kind, binary)?;
                 points = values.chunks(3).map(|p| [p[0], p[1], p[2]]).collect();
             }
             ["CELLS", n, size] => {
@@ -488,6 +488,13 @@ struct VtkReader<'a> {
     at: usize,
 }
 
+/// `a` times `b`, of numbers that a file gives: more than a number of the
+/// computer holds is more than the file has.
+fn times(a: usize, b: usize) -> Result<usize, Error> {
+    a.checked_mul(b)
+        .ok_or_else(|| Error::Format("VTK: the file ends early".into()))
+}
+
 impl VtkReader<'_> {
     fn next_line(&mut self) -> Result<Option<String>, Error> {
         if self.at >= self.bytes.len() {
@@ -508,7 +515,8 @@ impl VtkReader<'_> {
 
     /// The next `n` whitespace-separated words of text.
     fn words(&mut self, n: usize) -> Result<Vec<String>, Error> {
-        let mut words = Vec::with_capacity(n);
+        // Not more room than the file can fill, whatever the number says.
+        let mut words = Vec::with_capacity(n.min(self.bytes.len() - self.at));
         while words.len() < n {
             let line = self.line()?;
             words.extend(line.split_whitespace().map(str::to_string));
@@ -517,10 +525,11 @@ impl VtkReader<'_> {
     }
 
     fn block(&mut self, size: usize) -> Result<&[u8], Error> {
-        let end = self.at + size;
-        if end > self.bytes.len() {
-            return Err(Error::Format("VTK: the file ends early".into()));
-        }
+        let end = self
+            .at
+            .checked_add(size)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or_else(|| Error::Format("VTK: the file ends early".into()))?;
         let block = &self.bytes[self.at..end];
         self.at = end;
         // The line end after the block.
@@ -543,12 +552,12 @@ impl VtkReader<'_> {
         }
         match kind {
             "double" => Ok(self
-                .block(8 * n)?
+                .block(times(8, n)?)?
                 .chunks(8)
                 .map(|b| f64::from_be_bytes(b.try_into().expect("8 bytes")))
                 .collect()),
             "float" => Ok(self
-                .block(4 * n)?
+                .block(times(4, n)?)?
                 .chunks(4)
                 .map(|b| f64::from(f32::from_be_bytes(b.try_into().expect("4 bytes"))))
                 .collect()),
@@ -568,7 +577,7 @@ impl VtkReader<'_> {
                 .collect();
         }
         Ok(self
-            .block(4 * n)?
+            .block(times(4, n)?)?
             .chunks(4)
             .map(|b| i64::from(i32::from_be_bytes(b.try_into().expect("4 bytes"))))
             .collect())

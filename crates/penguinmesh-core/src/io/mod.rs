@@ -1,6 +1,5 @@
 //! File formats.
 
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -38,7 +37,7 @@ pub fn write_surface(
 ) -> Result<(), Error> {
     let path = path.as_ref();
     let extension = output_extension(path)?;
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(crate::files::create(path)?);
     match extension.as_str() {
         "vtk" => {
             let quality = triangle_quality(mesh);
@@ -97,7 +96,7 @@ pub fn write_surface_mesh(
             Face::Quad(q) => surface.quads.corners[q as usize].as_slice(),
         })
         .collect();
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w = BufWriter::new(crate::files::create(path)?);
     match extension.as_str() {
         "vtk" => {
             let (mut min_angle, mut shape, mut jacobian, mut warp) =
@@ -213,10 +212,10 @@ pub fn read_surface_with_quads(path: impl AsRef<Path>) -> Result<(TriMesh, Quads
         "stl" => Ok((stl::read_stl(path)?, Quads::default())),
         "obj" => Ok((obj::read_obj(path)?, Quads::default())),
         "vtk" => {
-            let read = vtk::read_vtk(&std::fs::read(path)?)?;
+            let read = vtk::read_vtk(&crate::files::read(path)?)?;
             Ok((read.mesh, read.quads))
         }
-        "vtp" => vtp::read_vtp(&std::fs::read(path)?),
+        "vtp" => vtp::read_vtp(&crate::files::read(path)?),
         other => {
             let mut known: Vec<&str> = SURFACE_EXTENSIONS.to_vec();
             for extension in VOLUME_EXTENSIONS {
@@ -425,7 +424,7 @@ pub fn write_volume(
     .filter(|(_, values)| values.len() == count)
     .map(|(name, values)| vtk::CellData { name, values })
     .collect();
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut w = std::io::BufWriter::new(crate::files::create(path)?);
     let cells = vtk::VolumeCells {
         tets: &tets,
         pyramids: &pyramids,
@@ -499,7 +498,7 @@ pub fn read_volume(path: impl AsRef<Path>) -> Result<crate::volume::VolumeMesh, 
             "unsupported volume format '.{extension}' (supported: .vtk)"
         )));
     }
-    let read = vtk::read_vtk_cells(&std::fs::read(path)?)?;
+    let read = vtk::read_vtk_cells(&crate::files::read(path)?)?;
     let named = |name: &str| {
         read.cell_data
             .iter()
