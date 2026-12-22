@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PenguinMesh
+Comment=A mesh generator for numerical simulation
+Exec=pmesh-gui %f
+Icon=pmesh-gui
+Terminal=false
+Categories=Graphics;3DGraphics;Science;Engineering;

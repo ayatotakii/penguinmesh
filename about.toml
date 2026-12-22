@@ -1,0 +1,30 @@
+# What `cargo about` takes for the list of the licenses of the packages
+# that are built into the executables (THIRD-PARTY-LICENSES.html in the
+# archives of a release). A package under a license that is not listed
+# here stops the list, and so the release.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "0BSD",
+    "Unlicense",
+    # The fonts of the window.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+# The systems the executables are released for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+# Not the packages that only build or test.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

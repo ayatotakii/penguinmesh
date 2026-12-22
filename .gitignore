@@ -25,3 +25,6 @@
 # The surface that samples/make_penguin.py writes
 /samples/penguin.stl
 /penguin.stl
+
+# The list of licenses that a release makes (about.toml)
+/THIRD-PARTY-LICENSES.html

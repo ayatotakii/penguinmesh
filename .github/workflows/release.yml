@@ -1,0 +1,252 @@
+# Builds the installers and packages of a release when a version tag
+# (v0.2.0) is pushed, and puts them on a draft release. The release is
+# published by hand from the Releases page, after a look at it.
+#
+#   Windows   .msi (installs, and puts the programs on the PATH), .zip
+#   macOS     .dmg, .tar.gz; for Apple silicon and for Intel
+#   Linux     .AppImage, .deb, .rpm, .tar.gz
+#
+# Every file is there twice: with the version in its name, and without it
+# (penguinmesh-windows-x64.msi), so that a link to releases/latest/download/
+# with that name always gives the newest. Each has all three programs and
+# the licenses of the packages built into them (about.toml). How they are
+# made is set in crates/penguinmesh-gui/Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Started by hand from the Actions page: builds everything without
+  # making a release. The files are kept with the run.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PACKAGER: "0.11.8"
+
+jobs:
+  # The version of the packages, which a tag has to name (v0.2.0 for 0.2.0),
+  # and the list of licenses that goes into every file.
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust and cargo-about
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo install cargo-about --locked --version 0.9.3 --features cli
+      - name: Version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "penguinmesh-gui") | .version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "The tag $GITHUB_REF_NAME is not the version $version of Cargo.toml." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Licenses
+        run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: licenses
+          path: THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
+  linux:
+    needs: prepare
+    # The oldest Ubuntu there is to build on: the programs run on systems
+    # with its C library or a newer one.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: licenses
+      - name: Install Rust and the packagers
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo install cargo-packager --locked --version "$CARGO_PACKAGER"
+          cargo install cargo-generate-rpm --locked --version 0.21.1
+          sudo apt-get update
+          sudo apt-get install -y rpm
+      - name: Build
+        run: cargo build --release --locked
+      # cargo-packager fetches these tools itself, but gives them the mode
+      # 764, which appimagetool refuses. The same files, with the mode 755.
+      - name: Tools of the AppImage
+        run: |
+          tools=~/.cache/.cargo-packager/AppImage
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          curl -fsSL -o "$tools/linuxdeploy-x86_64.AppImage" \
+            https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o "$tools/linuxdeploy-plugin-appimage.AppImage" \
+            https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+          chmod 755 "$tools"/*
+      - name: Package
+        run: |
+          cargo packager -p penguinmesh --release -f deb,appimage
+          cargo generate-rpm -p crates/penguinmesh-gui
+          name=penguinmesh-${{ needs.prepare.outputs.version }}
+          mkdir "$name" dist
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html target/release/{pmesh,pmesh-gui,pmesh-mcp} "$name"
+          tar -czf dist/penguinmesh-linux-x64.tar.gz "$name"
+          mv target/release/*.deb dist/penguinmesh-linux-x64.deb
+          mv target/release/*.AppImage dist/penguinmesh-linux-x64.AppImage
+          mv target/generate-rpm/*.rpm dist/penguinmesh-linux-x64.rpm
+      - name: Check
+        run: |
+          for file in usr/bin/pmesh usr/bin/pmesh-mcp usr/share/applications/pmesh-gui.desktop THIRD-PARTY-LICENSES.html; do
+            dpkg-deb --contents dist/*.deb | grep -E "$file\$"
+            rpm -qlp dist/*.rpm | grep -E "$file\$"
+          done
+          tar -tzf dist/*.tar.gz | grep -E '/pmesh-gui$'
+          chmod +x dist/*.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/penguinmesh-linux-x64.AppImage --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: licenses
+      - name: Install Rust and the packager
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo install cargo-packager --locked --version "$CARGO_PACKAGER"
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          cargo packager -p penguinmesh --release -f wix
+          name=penguinmesh-${{ needs.prepare.outputs.version }}
+          mkdir "$name" dist
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html target/release/{pmesh,pmesh-gui,pmesh-mcp}.exe "$name"
+          7z a dist/penguinmesh-windows-x64.zip "$name"
+          mv target/release/*.msi dist/penguinmesh-windows-x64.msi
+      # Installs the .msi on the runner: the programs are where it says,
+      # and their folder is on the PATH of the system.
+      - name: Check
+        shell: pwsh
+        run: |
+          $msi = Resolve-Path dist/penguinmesh-windows-x64.msi
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 50; exit 1 }
+          $folder = "$env:ProgramFiles\PenguinMesh"
+          & "$folder\pmesh.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($file in "pmesh-gui.exe", "pmesh-mcp.exe", "THIRD-PARTY-LICENSES.html") {
+            if (-not (Test-Path "$folder\$file")) { Write-Error "no $file"; exit 1 }
+          }
+          $path = [Environment]::GetEnvironmentVariable("PATH", "Machine")
+          if (-not (($path.Split(";") | ForEach-Object { $_.TrimEnd("\") }) -contains $folder)) {
+            Write-Error "not on the PATH: $path"; exit 1
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            name: macos-arm64
+          # For Macs with an Intel processor, built on Apple silicon.
+          - target: x86_64-apple-darwin
+            name: macos-x64
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: licenses
+      - name: Install Rust and the packager
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          cargo install cargo-packager --locked --version "$CARGO_PACKAGER"
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          cargo packager -p penguinmesh --release --target ${{ matrix.target }} -f app,dmg
+          name=penguinmesh-${{ needs.prepare.outputs.version }}
+          mkdir "$name" dist
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html target/${{ matrix.target }}/release/{pmesh,pmesh-gui,pmesh-mcp} "$name"
+          tar -czf dist/penguinmesh-${{ matrix.name }}.tar.gz "$name"
+          mv target/${{ matrix.target }}/release/*.dmg dist/penguinmesh-${{ matrix.name }}.dmg
+      # The app in the .dmg is signed (ad hoc) and has all three programs.
+      # Those for Intel do not run on this runner.
+      - name: Check
+        run: |
+          hdiutil attach dist/*.dmg -mountpoint /tmp/penguinmesh -nobrowse
+          app=/tmp/penguinmesh/PenguinMesh.app
+          codesign --verify --deep --strict "$app"
+          ls "$app/Contents/MacOS/pmesh" "$app/Contents/MacOS/pmesh-mcp"
+          if [[ "${{ matrix.target }}" == aarch64-* ]]; then
+            "$app/Contents/MacOS/pmesh" --version
+          fi
+          hdiutil detach /tmp/penguinmesh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, linux, windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # The files of the four systems: their artifacts end in 64, the list
+      # of licenses does not.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*64"
+          merge-multiple: true
+          path: dist
+      - name: Names with the version, and checksums
+        working-directory: dist
+        run: |
+          for file in penguinmesh-*; do
+            cp "$file" "penguinmesh-${{ needs.prepare.outputs.version }}-${file#penguinmesh-}"
+          done
+          sha256sum penguinmesh-* > SHA256SUMS.txt
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
+            dist/*

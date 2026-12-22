@@ -23,3 +23,84 @@ serde_json.workspace = true
 # The token of the connection for AI clients comes from the random numbers
 # of the system.
 getrandom = "0.3"
+
+# The installers and packages of a release, made by cargo-packager
+# (`cargo packager -p penguinmesh --release`; .github/workflows/release.yml).
+# They have all three programs, and the window is the one they open.
+# Paths are from this folder.
+[package.metadata.packager]
+name = "penguinmesh"
+productName = "PenguinMesh"
+identifier = "io.github.ayatotakii.penguinmesh"
+description = "A mesh generator for numerical simulation"
+longDescription = """
+PenguinMesh generates unstructured meshes for numerical simulation: surface
+meshes of triangles and quadrilaterals, layers, and volume meshes of
+tetrahedra, prisms, pyramids and hexahedra. It has a window (pmesh-gui), a
+command line (pmesh) and an MCP server (pmesh-mcp) for AI clients."""
+homepage = "https://github.com/ayatotakii/penguinmesh"
+publisher = "The PenguinMesh Authors"
+authors = ["The PenguinMesh Authors"]
+copyright = "Copyright (c) 2026 The PenguinMesh Authors"
+category = "GraphicsAndDesign"
+icons = ["assets/icon.png", "assets/icon.ico"]
+binaries = [
+    { path = "pmesh-gui", main = true },
+    { path = "pmesh" },
+    { path = "pmesh-mcp" },
+]
+# THIRD-PARTY-LICENSES.html is made before packaging (about.toml).
+resources = [
+    "../../README.md",
+    "../../LICENSE-MIT",
+    "../../LICENSE-APACHE",
+    "../../THIRD-PARTY-LICENSES.html",
+]
+
+# The desktop entry of the Linux packages: the .deb, the AppImage and the
+# .rpm below.
+[package.metadata.packager.deb]
+packageName = "penguinmesh"
+desktopTemplate = "assets/pmesh-gui.desktop"
+
+# The app is signed ad hoc (with no identity, `codesign -s -`): an app with
+# no signature is said to be damaged on Apple silicon.
+[package.metadata.packager.macos]
+signingIdentity = "-"
+
+# The folder of the programs goes on the PATH, so that pmesh and pmesh-mcp
+# can be started from a console and by an AI client.
+[package.metadata.packager.wix]
+fragments = [
+    """
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="PathVariable" Guid="bf0e19ae-be60-46cb-b75d-2c88626a5906" KeyPath="yes">
+        <Environment Id="PathVariable" Name="PATH" Value="[INSTALLDIR]" Part="last" Action="set" System="yes" Permanent="no" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
+""",
+]
+componentRefs = ["PathVariable"]
+
+# The .rpm of a release, made by cargo-generate-rpm
+# (`cargo generate-rpm -p crates/penguinmesh-gui`) with the same files as
+# the .deb.
+[package.metadata.generate-rpm]
+name = "penguinmesh"
+summary = "A mesh generator for numerical simulation"
+url = "https://github.com/ayatotakii/penguinmesh"
+assets = [
+    { source = "target/release/pmesh-gui", dest = "/usr/bin/pmesh-gui", mode = "755" },
+    { source = "target/release/pmesh", dest = "/usr/bin/pmesh", mode = "755" },
+    { source = "target/release/pmesh-mcp", dest = "/usr/bin/pmesh-mcp", mode = "755" },
+    { source = "assets/pmesh-gui.desktop", dest = "/usr/share/applications/pmesh-gui.desktop", mode = "644" },
+    { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/pmesh-gui.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/penguinmesh/README.md", mode = "644", doc = true },
+    { source = "LICENSE-MIT", dest = "/usr/share/licenses/penguinmesh/LICENSE-MIT", mode = "644" },
+    { source = "LICENSE-APACHE", dest = "/usr/share/licenses/penguinmesh/LICENSE-APACHE", mode = "644" },
+    { source = "THIRD-PARTY-LICENSES.html", dest = "/usr/share/licenses/penguinmesh/THIRD-PARTY-LICENSES.html", mode = "644" },
+]

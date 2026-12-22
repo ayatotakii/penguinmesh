@@ -160,6 +160,7 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
 
 fn main() -> ExitCode {
     use_console_of_parent();
+    back_to_folder_of_caller();
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -189,6 +190,17 @@ fn use_console_of_parent() {
 
 #[cfg(not(windows))]
 fn use_console_of_parent() {}
+
+/// Started from the AppImage of Linux, the program runs in a folder of the
+/// AppImage; the folder it was started from is in `OWD`. A file given by a
+/// relative path is found from there.
+fn back_to_folder_of_caller() {
+    if std::env::var_os("APPIMAGE").is_some()
+        && let Some(folder) = std::env::var_os("OWD")
+    {
+        let _ = std::env::set_current_dir(folder);
+    }
+}
 
 /// The document to begin with: the file given, or what the log to replay
 /// leaves. What is done is written to `journal`.
@@ -286,6 +298,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PenguinMesh")
+            // The name of the desktop entry of the Linux packages, by which
+            // the desktop finds the icon of the running window.
+            .with_app_id("pmesh-gui")
             .with_icon(window_icon())
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
