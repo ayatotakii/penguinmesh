@@ -28,3 +28,6 @@
 
 # The list of licenses that a release makes (about.toml)
 /THIRD-PARTY-LICENSES.html
+
+# The page that trunk builds
+/crates/penguinmesh-web/dist/

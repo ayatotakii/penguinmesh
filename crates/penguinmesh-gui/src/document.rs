@@ -515,7 +515,7 @@ impl Document {
             }
             Ok(document)
         } else {
-            let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let file = penguinmesh_core::files::absolute(path).map_err(|e| context(&e))?;
             // The error of a surface that cannot be read names its file.
             let surface = PartSurface::read(&file).map_err(|e| e.to_string())?;
             // The file is read once: the project keeps the surface.
@@ -1072,7 +1072,7 @@ impl Document {
         let (sender, receiver) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        std::thread::spawn(move || {
+        crate::background::run(move || {
             let mut watch = |_: VolumeProgress| !stop.load(Ordering::Relaxed);
             // Nobody listens any more if the settings changed meanwhile.
             let made = make_layers_in_watched(&surface, &settings, &fans, outside, &mut watch);
@@ -1683,7 +1683,7 @@ impl Document {
         let progress = Arc::new(Mutex::new(Progress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (shown, stop) = (progress.clone(), cancel.clone());
-        std::thread::spawn(move || {
+        crate::background::run(move || {
             let mut watch = |now: Progress| {
                 if let Ok(mut slot) = shown.lock() {
                     *slot = now;
@@ -1857,7 +1857,7 @@ impl Document {
         let progress = Arc::new(Mutex::new(VolumeProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (shown, stop) = (progress.clone(), cancel.clone());
-        std::thread::spawn(move || {
+        crate::background::run(move || {
             let mut watch = |now: VolumeProgress| {
                 if let Ok(mut slot) = shown.lock() {
                     *slot = now;
@@ -1940,7 +1940,7 @@ impl Document {
         let progress = Arc::new(Mutex::new(VolumeProgress::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (shown, stop) = (progress.clone(), cancel.clone());
-        std::thread::spawn(move || {
+        crate::background::run(move || {
             let mut watch = |now: VolumeProgress| {
                 if let Ok(mut slot) = shown.lock() {
                     *slot = now;
@@ -3302,7 +3302,7 @@ impl Document {
         let mut names = Vec::new();
         for path in paths {
             let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-            let file = std::path::absolute(path).map_err(|e| context(&e))?;
+            let file = penguinmesh_core::files::absolute(path).map_err(|e| context(&e))?;
             // The error of a surface that cannot be read names its file.
             let surface = PartSurface::read(&file).map_err(|e| e.to_string())?;
             // The file is read once: the project keeps the surface.

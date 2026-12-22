@@ -1,0 +1,3 @@
+# The page is rebuilt when the window or the core changes, too.
+[watch]
+watch = ["index.html", "src", "../penguinmesh-gui/src", "../penguinmesh-core/src"]

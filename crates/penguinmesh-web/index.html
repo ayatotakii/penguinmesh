@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page loads and runs nothing from elsewhere, and sends nothing
+     anywhere: what the browser is told to hold it to. (The scripts in
+     the page itself are allowed as they are: trunk writes one of them.) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>PenguinMesh</title>
+<link data-trunk rel="rust" data-bin="penguinmesh-web">
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1b1b; }
+canvas { display: block; width: 100%; height: 100%; }
+#loading, #stopped {
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  font: 16px/1.5 system-ui, sans-serif; color: #e8e8e8;
+}
+#stopped { display: none; background: rgba(20, 20, 20, 0.86); }
+#stopped > div {
+  max-width: 560px; margin: 24px; padding: 24px 28px; border-radius: 10px;
+  background: #2a2a2a; box-shadow: 0 8px 40px rgba(0, 0, 0, 0.5);
+}
+#stopped h1 { margin: 0 0 8px; font-size: 20px; }
+#stopped p { margin: 0 0 14px; }
+#stopped pre {
+  margin: 0 0 16px; padding: 10px 12px; max-height: 9em; overflow: auto;
+  white-space: pre-wrap; word-break: break-word; border-radius: 6px;
+  background: #1b1b1b; color: #f0b9a8; font-size: 13px;
+}
+#stopped button {
+  font: inherit; padding: 8px 18px; border: 0; border-radius: 6px;
+  background: #fda325; color: #1b1b1b; font-weight: 600; cursor: pointer;
+}
+#stopped a { color: #9fd0ff; margin-left: 16px; }
+</style>
+</head>
+<body>
+<canvas id="window"></canvas>
+<div id="loading">Loading PenguinMesh…</div>
+<div id="stopped" role="alertdialog" aria-labelledby="stopped-title">
+  <div>
+    <h1 id="stopped-title">PenguinMesh stopped</h1>
+    <p>An error ended the program, and what was made in this page is lost.
+       Reload the page to start again.</p>
+    <pre id="stopped-why"></pre>
+    <button type="button" onclick="location.reload()">Reload</button>
+    <a href="https://github.com/ayatotakii/penguinmesh/issues" target="_blank" rel="noopener">Report the problem</a>
+  </div>
+</div>
+<script>
+// The program of the page tells that it stopped (a panic); an error that it
+// cannot tell of itself (out of memory, for one) comes as an error of the
+// page. Either way the window is dead and only looks alive.
+let stopped = false;
+window.penguinmeshStopped = (why) => {
+  if (stopped) return;
+  stopped = true;
+  document.getElementById("loading").style.display = "none";
+  document.getElementById("stopped-why").textContent = String(why);
+  document.getElementById("stopped").style.display = "flex";
+};
+window.addEventListener("error", (event) => {
+  const from = String(event.filename || "");
+  if (from.includes("penguinmesh-web") || String(event.message).includes("RuntimeError")) {
+    window.penguinmeshStopped(event.message);
+  }
+});
+window.addEventListener("unhandledrejection", (event) => {
+  // Only what the program of the page throws: not what an extension of the
+  // browser does.
+  if (event.reason instanceof WebAssembly.RuntimeError) {
+    window.penguinmeshStopped(event.reason.message);
+  }
+});
+window.addEventListener("TrunkApplicationStarted", () => {
+  document.getElementById("loading").style.display = "none";
+});
+</script>
+</body>
+</html>

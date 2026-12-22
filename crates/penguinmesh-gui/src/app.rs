@@ -743,20 +743,13 @@ impl App {
             return;
         };
         let path = match &document.path {
-            Some(path) if !ask => Some(path.clone()),
-            _ => {
-                let default = document.default_path();
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("Save the project")
-                    .add_filter("PenguinMesh project (.pmesh.json)", &["json"]);
-                if let Some(folder) = default.parent().filter(|f| !f.as_os_str().is_empty()) {
-                    dialog = dialog.set_directory(folder);
-                }
-                if let Some(name) = default.file_name() {
-                    dialog = dialog.set_file_name(name.to_string_lossy());
-                }
-                dialog.save_file().map(with_project_extension)
+            Some(path) if !ask => {
+                // In a browser, every save is a download.
+                #[cfg(target_arch = "wasm32")]
+                crate::web::download_when_written(path);
+                Some(path.clone())
             }
+            _ => save_dialog(&document.default_path()),
         };
         if let Some(path) = path {
             // The view goes with the project, to go on from where it was.
@@ -930,15 +923,22 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &egui::Ui) {
-        let dropped: Vec<PathBuf> = ui.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|path| !path.as_os_str().is_empty())
-                .collect()
-        });
-        self.take_files(&dropped);
+        // In a browser a dropped file has no path: the page reads it, and
+        // it comes later, by `take_from_page`.
+        #[cfg(target_arch = "wasm32")]
+        ui.input(|i| crate::web::take_dropped(&i.raw.dropped_files));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dropped: Vec<PathBuf> = ui.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .collect()
+            });
+            self.take_files(&dropped);
+        }
         // Saving works while typing too.
         if ui.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command) {
             self.save(false);
@@ -1016,6 +1016,13 @@ impl App {
         }
     }
 
+    /// In a browser the files come later, by `take_from_page`.
+    #[cfg(target_arch = "wasm32")]
+    fn open_dialog(&mut self) {
+        crate::web::pick(false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self) {
         let mut extensions = vec!["json".to_string()];
         extensions.extend(both_cases(&SURFACE_EXTENSIONS));
@@ -1038,6 +1045,13 @@ impl App {
         }
     }
 
+    /// In a browser the files come later, by `take_from_page`.
+    #[cfg(target_arch = "wasm32")]
+    fn import_dialog(&mut self) {
+        crate::web::pick(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn import_dialog(&mut self) {
         let chosen = rfd::FileDialog::new()
             .set_title("Import surfaces as parts")
@@ -1470,6 +1484,10 @@ impl App {
                         self.message = format!("Copied {}", log.display());
                     }
                 }
+                // A page has no paths to type.
+                if cfg!(target_arch = "wasm32") {
+                    return;
+                }
                 ui.separator();
                 // The path can also be typed or pasted; Enter opens it.
                 ui.label("Open by path");
@@ -1597,6 +1615,11 @@ impl App {
     /// whether it is on: at the right end of the bar, where it is always
     /// in sight.
     fn ai_button(&mut self, ui: &mut egui::Ui) {
+        // An AI client connects to a program of this computer, not to a
+        // page.
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         let on = self.ai_on();
         let working = self.ai.as_ref().is_some_and(|ai| ai.working());
         let text = match (on, working) {
@@ -2594,7 +2617,10 @@ impl App {
                     // a border, were read from no file.
                     if let Source::Imported { from, .. } = &part.source
                         && ui
-                            .add_enabled(from.is_file(), egui::Button::new("Restore"))
+                            .add_enabled(
+                                penguinmesh_core::files::is_file(from),
+                                egui::Button::new("Restore"),
+                            )
                             .on_hover_text(format!(
                                 "Read the part again from {}, in place of the surface the \
                                  project keeps: what was cut off, removed or turned over is \
@@ -5813,6 +5839,25 @@ struct Capture {
     done: Arc<AtomicBool>,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl App {
+    /// Open or import the files that the user picked in the page, and
+    /// download what was written to be saved or exported.
+    fn take_from_page(&mut self) {
+        let (imported, opened): (Vec<_>, Vec<_>) = crate::web::picked()
+            .into_iter()
+            .partition(|(import, _)| *import);
+        for (_, path) in opened {
+            self.open(&path);
+        }
+        let imported: Vec<PathBuf> = imported.into_iter().map(|(_, path)| path).collect();
+        if !imported.is_empty() {
+            self.take_files(&imported);
+        }
+        crate::web::download_written();
+    }
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // Debug: the pointer does what it was told, once what is being
@@ -5836,6 +5881,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        self.take_from_page();
         // A surface mesh generated in the background arrives here.
         if let Some(document) = &mut self.document {
             if let Some(outcome) = document.poll_surface() {
@@ -6713,8 +6760,15 @@ fn names(extensions: &[&str]) -> String {
     names.join(", ")
 }
 
+/// In a browser the file is downloaded under the name it is given here.
+#[cfg(target_arch = "wasm32")]
+fn export_dialog(_title: &str, name: &str, format: ExportFormat) -> Option<PathBuf> {
+    crate::web::save_as(Path::new(&format!("{name}.{}", format.extension())))
+}
+
 /// Ask where to write a file of `format`. The file gets the extension of
 /// the format, which is what tells the format when it is written.
+#[cfg(not(target_arch = "wasm32"))]
 fn export_dialog(title: &str, name: &str, format: ExportFormat) -> Option<PathBuf> {
     let extension = format.extension();
     let path = rfd::FileDialog::new()
@@ -6732,6 +6786,27 @@ fn export_dialog(title: &str, name: &str, format: ExportFormat) -> Option<PathBu
         with.push(format!(".{extension}"));
         PathBuf::from(with)
     })
+}
+
+/// Ask where to save the project; `default` is offered.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_dialog(default: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save the project")
+        .add_filter("PenguinMesh project (.pmesh.json)", &["json"]);
+    if let Some(folder) = default.parent().filter(|f| !f.as_os_str().is_empty()) {
+        dialog = dialog.set_directory(folder);
+    }
+    if let Some(name) = default.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+    dialog.save_file().map(with_project_extension)
+}
+
+/// In a browser the project is downloaded under the name of `default`.
+#[cfg(target_arch = "wasm32")]
+fn save_dialog(default: &Path) -> Option<PathBuf> {
+    crate::web::save_as(default).map(with_project_extension)
 }
 
 /// `path`, ending in .pmesh.json: a file dialog may leave the ending off.

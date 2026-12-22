@@ -1,0 +1,16 @@
+[package]
+name = "penguinmesh-web"
+description = "PenguinMesh in a web browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Built and served with trunk: `trunk serve` in this folder.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+penguinmesh-gui = { path = "../penguinmesh-gui" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Window"] }
+# How the page draws: WebGPU where the browser has it, WebGL where not.
+wgpu = { version = "30", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
