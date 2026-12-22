@@ -516,7 +516,8 @@ impl Document {
             Ok(document)
         } else {
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
-            let surface = PartSurface::read(&file).map_err(|e| context(&e))?;
+            // The error of a surface that cannot be read names its file.
+            let surface = PartSurface::read(&file).map_err(|e| e.to_string())?;
             // The file is read once: the project keeps the surface.
             let source = Source::Imported { id: 0, from: file };
             // No ridges are made for a surface that is opened: a large
@@ -3302,7 +3303,8 @@ impl Document {
         for path in paths {
             let context = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
             let file = std::path::absolute(path).map_err(|e| context(&e))?;
-            let surface = PartSurface::read(&file).map_err(|e| context(&e))?;
+            // The error of a surface that cannot be read names its file.
+            let surface = PartSurface::read(&file).map_err(|e| e.to_string())?;
             // The file is read once: the project keeps the surface.
             let source = Source::Imported {
                 id: state.project.next_import_id(),
@@ -4383,6 +4385,26 @@ fn default_size(radius: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A surface file that cannot be read is named once in the message.
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_once() {
+        let file = std::env::temp_dir().join(format!("pmesh-gui-bad-{}.stl", std::process::id()));
+        std::fs::write(
+            &file,
+            "solid bad\nfacet normal 0 0 1\nouter loop\nvertex 0.0 0.0 x\n",
+        )
+        .unwrap();
+        let name = file.display().to_string();
+        let Err(opened) = Document::open(&file) else {
+            panic!("the file was opened");
+        };
+        assert_eq!(opened.matches(&name).count(), 1, "{opened}");
+        let mut document = Document::empty().unwrap();
+        let imported = document.import(std::slice::from_ref(&file)).unwrap_err();
+        assert_eq!(imported.matches(&name).count(), 1, "{imported}");
+        std::fs::remove_file(&file).unwrap();
+    }
     use penguinmesh_core::spacing::RidgeRule;
 
     /// The sample, with the ridges that Detect finds on it.
