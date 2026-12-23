@@ -23,7 +23,7 @@ use crate::{Error, TriMesh};
 
 /// Tetrahedra that fill a region. Every tetrahedron is positive (see
 /// [`orient`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeMesh {
     /// The points of the surface, in their order, followed by any added.
     pub points: Vec<Vec3>,
@@ -257,7 +257,7 @@ pub(super) fn region_volume(surface: &TriMesh, outer: Option<&OuterBox>) -> Opti
 /// between two levels), of its `prisms`, of its `layer_tets` and of its
 /// `layer_pyramids` (those of the leaves between two levels, then those on
 /// the outer squares), after the cells of the layers.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CoreCells {
     pub cubes: usize,
     /// The hexahedra of the leaves between two levels, which are not
@@ -280,7 +280,7 @@ pub struct CoreCells {
 
 /// How many cells of each kind a volume mesh has, those of the layers and
 /// of a core of cubes among them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
 pub struct CellKinds {
     pub tetrahedra: usize,
     pub pyramids: usize,
@@ -318,7 +318,7 @@ impl VolumeMesh {
 }
 
 /// How a volume mesh is made.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VolumeOptions {
     /// Largest target edge length (`h_max`). `None`: the largest spacing
     /// of the points of the surface, so that the inside is no coarser than
@@ -433,7 +433,7 @@ pub(super) fn target_sizes(surface: &TriMesh, options: &VolumeOptions) -> (SizeF
 }
 
 /// What the generation of a volume mesh is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum VolumeStage {
     /// Joining the points of the surface by tetrahedra (step 2).
     #[default]
@@ -468,7 +468,7 @@ impl VolumeStage {
 }
 
 /// How far the generation of a volume mesh has come.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct VolumeProgress {
     pub stage: VolumeStage,
     /// About how much of the whole work is done, from 0 to 1. It is an
@@ -759,7 +759,7 @@ fn depths(mesh: &WorkMesh, surface: &TriMesh) -> Vec<u32> {
 
 /// What was measured on a volume mesh (section 5.2). The first four must
 /// hold; the rest is quality.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct VolumeCheck {
     pub points: usize,
     /// Every cell of the mesh, of whatever kind.
@@ -816,7 +816,7 @@ pub struct VolumeCheck {
 
 /// Where in a volume mesh to look for what its check counts: positions
 /// for turning a view to, at most [`MOST_PLACES`] of a kind.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct VolumePlaces {
     /// The middle of the tetrahedron with the smallest dihedral angle.
     pub min_dihedral: Option<Vec3>,
@@ -829,7 +829,7 @@ pub struct VolumePlaces {
 /// the layers are. With these cells, the other numbers of a
 /// [`VolumeCheck`] are those of the rest of the mesh against their outer
 /// faces, but for the points and the volumes, which are of all of it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct LayerCheck {
     /// The prisms and the hexahedra of the layers; the cubes of a core are
     /// told in [`CubeCheck`].
@@ -848,7 +848,7 @@ pub struct LayerCheck {
 }
 
 /// What was measured on a core of cubes (theory: hierarchical grid 4.2).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct CubeCheck {
     /// G11: how many cubes, and their share of the cells and of the volume
     /// of the mesh.
@@ -876,7 +876,7 @@ pub struct CubeCheck {
 }
 
 /// What was measured on the pyramids of a volume mesh (section 7.2).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct PyramidCheck {
     pub pyramids: usize,
     /// V1: quadrilaterals of the surface that are not the base of exactly

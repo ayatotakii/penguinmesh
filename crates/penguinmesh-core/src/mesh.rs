@@ -8,7 +8,7 @@ use crate::math::{Vec3, cross, norm, sub};
 ///
 /// Triangles index into `points` with `u32`, which halves the memory of the
 /// connectivity compared to `usize` and is enough for about 4 billion points.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriMesh {
     pub points: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,

@@ -36,7 +36,7 @@ impl Default for RidgeOptions {
 }
 
 /// A point where ridges end: a junction, a dead end, or a sharp turn.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Corner {
     /// Index into the mesh points.
     pub point: u32,
@@ -45,7 +45,7 @@ pub struct Corner {
 }
 
 /// A chain of feature edges.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ridge {
     /// Number of the ridge, which it keeps while other ridges come and go.
     pub id: u32,
@@ -62,14 +62,14 @@ pub struct Ridge {
 }
 
 /// A region of the surface bounded by ridges.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Patch {
     pub triangles: Vec<u32>,
     /// Ridges on the border of this patch.
     pub ridges: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RidgeGraph {
     pub corners: Vec<Corner>,
     pub ridges: Vec<Ridge>,

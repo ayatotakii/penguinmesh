@@ -320,6 +320,7 @@ fn most_normal(normals: &[Vec3]) -> (Vec3, f64) {
 /// The layers of a surface before the rest of the region is filled
 /// (layers 8.1, steps 1 to 5): the cells, and where they could not be made
 /// as they are set.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Layers {
     /// The points of the surface, then those of the layers.
     pub points: Vec<Vec3>,
@@ -349,7 +350,7 @@ pub struct Layers {
 
 /// A ridge and a patch beside it that must have a band from the ridge
 /// (layers 8.2) and has none.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MissingBand {
     /// The place of the ridge among the ridges of the surface mesh.
     pub ridge: usize,
@@ -377,7 +378,7 @@ impl MissingBand {
 
 /// Where the layers could not be made as they are set (layers 8.1). The
 /// rest of the region is filled only when there is none.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayerDefects {
     /// Patches that get no layers: a face of theirs has no side to fill,
     /// or no area (layers 8.1), with why.
@@ -527,7 +528,7 @@ impl LayerDefects {
 }
 
 /// A ridge that is set to have a fan and cannot have it (layers 8.5).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NoFan {
     /// The place of the ridge among the ridges of the surface mesh.
     pub ridge: usize,
@@ -917,7 +918,7 @@ fn differ(b: &Builder, ridge: usize) -> bool {
 
 /// Layers of two patches that differ and meet at a ridge that does not
 /// fold outwards (layers 8.2): they would run into each other there.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DifferingLayers {
     /// The ridge, by its place among the ridges of the surface mesh.
     pub ridge: usize,
@@ -1060,7 +1061,7 @@ fn fan_fold(
 /// A ridge that could have a fan and has none (layers 8.5): the surface
 /// folds outwards along it by more than [`FAN_FOLD`], between two patches
 /// with layers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FanCandidate {
     /// The place of the ridge among the ridges of the surface mesh.
     pub ridge: usize,
@@ -2914,6 +2915,7 @@ fn face_tilts(
 /// 8.6): the faces of the surface that are no face of a cell of the
 /// layers, and the faces of those cells that are neither shared by two of
 /// them nor faces of the surface.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Outer {
     /// On the points it uses, in their order.
     mesh: TriMesh,

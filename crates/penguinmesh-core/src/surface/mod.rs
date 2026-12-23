@@ -133,7 +133,7 @@ pub fn kept_ridges(graph: &RidgeGraph, methods: &[PatchMethod]) -> Vec<bool> {
 }
 
 /// Settings of the surface mesh generation (guide 6.2, 6.3).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceOptions {
     /// Upper limit of the size field, `h_max` (guide 6.3).
     pub max_size: f64,
@@ -257,7 +257,7 @@ impl SurfaceOptions {
 }
 
 /// A generated surface mesh.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceMesh {
     /// Every face as triangles: a quadrilateral is in it as two triangles
     /// (see `quads`), so that whatever needs triangles, such as the volume
@@ -276,7 +276,7 @@ pub struct SurfaceMesh {
 }
 
 /// The layers of a surface mesh (theory: layers 5.2 and 6.6).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceLayers {
     /// What was made on every side of a ridge with layers.
     pub sides: Vec<SideLayers>,
@@ -294,7 +294,7 @@ pub struct SurfaceLayers {
 }
 
 /// The quadrilaterals of a surface mesh.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Quads {
     /// The corners, going around as the triangles of the surface do.
     pub corners: Vec<[u32; 4]>,
@@ -375,7 +375,7 @@ pub fn generate_surface(
     generate_surface_watched(mesh, graph, grid, options, &mut |_| true)
 }
 /// How far the generation of a surface mesh has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Progress {
     /// Patches that are finished.
     pub patches_done: usize,

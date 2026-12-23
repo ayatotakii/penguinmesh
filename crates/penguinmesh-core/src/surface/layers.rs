@@ -1489,13 +1489,14 @@ pub(super) enum LayerCorner {
 }
 
 /// The layers made on one side of a ridge (theory: layers 5.2, L5).
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct SideLayers {
     /// The number of the ridge.
     pub ridge: u32,
     /// The place of the ridge among the ridges of the surface, as in the
-    /// grid points of the ridges of a surface mesh.
-    #[serde(skip)]
+    /// grid points of the ridges of a surface mesh. Text for people to
+    /// read, such as a report in JSON, leaves it out.
+    #[serde(default)]
     pub place: usize,
     pub side: RidgeSide,
     pub patch: u32,
@@ -1511,6 +1512,29 @@ pub struct SideLayers {
     /// Where growth curves have fewer layers than the ends of the layers
     /// allow (layers 6.4): the grid points they start from.
     pub fewer: Vec<Vec3>,
+}
+
+impl serde::Serialize for SideLayers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // A report names the ridge by its number alone; data that is read
+        // back to go on computing keeps the place.
+        let whole = !serializer.is_human_readable();
+        let mut fields = serializer.serialize_struct("SideLayers", 9 + usize::from(whole))?;
+        fields.serialize_field("ridge", &self.ridge)?;
+        if whole {
+            fields.serialize_field("place", &self.place)?;
+        }
+        fields.serialize_field("side", &self.side)?;
+        fields.serialize_field("patch", &self.patch)?;
+        fields.serialize_field("first_height", &self.first_height)?;
+        fields.serialize_field("growth", &self.growth)?;
+        fields.serialize_field("wanted", &self.wanted)?;
+        fields.serialize_field("least", &self.least)?;
+        fields.serialize_field("most", &self.most)?;
+        fields.serialize_field("fewer", &self.fewer)?;
+        fields.end()
+    }
 }
 
 struct Builder<'a> {

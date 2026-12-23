@@ -169,7 +169,7 @@ impl RidgeRule {
 }
 
 /// The grid points of one ridge.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RidgePoints {
     /// From the start of the ridge to its end, both included. A closed
     /// ridge repeats its first point at the end.
@@ -185,7 +185,7 @@ pub struct RidgePoints {
 }
 
 /// How a ridge is divided into segments, after its rule and target size.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Division {
     /// The number of segments, if the rule sets one.
     pub segments: Option<u32>,
