@@ -1,6 +1,6 @@
 # Checks every change to main and every pull request: the format, the linter
 # and the tests, as CONTRIBUTING.md asks of main. The linter and the tests
-# run on Linux, Windows and macOS.
+# run on Linux, Windows and macOS. The linter also builds the browser version.
 name: CI
 
 on:
@@ -32,12 +32,22 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
+      # The browser version is built for another target.
+      - name: Install the target of the browser version
+        if: runner.os == 'Linux'
+        run: rustup target add wasm32-unknown-unknown
       # The format does not depend on the system.
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
+      # The browser version does not depend on the system that builds it.
+      # The tests do not run in a browser: this step tells that the browser
+      # version still builds, not that it works.
+      - name: Lint the browser version
+        if: runner.os == 'Linux'
+        run: cargo clippy -p penguinmesh-web --target wasm32-unknown-unknown --locked -- -D warnings
       # Every test program runs, also after one of them has failed: a
       # system tells all that fails there at once.
       - name: Test
