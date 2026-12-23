@@ -173,6 +173,15 @@ fn hand_over(many: bool, mut paths: Vec<PathBuf>) {
     }
 }
 
+/// Draw the window again soon: something arrived that it shows.
+pub(crate) fn repaint() {
+    if let Some(context) = CONTEXT.get() {
+        context.request_repaint();
+    }
+}
+
+pub use crate::background::work_for_page;
+
 /// The files picked or dropped since the last call.
 pub fn picked() -> Vec<(bool, PathBuf)> {
     std::mem::take(&mut PICKED.lock().expect("nothing fails with the list held"))

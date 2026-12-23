@@ -5,6 +5,11 @@
 fn main() {
     use wasm_bindgen::JsCast;
 
+    // The page starts this program a second time, as a worker, for every
+    // long computation: that one computes and opens no window.
+    if penguinmesh_gui::web::work_for_page() {
+        return;
+    }
     wasm_bindgen_futures::spawn_local(async {
         let canvas = web_sys::window()
             .and_then(|window| window.document())

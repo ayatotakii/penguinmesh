@@ -4,9 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use penguinmesh_core::TriMesh;
 use penguinmesh_core::bvh::Bvh;
@@ -38,9 +36,8 @@ use penguinmesh_core::transform::Transform;
 
 use penguinmesh_core::surface::{
     LayerPreview, LayerSetting, PatchCorner, PatchMethod, Progress, RidgeLayers, RidgeSide,
-    SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, generate_surface_watched,
-    grid_points_on_curves, layer_preview, meeting_layers, meeting_layers_of, patch_corners,
-    ridge_sides, structured_grid_obstacles,
+    SurfaceCheck, SurfaceMesh, SurfaceOptions, check_surface, grid_points_on_curves, layer_preview,
+    meeting_layers, meeting_layers_of, patch_corners, ridge_sides, structured_grid_obstacles,
 };
 
 use penguinmesh_core::volume::delaunay::neighbors_of;
@@ -49,13 +46,14 @@ use penguinmesh_core::volume::delaunay::neighbors_of;
 pub type LayerFaces = Vec<(u32, Vec<[f64; 3]>)>;
 use penguinmesh_core::volume::{
     Joining, Layers, MissingBand, OuterBox, VolumeCheck, VolumeMesh, VolumeOptions, VolumeProgress,
-    check_volume_with_layers, fill_layers_watched, improve_volume, make_layers_in_watched,
 };
 
 use crate::action::{Action, Spot};
+use crate::background::{Poll, Running, start};
 use crate::clip::{Bounds, Clip, Plane, bounds_of};
 use crate::journal::Journal;
 use crate::scene::Scene;
+use crate::tasks::{GenerateSurface, GenerateVolume, ImproveVolume, MakeLayers, Problem};
 
 /// A generated surface mesh with its measurements and its picture.
 pub struct Generated {
@@ -125,18 +123,8 @@ pub struct GeneratedLayers {
     pub defect_points: Vec<[f64; 3]>,
 }
 
-/// Layers being made in the background.
-struct LayersJob {
-    result: Receiver<Result<Layers, penguinmesh_core::Error>>,
-    /// Set to ask the making to stop.
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for LayersJob {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
+/// Layers being made in the background. Dropping it stops the making.
+type LayersJob = Running<MakeLayers>;
 
 /// The volume layers on the patches of one part.
 pub struct PartLayers {
@@ -180,56 +168,46 @@ struct LayerPictures {
     parts: Vec<Option<[Scene; 2]>>,
 }
 
+/// The message for a computation that stopped without a result.
+fn stopped(what: &str, why: Option<String>) -> String {
+    match why {
+        Some(why) if !why.is_empty() => format!("{what} stopped: {why}"),
+        _ => format!("{what} stopped"),
+    }
+}
+
 /// The plane things are cut open at until it is moved: it faces the view
 /// as it is when a model is opened.
 fn first_clip() -> Clip {
     Clip::across(1, 0.5).flipped()
 }
 
-/// A volume mesh being generated in the background.
+/// A volume mesh being generated in the background. Dropping it stops
+/// the generation.
 struct VolumeJob {
-    result: Receiver<VolumeResult>,
-    progress: Arc<Mutex<VolumeProgress>>,
-    /// Set to ask the generation to stop.
-    cancel: Arc<AtomicBool>,
+    running: VolumeRunning,
     made_with: FillSizes,
-    /// Whether it improves the volume mesh there is again, rather than
-    /// making a new one.
-    improving: bool,
 }
 
-impl Drop for VolumeJob {
-    fn drop(&mut self) {
-        // Nobody waits for the result any more: do not let it run on.
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+/// Whether the volume mesh is made new, or the one there is improved
+/// again.
+enum VolumeRunning {
+    Generating(Running<GenerateVolume>),
+    Improving(Running<ImproveVolume>),
 }
-
-type VolumeResult = Result<(VolumeMesh, VolumeCheck), String>;
 
 /// Sides of ridges, and the layers that new layers on them would meet.
 type MetLayers = (Vec<(usize, RidgeSide)>, Option<LayerSetting>);
 
-/// The error is told in words when it arrives, with the patches named by
-/// the parts as they are then.
-type SurfaceResult = Result<(SurfaceMesh, SurfaceCheck), penguinmesh_core::Error>;
-
-/// A surface mesh being generated in the background.
+/// A surface mesh being generated in the background. Dropping it stops
+/// the generation.
 struct Job {
-    result: Receiver<SurfaceResult>,
+    /// An error is told in words when it arrives, with the patches named
+    /// by the parts as they are then.
+    running: Running<GenerateSurface>,
     /// What the mesh is being made from (`Project::surface_recipe`).
     made_from: String,
     made_with: SurfaceSizes,
-    progress: Arc<Mutex<Progress>>,
-    /// Set to ask the generation to stop.
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // Nobody waits for the result any more: do not let it run on.
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 /// What the user edits, and what undo restores.
@@ -1069,19 +1047,12 @@ impl Document {
             }
         };
         let fans = penguinmesh_core::volume::ridge_fans(&surface, &self.assembly.ridges);
-        let (sender, receiver) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
-        crate::background::run(move || {
-            let mut watch = |_: VolumeProgress| !stop.load(Ordering::Relaxed);
-            // Nobody listens any more if the settings changed meanwhile.
-            let made = make_layers_in_watched(&surface, &settings, &fans, outside, &mut watch);
-            let _ = sender.send(made);
-        });
-        self.layers_job = Some(LayersJob {
-            result: receiver,
-            cancel,
-        });
+        self.layers_job = Some(start(MakeLayers {
+            surface,
+            settings,
+            fans,
+            outside,
+        }));
     }
 
     /// Whether the region that is filled is what lies outside the parts:
@@ -1112,10 +1083,12 @@ impl Document {
         let Some(job) = &self.layers_job else {
             return false;
         };
-        let outcome = match job.result.try_recv() {
-            Ok(outcome) => outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize))),
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("making the layers stopped".into()),
+        let outcome = match job.poll() {
+            Poll::Done(outcome) => {
+                outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize)))
+            }
+            Poll::Pending => return false,
+            Poll::Lost(why) => Err(stopped("making the layers", why)),
         };
         self.layers_job = None;
         match outcome {
@@ -1671,43 +1644,31 @@ impl Document {
             growth: self.surface_growth,
             quad_threshold: self.quad_threshold,
         });
+        self.job = Some(Job {
+            running: start(self.surface_task()),
+            made_from: self.project_to_save().surface_recipe(),
+            made_with: self.surface_sizes(),
+        });
+    }
+
+    /// The generation of a surface mesh from the ridges and the settings
+    /// as they are now.
+    fn surface_task(&self) -> GenerateSurface {
         let options = self.surface_options();
         let (mesh, graph, grid) = (self.mesh().clone(), self.graph.clone(), self.grid.clone());
         // Ridges that break the rules cannot be meshed: say why.
-        let ridges = self.ridges().check(&mesh).map_err(|e| {
-            penguinmesh_core::Error::InvalidInput(format!(
+        let refused = self.ridges().check(&mesh).err().map(|e| {
+            Problem::from(penguinmesh_core::Error::InvalidInput(format!(
                 "{e}. Drawing a ridge splits ridges where others end in their middle"
-            ))
+            )))
         });
-        let (sender, receiver) = channel();
-        let progress = Arc::new(Mutex::new(Progress::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (shown, stop) = (progress.clone(), cancel.clone());
-        crate::background::run(move || {
-            let mut watch = |now: Progress| {
-                if let Ok(mut slot) = shown.lock() {
-                    *slot = now;
-                }
-                !stop.load(Ordering::Relaxed)
-            };
-            let result = ridges.and_then(|()| {
-                generate_surface_watched(&mesh, &graph, &grid, &options, &mut watch).map(
-                    |surface| {
-                        let check = check_surface(&mesh, &graph, &grid, &options, &surface);
-                        (surface, check)
-                    },
-                )
-            });
-            // Nobody listens any more if the ridges changed meanwhile.
-            let _ = sender.send(result);
-        });
-        self.job = Some(Job {
-            result: receiver,
-            made_from: self.project_to_save().surface_recipe(),
-            made_with: self.surface_sizes(),
-            progress,
-            cancel,
-        });
+        GenerateSurface {
+            mesh,
+            graph,
+            grid,
+            options,
+            refused,
+        }
     }
 
     /// Whether a patch is set to be made quad dominant: the threshold of
@@ -1753,8 +1714,7 @@ impl Document {
 
     /// How far the surface mesh being generated has come.
     pub fn surface_progress(&self) -> Option<Progress> {
-        let job = self.job.as_ref()?;
-        job.progress.lock().ok().map(|progress| *progress)
+        self.job.as_ref()?.running.progress()
     }
 
     /// Stop generating the surface mesh.
@@ -1772,10 +1732,12 @@ impl Document {
     /// Take over a surface mesh that has finished. Returns the outcome
     /// once, when it arrives.
     pub fn poll_surface(&mut self) -> Option<Result<(), String>> {
-        let outcome = match self.job.as_ref()?.result.try_recv() {
-            Ok(outcome) => outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize))),
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("the surface mesh generation stopped".into()),
+        let outcome = match self.job.as_ref()?.running.poll() {
+            Poll::Done(outcome) => {
+                outcome.map_err(|e| e.describe(|patch| self.patch_name(patch as usize)))
+            }
+            Poll::Pending => return None,
+            Poll::Lost(why) => Err(stopped("the surface mesh generation", why)),
         };
         let (made_from, made_with) = match self.job.take() {
             Some(job) => (job.made_from.clone(), job.made_with),
@@ -1837,6 +1799,16 @@ impl Document {
             improve_angle: self.volume_improve_angle,
             improve_rounds: self.volume_improve_rounds,
         });
+        self.volume_job = Some(VolumeJob {
+            running: VolumeRunning::Generating(start(self.volume_task()?)),
+            made_with: self.fill_sizes(),
+        });
+        Ok(())
+    }
+
+    /// The generation of a volume mesh from the surface mesh and the
+    /// settings as they are now.
+    fn volume_task(&self) -> Result<GenerateVolume, String> {
         let generated = self
             .generated
             .as_ref()
@@ -1853,51 +1825,13 @@ impl Document {
             .map(|patch| self.patch_name(patch))
             .collect();
         let options = self.volume_options(self.fill_sizes());
-        let (sender, receiver) = channel();
-        let progress = Arc::new(Mutex::new(VolumeProgress::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (shown, stop) = (progress.clone(), cancel.clone());
-        crate::background::run(move || {
-            let mut watch = |now: VolumeProgress| {
-                if let Ok(mut slot) = shown.lock() {
-                    *slot = now;
-                }
-                !stop.load(Ordering::Relaxed)
-            };
-            let name = |patch: u32| match names.get(patch as usize) {
-                Some(name) => name.clone(),
-                None => format!("patch {patch}"),
-            };
-            // The layers first; the rest is filled when they are made as
-            // they are set.
-            let outside = options.fills_outside();
-            let result = make_layers_in_watched(&surface, &layers, &fans, outside, &mut watch)
-                .map_err(|e| e.describe(name))
-                .and_then(|layers| {
-                    let defects = layers.defects.describe(&layers.points, &name);
-                    if !defects.is_empty() {
-                        return Err(format!(
-                            "the layers cannot be made as they are set: {}",
-                            defects.join("; ")
-                        ));
-                    }
-                    fill_layers_watched(&layers, &options, &mut watch).map_err(|e| e.describe(name))
-                })
-                .map(|mesh| {
-                    let check = check_volume_with_layers(&surface, &mesh, &options);
-                    (mesh, check)
-                });
-            // Nobody listens any more if the surface mesh changed meanwhile.
-            let _ = sender.send(result);
-        });
-        self.volume_job = Some(VolumeJob {
-            result: receiver,
-            progress,
-            cancel,
-            made_with: self.fill_sizes(),
-            improving: false,
-        });
-        Ok(())
+        Ok(GenerateVolume {
+            surface,
+            layers,
+            fans,
+            names,
+            options,
+        })
     }
 
     /// Why the quality improvement cannot be applied again to the volume
@@ -1936,31 +1870,13 @@ impl Document {
         let mesh = volume.mesh.clone();
         let made_with = volume.made_with.clone();
         let options = self.volume_options(made_with.clone());
-        let (sender, receiver) = channel();
-        let progress = Arc::new(Mutex::new(VolumeProgress::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (shown, stop) = (progress.clone(), cancel.clone());
-        crate::background::run(move || {
-            let mut watch = |now: VolumeProgress| {
-                if let Ok(mut slot) = shown.lock() {
-                    *slot = now;
-                }
-                !stop.load(Ordering::Relaxed)
-            };
-            let result = improve_volume(&mesh, &options, &mut watch)
-                .map_err(|e| e.to_string())
-                .map(|mesh| {
-                    let check = check_volume_with_layers(&surface, &mesh, &options);
-                    (mesh, check)
-                });
-            let _ = sender.send(result);
-        });
         self.volume_job = Some(VolumeJob {
-            result: receiver,
-            progress,
-            cancel,
+            running: VolumeRunning::Improving(start(ImproveVolume {
+                surface,
+                mesh,
+                options,
+            })),
             made_with,
-            improving: true,
         });
         Ok(())
     }
@@ -2025,13 +1941,16 @@ impl Document {
 
     /// Whether the volume mesh there is is being improved again.
     pub fn is_improving(&self) -> bool {
-        self.volume_job.as_ref().is_some_and(|job| job.improving)
+        (self.volume_job.as_ref())
+            .is_some_and(|job| matches!(job.running, VolumeRunning::Improving(_)))
     }
 
     /// How far the volume mesh being generated has come.
     pub fn volume_progress(&self) -> Option<VolumeProgress> {
-        let job = self.volume_job.as_ref()?;
-        job.progress.lock().ok().map(|progress| *progress)
+        match &self.volume_job.as_ref()?.running {
+            VolumeRunning::Generating(running) => running.progress(),
+            VolumeRunning::Improving(running) => running.progress(),
+        }
     }
 
     /// Stop generating the volume mesh, or improving it again: the mesh
@@ -2047,11 +1966,15 @@ impl Document {
     /// once, when it arrives.
     pub fn poll_volume(&mut self) -> Option<Result<(), String>> {
         let job = self.volume_job.as_ref()?;
-        let (made_with, improving) = (job.made_with.clone(), job.improving);
-        let outcome = match job.result.try_recv() {
-            Ok(outcome) => outcome,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("the volume mesh generation stopped".into()),
+        let made_with = job.made_with.clone();
+        let (improving, polled) = match &job.running {
+            VolumeRunning::Generating(running) => (false, running.poll()),
+            VolumeRunning::Improving(running) => (true, running.poll()),
+        };
+        let outcome = match polled {
+            Poll::Done(outcome) => outcome,
+            Poll::Pending => return None,
+            Poll::Lost(why) => Err(stopped("the volume mesh generation", why)),
         };
         self.volume_job = None;
         let what = if improving {
@@ -4405,6 +4328,62 @@ mod tests {
         assert_eq!(imported.matches(&name).count(), 1, "{imported}");
         std::fs::remove_file(&file).unwrap();
     }
+    /// A task and its result are the same after they were written as
+    /// bytes and read back, as a web page sends them to its worker: the
+    /// meshes of the sample with layers come out equal to the last bit.
+    #[test]
+    fn tasks_and_results_survive_being_sent() {
+        use crate::background::{Task, from_bytes, to_bytes};
+        fn sent<T: serde::Serialize + serde::de::DeserializeOwned>(what: &T) -> T {
+            from_bytes(&to_bytes(what).unwrap()).unwrap()
+        }
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        let ridge = doc.ridges().find("12").unwrap();
+        let setting = LayerSetting {
+            first_height: 0.005,
+            growth: 1.2,
+            layers: 4,
+        };
+        doc.set_layers(&[(ridge, RidgeSide::Left)], Some(setting))
+            .unwrap();
+
+        let made = doc.surface_task().run(&mut |_| true);
+        let from_sent = sent(&doc.surface_task()).run(&mut |_| true);
+        assert!(made.is_ok(), "{made:?}");
+        assert!(made == from_sent, "the task changed on the way");
+        assert!(sent(&made) == made, "the result changed on the way");
+        let (surface, _) = made.unwrap();
+        assert!(!surface.layers.sides.is_empty());
+        assert!(surface.layers.sides.iter().any(|side| side.place != 0));
+
+        // A volume mesh with layers on every patch.
+        let mut doc = sample();
+        doc.set_segment_size(0.2);
+        doc.surface_max_size = 0.2;
+        let all: Vec<usize> = (0..doc.graph.patches.len()).collect();
+        doc.set_patch_layers(&all, Some(setting)).unwrap();
+        let (surface, check) = doc.surface_task().run(&mut |_| true).unwrap();
+        doc.surface_stale = false;
+        let scene = doc.surface_scene(&surface);
+        doc.generated = Some(Generated {
+            surface,
+            check,
+            scene,
+            made_from: String::new(),
+            made_with: doc.surface_sizes(),
+        });
+        doc.volume_max_size = Some(0.4);
+        let made = doc.volume_task().unwrap().run(&mut |_| true);
+        let from_sent = sent(&doc.volume_task().unwrap()).run(&mut |_| true);
+        assert!(made.is_ok(), "{:?}", made.as_ref().err());
+        assert!(made == from_sent, "the task changed on the way");
+        assert!(sent(&made) == made, "the result changed on the way");
+        let (mesh, _) = made.unwrap();
+        assert!(!mesh.prisms.is_empty());
+    }
+
     use penguinmesh_core::spacing::RidgeRule;
 
     /// The sample, with the ridges that Detect finds on it.

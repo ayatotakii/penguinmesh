@@ -23,6 +23,8 @@ glam = { version = "0.34", features = ["bytemuck"] }
 png = "0.18"
 pollster = "1"
 rfd = "0.18"
+rmp-serde.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # The token of the connection for AI clients comes from the random numbers
 # of the system.
@@ -33,7 +35,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Blob", "console", "Document", "Element", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Location", "Url", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "console", "DedicatedWorkerGlobalScope", "Document", "Element", "ErrorEvent", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Location", "MessageEvent", "Url", "Window", "Worker", "WorkerOptions", "WorkerType"] }
 
 # The installers and packages of a release, made by cargo-packager
 # (`cargo packager -p penguinmesh --release`; .github/workflows/release.yml).
