@@ -8,6 +8,17 @@ PenguinMesh aims to be easy to use and to produce high-quality meshes. Every fea
 
 *From an STL file of a penguin to a volume mesh, in the PenguinMesh window.*
 
+## Download
+
+The links below always give the latest release. Earlier releases are on the [Releases](https://github.com/ayatotakii/penguinmesh/releases) page.
+
+| System | Installer | Archive |
+|---|---|---|
+| Windows (x86-64) | [`.msi`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-windows-x64.msi) | [`.zip`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-windows-x64.zip) |
+| macOS (Apple silicon) | [`.dmg`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-macos-arm64.dmg) | [`.tar.gz`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-macos-arm64.tar.gz) |
+| macOS (Intel) | [`.dmg`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-macos-x64.dmg) | [`.tar.gz`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-macos-x64.tar.gz) |
+| Linux (x86-64) | [AppImage](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-linux-x64.AppImage) (GUI only), [`.deb`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-linux-x64.deb) (Debian, Ubuntu), [`.rpm`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-linux-x64.rpm) (Fedora, openSUSE) | [`.tar.gz`](https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-linux-x64.tar.gz) |
+
 ## Features
 
 - **Surfaces.** Reads `.stl`, `.obj`, `.vtk` and `.vtp` files and reports their defects: holes, non-manifold edges, inconsistent orientation.
@@ -16,7 +27,7 @@ PenguinMesh aims to be easy to use and to produce high-quality meshes. Every fea
 - **Volume mesh.** Tetrahedra that fill the inside without changing the surface mesh; layers of prisms and hexahedra on the surface; and, optionally, cubes of several sizes inside, joined to each other and to the rest so that all cells meet face to face (no hanging nodes).
 - **Three ways to use it.** A command line (`pmesh`), a 3D window (`pmesh-gui`), and an MCP server (`pmesh-mcp`) that lets an AI client operate the window you have open. What the window does, the command line does too.
 
-## Build
+## Build from source
 
 Install [Rust](https://www.rust-lang.org/tools/install) (tested with Rust 1.100), then:
 
@@ -24,9 +35,9 @@ Install [Rust](https://www.rust-lang.org/tools/install) (tested with Rust 1.100)
 cargo build --release
 ```
 
-The executables are `target/release/pmesh` (command line), `target/release/pmesh-gui` (window) and `target/release/pmesh-mcp` (the MCP server through which an AI client operates the window). The examples below assume that `target/release` is on your `PATH`.
+The executables are `target/release/pmesh` (command line), `target/release/pmesh-gui` (window) and `target/release/pmesh-mcp` (the MCP server through which an AI client operates the window). The examples below assume that the programs are on your `PATH`.
 
-PenguinMesh is developed and tested on Linux (Ubuntu 24.04, x86-64); other operating systems have not been tested yet. The window needs a graphics driver that supports Vulkan or OpenGL, and X11 or Wayland; the command line needs neither.
+The tests run on Linux, Windows and macOS. The window needs a graphics driver that supports Vulkan or OpenGL, and on Linux also X11 or Wayland; the command line needs neither.
 
 The tests mesh whole shapes, so they take a few minutes:
 
@@ -76,9 +87,11 @@ pmesh-gui case.pmesh.json
 An AI client that supports the [Model Context Protocol](https://modelcontextprotocol.io) (MCP) can operate the window you have open: it sees what you see, reads the project's values and the mesh reports, and changes the project, while you watch and can take over at any time. Each action it takes can be undone and is written as one line in the session log.
 
 ```
-claude mcp add penguinmesh -- /path/to/target/release/pmesh-mcp   # in Claude Code
+claude mcp add penguinmesh -- pmesh-mcp   # in Claude Code
 pmesh-gui --mcp case.pmesh.json
 ```
+
+On macOS, `pmesh-mcp` is in `/Applications/PenguinMesh.app/Contents/MacOS`.
 
 The tools the client gets, and what it cannot do, are in [Working with an AI client](docs/guide/ai-client.md).
 

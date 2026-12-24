@@ -5,8 +5,10 @@ An AI client that speaks the [Model Context Protocol](https://modelcontextprotoc
 1. Tell the client to start `pmesh-mcp` as an MCP server over standard input and output. In Claude Code:
 
    ```
-   claude mcp add penguinmesh -- /path/to/target/release/pmesh-mcp
+   claude mcp add penguinmesh -- pmesh-mcp
    ```
+
+   This takes `pmesh-mcp` from your `PATH`; give its whole path if it is elsewhere. On macOS it is in `/Applications/PenguinMesh.app/Contents/MacOS`.
 
 2. In the window, switch on the **AI** button at the right end of the top bar, or start the window with it on:
 
