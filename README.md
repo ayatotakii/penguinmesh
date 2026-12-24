@@ -8,6 +8,8 @@ PenguinMesh aims to be easy to use and to produce high-quality meshes. Every fea
 
 *From an STL file of a penguin to a volume mesh, in the PenguinMesh window.*
 
+**[Website](https://ayatotakii.github.io/penguinmesh/)** · **[Try it in your browser](https://ayatotakii.github.io/penguinmesh/app/)**
+
 ## Download
 
 The links below always give the latest release. Earlier releases are on the [Releases](https://github.com/ayatotakii/penguinmesh/releases) page.
