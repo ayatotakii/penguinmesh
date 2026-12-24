@@ -4422,6 +4422,57 @@ mod tests {
             lines,
             4 + cells + mesh.points.len() + 2 * groups.len() + sizes.iter().sum::<usize>()
         );
+        // OpenFOAM: every face once, the faces between two cells first,
+        // in the order of their owners and neighbors, then the patches.
+        let poly = crate::io::openfoam::poly_mesh(&mesh, &groups).unwrap();
+        let boundary: usize = sizes.iter().sum();
+        let sides = 4 * (mesh.tets.len() + mesh.layer_tets.len())
+            + 5 * (mesh.pyramids.len() + mesh.layer_pyramids.len() + mesh.prisms.len())
+            + 6 * mesh.hexahedra.len();
+        let inner = poly.neighbour.len();
+        assert_eq!(poly.cells, cells);
+        assert_eq!(2 * inner + boundary, sides);
+        assert_eq!(poly.faces.len(), inner + boundary);
+        assert_eq!(poly.owner.len(), poly.faces.len());
+        assert!((0..inner).all(|f| poly.owner[f] < poly.neighbour[f]));
+        assert!((1..inner).all(
+            |f| (poly.owner[f - 1], poly.neighbour[f - 1]) < (poly.owner[f], poly.neighbour[f])
+        ));
+        let starts: Vec<usize> = poly.patches.iter().map(|patch| patch.start).collect();
+        let counts: Vec<usize> = poly.patches.iter().map(|patch| patch.faces).collect();
+        assert_eq!(counts, sizes);
+        assert_eq!(starts[0], inner);
+        assert!((1..starts.len()).all(|k| starts[k] == starts[k - 1] + counts[k - 1]));
+        // Every face faces out of its owner: the volume of every cell,
+        // from the faces it owns and those it is the neighbor of, is
+        // positive, and they add up to the region.
+        let mut of_cell = vec![0.0; cells];
+        for (f, face) in poly.faces.iter().enumerate() {
+            let p = |k: usize| mesh.points[face[k] as usize];
+            let part: f64 = (1..face.len() - 1)
+                .map(|k| dot(p(0), cross(p(k), p(k + 1))) / 6.0)
+                .sum();
+            of_cell[poly.owner[f] as usize] += part;
+            if f < inner {
+                of_cell[poly.neighbour[f] as usize] -= part;
+            }
+        }
+        assert!(of_cell.iter().all(|&v| v > 0.0));
+        assert!((of_cell.iter().sum::<f64>() - region).abs() < 1e-9);
+        let mut text = Vec::new();
+        poly.write_boundary(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("    the_body\n    {\n        type            patch;\n"));
+        assert!(text.contains(&format!("startFace       {inner};")));
+        let mut text = Vec::new();
+        poly.write_faces(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.ends_with(')') && line.len() > 1)
+                .count(),
+            poly.faces.len()
+        );
         // OBJ: the points of the boundary alone, and a group for each.
         let mut obj = Vec::new();
         write_boundary_obj(&mut obj, &mesh.points, &groups).unwrap();

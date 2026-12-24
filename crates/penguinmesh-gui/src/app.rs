@@ -703,8 +703,12 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 write = ui
-                    .button("Choose the file…")
-                    .on_hover_text("Ask where to write the file, and write it.")
+                    .button(if self.export_format == ExportFormat::OpenFoam {
+                        "Choose the folder…"
+                    } else {
+                        "Choose the file…"
+                    })
+                    .on_hover_text("Ask where to write, and write it.")
                     .clicked();
                 close = ui.button("Cancel").clicked();
             });
@@ -740,6 +744,9 @@ impl App {
             ExportTarget::Volume => document.export_volume(&path, encoding),
         };
         self.message = match done {
+            Ok(()) if format == ExportFormat::OpenFoam => {
+                format!("Exported to {}", path.join("constant/polyMesh").display())
+            }
             Ok(()) => format!("Exported {}", file_name(&path)),
             Err(e) => self.messages.fail("Export failed", e),
         };
@@ -6305,6 +6312,8 @@ enum ExportFormat {
     Su2,
     /// The boundary of a volume mesh, as OBJ with groups.
     BoundaryObj,
+    /// A volume mesh as the polyMesh of a case of OpenFOAM: a folder.
+    OpenFoam,
 }
 
 impl ExportFormat {
@@ -6316,6 +6325,7 @@ impl ExportFormat {
             ExportFormat::Stl => "STL (.stl)",
             ExportFormat::Su2 => "SU2 (.su2)",
             ExportFormat::BoundaryObj => "Boundary faces, OBJ (.obj)",
+            ExportFormat::OpenFoam => "OpenFOAM (constant/polyMesh)",
         }
     }
 
@@ -6338,6 +6348,11 @@ impl ExportFormat {
                  part, named as the part, and one for every face of the outer box (xmin, \
                  xmax, ymin, ymax, zmin, zmax)."
             }
+            ExportFormat::OpenFoam => {
+                "The files points, faces, owner, neighbour and boundary, written into \
+                 constant/polyMesh of the folder of a case, which is asked for. The boundary \
+                 is in patches named as for SU2, each of the type patch."
+            }
         }
     }
 
@@ -6347,6 +6362,7 @@ impl ExportFormat {
             ExportFormat::Obj | ExportFormat::BoundaryObj => "obj",
             ExportFormat::Stl => "stl",
             ExportFormat::Su2 => "su2",
+            ExportFormat::OpenFoam => "",
         }
     }
 
@@ -6369,10 +6385,20 @@ impl ExportTarget {
                 ExportFormat::Obj,
                 ExportFormat::Stl,
             ],
+            // A folder cannot be downloaded from a page.
+            #[cfg(target_arch = "wasm32")]
             ExportTarget::Volume => &[
                 ExportFormat::VtkBinary,
                 ExportFormat::VtkText,
                 ExportFormat::Su2,
+                ExportFormat::BoundaryObj,
+            ],
+            #[cfg(not(target_arch = "wasm32"))]
+            ExportTarget::Volume => &[
+                ExportFormat::VtkBinary,
+                ExportFormat::VtkText,
+                ExportFormat::Su2,
+                ExportFormat::OpenFoam,
                 ExportFormat::BoundaryObj,
             ],
         }
@@ -6988,6 +7014,12 @@ fn export_dialog(_title: &str, name: &str, format: ExportFormat) -> Option<PathB
 /// the format, which is what tells the format when it is written.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_dialog(title: &str, name: &str, format: ExportFormat) -> Option<PathBuf> {
+    if format == ExportFormat::OpenFoam {
+        // The folder of the case.
+        return rfd::FileDialog::new()
+            .set_title(format!("{title}: the folder of the OpenFOAM case"))
+            .pick_folder();
+    }
     let extension = format.extension();
     let path = rfd::FileDialog::new()
         .set_title(title)

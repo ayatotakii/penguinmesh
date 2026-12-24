@@ -254,6 +254,13 @@ enum Command {
         /// as seen from outside the mesh.
         #[arg(long, value_name = "FILE")]
         boundary: Option<PathBuf>,
+        /// Write the mesh into this folder of a case of OpenFOAM: the
+        /// files points, faces, owner, neighbour and boundary in
+        /// constant/polyMesh of it, which is made if it is not there. The
+        /// boundary is in patches named as `--boundary` names its groups,
+        /// each of the type `patch`. Can be given together with `-o`.
+        #[arg(long, value_name = "CASE")]
+        openfoam: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
         #[arg(long)]
         ascii: bool,
@@ -1462,6 +1469,7 @@ fn run(cli: Cli) -> Result<()> {
             threads,
             output,
             boundary,
+            openfoam,
             ascii,
             json,
         } => {
@@ -1527,6 +1535,7 @@ fn run(cli: Cli) -> Result<()> {
             let check = check_volume_with_layers(&surface, &mesh, &options);
             // The boundary in groups, for the formats that name it.
             let named = boundary.is_some()
+                || openfoam.is_some()
                 || (output.as_ref()).is_some_and(|path| {
                     path.extension()
                         .is_some_and(|e| !e.eq_ignore_ascii_case("vtk"))
@@ -1556,6 +1565,10 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(path) = &boundary {
                 penguinmesh_core::io::write_boundary(path, &mesh, &groups)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if let Some(case) = &openfoam {
+                penguinmesh_core::io::openfoam::write_openfoam(case, &mesh, &groups)
+                    .map_err(|e| format!("{}: {e}", case.display()))?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);

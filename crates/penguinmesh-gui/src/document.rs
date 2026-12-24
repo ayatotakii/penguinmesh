@@ -2093,7 +2093,11 @@ impl Document {
             },
             outer.as_ref(),
         );
-        if extension == "obj" {
+        if extension.is_empty() {
+            // A folder: a case of OpenFOAM.
+            penguinmesh_core::io::openfoam::write_openfoam(path, &volume.mesh, &groups)
+                .map_err(failed)
+        } else if extension == "obj" {
             penguinmesh_core::io::write_boundary(path, &volume.mesh, &groups).map_err(failed)
         } else {
             penguinmesh_core::io::write_volume_with_boundary(path, &volume.mesh, &groups, encoding)
@@ -6310,6 +6314,17 @@ mod tests {
         assert!(!doc.volume_is_stale());
         doc.redo();
         assert_eq!(doc.patch_boundary(0), Some("inlet"));
+        // A folder: the mesh of a case of OpenFOAM.
+        let case = folder.join("case");
+        doc.export_volume(&case, VtkEncoding::Binary).unwrap();
+        let text = std::fs::read_to_string(case.join("constant/polyMesh/boundary")).unwrap();
+        assert!(text.contains("    inlet\n") && text.contains(&format!("    {name}\n")));
+        for file in ["points", "faces", "owner", "neighbour"] {
+            assert!(
+                case.join("constant/polyMesh").join(file).is_file(),
+                "{file}"
+            );
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 

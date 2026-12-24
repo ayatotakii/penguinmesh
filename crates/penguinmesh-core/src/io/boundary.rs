@@ -51,7 +51,7 @@ pub fn group_name(name: &str) -> String {
 /// The cells of a volume mesh with their points in the order of VTK,
 /// which SU2 has too: tetrahedra, pyramids, prisms, hexahedra, as a `.vtk`
 /// file has them (see [`super::vtk::write_vtk_cells_with_field`]).
-fn cells_in_order(mesh: &VolumeMesh) -> impl Iterator<Item = Vec<u32>> + '_ {
+pub(crate) fn cells_in_order(mesh: &VolumeMesh) -> impl Iterator<Item = Vec<u32>> + '_ {
     let tets = (mesh.tets.iter().chain(&mesh.layer_tets)).map(|&[a, b, c, d]| vec![b, a, c, d]);
     let pyramids = (mesh.pyramids.iter().chain(&mesh.layer_pyramids))
         .map(|&[a, b, c, d, apex]| vec![a, d, c, b, apex]);
@@ -63,7 +63,7 @@ fn cells_in_order(mesh: &VolumeMesh) -> impl Iterator<Item = Vec<u32>> + '_ {
 
 /// The faces of a cell with its points in the order of VTK, each going
 /// around counterclockwise as seen from outside the cell.
-fn cell_faces(points: usize) -> &'static [&'static [usize]] {
+pub(crate) fn cell_faces(points: usize) -> &'static [&'static [usize]] {
     match points {
         4 => &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[0, 3, 2]],
         5 => &[
@@ -93,7 +93,7 @@ fn cell_faces(points: usize) -> &'static [&'static [usize]] {
 
 /// The points of a face in order, for telling two faces of the same
 /// points apart from others: a triangle has `u32::MAX` last.
-fn face_key(corners: &[u32]) -> [u32; 4] {
+pub(crate) fn face_key(corners: &[u32]) -> [u32; 4] {
     let mut key = [u32::MAX; 4];
     key[..corners.len()].copy_from_slice(corners);
     key.sort_unstable();

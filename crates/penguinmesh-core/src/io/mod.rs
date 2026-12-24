@@ -12,6 +12,7 @@ use vtk::{CellData, VtkEncoding};
 pub mod boundary;
 pub mod cells;
 pub mod obj;
+pub mod openfoam;
 pub mod stl;
 pub mod vtk;
 pub mod vtp;
