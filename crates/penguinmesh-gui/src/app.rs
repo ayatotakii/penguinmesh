@@ -375,6 +375,9 @@ pub struct App {
     /// The name of the boundary being typed in the Volume step, with the
     /// patches it is typed for.
     boundary_name: Option<(Vec<usize>, String)>,
+    /// The name being typed in a row of the outliner, after a
+    /// double-click on it.
+    renaming: Option<Renaming>,
     /// Whether the places where fewer layers were made than set are marked
     /// on the surface mesh.
     show_fewer: bool,
@@ -486,6 +489,7 @@ impl App {
             layer_setting: None,
             patch_layer_setting: None,
             boundary_name: None,
+            renaming: None,
             show_fewer: false,
             name_input: None,
             box_start: None,
@@ -1717,6 +1721,8 @@ impl App {
         let mut lock_ridge: Option<(usize, bool)> = None;
         let mut link_ask: Option<(Vec<usize>, LinkAsk)> = None;
         let mut patch_method: Option<(usize, PatchMethod)> = None;
+        // A name typed in a row: of a part, or of the boundary on patches.
+        let mut renamed: Option<(RenameRow, String)> = None;
         // The patches in the order they are listed, for Shift-click, and
         // the ones selected now.
         let mut order: Vec<usize> = Vec::new();
@@ -1729,6 +1735,11 @@ impl App {
         }
         let chosen = patches_of(&document.graph, &self.patch_triangles);
         let mut clicked_patch: Option<usize> = None;
+        // F2 names what is selected: the boundary on the selected patches,
+        // or else the selected part. Not while something is typed.
+        let f2 = self.renaming.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|input| input.key_pressed(egui::Key::F2));
         // All patches of a part, selected by its row under the surface mesh.
         let mut clicked_part: Option<Vec<usize>> = None;
         for (i, part) in parts.iter().enumerate() {
@@ -1752,17 +1763,34 @@ impl App {
                         Source::UvSphere { .. } => (Icon::Sphere, "A UV sphere made here."),
                     };
                     icon(ui, kind).on_hover_text(what);
+                    match rename_field(ui, &mut self.renaming, RenameRow::Part(i)) {
+                        Typed::Not => {}
+                        Typed::Still => return,
+                        Typed::Entered(typed) => {
+                            if typed != part.name {
+                                renamed = Some((RenameRow::Part(i), typed));
+                            }
+                            return;
+                        }
+                    }
                     let row = ui
                         .selectable_label(self.part == Some(i), &part.name)
                         .on_hover_text(
                             "Select the part; its settings are in the Geometry step. \
-                         Right-click to export or remove it.",
+                         Double-click or F2 to rename it, right-click for more.",
                         );
+                    if row.double_clicked() || (self.part == Some(i) && f2 && chosen.is_empty()) {
+                        self.renaming = Some(Renaming::new(RenameRow::Part(i), &part.name));
+                    }
                     if row.clicked() {
                         self.part = (self.part != Some(i)).then_some(i);
                         self.part_name = None;
                     }
                     row.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            ui.close();
+                            self.renaming = Some(Renaming::new(RenameRow::Part(i), &part.name));
+                        }
                         if ui
                             .button("Export…")
                             .on_hover_text("Write the surface of the part to a file.")
@@ -1900,19 +1928,53 @@ impl App {
                                 let row = ui.horizontal(|ui| {
                                     let selected = chosen.contains(&patch);
                                     swatch(ui, crate::scene::patch_swatch(patch as u32), egui::Sense::hover());
-                                    let row = ui
-                                        .selectable_label(selected, format!("patch {patch}"))
-                                        .on_hover_text(format!(
+                                    let named = document.patch_boundary(patch).unwrap_or("");
+                                    let at = RenameRow::Patch(patch);
+                                    let typed = rename_field(ui, &mut self.renaming, at);
+                                    if let Typed::Entered(typed) = &typed
+                                        && typed != named
+                                    {
+                                        renamed = Some((at, typed.clone()));
+                                    }
+                                    if matches!(typed, Typed::Not) {
+                                        let label = match named {
+                                            "" => format!("patch {patch}"),
+                                            name => format!("patch {patch}: {name}"),
+                                        };
+                                        let row = ui.selectable_label(selected, label).on_hover_text(format!(
                                             "Select the patch; pointing at it shows it alone in the \
                                              view. Shift-click selects the patches from the one \
                                              clicked before, Ctrl-click adds a patch or takes it \
-                                             away. The settings of the selected patches are in the \
-                                             Surface and Volume steps. The square is its color with \
-                                             Color by patch. {} of the part's surface.",
+                                             away. Double-click or F2 to name the boundary on it, and on \
+                                             the other selected patches with it: the name its faces \
+                                             are written under in .su2 and .obj files, in place of \
+                                             the name of the part. The settings of the selected \
+                                             patches are in the Surface and Volume steps. The square \
+                                             is its color with Color by patch. {} of the part's \
+                                             surface.",
                                             count(triangles, "triangle")
                                         ));
-                                    if row.clicked() {
-                                        clicked_patch = Some(patch);
+                                        let first = chosen.first() == Some(&patch);
+                                        if row.double_clicked() || (first && f2) {
+                                            self.renaming = Some(Renaming::new(at, named));
+                                        }
+                                        row.context_menu(|ui| {
+                                            if ui
+                                                .button("Name the boundary")
+                                                .on_hover_text(
+                                                    "The name the faces on the patch are written \
+                                                     under in .su2 and .obj files, in place of the \
+                                                     name of the part.",
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.close();
+                                                self.renaming = Some(Renaming::new(at, named));
+                                            }
+                                        });
+                                        if row.clicked() {
+                                            clicked_patch = Some(patch);
+                                        }
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let before = document.patch_method(patch);
@@ -1974,12 +2036,6 @@ impl App {
                                         if document.patch_curved(patch) {
                                             crate::icons::curved(ui).on_hover_text(
                                                 "Fit to a smooth surface (set in the Surface step).",
-                                            );
-                                        }
-                                        if let Some(name) = document.patch_boundary(patch) {
-                                            ui.weak(name).on_hover_text(
-                                                "The name of the boundary on this patch (set in the \
-                                                 Volume step).",
                                             );
                                         }
                                         if method != before {
@@ -2298,6 +2354,36 @@ impl App {
             && let Some(document) = &mut self.document
         {
             document.set_ridges_locked(&[ridge], locked);
+        }
+        if let Some((row, typed)) = renamed
+            && let Some(document) = &mut self.document
+        {
+            match row {
+                RenameRow::Part(i) => {
+                    self.message = match document.rename_part(i, &typed) {
+                        Ok(()) => format!("Renamed the part to {typed}"),
+                        Err(e) => self.messages.fail("Could not rename the part", e),
+                    };
+                    self.part_name = None;
+                }
+                RenameRow::Patch(patch) => {
+                    // The selected patches with it, if it is one of them.
+                    let patches: Vec<usize> = if chosen.contains(&patch) {
+                        chosen.iter().copied().collect()
+                    } else {
+                        vec![patch]
+                    };
+                    let name = (!typed.is_empty()).then_some(typed);
+                    self.message = match document.set_patch_boundary(&patches, name.as_deref()) {
+                        Ok(()) => match &name {
+                            Some(name) => format!("Named the boundary '{name}'"),
+                            None => "The boundary is named as the part".to_string(),
+                        },
+                        Err(e) => self.messages.fail("Could not name the boundary", e),
+                    };
+                    self.boundary_name = None;
+                }
+            }
         }
         if let Some((patch, method)) = patch_method
             && let Some(document) = &mut self.document
@@ -6229,7 +6315,7 @@ impl ExportFormat {
             ExportFormat::Obj => "OBJ (.obj)",
             ExportFormat::Stl => "STL (.stl)",
             ExportFormat::Su2 => "SU2 (.su2)",
-            ExportFormat::BoundaryObj => "Boundary alone, OBJ (.obj)",
+            ExportFormat::BoundaryObj => "Boundary faces, OBJ (.obj)",
         }
     }
 
@@ -7634,6 +7720,64 @@ fn patch_message(graph: &RidgeGraph, selected: &BTreeSet<u32>) -> String {
 /// The volume layers on the selected patches (theory: layers
 /// 7.1): ticked to have them, with values that apply to all the selected
 /// patches that do. Returns what went wrong, if anything did.
+/// A row of the outliner whose name can be typed in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameRow {
+    Part(usize),
+    Patch(usize),
+}
+
+/// A name being typed in a row of the outliner.
+struct Renaming {
+    row: RenameRow,
+    typed: String,
+    /// The field has not been drawn yet: it takes the keyboard as it is.
+    fresh: bool,
+}
+
+impl Renaming {
+    fn new(row: RenameRow, name: &str) -> Self {
+        Renaming {
+            row,
+            typed: name.to_string(),
+            fresh: true,
+        }
+    }
+}
+
+/// What the field for a name in a row of the outliner did.
+enum Typed {
+    /// The name of the row is not being typed: the row is drawn as ever.
+    Not,
+    /// It is being typed, or was given up (Esc).
+    Still,
+    /// It was entered (Enter, or a click elsewhere), trimmed.
+    Entered(String),
+}
+
+/// The field for the name of `row`, if its name is being typed.
+fn rename_field(ui: &mut egui::Ui, renaming: &mut Option<Renaming>, row: RenameRow) -> Typed {
+    let Some(state) = renaming.as_mut().filter(|state| state.row == row) else {
+        return Typed::Not;
+    };
+    let field = ui.add(egui::TextEdit::singleline(&mut state.typed).desired_width(120.0));
+    if std::mem::take(&mut state.fresh) {
+        field.request_focus();
+        return Typed::Still;
+    }
+    if !field.lost_focus() {
+        return Typed::Still;
+    }
+    let given_up = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let typed = state.typed.trim().to_string();
+    *renaming = None;
+    if given_up {
+        Typed::Still
+    } else {
+        Typed::Entered(typed)
+    }
+}
+
 /// What the panel of the volume layers did.
 #[derive(Default)]
 struct LayersDone {
