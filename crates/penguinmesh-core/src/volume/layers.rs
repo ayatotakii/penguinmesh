@@ -589,7 +589,7 @@ impl Corner {
     fn misfit(&self) -> Option<String> {
         let parts = &self.parts;
         let fits = match parts.len() {
-            // A fan whose end is left open (the end (4)).
+            // A fan that ends alone (the ends (4) and (5)).
             1 => true,
             2 => parts[0] == parts[1],
             3 => parts[0] == parts[1] || parts[1] == parts[2] || parts[2] == parts[0],
@@ -680,7 +680,8 @@ fn fan_groups(
 }
 
 /// The groups around the end `c` of ridges with fans and the fans between
-/// them, or why fans cannot end there (layers 8.5, the ends (1) and (2)).
+/// them, or why fans cannot end there (layers 8.5, the ends (1), (2), (4)
+/// and (5)).
 /// With `any_parts` the numbers of parts are not looked at.
 fn fan_corner(
     b: &Builder,
@@ -697,6 +698,9 @@ fn fan_corner(
     }
     if !all_layered[c as usize] || ridges_at[&c].iter().any(|r| b.open_ridges.contains(r)) {
         return open_end(b, parts, groups, ridges_at, c);
+    }
+    if ground.on_border[c as usize] {
+        return border_end(b, parts, groups, ridges_at, c);
     }
     let at = groups.get(&c).ok_or("no fan is there")?;
     let key_of = |patch: u32| {
@@ -862,6 +866,47 @@ fn open_end(
     }
 }
 
+/// The end of a fan at a point of a border in a face of the outer box
+/// (layers 8.5, the end (5)), if the fan can end there: the one fan there,
+/// between the two groups of patches at the point. The curves between
+/// those of the groups lie in the face as they do, and so do the faces at
+/// the end of the fan.
+fn border_end(
+    b: &Builder,
+    parts: &[Option<u32>],
+    groups: &HashMap<u32, Vec<Vec<u32>>>,
+    ridges_at: &HashMap<u32, Vec<usize>>,
+    c: u32,
+) -> Result<Corner, String> {
+    let on_box = "it is on a face of the outer box";
+    let at = groups.get(&c).ok_or("no fan is there")?;
+    let key_of = |patch: u32| {
+        at.iter()
+            .find(|group| group.contains(&patch))
+            .map(|group| group[0])
+    };
+    let fans: Vec<(u32, usize, [u32; 2])> = ridges_at[&c]
+        .iter()
+        .filter_map(|&ridge| Some((parts[ridge]?, ridge, b.ridge_patches[ridge]?)))
+        .collect();
+    let [(m, ridge, [p, q])] = fans[..] else {
+        return Err(format!("{on_box}, where only one fan can end"));
+    };
+    let (Some(kp), Some(kq)) = (key_of(p), key_of(q)) else {
+        return Err("a patch without layers is there".into());
+    };
+    if at.len() != 2 || kp == kq {
+        return Err(format!(
+            "{on_box}, where a fan ends only between the two patches there"
+        ));
+    }
+    Ok(Corner {
+        keys: vec![kp, kq],
+        parts: vec![m],
+        ridges: vec![ridge],
+    })
+}
+
 /// What the fans need of the surface, found once.
 struct FanGround {
     ridges_at: HashMap<u32, Vec<usize>>,
@@ -869,6 +914,9 @@ struct FanGround {
     at_edge: HashMap<(u32, u32), Vec<u32>>,
     /// Whether every triangle at a point is of a patch with layers.
     all_layered: Vec<bool>,
+    /// Whether a point is of a border of the surface, which lies in a face
+    /// of an outer box (layers 7.1).
+    on_border: Vec<bool>,
 }
 
 impl FanGround {
@@ -889,10 +937,18 @@ impl FanGround {
                 }
             }
         }
+        let mut on_border = vec![false; mesh.points.len()];
+        for (&(x, y), triangles) in &at_edge {
+            if triangles.len() == 1 {
+                on_border[x as usize] = true;
+                on_border[y as usize] = true;
+            }
+        }
         FanGround {
             ridges_at: ridges_at_points(b.surface),
             at_edge,
             all_layered,
+            on_border,
         }
     }
 
@@ -1551,7 +1607,8 @@ fn add_fans(
             continue;
         };
         let n = corner.keys.len();
-        // The end of one fan left open (8.5, the end (4)): nothing to add.
+        // The end of one fan alone (8.5, the ends (4) and (5)): nothing to
+        // add.
         if n < 3 {
             continue;
         }
@@ -4170,6 +4227,96 @@ mod tests {
         for v in border {
             assert!(layers.defects.no_curve.contains(&v), "{v}");
         }
+    }
+
+    // Layers 8.10 (required): fans along the ridges of a box cut at a face
+    // of the outer box, four of which end on the face. Their curves there
+    // lie in the face, and the cells of the fans have faces on it.
+    #[test]
+    fn fans_end_on_a_face_of_the_outer_box() {
+        use super::super::fill::OuterBox;
+        use crate::knife::{Cut, cut};
+        let (at, parts, n) = (0.1, 3, 3);
+        let block = moved(block([1.0, 0.6, 0.5]), [-0.5, -0.3, -0.25]);
+        let half = cut(
+            &block,
+            &Cut {
+                axis: 1,
+                at,
+                keep_above: false,
+                within: 0.0,
+            },
+        )
+        .mesh;
+        let mut case = Case::new(half, 0.2);
+        for entry in &mut case.layers {
+            *entry = Some(setting(0.02, 1.2, n));
+        }
+        let surface = case.surface();
+        let options = VolumeOptions {
+            cubes: true,
+            outer_box: Some(OuterBox {
+                min: [-2.0, -2.3, -2.0],
+                max: [2.0, at, 2.0],
+                size: 0.3,
+            }),
+            ..VolumeOptions::default()
+        };
+        let on_face = |points: &[Vec3]| points.iter().filter(|p| p[1] == at).count();
+        let without = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+        // On every ridge but those of the border.
+        let graph = case.graph();
+        case.fans = graph
+            .ridges
+            .iter()
+            .map(|ridge| {
+                let in_face = |&v: &u32| case.mesh.points[v as usize][1] == at;
+                (!ridge.points.iter().all(in_face)).then_some(parts)
+            })
+            .collect();
+        assert_eq!(case.fans.iter().flatten().count(), 8);
+        let layers = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+        assert_no_defects(&layers);
+        // At each of the four ends on the face, a curve for each of the two
+        // patches in place of the one they shared, and those between them.
+        assert_eq!(
+            on_face(&layers.points),
+            on_face(&without.points) + 4 * parts as usize * n as usize
+        );
+        // The first cells of a fan are prisms along its ridge: at its end
+        // one has a triangle on the face, with the point of the ridge.
+        let end_on_face = layers.prisms.iter().any(|prism| {
+            let there: Vec<u32> = (prism.iter().copied())
+                .filter(|&v| layers.points[v as usize][1] == at)
+                .collect();
+            there.len() == 3
+                && there
+                    .iter()
+                    .filter(|&&v| (v as usize) < surface.mesh.points.len())
+                    .count()
+                    == 1
+        });
+        assert!(end_on_face);
+        let mesh = fill_layers(&layers, &options).unwrap();
+        let check = check_volume_with_layers(&surface, &mesh, &options);
+        assert!(check.required_hold(), "{check:?}");
+        assert_eq!(check.layers.as_ref().unwrap().inverted, 0);
+        assert!(mesh.points.iter().all(|p| p[1] <= at));
+        // Two fans cannot end at one point of the border: there the fan of
+        // a ridge that ends on the face is not made.
+        let two = graph
+            .ridges
+            .iter()
+            .position(|ridge| {
+                ridge
+                    .points
+                    .iter()
+                    .all(|&v| case.mesh.points[v as usize][1] == at)
+            })
+            .unwrap();
+        case.fans[two] = Some(parts);
+        let layers = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+        assert!(!layers.defects.no_fans.is_empty());
     }
 
     // Layers 8.9 (required): layers all over a cube, on its outside. The
