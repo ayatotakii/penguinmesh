@@ -9,6 +9,7 @@ use crate::surface::{Face, Quads, SurfaceMesh};
 use crate::{Error, TriMesh};
 use vtk::{CellData, VtkEncoding};
 
+pub mod boundary;
 pub mod cells;
 pub mod obj;
 pub mod stl;
@@ -21,6 +22,10 @@ pub const SURFACE_EXTENSIONS: [&str; 4] = ["stl", "obj", "vtk", "vtp"];
 /// Extensions of the volume mesh files whose surface can be read, lower
 /// case (see [`read_surface_with_quads`]). A .vtk file is either.
 pub const VOLUME_EXTENSIONS: [&str; 1] = ["vtk"];
+
+/// Extensions of the volume mesh files that can be written, lower case
+/// (see [`write_volume_with_boundary`]).
+pub const VOLUME_OUTPUTS: [&str; 2] = ["vtk", "su2"];
 
 /// Extensions of the surface files that can be written, lower case.
 pub const SURFACE_OUTPUTS: [&str; 3] = ["vtk", "obj", "stl"];
@@ -463,6 +468,59 @@ pub fn write_volume(
     }
     vtk::write_vtk_cells_with_field(&mut w, &mesh.points, cells, &cell_data, &field, encoding)?;
     std::io::Write::flush(&mut w)?;
+    Ok(())
+}
+
+/// Write a volume mesh; the format follows the extension: `.vtk` as
+/// [`write_volume`] writes it, or `.su2`, the native format of SU2, with a
+/// marker for every group of the boundary (see
+/// [`boundary::boundary_groups`]). An unknown extension is refused before
+/// the file is made.
+pub fn write_volume_with_boundary(
+    path: impl AsRef<Path>,
+    mesh: &crate::volume::VolumeMesh,
+    groups: &[boundary::BoundaryGroup],
+    encoding: vtk::VtkEncoding,
+) -> Result<(), Error> {
+    let path = path.as_ref();
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "vtk" => write_volume(path, mesh, encoding),
+        "su2" => {
+            let mut w = BufWriter::new(crate::files::create(path)?);
+            boundary::write_su2(&mut w, mesh, groups)?;
+            w.flush()?;
+            Ok(())
+        }
+        _ => Err(Error::InvalidInput(format!(
+            "unsupported volume format '.{extension}' (supported: .vtk, .su2)"
+        ))),
+    }
+}
+
+/// Write the boundary of a volume mesh as an `.obj` file with a group for
+/// every group of the boundary (see [`boundary::write_boundary_obj`]).
+pub fn write_boundary(
+    path: impl AsRef<Path>,
+    mesh: &crate::volume::VolumeMesh,
+    groups: &[boundary::BoundaryGroup],
+) -> Result<(), Error> {
+    let path = path.as_ref();
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension != "obj" {
+        return Err(Error::InvalidInput(format!(
+            "unsupported format '.{extension}' for the boundary of a volume mesh (supported: .obj)"
+        )));
+    }
+    let mut w = BufWriter::new(crate::files::create(path)?);
+    boundary::write_boundary_obj(&mut w, &mesh.points, groups)?;
+    w.flush()?;
     Ok(())
 }
 

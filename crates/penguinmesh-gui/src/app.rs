@@ -1705,6 +1705,8 @@ impl App {
         let mut volume_row = false;
         let mut go_to = None;
         let mut remove = None;
+        // What a right-click on a row asked to export.
+        let mut export: Option<ExportTarget> = None;
         ui.weak("GEOMETRY");
         let parts = document.project().parts.clone();
         let mut pick_ridge: Option<(usize, bool)> = None;
@@ -1750,13 +1752,21 @@ impl App {
                         .selectable_label(self.part == Some(i), &part.name)
                         .on_hover_text(
                             "Select the part; its settings are in the Geometry step. \
-                         Right-click to remove it.",
+                         Right-click to export or remove it.",
                         );
                     if row.clicked() {
                         self.part = (self.part != Some(i)).then_some(i);
                         self.part_name = None;
                     }
                     row.context_menu(|ui| {
+                        if ui
+                            .button("Export…")
+                            .on_hover_text("Write the surface of the part to a file.")
+                            .clicked()
+                        {
+                            ui.close();
+                            export = Some(ExportTarget::Part(i, part.name.clone()));
+                        }
                         if ui
                             .button("Remove")
                             .on_hover_text("Remove the part with its ridges. Undo brings it back.")
@@ -1999,13 +2009,23 @@ impl App {
                 }
             });
             icon(ui, Icon::SurfaceMesh);
-            if ui
+            let row = ui
                 .selectable_label(self.mode == Mode::Surface, "Surface mesh")
-                .on_hover_text("Go to the Surface step.")
-                .clicked()
-            {
+                .on_hover_text("Go to the Surface step. Right-click to export the mesh.");
+            if row.clicked() {
                 go_to = Some(Mode::Surface);
             }
+            row.context_menu(|ui| {
+                if ui
+                    .add_enabled(document.generated.is_some(), egui::Button::new("Export…"))
+                    .on_hover_text("Write the surface mesh to a file.")
+                    .on_disabled_hover_text("There is no surface mesh yet.")
+                    .clicked()
+                {
+                    ui.close();
+                    export = Some(ExportTarget::Surface);
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 state_dot(ui, state).on_hover_text(state.hint());
             });
@@ -2190,18 +2210,29 @@ impl App {
             // In the Volume step the row is the one worked on, unless
             // the layers of a part are.
             let chosen = self.mode == Mode::Volume && layers_chosen.is_none();
-            if ui
-                .selectable_label(chosen, "Volume mesh")
-                .on_hover_text(
-                    "Go to the Volume step, and show the volume mesh if it is there: the \
-                     plane in the view and the Clip settings are then those of the \
-                     volume mesh.",
-                )
-                .clicked()
-            {
+            let row = ui.selectable_label(chosen, "Volume mesh").on_hover_text(
+                "Go to the Volume step, and show the volume mesh if it is there: the \
+                 plane in the view and the Clip settings are then those of the \
+                 volume mesh. Right-click to export the mesh.",
+            );
+            if row.clicked() {
                 go_to = Some(Mode::Volume);
                 volume_row = true;
             }
+            row.context_menu(|ui| {
+                if ui
+                    .add_enabled(document.volume.is_some(), egui::Button::new("Export…"))
+                    .on_hover_text(
+                        "Write the volume mesh to a file: for ParaView (.vtk), for SU2 \
+                         (.su2), or its boundary alone (.obj).",
+                    )
+                    .on_disabled_hover_text("There is no volume mesh yet.")
+                    .clicked()
+                {
+                    ui.close();
+                    export = Some(ExportTarget::Volume);
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 state_dot(ui, state).on_hover_text(state.hint());
             });
@@ -2249,6 +2280,9 @@ impl App {
         }
         if let Some(part) = remove {
             self.remove_part(part);
+        }
+        if export.is_some() {
+            self.exporting = export;
         }
         if let Some((ridge, locked)) = lock_ridge
             && let Some(document) = &mut self.document
@@ -6105,6 +6139,10 @@ enum ExportFormat {
     VtkText,
     Obj,
     Stl,
+    /// A volume mesh in the native format of SU2.
+    Su2,
+    /// The boundary of a volume mesh, as OBJ with groups.
+    BoundaryObj,
 }
 
 impl ExportFormat {
@@ -6114,6 +6152,8 @@ impl ExportFormat {
             ExportFormat::VtkText => "VTK, text (.vtk)",
             ExportFormat::Obj => "OBJ (.obj)",
             ExportFormat::Stl => "STL (.stl)",
+            ExportFormat::Su2 => "SU2 (.su2)",
+            ExportFormat::BoundaryObj => "Boundary alone, OBJ (.obj)",
         }
     }
 
@@ -6126,14 +6166,25 @@ impl ExportFormat {
             }
             ExportFormat::Obj => "The points and the faces.",
             ExportFormat::Stl => "Triangles only: a quadrilateral is written as two.",
+            ExportFormat::Su2 => {
+                "The cells, and the boundary as markers: one for every part, named as \
+                 the part, and one for every face of the outer box (xmin, xmax, ymin, \
+                 ymax, zmin, zmax)."
+            }
+            ExportFormat::BoundaryObj => {
+                "The faces of the boundary without the cells, in groups: one for every \
+                 part, named as the part, and one for every face of the outer box (xmin, \
+                 xmax, ymin, ymax, zmin, zmax)."
+            }
         }
     }
 
     fn extension(self) -> &'static str {
         match self {
             ExportFormat::VtkBinary | ExportFormat::VtkText => "vtk",
-            ExportFormat::Obj => "obj",
+            ExportFormat::Obj | ExportFormat::BoundaryObj => "obj",
             ExportFormat::Stl => "stl",
+            ExportFormat::Su2 => "su2",
         }
     }
 
@@ -6156,7 +6207,12 @@ impl ExportTarget {
                 ExportFormat::Obj,
                 ExportFormat::Stl,
             ],
-            ExportTarget::Volume => &[ExportFormat::VtkBinary, ExportFormat::VtkText],
+            ExportTarget::Volume => &[
+                ExportFormat::VtkBinary,
+                ExportFormat::VtkText,
+                ExportFormat::Su2,
+                ExportFormat::BoundaryObj,
+            ],
         }
     }
 

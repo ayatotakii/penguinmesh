@@ -60,7 +60,7 @@ pmesh surface samples/box_cylinder.stl --size 0.1 -o surface.vtk
 pmesh volume surface.vtk --cubes -o volume.vtk
 ```
 
-Each command prints a report; with `--json`, it prints the report as JSON. Meshes are written as `.vtk` files, which can be opened in ParaView; surface meshes can also be written as `.obj` and `.stl` files.
+Each command prints a report; with `--json`, it prints the report as JSON. Meshes are written as `.vtk` files, which can be opened in ParaView; surface meshes can also be written as `.obj` and `.stl` files, and volume meshes in the native format of SU2 (`.su2`).
 
 Settings for individual parts, ridges and patches (how a ridge is divided, quadrilaterals on a patch, layers) are kept in a project file:
 

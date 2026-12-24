@@ -4319,6 +4319,131 @@ mod tests {
         assert!(!layers.defects.no_fans.is_empty());
     }
 
+    // The boundary of a volume mesh in named groups, for the formats that
+    // name it: the faces of the surface by what their patches are named,
+    // the rest by the faces of the outer box. Together they close the
+    // region, facing out of it, and the files hold all of them.
+    #[test]
+    fn the_boundary_of_a_volume_mesh_is_in_named_groups() {
+        use super::super::fill::OuterBox;
+        use crate::io::boundary::{boundary_groups, write_boundary_obj, write_su2};
+        use crate::knife::{Cut, cut};
+        let at = 0.1;
+        let block = moved(block([1.0, 0.6, 0.5]), [-0.5, -0.3, -0.25]);
+        let half = cut(
+            &block,
+            &Cut {
+                axis: 1,
+                at,
+                keep_above: false,
+                within: 0.0,
+            },
+        )
+        .mesh;
+        let mut case = Case::new(half, 0.2);
+        for entry in &mut case.layers {
+            *entry = Some(setting(0.02, 1.2, 3));
+        }
+        let surface = case.surface();
+        let outer = OuterBox {
+            min: [-2.0, -2.3, -2.0],
+            max: [2.0, at, 2.0],
+            size: 0.3,
+        };
+        let options = VolumeOptions {
+            cubes: true,
+            outer_box: Some(outer),
+            ..VolumeOptions::default()
+        };
+        let layers = make_layers_in(&surface, &case.layers, &case.fans, true).unwrap();
+        let mesh = fill_layers(&layers, &options).unwrap();
+        let groups = boundary_groups(&mesh, &surface, &|_| "the body".to_string(), Some(&outer));
+        let names: Vec<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["the_body", "xmin", "xmax", "ymin", "ymax", "zmin", "zmax"]
+        );
+        // Every face of the surface mesh, and no other, is of the body.
+        assert_eq!(groups[0].faces.len(), surface.faces().len());
+        // On the face the body reaches: the faces of cubes, the sides of
+        // the layers, and the triangles of the gap between them.
+        let reached = &groups[4];
+        assert!(reached.faces.iter().any(|face| face.len() == 3));
+        assert!(reached.faces.iter().any(|face| face.len() == 4));
+        assert!(
+            (reached.faces.iter().flatten()).all(|&v| mesh.points[v as usize][1] == at),
+            "ymax"
+        );
+        // Closed, and facing out: every edge goes once each way, and the
+        // faces enclose the volume of the region as a positive one.
+        let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+        let mut volume = 0.0;
+        for face in groups.iter().flat_map(|group| &group.faces) {
+            let n = face.len();
+            for k in 0..n {
+                let (a, b) = (face[k], face[(k + 1) % n]);
+                *edges.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+            }
+            let p = |k: usize| mesh.points[face[k] as usize];
+            for k in 1..n - 1 {
+                volume += dot(p(0), cross(p(k), p(k + 1))) / 6.0;
+            }
+        }
+        assert!(edges.values().all(|&count| count == 0));
+        // The box is of whole cubes, the body 0.4 thick below the cut.
+        let far = outer.far();
+        let region = (0..3).map(|k| far[k] - outer.min[k]).product::<f64>() - 1.0 * 0.4 * 0.5;
+        assert!((volume - region).abs() < 1e-9, "{volume} {region}");
+        // SU2: every cell, every point, a marker for every group.
+        let mut su2 = Vec::new();
+        write_su2(&mut su2, &mesh, &groups).unwrap();
+        let su2 = String::from_utf8(su2).unwrap();
+        let value = |key: &str| -> Vec<usize> {
+            su2.lines()
+                .filter_map(|line| line.strip_prefix(key))
+                .map(|rest| rest.trim().parse().unwrap())
+                .collect()
+        };
+        let cells = mesh.tets.len()
+            + mesh.layer_tets.len()
+            + mesh.pyramids.len()
+            + mesh.layer_pyramids.len()
+            + mesh.prisms.len()
+            + mesh.hexahedra.len();
+        assert_eq!(value("NDIME="), [3]);
+        assert_eq!(value("NELEM="), [cells]);
+        assert_eq!(value("NPOIN="), [mesh.points.len()]);
+        assert_eq!(value("NMARK="), [groups.len()]);
+        let sizes: Vec<usize> = groups.iter().map(|group| group.faces.len()).collect();
+        assert_eq!(value("MARKER_ELEMS="), sizes);
+        assert!(su2.contains("MARKER_TAG= the_body\n"));
+        let lines = su2.lines().count();
+        assert_eq!(
+            lines,
+            4 + cells + mesh.points.len() + 2 * groups.len() + sizes.iter().sum::<usize>()
+        );
+        // OBJ: the points of the boundary alone, and a group for each.
+        let mut obj = Vec::new();
+        write_boundary_obj(&mut obj, &mesh.points, &groups).unwrap();
+        let obj = String::from_utf8(obj).unwrap();
+        let starting = |start: &str| obj.lines().filter(|line| line.starts_with(start)).count();
+        let mut used: Vec<u32> = (groups.iter().flat_map(|group| group.faces.iter().flatten()))
+            .copied()
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        assert!(used.len() < mesh.points.len());
+        assert_eq!(starting("v "), used.len());
+        assert_eq!(starting("g "), groups.len());
+        assert_eq!(starting("f "), sizes.iter().sum::<usize>());
+        let read = crate::io::obj::parse_obj(&obj).unwrap();
+        assert_eq!(read.points.len(), used.len());
+        // Without the box the names of its faces are not known.
+        let unnamed = boundary_groups(&mesh, &surface, &|_| "body".to_string(), None);
+        assert_eq!(unnamed.len(), 2);
+        assert_eq!(unnamed[1].name, crate::io::boundary::OTHER_FACES);
+    }
+
     // Layers 8.9 (required): layers all over a cube, on its outside. The
     // curves of the points of its ridges are as high above both faces, and
     // those of its corners above all three.

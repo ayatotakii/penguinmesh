@@ -233,13 +233,24 @@ enum Command {
         /// whatever the number.
         #[arg(long, default_value_t = 0, value_name = "COUNT")]
         threads: usize,
-        /// Write the mesh to this .vtk file. Its cell data are the role
-        /// and the scaled Jacobian of every cell, the least and greatest
-        /// angle between faces (not with prisms or hexahedra of layers)
-        /// and, in a mesh of tetrahedra and pyramids alone, the mean ratio
-        /// and the depth of the region.
+        /// Write the mesh to this file; the format follows the extension.
+        /// .vtk: with the role and the scaled Jacobian of every cell, the
+        /// least and greatest angle between faces (not with prisms or
+        /// hexahedra of layers) and, in a mesh of tetrahedra and pyramids
+        /// alone, the mean ratio and the depth of the region, as cell
+        /// data. .su2: the native format of SU2, with a marker for every
+        /// part of the boundary, named as --boundary names its groups.
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Write the boundary of the mesh to this .obj file, with a group
+        /// for every part of it: the faces on a part of the project are
+        /// named by the part ("surface" for a surface file), those on the
+        /// faces of the outer box xmin, xmax, ymin, ymax, zmin and zmax.
+        /// A character of a name that is not a letter, a digit, "_", "-"
+        /// or "." is written as "_". The faces go around counterclockwise
+        /// as seen from outside the mesh.
+        #[arg(long, value_name = "FILE")]
+        boundary: Option<PathBuf>,
         /// Write .vtk as text instead of binary.
         #[arg(long)]
         ascii: bool,
@@ -1415,6 +1426,7 @@ fn run(cli: Cli) -> Result<()> {
             improve_rounds,
             threads,
             output,
+            boundary,
             ascii,
             json,
         } => {
@@ -1423,6 +1435,7 @@ fn run(cli: Cli) -> Result<()> {
                 layers,
                 fans,
                 name,
+                part_names,
             } = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
@@ -1477,14 +1490,49 @@ fn run(cli: Cli) -> Result<()> {
             let mesh = fill_layers(&layers, &options)
                 .map_err(|e| format!("{}: {}", file.display(), e.describe(&name)))?;
             let check = check_volume_with_layers(&surface, &mesh, &options);
+            // The boundary in groups, for the formats that name it.
+            let named = boundary.is_some()
+                || (output.as_ref()).is_some_and(|path| {
+                    path.extension()
+                        .is_some_and(|e| !e.eq_ignore_ascii_case("vtk"))
+                });
+            let groups = if named {
+                penguinmesh_core::io::boundary::boundary_groups(
+                    &mesh,
+                    &surface,
+                    &|patch| match part_names.get(patch as usize) {
+                        Some(name) => name.clone(),
+                        None => SURFACE_NAME.to_string(),
+                    },
+                    options.outer_box.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
             if let Some(path) = &output {
-                penguinmesh_core::io::write_volume(path, &mesh, encoding(ascii))
+                penguinmesh_core::io::write_volume_with_boundary(
+                    path,
+                    &mesh,
+                    &groups,
+                    encoding(ascii),
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            if let Some(path) = &boundary {
+                penguinmesh_core::io::write_boundary(path, &mesh, &groups)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);
             } else {
                 print_volume_check(&file, &check);
+                if !groups.is_empty() {
+                    println!();
+                    println!("Boundary");
+                    for group in &groups {
+                        println!("  {:<12}  {} faces", group.name, group.faces.len());
+                    }
+                }
             }
             if !check.required_hold() {
                 return Err("the generated mesh does not have the required properties".into());
@@ -1559,6 +1607,7 @@ fn run(cli: Cli) -> Result<()> {
                 layers: settings,
                 fans,
                 name,
+                ..
             } = read_surface_mesh(&file)?;
             // In an outer box, the layers grow into what is outside the
             // parts. The box is made of cubes: a project that is not set
@@ -1672,7 +1721,14 @@ struct Meshed {
     layers: Vec<Option<LayerSetting>>,
     fans: Vec<Option<u32>>,
     name: PatchName,
+    /// For every patch, the name of the part it lies on: what the faces
+    /// of the boundary of the volume mesh on it are named by.
+    part_names: Vec<String>,
 }
+
+/// What the boundary of a volume mesh is named on a surface that has no
+/// parts.
+const SURFACE_NAME: &str = "surface";
 
 fn read_surface_mesh(file: &Path) -> Result<Meshed> {
     if is_project_path(file) {
@@ -1694,6 +1750,16 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
             .as_ref()
             .map_or(Vec::new(), |parts| parts.patch_layers(&graph));
         let fans = penguinmesh_core::volume::ridge_fans(&surface, &input.ridges);
+        let part_names: Vec<String> = (0..graph.patches.len())
+            .map(|patch| {
+                (input.parts.as_ref())
+                    .and_then(|parts| {
+                        let (part, _) = parts.patch_key(&graph, patch)?;
+                        parts.names.get(part).cloned()
+                    })
+                    .unwrap_or_else(|| SURFACE_NAME.to_string())
+            })
+            .collect();
         let name: PatchName = Box::new(move |patch| match &input.parts {
             Some(parts) => parts.patch_name(&graph, patch as usize),
             None => format!("patch {patch}"),
@@ -1703,6 +1769,7 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
             layers,
             fans,
             name,
+            part_names,
         });
     }
     let (mesh, quads) = penguinmesh_core::io::read_surface_with_quads(file)
@@ -1720,6 +1787,7 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
         layers: Vec::new(),
         fans: Vec::new(),
         name: Box::new(|patch| format!("patch {patch}")),
+        part_names: Vec::new(),
     })
 }
 

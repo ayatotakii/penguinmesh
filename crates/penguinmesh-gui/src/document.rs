@@ -2039,8 +2039,11 @@ impl Document {
         )
     }
 
-    /// Write the generated volume mesh as .vtk, with the quality of every
-    /// tetrahedron.
+    /// Write the generated volume mesh; the format follows the extension:
+    /// .vtk with the quality of every cell, .su2 (the native format of
+    /// SU2) with the boundary as markers, or .obj, which is the boundary
+    /// alone in groups. The markers and groups are named by the parts and
+    /// by the faces of the outer box.
     pub fn export_volume(&self, path: &Path, encoding: VtkEncoding) -> Result<(), String> {
         self.journal
             .action(&Action::ExportVolume(path.to_path_buf()));
@@ -2048,7 +2051,37 @@ impl Document {
         if self.volume_is_stale() {
             return Err("the volume mesh is out of date: generate it again first".into());
         }
-        write_volume(path, &volume.mesh, encoding).map_err(|e| format!("{}: {e}", path.display()))
+        let failed = |e: penguinmesh_core::Error| format!("{}: {e}", path.display());
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if extension == "vtk" {
+            return write_volume(path, &volume.mesh, encoding).map_err(failed);
+        }
+        // The volume mesh is that of the surface mesh, as it is not out of
+        // date.
+        let generated = (self.generated.as_ref()).ok_or("there is no surface mesh yet")?;
+        let parts = &self.project().parts;
+        let outer = self.outer_box().filter(|_| self.volume_cubes);
+        let groups = penguinmesh_core::io::boundary::boundary_groups(
+            &volume.mesh,
+            &generated.surface,
+            &|patch| match self
+                .part_of_patch(patch as usize)
+                .and_then(|i| parts.get(i))
+            {
+                Some(part) => part.name.clone(),
+                None => "surface".to_string(),
+            },
+            outer.as_ref(),
+        );
+        if extension == "obj" {
+            penguinmesh_core::io::write_boundary(path, &volume.mesh, &groups).map_err(failed)
+        } else {
+            penguinmesh_core::io::write_volume_with_boundary(path, &volume.mesh, &groups, encoding)
+                .map_err(failed)
+        }
     }
 
     /// Write the generated surface mesh: .vtk with the quality and the
@@ -6117,6 +6150,45 @@ mod tests {
     // improvement applied again (theory: volume meshing 6.2) keeps the
     // required properties and makes the worst tetrahedron no worse;
     // cancelled, it leaves the mesh as it was.
+    // The volume mesh is written for SU2 and as its boundary alone, the
+    // boundary named by the part; the format follows the extension.
+    #[test]
+    fn the_volume_mesh_is_exported_with_its_boundary_named() {
+        let mut doc = sample();
+        doc.set_segment_size(0.25);
+        doc.end_drag();
+        doc.surface_max_size = 0.25;
+        doc.start_surface();
+        while doc.poll_surface().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        doc.volume_improve_rounds = 0;
+        doc.start_volume().unwrap();
+        wait_for_volume(&mut doc).unwrap();
+        let name = penguinmesh_core::io::boundary::group_name(&doc.project().parts[0].name);
+        let faces = doc.generated.as_ref().unwrap().surface.faces().len();
+        let folder = std::env::temp_dir().join(format!("pmesh-gui-su2-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let su2 = folder.join("volume.su2");
+        doc.export_volume(&su2, VtkEncoding::Binary).unwrap();
+        let text = std::fs::read_to_string(&su2).unwrap();
+        assert!(text.starts_with("NDIME= 3\n"));
+        assert!(text.contains(&format!(
+            "NMARK= 1\nMARKER_TAG= {name}\nMARKER_ELEMS= {faces}\n"
+        )));
+        let obj = folder.join("boundary.obj");
+        doc.export_volume(&obj, VtkEncoding::Binary).unwrap();
+        let text = std::fs::read_to_string(&obj).unwrap();
+        assert_eq!(text.matches("\ng ").count(), 1);
+        assert!(text.contains(&format!("\ng {name}\n")));
+        assert_eq!(text.matches("\nf ").count(), faces);
+        assert!(
+            doc.export_volume(&folder.join("volume.ply"), VtkEncoding::Binary)
+                .is_err()
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn the_volume_mesh_follows_the_settings_and_is_improved_again() {
         let mut doc = sample();
