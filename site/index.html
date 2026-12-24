@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PenguinMesh</title>
+<meta name="description" content="PenguinMesh generates unstructured meshes for numerical simulation. Download it for Windows, macOS and Linux, or try it in your browser.">
+<link rel="icon" href="images/icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;700&family=Zen+Kaku+Gothic+New:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#10161c);--ink:light-dark(#1d2833,#eef2f5);--mu:light-dark(#566472,#a9b6c2);
+--slate:#253341;--deep:#1a2530;--ice:light-dark(#eef3f6,#18212a);--acc:#fda325;--line:light-dark(#1d283322,#eef2f522)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.7 "Outfit","Zen Kaku Gothic New","Hiragino Sans",sans-serif;overflow-x:clip}
+html[lang=en] .ja,html[lang=ja] .en{display:none}
+.band{padding:clamp(36px,6vw,84px) max(5vw,18px)}
+.in{max-width:1180px;margin:0 auto}
+h1,h2,h3{font-family:"Outfit","Zen Kaku Gothic New",sans-serif;line-height:1.15;margin:0}
+h1{font-size:clamp(36px,5.6vw,60px);font-weight:700}
+h2{font-size:clamp(26px,3.4vw,38px);font-weight:700;margin-bottom:.7em}
+h3{font-size:20px;font-weight:700;margin-bottom:.3em}
+p{margin:0 0 1em;max-width:62ch}
+a{color:inherit}
+img{max-width:100%;height:auto;display:block}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em;background:var(--line);padding:.08em .35em;border-radius:4px}
+
+.hero{background:var(--slate);color:#fff;position:relative;overflow:hidden}
+.hero svg.mesh{position:absolute;inset:0;width:100%;height:100%;opacity:.16;pointer-events:none}
+.hero .in{position:relative;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(24px,4vw,56px);align-items:center}
+@media(max-width:860px){.hero .in{grid-template-columns:minmax(0,1fr)}}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:clamp(24px,4vw,48px);position:relative}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px;text-decoration:none}
+.brand img{flex:none;width:38px;height:38px;background:#fff;border-radius:9px;padding:3px}
+.top nav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.top nav a,.top nav button{font:inherit;font-size:15px;color:#fff;background:none;border:0;padding:10px 12px;min-height:44px;border-radius:8px;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center}
+.top nav a:hover,.top nav button:hover{background:#ffffff22}
+.top nav button{border:1.5px solid #ffffff66}
+.lede{font-size:clamp(18px,1.9vw,21px);color:#dfe6ec;margin-top:.8em}
+.cta{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:1.6em}
+.btn{display:inline-flex;flex-direction:column;justify-content:center;min-height:60px;padding:10px 26px;border-radius:12px;background:var(--acc);color:#1d2833;font-weight:700;font-size:19px;text-decoration:none;line-height:1.25}
+.btn small{font-weight:500;font-size:13.5px;opacity:.85}
+.btn:hover{filter:brightness(1.07)}
+.btn.alt{background:none;color:#fff;border:2px solid #ffffffaa}
+.btn.alt:hover{background:#ffffff1c;filter:none}
+.cta .more{color:#fff;font-size:15.5px;flex-basis:100%}
+a:focus-visible,button:focus-visible{outline:3px solid var(--acc);outline-offset:3px}
+.shot{border-radius:12px;box-shadow:0 18px 50px #0007;border:1px solid #ffffff2a}
+.note{font-size:14px;color:#c3ced8;margin-top:1.2em}
+
+.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:16px}
+.os{background:var(--ice);border-radius:14px;padding:22px}
+.os.me{outline:3px solid var(--acc)}
+.os ul{list-style:none;padding:0;margin:.8em 0 0;display:grid;gap:8px}
+.os li a{display:flex;justify-content:space-between;gap:10px;align-items:baseline;padding:11px 14px;border-radius:9px;background:var(--bg);text-decoration:none;font-weight:700}
+.os li a:hover{outline:2px solid var(--ink)}
+.os li span{font-weight:400;font-size:14px;color:var(--mu);text-align:right}
+.sub{color:var(--mu);font-size:15px;margin:0}
+
+.ice{background:var(--ice)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:22px;counter-reset:s}
+.step{background:var(--bg);border-radius:14px;overflow:hidden}
+.step img{width:100%;background:#2b2f36}
+.step div{padding:18px 20px 20px}
+.step h3::before{counter-increment:s;content:counter(s);display:inline-grid;place-items:center;width:1.7em;height:1.7em;margin-right:.5em;border-radius:50%;background:var(--acc);color:#1d2833;font-size:16px}
+.step p{margin:0;font-size:16px}
+.sample{display:inline-flex;align-items:center;min-height:48px;padding:8px 18px;border-radius:10px;border:2px solid var(--ink);font-weight:700;text-decoration:none;margin-top:.4em}
+
+.feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:28px 32px}
+.feat p{margin:0;font-size:16px;color:var(--mu)}
+.feat h3{border-top:4px solid var(--ink);padding-top:.6em}
+
+.deep{background:var(--deep);color:#fff}
+.deep .feat h3{border-color:var(--acc)}.deep .feat p{color:#c3ced8}
+pre{margin:.7em 0 0;padding:12px 14px;border-radius:9px;background:#0d141a;color:#e8eef3;font:14px/1.6 ui-monospace,Menlo,Consolas,monospace;overflow-x:auto}
+
+footer{font-size:15px;color:var(--mu)}
+footer .in{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between}
+footer a{margin-right:18px}
+</style>
+</head>
+<body>
+
+<header class="band hero">
+<svg class="mesh" viewBox="0 0 1200 600" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><g fill="none" stroke="#fff" stroke-width="1.2"><path d="M0,80 160,20 330,110 520,30 700,120 880,40 1060,110 1200,50M0,250 140,190 300,280 480,200 660,300 850,210 1030,290 1200,220M0,430 170,360 340,450 510,370 690,470 870,380 1050,460 1200,400M0,600 150,540 320,600 500,540 680,600 860,550 1040,600 1200,560"/><path d="M0,80 140,190 160,20 300,280 330,110 480,200 520,30 660,300 700,120 850,210 880,40 1030,290 1060,110 1200,220M0,250 170,360 140,190 340,450 300,280 510,370 480,200 690,470 660,300 870,380 850,210 1050,460 1030,290 1200,400M0,430 150,540 170,360 320,600 340,450 500,540 510,370 680,600 690,470 860,550 870,380 1040,600 1050,460 1200,560"/></g></svg>
+<div class="in" style="display:block">
+<div class="top">
+<a class="brand" href="#"><img src="images/icon.png" alt="">PenguinMesh</a>
+<nav>
+<a href="#download"><span class="en">Download</span><span class="ja">ダウンロード</span></a>
+<a href="#start"><span class="en">Getting started</span><span class="ja">使ってみる</span></a>
+<a href="https://github.com/ayatotakii/penguinmesh">GitHub</a>
+<button type="button" id="lang" aria-label="Switch language">日本語</button>
+</nav>
+</div>
+</div>
+<div class="in">
+<div>
+<h1><span class="en">Meshes for numerical simulation</span><span class="ja">数値解析のためのメッシュを作る</span></h1>
+<p class="lede"><span class="en">PenguinMesh turns a geometry file into a surface mesh and a volume mesh. It is free and open source, and runs on Windows, macOS and Linux.</span><span class="ja">PenguinMesh は、形状ファイルから表面メッシュと体積メッシュを作るソフトウェアです。無料のオープンソースソフトウェアで、Windows、macOS、Linux で動きます。</span></p>
+<div class="cta">
+<a class="btn" id="main-dl" href="#download"><span class="en" id="dl-en">Download</span><span class="ja" id="dl-ja">ダウンロード</span><small id="dl-file"></small></a>
+<a class="btn alt" href="app/"><span class="en">Try it in your browser</span><span class="ja">ブラウザーで試す</span><small><span class="en">No installation</span><span class="ja">インストール不要</span></small></a>
+<a class="more" href="#download"><span class="en">Other platforms and formats</span><span class="ja">ほかの OS・ファイル形式</span></a>
+</div>
+</div>
+<img class="shot" src="images/penguin-window.gif" width="880" height="586" alt="The PenguinMesh window: an STL file of a penguin is imported, and the surface mesh, the layers and the volume mesh are generated and cut open">
+</div>
+</header>
+
+<section class="band" id="download">
+<div class="in">
+<h2><span class="en">Download</span><span class="ja">ダウンロード</span></h2>
+<p><span class="en">These links always point to the latest release.</span><span class="ja">以下のリンクから、常に最新版をダウンロードできます。</span></p>
+<div class="dl">
+<div class="os" data-os="windows"><h3>Windows</h3><p class="sub">x86-64</p><ul>
+<li><a data-f="windows-x64.msi">.msi<span><span class="en">installer</span><span class="ja">インストーラー</span></span></a></li>
+<li><a data-f="windows-x64.zip">.zip<span><span class="en">no installation</span><span class="ja">インストール不要</span></span></a></li></ul></div>
+<div class="os" data-os="mac"><h3>macOS</h3><p class="sub">Apple silicon, Intel</p><ul>
+<li><a data-f="macos-arm64.dmg">.dmg<span>Apple silicon</span></a></li>
+<li><a data-f="macos-x64.dmg">.dmg<span>Intel</span></a></li>
+<li><a data-f="macos-arm64.tar.gz">.tar.gz<span>Apple silicon</span></a></li>
+<li><a data-f="macos-x64.tar.gz">.tar.gz<span>Intel</span></a></li></ul></div>
+<div class="os" data-os="linux"><h3>Linux</h3><p class="sub">x86-64</p><ul>
+<li><a data-f="linux-x64.deb">.deb<span>Debian, Ubuntu</span></a></li>
+<li><a data-f="linux-x64.rpm">.rpm<span>Fedora, openSUSE</span></a></li>
+<li><a data-f="linux-x64.AppImage">AppImage<span><span class="en">GUI only</span><span class="ja">GUI のみ</span></span></a></li>
+<li><a data-f="linux-x64.tar.gz">.tar.gz<span><span class="en">no installation</span><span class="ja">インストール不要</span></span></a></li></ul></div>
+</div>
+<p class="sub" style="margin-top:1.2em"><a href="https://github.com/ayatotakii/penguinmesh/releases"><span class="en">Earlier releases and checksums</span><span class="ja">過去のバージョンとチェックサム</span></a></p>
+</div>
+</section>
+
+<section class="band ice" id="start">
+<div class="in">
+<h2><span class="en">Getting started</span><span class="ja">使ってみる</span></h2>
+<p><span class="en">The browser version runs without installation. It opens with a small sample: a box with a cylinder on it.</span><span class="ja">ブラウザー版は、インストールせずに使えます。開くと、小さなサンプル(箱の上に円柱が載った形状)が表示されます。</span></p>
+<p><a class="sample" href="app/"><span class="en">Open the browser version</span><span class="ja">ブラウザー版を開く</span></a></p>
+<p class="sub"><span class="en">The browser version is for small meshes. For large meshes, and to work with an AI client, download the desktop version.</span><span class="ja">ブラウザー版は、小さなメッシュ向けです。大きなメッシュを作るときや、AI クライアントから使うときは、デスクトップ版をダウンロードしてください。</span></p>
+<div class="steps" style="margin-top:1.6em">
+<div class="step"><img src="images/step-geometry.png" width="1280" height="800" alt="The sample surface in the 3D view" loading="lazy"><div><h3><span class="en">Open a geometry</span><span class="ja">形状を開く</span></h3><p><span class="en">The <b>Geometry</b> step shows the sample. To use your own geometry, open an STL file from the File menu.</span><span class="ja"><b>Geometry</b> のステップに、サンプルの形状が表示されます。自分の形状を使うときは、File メニューから STL ファイルを開きます。</span></p></div></div>
+<div class="step"><img src="images/step-surface.png" width="1280" height="800" alt="The surface mesh of the sample" loading="lazy"><div><h3><span class="en">Generate the surface mesh</span><span class="ja">表面メッシュを作る</span></h3><p><span class="en">In the <b>Ridges</b> step, detect the ridges. Then go to <b>Surface</b>, set the edge length and click <b>Generate</b>.</span><span class="ja"><b>Ridges</b> のステップで稜線を検出します。次に <b>Surface</b> に進み、辺の長さを指定して <b>Generate</b> を押します。</span></p></div></div>
+<div class="step"><img src="images/step-volume.png" width="1280" height="800" alt="The volume mesh of the sample, cut open" loading="lazy"><div><h3><span class="en">Generate the volume mesh</span><span class="ja">体積メッシュを作る</span></h3><p><span class="en">Go to <b>Volume</b> and click <b>Generate</b>. Cut the mesh open with <b>Clip</b>, and export it to a file.</span><span class="ja"><b>Volume</b> に進み、<b>Generate</b> を押します。<b>Clip</b> で断面を確かめ、メッシュをファイルに書き出します。</span></p></div></div>
+</div>
+</div>
+</section>
+
+<section class="band">
+<div class="in">
+<h2><span class="en">What it generates</span><span class="ja">作れるもの</span></h2>
+<div class="feat">
+<div><h3><span class="en">Surface meshes</span><span class="ja">表面メッシュ</span></h3><p><span class="en">Triangles, structured quadrilateral grids, or quad-dominant meshes, chosen for each patch.</span><span class="ja">面ごとに、三角形メッシュ、四角形の構造格子、四角形主体のメッシュを選べます。</span></p></div>
+<div><h3><span class="en">Ridges preserved</span><span class="ja">稜線を保つ</span></h3><p><span class="en">Ridges are detected automatically or drawn by hand, then divided as you specify.</span><span class="ja">形状の特徴となる線を検出するか手で描いて稜線とし、指定したとおりに分割します。</span></p></div>
+<div><h3><span class="en">Layers</span><span class="ja">層メッシュ</span></h3><p><span class="en">Thin prisms and hexahedra on the surface, for flows near walls.</span><span class="ja">表面に沿って、薄いプリズムや六面体の層を作れます。壁面近くの流れを捉えるのに使います。</span></p></div>
+<div><h3><span class="en">Volume meshes</span><span class="ja">体積メッシュ</span></h3><p><span class="en">Tetrahedra fill the interior. Optionally, most of the interior is divided into hierarchical hexahedra (cubes).</span><span class="ja">内部を四面体で埋めます。内部の大部分を、階層型の六面体(立方体)で分割することもできます。</span></p></div>
+</div>
+</div>
+</section>
+
+<section class="band deep">
+<div class="in">
+<h2><span class="en">Three ways to use it</span><span class="ja">3 つの使い方</span></h2>
+<div class="feat">
+<div><h3><span class="en">In the GUI</span><span class="ja">GUI</span></h3><p><span class="en">See the shape in 3D and work step by step.</span><span class="ja">形状を 3D で見ながら、ステップを追って作業を進められます。</span></p><pre>pmesh-gui case.pmesh.json</pre></div>
+<div><h3><span class="en">From the command line</span><span class="ja">コマンドライン</span></h3><p><span class="en">Everything the GUI does, for scripts. Reports can be printed as JSON.</span><span class="ja">GUI でできることは、すべてコマンドでもできるので、スクリプトに組み込めます。結果の報告は JSON でも出力できます。</span></p><pre>pmesh surface box_cylinder.stl --size 0.1 -o surface.vtk
+pmesh volume surface.vtk --cubes -o volume.vtk</pre></div>
+<div><h3><span class="en">With an AI client</span><span class="ja">AI クライアントから</span></h3><p><span class="en">An AI client that supports MCP operates the window you have open. You can keep working in the same window at any time.</span><span class="ja">MCP に対応した AI クライアントが、開いているウィンドウを操作します。その間も、同じウィンドウを自分でそのまま操作できます。</span></p><pre>pmesh-gui --mcp case.pmesh.json</pre></div>
+</div>
+</div>
+</section>
+
+<footer class="band">
+<div class="in">
+<div>
+<a href="https://github.com/ayatotakii/penguinmesh#documentation"><span class="en">User guide</span><span class="ja">ユーザーガイド(英語)</span></a>
+<a href="https://github.com/ayatotakii/penguinmesh">GitHub</a>
+<a href="https://github.com/ayatotakii/penguinmesh/issues"><span class="en">Report a problem</span><span class="ja">不具合の報告</span></a>
+</div>
+<div><span class="en">Licensed under MIT or Apache-2.0. © The PenguinMesh Authors.</span><span class="ja">ライセンス: MIT または Apache-2.0 / © The PenguinMesh Authors</span></div>
+</div>
+</footer>
+
+<script>
+{
+  const base = "https://github.com/ayatotakii/penguinmesh/releases/latest/download/penguinmesh-";
+  for (const a of document.querySelectorAll("a[data-f]")) a.href = base + a.dataset.f;
+
+  // The language: what was chosen before, or that of the browser.
+  const root = document.documentElement, button = document.getElementById("lang");
+  const set = (lang) => { root.lang = lang; button.textContent = lang === "ja" ? "English" : "日本語"; };
+  let saved = null;
+  try { saved = localStorage.getItem("lang"); } catch {}
+  set(saved || (navigator.language.startsWith("ja") ? "ja" : "en"));
+  button.addEventListener("click", () => {
+    set(root.lang === "ja" ? "en" : "ja");
+    try { localStorage.setItem("lang", root.lang); } catch {}
+  });
+
+  // The main button gives the installer of the system of the visitor.
+  const ua = navigator.userAgent, phone = /Android|iPhone|iPad/.test(ua);
+  const os = phone ? null : /Windows/.test(ua) ? "windows" : /Mac/.test(ua) ? "mac" : /Linux/.test(ua) ? "linux" : null;
+  const pick = { windows: ["Windows", "windows-x64.msi"], mac: ["macOS", "macos-arm64.dmg"], linux: ["Linux", "linux-x64.AppImage"] }[os];
+  if (pick) {
+    document.getElementById("main-dl").href = base + pick[1];
+    document.getElementById("dl-en").textContent = "Download for " + pick[0];
+    document.getElementById("dl-ja").textContent = pick[0] + " 版をダウンロード";
+    document.getElementById("dl-file").textContent = "penguinmesh-" + pick[1];
+    for (const card of document.querySelectorAll(`.os[data-os=${os}]`)) card.classList.add("me");
+  }
+}
+</script>
+</body>
+</html>

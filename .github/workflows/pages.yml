@@ -1,0 +1,84 @@
+# Publishes the website (GitHub Pages) when a release is published: the
+# page of site/, and under app/ the browser version, built from the newest
+# release.
+#
+#   site/index.html, site/images/   the page, as it is in the commit that runs
+#   images/icon.png, images/penguin-window.gif
+#                                   taken from the window and from docs/
+#   app/                            crates/penguinmesh-web of the release
+#
+# The browser version is always that of a release, also when this is
+# started by hand after a change to the page: the page says nothing of
+# work that is not released.
+name: Pages
+
+on:
+  release:
+    types: [published]
+  # Started by hand from the Actions page, after a change to the page.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TRUNK: "0.22.3"
+
+# One publication at a time; one that has begun is finished.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: The newest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          path: release
+      - name: Install Rust and trunk
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          cargo install trunk --locked --version "$TRUNK"
+      - name: Build the browser version
+        working-directory: release/crates/penguinmesh-web
+        run: trunk build --release --locked --public-url ./ --dist "$GITHUB_WORKSPACE/public/app"
+      - name: Put the page together
+        run: |
+          cp -r site/. public/
+          cp crates/penguinmesh-gui/assets/icon.png docs/images/penguin-window.gif public/images/
+      - name: Check
+        run: |
+          ls public/index.html public/app/index.html public/app/*.wasm public/app/*.js
+          for image in $(grep -o 'images/[a-z-]*\.[a-z]*' public/index.html | sort -u); do
+            ls "public/$image"
+          done
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
