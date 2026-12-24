@@ -15,7 +15,9 @@ use penguinmesh_core::io::vtk::{CellData, VtkEncoding, write_vtk_lines};
 use penguinmesh_core::knife::{Beside, Cut};
 use penguinmesh_core::link::LinkSame;
 use penguinmesh_core::primitive::{SPHERE_SUBDIVISIONS, UV_SPHERE_RINGS, UV_SPHERE_SEGMENTS};
-use penguinmesh_core::project::{Assembly, CutPart, PartSurface, Project, Source, is_project_path};
+use penguinmesh_core::project::{
+    Assembly, CutPart, PartSurface, Project, SURFACE_NAME, Source, is_project_path,
+};
 use penguinmesh_core::quality::Summary;
 use penguinmesh_core::recipe::Recipe;
 use penguinmesh_core::region::{RegionShape, SizeRegion};
@@ -243,9 +245,10 @@ enum Command {
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Write the boundary of the mesh to this .obj file, with a group
-        /// for every part of it: the faces on a part of the project are
-        /// named by the part ("surface" for a surface file), those on the
-        /// faces of the outer box xmin, xmax, ymin, ymax, zmin and zmax.
+        /// for every part of it: the faces on a patch are named as the
+        /// patch is (`pmesh project patch-boundary`), or else by its part
+        /// ("surface" for a surface file), those on the faces of the
+        /// outer box xmin, xmax, ymin, ymax, zmin and zmax.
         /// A character of a name that is not a letter, a digit, "_", "-"
         /// or "." is written as "_". The faces go around counterclockwise
         /// as seen from outside the mesh.
@@ -1088,6 +1091,27 @@ enum ProjectAction {
         #[arg(long, conflicts_with_all = ["first_height", "layers"])]
         remove: bool,
     },
+    /// Name the boundary on patches: the faces of the boundary of the
+    /// volume mesh on them are written in a marker or group of this name
+    /// (`pmesh volume -o FILE.su2`, `--boundary FILE.obj`), rather than in
+    /// that of their part. Patches of the same name make one group. A name
+    /// is of letters, digits, "_", "-" and ".". Neither mesh depends on
+    /// the names.
+    PatchBoundary {
+        /// Project file to change.
+        project: PathBuf,
+        /// The patches: their numbers as `pmesh ridges` lists them, or
+        /// PART:TRIANGLE for the patch that holds a triangle of a part.
+        #[arg(value_delimiter = ',', required = true)]
+        patches: Vec<String>,
+        /// The name of the boundary on the patches.
+        #[arg(long, value_name = "NAME", required_unless_present = "remove")]
+        name: Option<String>,
+        /// Take the names of the patches away: their boundary is named by
+        /// their part again.
+        #[arg(long, conflicts_with = "name")]
+        remove: bool,
+    },
     /// Set a fan along ridges that fold outwards between two patches with
     /// layers of the volume mesh (`pmesh project patch-layers`): the
     /// layers on the two patches go straight out of them, and the space
@@ -1402,8 +1426,19 @@ fn run(cli: Cli) -> Result<()> {
                 .map_err(|e| input.describe(&graph, &e))?;
             let check = check_surface(mesh, &graph, &grid, &options, &result);
             if let Some(path) = &output {
-                penguinmesh_core::io::write_surface_mesh(path, &result, encoding(ascii))
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                // An .obj file has its faces in groups, named as the
+                // boundary is on their patches.
+                let names: Vec<String> = match &input.parts {
+                    Some(parts) => parts.boundary_names(&graph),
+                    None => Vec::new(),
+                };
+                penguinmesh_core::io::write_surface_mesh_named(
+                    path,
+                    &result,
+                    &names,
+                    encoding(ascii),
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);
@@ -1435,7 +1470,7 @@ fn run(cli: Cli) -> Result<()> {
                 layers,
                 fans,
                 name,
-                part_names,
+                boundary_names,
             } = read_surface_mesh(&file)?;
             // What is not given comes from the project, if there is one.
             let saved = if is_project_path(&file) {
@@ -1500,7 +1535,7 @@ fn run(cli: Cli) -> Result<()> {
                 penguinmesh_core::io::boundary::boundary_groups(
                     &mesh,
                     &surface,
-                    &|patch| match part_names.get(patch as usize) {
+                    &|patch| match boundary_names.get(patch as usize) {
                         Some(name) => name.clone(),
                         None => SURFACE_NAME.to_string(),
                     },
@@ -1721,14 +1756,10 @@ struct Meshed {
     layers: Vec<Option<LayerSetting>>,
     fans: Vec<Option<u32>>,
     name: PatchName,
-    /// For every patch, the name of the part it lies on: what the faces
-    /// of the boundary of the volume mesh on it are named by.
-    part_names: Vec<String>,
+    /// For every patch, what the faces of the boundary of the volume
+    /// mesh on it are named by: the name set for it, or that of its part.
+    boundary_names: Vec<String>,
 }
-
-/// What the boundary of a volume mesh is named on a surface that has no
-/// parts.
-const SURFACE_NAME: &str = "surface";
 
 fn read_surface_mesh(file: &Path) -> Result<Meshed> {
     if is_project_path(file) {
@@ -1750,16 +1781,10 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
             .as_ref()
             .map_or(Vec::new(), |parts| parts.patch_layers(&graph));
         let fans = penguinmesh_core::volume::ridge_fans(&surface, &input.ridges);
-        let part_names: Vec<String> = (0..graph.patches.len())
-            .map(|patch| {
-                (input.parts.as_ref())
-                    .and_then(|parts| {
-                        let (part, _) = parts.patch_key(&graph, patch)?;
-                        parts.names.get(part).cloned()
-                    })
-                    .unwrap_or_else(|| SURFACE_NAME.to_string())
-            })
-            .collect();
+        let boundary_names: Vec<String> = match &input.parts {
+            Some(parts) => parts.boundary_names(&graph),
+            None => vec![SURFACE_NAME.to_string(); graph.patches.len()],
+        };
         let name: PatchName = Box::new(move |patch| match &input.parts {
             Some(parts) => parts.patch_name(&graph, patch as usize),
             None => format!("patch {patch}"),
@@ -1769,7 +1794,7 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
             layers,
             fans,
             name,
-            part_names,
+            boundary_names,
         });
     }
     let (mesh, quads) = penguinmesh_core::io::read_surface_with_quads(file)
@@ -1787,7 +1812,7 @@ fn read_surface_mesh(file: &Path) -> Result<Meshed> {
         layers: Vec::new(),
         fans: Vec::new(),
         name: Box::new(|patch| format!("patch {patch}")),
-        part_names: Vec::new(),
+        boundary_names: Vec::new(),
     })
 }
 
@@ -3572,6 +3597,29 @@ fn edit_project(action: ProjectAction) -> Result<()> {
                         s.growth
                     ),
                     None => format!("patch {at} ({name}:{triangle}): no layers"),
+                });
+            }
+            (path, project, done.join("\n"))
+        }
+        ProjectAction::PatchBoundary {
+            project: path,
+            patches: keys,
+            name,
+            remove,
+        } => {
+            let (mut project, assembly) = open_project(&path)?;
+            let graph = assembly.graph(&assembly.ridges);
+            let name = name.filter(|_| !remove);
+            let mut done = Vec::new();
+            for at in find_patches(&keys, &project, &assembly, &graph)? {
+                project.set_patch_boundary(&assembly, &graph, at, name.as_deref())?;
+                let (part, triangle) = assembly
+                    .patch_key(&graph, at)
+                    .expect("a patch found has a key");
+                let of = &project.parts[part].name;
+                done.push(match &name {
+                    Some(name) => format!("patch {at} ({of}:{triangle}): boundary '{name}'"),
+                    None => format!("patch {at} ({of}:{triangle}): boundary named by its part"),
                 });
             }
             (path, project, done.join("\n"))

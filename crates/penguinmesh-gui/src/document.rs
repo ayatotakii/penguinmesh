@@ -10,8 +10,8 @@ use penguinmesh_core::TriMesh;
 use penguinmesh_core::bvh::Bvh;
 use penguinmesh_core::cap::{Border, borders};
 use penguinmesh_core::io::vtk::VtkEncoding;
+use penguinmesh_core::io::write_surface;
 use penguinmesh_core::io::write_volume;
-use penguinmesh_core::io::{write_surface, write_surface_mesh};
 use penguinmesh_core::knife::{Beside, Cut};
 use penguinmesh_core::link::{LinkSame, RidgeLink};
 use penguinmesh_core::project::{
@@ -247,12 +247,18 @@ struct ClosedBorders {
     turned: Vec<String>,
 }
 
-/// Whether two states differ in nothing but the size regions and the
-/// outer box.
+/// Whether two states differ in nothing but the size regions, the outer
+/// box and the names of the boundary on patches: what nothing that is
+/// drawn or made from the parts depends on.
 fn same_but_regions(a: &State, b: &State) -> bool {
     let mut with_them = a.clone();
     with_them.project.size_regions = b.project.size_regions.clone();
     with_them.project.volume_outer_box = b.project.volume_outer_box;
+    if with_them.project.parts.len() == b.project.parts.len() {
+        for (part, theirs) in with_them.project.parts.iter_mut().zip(&b.project.parts) {
+            part.patch_boundaries = theirs.patch_boundaries.clone();
+        }
+    }
     with_them == *b
 }
 
@@ -1002,8 +1008,22 @@ impl Document {
         self.redo.clear();
         if !only_regions {
             self.rebuild_after(same_surface);
+        } else {
+            self.keep_boundary_names();
         }
         true
+    }
+
+    /// Take the names of the boundary on patches from the project, where
+    /// nothing else of the parts changed.
+    fn keep_boundary_names(&mut self) {
+        self.assembly.patch_boundary_settings = (self.state.project.parts.iter())
+            .map(|part| part.patch_boundaries.clone())
+            .collect();
+        let names = self.assembly.patch_boundaries(&self.graph);
+        for info in &mut self.info.patches {
+            info.boundary = names.get(info.id).cloned().flatten();
+        }
     }
 
     /// As [`Document::rebuild`]; a change that leaves the surface mesh
@@ -2062,17 +2082,14 @@ impl Document {
         // The volume mesh is that of the surface mesh, as it is not out of
         // date.
         let generated = (self.generated.as_ref()).ok_or("there is no surface mesh yet")?;
-        let parts = &self.project().parts;
+        let names = self.boundary_names();
         let outer = self.outer_box().filter(|_| self.volume_cubes);
         let groups = penguinmesh_core::io::boundary::boundary_groups(
             &volume.mesh,
             &generated.surface,
-            &|patch| match self
-                .part_of_patch(patch as usize)
-                .and_then(|i| parts.get(i))
-            {
-                Some(part) => part.name.clone(),
-                None => "surface".to_string(),
+            &|patch| match names.get(patch as usize) {
+                Some(name) => name.clone(),
+                None => penguinmesh_core::project::SURFACE_NAME.to_string(),
             },
             outer.as_ref(),
         );
@@ -2096,8 +2113,13 @@ impl Document {
         if self.surface_is_stale() {
             return Err("the surface mesh is out of date: generate it again first".into());
         }
-        write_surface_mesh(path, &generated.surface, encoding)
-            .map_err(|e| format!("{}: {e}", path.display()))
+        penguinmesh_core::io::write_surface_mesh_named(
+            path,
+            &generated.surface,
+            &self.boundary_names(),
+            encoding,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Write the surface of a part as it is placed (ADR 0012): .vtk with
@@ -2286,6 +2308,17 @@ impl Document {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 self.set_patch_layers(&patches, *layers)?;
+            }
+            PatchBoundary(patches, name) => {
+                let patches = patches
+                    .iter()
+                    .map(|&(part, triangle)| {
+                        self.assembly
+                            .patch_of_key(&self.graph, self.has_part(part)?, triangle)
+                            .ok_or_else(|| format!("part {part} has no triangle {triangle}"))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.set_patch_boundary(&patches, name.as_deref())?;
             }
             RemoveConnectedFaces(triangles) => {
                 self.remove_connected_faces(triangles)?;
@@ -2497,6 +2530,12 @@ impl Document {
             }
             PatchLayers(keys, None) => {
                 format!("Remove the volume layers on {}", patches(keys))
+            }
+            PatchBoundary(keys, Some(name)) => {
+                format!("Name the boundary on {} '{name}'", patches(keys))
+            }
+            PatchBoundary(keys, None) => {
+                format!("Take the name of the boundary off {}", patches(keys))
             }
             RemoveConnectedFaces(_) => "Remove faces".into(),
             Cut { axis, at, .. } => {
@@ -3072,6 +3111,8 @@ impl Document {
             self.dragging = None;
             if !only_regions {
                 self.rebuild_after(same_surface);
+            } else {
+                self.keep_boundary_names();
             }
         }
     }
@@ -3089,6 +3130,8 @@ impl Document {
             self.dragging = None;
             if !only_regions {
                 self.rebuild_after(same_surface);
+            } else {
+                self.keep_boundary_names();
             }
         }
     }
@@ -3739,6 +3782,50 @@ impl Document {
                 .map_err(|e| e.to_string())?;
         }
         self.change(Some(Setting::PatchLayers), |state| state.project = project);
+        Ok(())
+    }
+
+    /// The name of the boundary on a patch, where one is set: without
+    /// one it is named by its part.
+    pub fn patch_boundary(&self, patch: usize) -> Option<&str> {
+        self.info.patches.get(patch)?.boundary.as_deref()
+    }
+
+    /// What the boundary is named on every patch: the name set for it, or
+    /// that of its part.
+    pub fn boundary_names(&self) -> Vec<String> {
+        self.assembly.boundary_names(&self.graph)
+    }
+
+    /// Name the boundary on patches, or take their names away. Neither
+    /// mesh depends on the names: they stay as they are. This can be
+    /// undone.
+    pub fn set_patch_boundary(
+        &mut self,
+        patches: &[usize],
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(name) = name {
+            penguinmesh_core::project::check_boundary_name(name).map_err(|e| e.to_string())?;
+        }
+        let keys = patches
+            .iter()
+            .map(|&patch| {
+                self.assembly
+                    .patch_key(&self.graph, patch)
+                    .ok_or_else(|| format!("there is no patch {patch}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let action = Action::PatchBoundary(keys, name.map(str::to_string));
+        self.doing = Some(self.step_name(&action));
+        self.journal.action(&action);
+        let mut project = self.state.project.clone();
+        for &patch in patches {
+            project
+                .set_patch_boundary(&self.assembly, &self.graph, patch, name)
+                .map_err(|e| e.to_string())?;
+        }
+        self.change(None, |state| state.project = project);
         Ok(())
     }
 
@@ -6186,6 +6273,43 @@ mod tests {
             doc.export_volume(&folder.join("volume.ply"), VtkEncoding::Binary)
                 .is_err()
         );
+        // A patch is named: its faces go under that name, in the volume
+        // mesh and in the .obj file of the surface mesh, and the meshes
+        // stay as they are. Undo takes the name away.
+        let on_patch = |doc: &Document, patch: u32| {
+            let surface = &doc.generated.as_ref().unwrap().surface;
+            let all = surface.faces();
+            let patches = surface.face_patches(&all);
+            patches.iter().filter(|&&p| p == patch).count()
+        };
+        let inlet = on_patch(&doc, 0);
+        assert!(inlet > 0 && inlet < faces);
+        doc.set_patch_boundary(&[0], Some("inlet")).unwrap();
+        assert_eq!(doc.patch_boundary(0), Some("inlet"));
+        assert_eq!(doc.patch_boundary(1), None);
+        assert!(!doc.surface_is_stale() && !doc.volume_is_stale());
+        assert!(doc.set_patch_boundary(&[1], Some("in let")).is_err());
+        doc.export_volume(&su2, VtkEncoding::Binary).unwrap();
+        let text = std::fs::read_to_string(&su2).unwrap();
+        assert!(text.contains("NMARK= 2\n"));
+        assert!(text.contains(&format!("MARKER_TAG= inlet\nMARKER_ELEMS= {inlet}\n")));
+        assert!(text.contains(&format!(
+            "MARKER_TAG= {name}\nMARKER_ELEMS= {}\n",
+            faces - inlet
+        )));
+        let surface = folder.join("surface.obj");
+        doc.export_surface(&surface, VtkEncoding::Binary).unwrap();
+        let text = std::fs::read_to_string(&surface).unwrap();
+        assert_eq!(text.matches("\ng ").count(), 2);
+        assert!(text.contains("\ng inlet\n") && text.contains(&format!("\ng {name}\n")));
+        assert_eq!(text.matches("\nf ").count(), faces);
+        let line = Action::PatchBoundary(vec![(0, 0)], Some("inlet".into())).to_string();
+        assert_eq!(line, "patch-boundary 0:0 inlet");
+        doc.undo();
+        assert_eq!(doc.patch_boundary(0), None);
+        assert!(!doc.volume_is_stale());
+        doc.redo();
+        assert_eq!(doc.patch_boundary(0), Some("inlet"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

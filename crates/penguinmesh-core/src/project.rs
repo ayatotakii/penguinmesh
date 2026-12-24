@@ -167,6 +167,10 @@ pub struct Part {
     /// kept as the ways of meshing are. Sorted by triangle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch_layers: Vec<PatchLayers>,
+    /// The names of the boundary on patches, where it is not named by
+    /// the part, kept as the ways of meshing are. Sorted by triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_boundaries: Vec<PatchBoundary>,
     /// The patches whose points go onto the curved surface, or not, other
     /// than `curved` says for the part. Sorted by triangle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -210,6 +214,33 @@ pub struct PatchLayers {
     pub triangle: u32,
     #[serde(flatten)]
     pub layers: LayerSetting,
+}
+
+/// The name of the boundary on a patch: the faces of the boundary of a
+/// volume mesh on the patch are written in a group of this name, rather
+/// than in that of the part (see [`crate::io::boundary`]). Patches of the
+/// same name are one group. Kept by a triangle of the part's own surface,
+/// as [`PatchSetting`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchBoundary {
+    /// A triangle of the part's surface, numbered as in its file.
+    pub triangle: u32,
+    pub name: String,
+}
+
+/// What the boundary is named on a surface that has no parts.
+pub const SURFACE_NAME: &str = "surface";
+
+/// Whether a boundary can have this name: letters, digits, `_`, `-` and
+/// `.` only, and at least one, so that the formats take it as it is.
+pub fn check_boundary_name(name: &str) -> Result<(), Error> {
+    if !name.is_empty() && crate::io::boundary::group_name(name) == name {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "'{name}' cannot name a boundary: a name is of letters, digits, '_', '-' and '.'"
+        )))
+    }
 }
 
 /// How the faces of a patch are made. Patches are found anew from the
@@ -420,6 +451,8 @@ pub struct Assembly {
     pub patch_settings: Vec<Vec<PatchSetting>>,
     /// For every part, the layers of the volume mesh on its patches.
     pub patch_layer_settings: Vec<Vec<PatchLayers>>,
+    /// For every part, the names of the boundary on its patches.
+    pub patch_boundary_settings: Vec<Vec<PatchBoundary>>,
     /// For every part, how the layers end at corners of its patches,
     /// where it is set.
     pub corner_end_settings: Vec<Vec<CornerEnd>>,
@@ -661,6 +694,38 @@ impl Assembly {
         layers
     }
 
+    /// The name of the boundary on every patch of `graph`, where one is
+    /// set. When the triangles of several settings fall in one patch, the
+    /// setting of the first triangle counts.
+    pub fn patch_boundaries(&self, graph: &RidgeGraph) -> Vec<Option<String>> {
+        let mut names: Vec<Option<String>> = vec![None; graph.patches.len()];
+        for (part, settings) in self.patch_boundary_settings.iter().enumerate() {
+            for setting in settings {
+                let t = self.triangles[part].start + setting.triangle as usize;
+                if let Some(&patch) = graph.triangle_patch.get(t)
+                    && self.triangles[part].contains(&t)
+                {
+                    names[patch as usize].get_or_insert_with(|| setting.name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// What the boundary is named on every patch of `graph`: the name set
+    /// for the patch, or else that of its part.
+    pub fn boundary_names(&self, graph: &RidgeGraph) -> Vec<String> {
+        (self.patch_boundaries(graph).into_iter().enumerate())
+            .map(|(patch, name)| {
+                name.or_else(|| {
+                    let (part, _) = self.patch_key(graph, patch)?;
+                    self.names.get(part).cloned()
+                })
+                .unwrap_or_else(|| SURFACE_NAME.to_string())
+            })
+            .collect()
+    }
+
     /// How the layers along ridges end at corners of the patches of
     /// `graph`, where it is set (layers 5.1, input 7): by the corner, a
     /// point of `mesh`, and the patch, whether they end along the ridge
@@ -715,9 +780,11 @@ impl Assembly {
         let methods = self.patch_methods(graph);
         let layers = self.patch_layers(graph);
         let curved = self.patch_curved(graph);
+        let boundaries = self.patch_boundaries(graph);
         for info in &mut report.patches {
             info.method = methods[info.id];
             info.layers = layers[info.id];
+            info.boundary = boundaries[info.id].clone();
             info.curved = Some(curved[info.id]);
             if let Some((part, triangle)) = self.patch_key(graph, info.id) {
                 info.part = Some(part);
@@ -866,6 +933,7 @@ impl Project {
             patch_curved: Vec::new(),
             corner_ends: Vec::new(),
             patch_layers: Vec::new(),
+            patch_boundaries: Vec::new(),
         });
         let part = self.parts.len() - 1;
         self.set_ridges(part, mesh, ridges)?;
@@ -1017,6 +1085,7 @@ impl Project {
         entry.ridges = RidgeSet::default();
         entry.patch_methods.clear();
         entry.patch_layers.clear();
+        entry.patch_boundaries.clear();
         entry.patch_curved.clear();
         entry.corner_ends.clear();
         Ok(surface)
@@ -1086,6 +1155,41 @@ impl Project {
         if let Some(layers) = layers {
             let at = settings.partition_point(|s| s.triangle < triangle);
             settings.insert(at, PatchLayers { triangle, layers });
+        }
+        Ok(())
+    }
+
+    /// Name the boundary on a patch, or take its name away, which leaves
+    /// it named by its part. `assembly` and `graph` are the assembled
+    /// surface of this project and its ridge graph. The settings of the
+    /// triangles in the patch are replaced by one of its first triangle.
+    pub fn set_patch_boundary(
+        &mut self,
+        assembly: &Assembly,
+        graph: &RidgeGraph,
+        patch: usize,
+        name: Option<&str>,
+    ) -> Result<(), Error> {
+        if let Some(name) = name {
+            check_boundary_name(name)?;
+        }
+        let (part, triangle) = assembly
+            .patch_key(graph, patch)
+            .ok_or_else(|| Error::InvalidInput(format!("there is no patch {patch}")))?;
+        let start = assembly.triangles[part].start;
+        let settings = &mut self.parts[part].patch_boundaries;
+        settings.retain(|s| {
+            graph.triangle_patch.get(start + s.triangle as usize) != Some(&(patch as u32))
+        });
+        if let Some(name) = name {
+            let at = settings.partition_point(|s| s.triangle < triangle);
+            settings.insert(
+                at,
+                PatchBoundary {
+                    triangle,
+                    name: name.to_string(),
+                },
+            );
         }
         Ok(())
     }
@@ -1292,6 +1396,15 @@ impl Project {
                 None => false,
             }
         });
+        entry.patch_boundaries.retain_mut(|setting| {
+            match triangle.get(setting.triangle as usize).copied().flatten() {
+                Some(t) => {
+                    setting.triangle = t;
+                    true
+                }
+                None => false,
+            }
+        });
         entry.patch_curved.retain_mut(|setting| {
             match triangle.get(setting.triangle as usize).copied().flatten() {
                 Some(t) => {
@@ -1422,6 +1535,9 @@ impl Project {
             .retain_mut(|setting| follow(&mut setting.triangle));
         entry
             .patch_layers
+            .retain_mut(|setting| follow(&mut setting.triangle));
+        entry
+            .patch_boundaries
             .retain_mut(|setting| follow(&mut setting.triangle));
         entry
             .patch_curved
@@ -1711,13 +1827,14 @@ impl Project {
         crate::geom::write(&crate::geom::path_of(project), &stored, mesh)
     }
 
-    /// This project without the layers of the volume mesh: those on its
-    /// patches and the fans along its ridges, which the surface mesh does
-    /// not depend on.
+    /// This project without the layers of the volume mesh, those on its
+    /// patches and the fans along its ridges, and without the names of
+    /// the boundary: what the surface mesh does not depend on.
     pub fn without_volume_layers(&self) -> Project {
         let mut project = self.clone();
         for part in &mut project.parts {
             part.patch_layers.clear();
+            part.patch_boundaries.clear();
             for ridge in 0..part.ridges.len() {
                 part.ridges.set_fan(ridge, None);
             }
@@ -1946,6 +2063,11 @@ impl Project {
                 .parts
                 .iter()
                 .map(|part| part.patch_layers.clone())
+                .collect(),
+            patch_boundary_settings: self
+                .parts
+                .iter()
+                .map(|part| part.patch_boundaries.clone())
                 .collect(),
             corner_end_settings: self
                 .parts
@@ -3042,6 +3164,82 @@ mod tests {
                 .set_patch_method(&assembly, &graph, 7, PatchMethod::Triangles)
                 .is_err()
         );
+    }
+
+    // The boundary on a patch is named by its part, or by the name set
+    // for the patch, which is kept by a triangle of its part and in the
+    // file. Patches of one name are told the same name.
+    #[test]
+    fn the_boundary_on_a_patch_is_named_by_its_part_or_by_itself() {
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        let parts: Vec<String> = project.parts.iter().map(|part| part.name.clone()).collect();
+        let names = assembly.boundary_names(&graph);
+        assert!(names[..6].iter().all(|name| *name == parts[0]));
+        assert!(names[6..].iter().all(|name| *name == parts[1]));
+        for patch in [6, 8] {
+            project
+                .set_patch_boundary(&assembly, &graph, patch, Some("inlet"))
+                .unwrap();
+        }
+        project
+            .set_patch_boundary(&assembly, &graph, 7, Some("outlet-1.a"))
+            .unwrap();
+        assert_eq!(project.parts[1].patch_boundaries.len(), 3);
+        assert!(project.parts[0].patch_boundaries.is_empty());
+        let text = project.to_json();
+        assert!(text.contains("\"name\": \"inlet\""), "{text}");
+        let read = Project::from_json(&text).unwrap();
+        assert_eq!(read, project);
+        let assembly = read.assemble(&surfaces);
+        let names = assembly.boundary_names(&graph);
+        assert_eq!(
+            names[6..],
+            [
+                "inlet",
+                "outlet-1.a",
+                "inlet",
+                &parts[1],
+                &parts[1],
+                &parts[1]
+            ]
+        );
+        assert!(names[..6].iter().all(|name| *name == parts[0]));
+        assert_eq!(
+            assembly.patch_boundaries(&graph)[5..8],
+            [
+                None,
+                Some("inlet".to_string()),
+                Some("outlet-1.a".to_string())
+            ]
+        );
+        // The surface mesh does not depend on the names.
+        assert_eq!(read.surface_recipe(), two_boxes().0.surface_recipe());
+        // A name that a file would not take as it is, is refused.
+        for bad in ["", "in let", "壁", "a/b"] {
+            assert!(
+                project
+                    .set_patch_boundary(&assembly, &graph, 9, Some(bad))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // The ridges change: without them the second box is one patch,
+        // named by the first of the names of its triangles.
+        let mut ridges = assembly.ridges.clone();
+        let theirs: Vec<usize> = (12..24).collect();
+        ridges.remove(&assembly.mesh, &theirs, 0.0, &assembly.bounds);
+        let merged = ridges.graph(&assembly.mesh);
+        assert_eq!(merged.patches.len(), 7);
+        assert!(assembly.patch_boundaries(&merged)[6].is_some());
+        // Taken away: no setting is left.
+        for patch in [6, 7, 8] {
+            project
+                .set_patch_boundary(&assembly, &graph, patch, None)
+                .unwrap();
+        }
+        assert!(!project.to_json().contains("patch_boundaries"));
     }
 
     #[test]

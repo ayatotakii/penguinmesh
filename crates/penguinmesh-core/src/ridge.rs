@@ -1589,6 +1589,10 @@ pub struct PatchInfo {
     pub part: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_triangle: Option<u32>,
+    /// For the surface of a project: the name of the boundary on the
+    /// patch, where one is set; without one it is named by its part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
 }
 
 impl RidgeReport {
@@ -1667,6 +1671,7 @@ pub fn describe_ridges(mesh: &TriMesh, graph: &RidgeGraph) -> RidgeReport {
         grid_obstacle: None,
         part: None,
         part_triangle: None,
+        boundary: None,
     });
     RidgeReport {
         corners: corners.collect(),

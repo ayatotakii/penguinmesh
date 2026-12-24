@@ -372,6 +372,9 @@ pub struct App {
     /// The volume layers that the next patch gets, once they
     /// were edited with no patch having any.
     patch_layer_setting: Option<LayerSetting>,
+    /// The name of the boundary being typed in the Volume step, with the
+    /// patches it is typed for.
+    boundary_name: Option<(Vec<usize>, String)>,
     /// Whether the places where fewer layers were made than set are marked
     /// on the surface mesh.
     show_fewer: bool,
@@ -482,6 +485,7 @@ impl App {
             uniform_scale: true,
             layer_setting: None,
             patch_layer_setting: None,
+            boundary_name: None,
             show_fewer: false,
             name_input: None,
             box_start: None,
@@ -1970,6 +1974,12 @@ impl App {
                                         if document.patch_curved(patch) {
                                             crate::icons::curved(ui).on_hover_text(
                                                 "Fit to a smooth surface (set in the Surface step).",
+                                            );
+                                        }
+                                        if let Some(name) = document.patch_boundary(patch) {
+                                            ui.weak(name).on_hover_text(
+                                                "The name of the boundary on this patch (set in the \
+                                                 Volume step).",
                                             );
                                         }
                                         if method != before {
@@ -3695,6 +3705,72 @@ impl App {
                 Some(Ok(message)) => self.message = message,
                 Some(Err(e)) => self.message = self.messages.fail("Could not set the layers", e),
                 None => {}
+            }
+            ui.separator();
+            ui.strong("Boundary").on_hover_text(
+                "What the boundary is named in the files that name it: the markers of a \
+                 volume mesh for SU2 (.su2), and the groups of an .obj file of its boundary \
+                 or of the surface mesh. The faces on a patch are named as the patch, or \
+                 else as its part; those on the faces of an outer box xmin, xmax, ymin, \
+                 ymax, zmin and zmax. Neither mesh depends on the names.",
+            );
+            if patches.is_empty() {
+                self.boundary_name = None;
+                ui.weak("No patch selected");
+            } else {
+                // What the selected patches are named now: one name, if
+                // they have the same.
+                let named: Vec<Option<&str>> = patches
+                    .iter()
+                    .map(|&p| document.patch_boundary(p))
+                    .collect();
+                let now = match named.first() {
+                    Some(&first) if named.iter().all(|&name| name == first) => {
+                        first.unwrap_or("").to_string()
+                    }
+                    _ => String::new(),
+                };
+                let of_part = match patches.first().and_then(|&p| document.patch_part(p)) {
+                    Some(part) => format!("as the part: {part}"),
+                    None => "as the part".to_string(),
+                };
+                if self
+                    .boundary_name
+                    .as_ref()
+                    .is_none_or(|(of, _)| *of != patches)
+                {
+                    self.boundary_name = Some((patches.clone(), now.clone()));
+                }
+                let mut entered: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    let (_, typed) = self.boundary_name.as_mut().expect("set above");
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(typed)
+                                .desired_width(160.0)
+                                .hint_text(of_part),
+                        )
+                        .on_hover_text(
+                            "The name of the boundary on the selected patches: letters, \
+                             digits, _, - and . only. Patches of the same name make one \
+                             boundary. Empty, they are named as their part.",
+                        );
+                    if field.lost_focus() && typed.trim() != now {
+                        entered = Some(typed.trim().to_string());
+                    }
+                });
+                if let Some(name) = entered {
+                    let name = (!name.is_empty()).then_some(name);
+                    self.message = match document.set_patch_boundary(&patches, name.as_deref()) {
+                        Ok(()) => match &name {
+                            Some(name) => format!("Named the boundary '{name}'"),
+                            None => "The boundary is named as the part".to_string(),
+                        },
+                        Err(e) => self.messages.fail("Could not name the boundary", e),
+                    };
+                    self.boundary_name = None;
+                }
             }
             ui.separator();
             ui.strong("Fill")

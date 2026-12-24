@@ -40,6 +40,15 @@ pmesh volume case.pmesh.json --cubes -o volume.su2 --boundary boundary.obj
 
 A marker or group is made for every part of the project, named as the part (`surface` for a surface file), and for every face of an outer box: `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax`. A character of a name that is not a letter, a digit, `_`, `-` or `.` is written as `_`. The faces go around counterclockwise as seen from outside the mesh. Which marker is a wall, a far field or a plane of symmetry is said in the configuration of the solver. `pmesh improve` and `pmesh layers` write `.vtk` only.
 
+Where one part has several boundaries, such as a wall, an inlet and an outlet, patches are given names of their own:
+
+```
+pmesh project patch-boundary case.pmesh.json 14,15 --name inlet
+pmesh project patch-boundary case.pmesh.json 14 --remove
+```
+
+The faces on a named patch go under its name, and patches of the same name, of one part or of several, make one marker or group; a patch without a name is named as its part. A name is of letters, digits, `_`, `-` and `.`. Neither mesh depends on the names. An `.obj` file of the surface mesh (`pmesh surface -o`) has the same groups. A name is kept as the ways of meshing a patch are, by one triangle of the patch: where a new ridge splits a named patch, the piece with that triangle keeps the name, and the other is named as the part until it is named too. In the window, *Boundary* in the Volume step has the name of the selected patches, and the outliner shows it beside each named patch.
+
 Parts of the work run on every processor; `--threads` sets how many to use. The mesh is the same whatever the number.
 
 The last step improves the quality: it goes over the tetrahedra with a dihedral angle below 30 degrees, or above 150, the worst first, and mends them by moving, removing, swapping, collapsing and splitting, round after round, up to 30 rounds. `--improve-angle` sets the angle and `--improve-rounds` the rounds; a project keeps them (`pmesh project set --volume-improve-angle --volume-improve-rounds`). A lower angle is faster: the tetrahedra better than it are left as they are. More rounds take longer and can make the worst better. In the window, they are *Dihedral angle below* and *Rounds* under *Improvement* in the Volume step. A mesh that is not good enough can be improved again without making it anew:

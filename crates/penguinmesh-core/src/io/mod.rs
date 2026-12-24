@@ -87,6 +87,21 @@ pub fn write_surface_mesh(
     surface: &SurfaceMesh,
     encoding: VtkEncoding,
 ) -> Result<(), Error> {
+    write_surface_mesh_named(path, surface, &[], encoding)
+}
+
+/// As [`write_surface_mesh`]; an .obj file has its faces in groups (`g`),
+/// one for every name in `names`, which has for every patch what the
+/// boundary is named on it (see [`boundary::group_name`] for how a name
+/// is written). The groups are in the order of the least patch of each,
+/// and the faces of a group in their order in the mesh. Without names the
+/// file has no groups.
+pub fn write_surface_mesh_named(
+    path: impl AsRef<Path>,
+    surface: &SurfaceMesh,
+    names: &[String],
+    encoding: VtkEncoding,
+) -> Result<(), Error> {
     let path = path.as_ref();
     let extension = output_extension(path)?;
     if surface.quads.corners.is_empty() && extension != "obj" {
@@ -155,7 +170,38 @@ pub fn write_surface_mesh(
             ];
             vtk::write_vtk_faces(&mut w, &mesh.points, &lists, &cell_data, encoding)?;
         }
-        "obj" => obj::write_obj_faces(&mut w, &mesh.points, &lists)?,
+        "obj" if names.is_empty() => obj::write_obj_faces(&mut w, &mesh.points, &lists)?,
+        "obj" => {
+            // The faces by the names of their patches.
+            let patches = surface.face_patches(&faces);
+            let mut groups: Vec<boundary::BoundaryGroup> = Vec::new();
+            let mut of_patch: std::collections::BTreeMap<u32, usize> =
+                std::collections::BTreeMap::new();
+            let mut sorted: Vec<u32> = patches.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            for patch in sorted {
+                let name = boundary::group_name(match names.get(patch as usize) {
+                    Some(name) => name,
+                    None => crate::project::SURFACE_NAME,
+                });
+                let at = match groups.iter().position(|group| group.name == name) {
+                    Some(at) => at,
+                    None => {
+                        groups.push(boundary::BoundaryGroup {
+                            name,
+                            faces: Vec::new(),
+                        });
+                        groups.len() - 1
+                    }
+                };
+                of_patch.insert(patch, at);
+            }
+            for (face, patch) in lists.iter().zip(&patches) {
+                groups[of_patch[patch]].faces.push(face.to_vec());
+            }
+            boundary::write_boundary_obj(&mut w, &mesh.points, &groups)?;
+        }
         _ => stl::write_stl_binary(&mut w, mesh)?,
     }
     w.flush()?;

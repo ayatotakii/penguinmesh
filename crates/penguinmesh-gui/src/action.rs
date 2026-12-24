@@ -87,6 +87,9 @@ pub enum Action {
     /// The volume layers on patches, each by a part and a
     /// triangle of it, or none.
     PatchLayers(Vec<(usize, u32)>, Option<LayerSetting>),
+    /// The name of the boundary on patches, each by a part and a triangle
+    /// of it, or none: they are named by their part then.
+    PatchBoundary(Vec<(usize, u32)>, Option<String>),
     /// Remove from parts the connected faces that hold these triangles,
     /// each a part and a triangle of its own surface.
     RemoveConnectedFaces(Vec<(usize, u32)>),
@@ -381,6 +384,12 @@ impl fmt::Display for Action {
                     None => write!(f, " none"),
                 }
             }
+            PatchBoundary(patches, name) => write!(
+                f,
+                "patch-boundary {} {}",
+                part_triangles(patches),
+                name.as_deref().unwrap_or("none")
+            ),
             RemoveConnectedFaces(triangles) => {
                 write!(f, "remove-connected-faces {}", part_triangles(triangles))
             }
@@ -936,6 +945,16 @@ pub fn told() -> Vec<Told> {
             "patch-layers 0:0,0:77 0.0001 1.2 5",
         ),
         told(
+            "patch-boundary",
+            "PATCHES NAME | PATCHES none",
+            "Name the boundary on patches: the faces of the boundary of the volume mesh on \
+             them are written in a marker (.su2) or group (.obj) of this name, rather than in \
+             that of their part. Patches of the same name make one. A name is of letters, \
+             digits, `_`, `-` and `.`; `none` takes the names away. Neither mesh depends on \
+             the names.",
+            "patch-boundary 0:0,0:77 inlet",
+        ),
+        told(
             "generate-surface",
             "MAX_SIZE GROWTH [QUAD_QUALITY]",
             "Generate the surface mesh: MAX_SIZE is the largest edge length inside the patches, \
@@ -1267,6 +1286,11 @@ impl std::str::FromStr for Action {
                     }),
                 };
                 PatchLayers(patches, setting)
+            }
+            "patch-boundary" => {
+                let patches = a.part_triangles()?;
+                let name = a.text()?;
+                PatchBoundary(patches, (name != "none").then_some(name))
             }
             "remove-connected-faces" => RemoveConnectedFaces(a.part_triangles()?),
             "cut" => {
@@ -1655,6 +1679,8 @@ mod tests {
                 }),
             ),
             PatchLayers(vec![(2, 0)], None),
+            PatchBoundary(vec![(0, 4), (1, 74)], Some("inlet".to_string())),
+            PatchBoundary(vec![(2, 0)], None),
             RemoveConnectedFaces(vec![(0, 12), (2, 400)]),
             Cut {
                 axis: 1,
