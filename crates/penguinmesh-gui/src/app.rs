@@ -312,6 +312,10 @@ pub struct App {
     layer_kept: Option<LayerSetting>,
     /// What File › Export is asking the format of, while it asks.
     exporting: Option<ExportTarget>,
+    /// Whether Help › About is open.
+    about: bool,
+    /// Help › Check for updates, while its dialog is open.
+    update: Option<UpdateCheck>,
     /// The format chosen for an export, kept for the next one.
     export_format: ExportFormat,
     /// The selected ridges.
@@ -467,6 +471,8 @@ impl App {
             layers_apart: false,
             layer_kept: None,
             exporting: None,
+            about: false,
+            update: None,
             export_format: ExportFormat::VtkBinary,
             selected: BTreeSet::new(),
             part: None,
@@ -727,6 +733,71 @@ impl App {
             }
         } else if close || shown.should_close() {
             self.exporting = None;
+        }
+    }
+
+    /// The dialogs of the Help menu: About, and what a check for updates
+    /// found.
+    fn help_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{DOWNLOAD_PAGE, Found, REPOSITORY, VERSION};
+        let title = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(text).strong().size(16.0));
+            ui.add_space(4.0);
+        };
+        if self.about {
+            let mut close = false;
+            let shown = egui::Modal::new(egui::Id::unique("about")).show(ui.ctx(), |ui| {
+                ui.set_max_width(360.0);
+                title(ui, "PenguinMesh");
+                ui.label(format!("Version {VERSION}"));
+                ui.label("A mesh generator for numerical simulation.");
+                ui.add_space(4.0);
+                ui.label("Copyright (c) 2026 The PenguinMesh Authors");
+                ui.label("Licensed under MIT or Apache-2.0, as you choose.");
+                ui.hyperlink_to("Source code on GitHub", REPOSITORY);
+                ui.add_space(8.0);
+                close = ui.button("Close").clicked();
+            });
+            if close || shown.should_close() {
+                self.about = false;
+            }
+        }
+        if let Some(UpdateCheck::Asking(found)) = &self.update
+            && let Ok(found) = found.try_recv()
+        {
+            self.update = Some(UpdateCheck::Found(found));
+        }
+        let Some(update) = &self.update else {
+            return;
+        };
+        let mut close = false;
+        let shown = egui::Modal::new(egui::Id::unique("update")).show(ui.ctx(), |ui| {
+            ui.set_max_width(360.0);
+            title(ui, "Check for updates");
+            match update {
+                UpdateCheck::Asking(_) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Asking GitHub for the latest release…");
+                    });
+                }
+                UpdateCheck::Found(Found::Latest) => {
+                    ui.label(format!("PenguinMesh {VERSION} is the latest release."));
+                }
+                UpdateCheck::Found(Found::Newer(version)) => {
+                    ui.label(format!("PenguinMesh {version} is out. This is {VERSION}."));
+                    ui.hyperlink_to("Open the download page", DOWNLOAD_PAGE);
+                }
+                UpdateCheck::Found(Found::Failed(why)) => {
+                    ui.label("Could not check for updates.");
+                    ui.weak(why);
+                }
+            }
+            ui.add_space(8.0);
+            close = ui.button("Close").clicked();
+        });
+        if close || shown.should_close() {
+            self.update = None;
         }
     }
 
@@ -1525,6 +1596,26 @@ impl App {
                 }
             });
             ui.menu_button("View", |ui| self.view_menu(ui));
+            ui.menu_button("Help", |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui
+                    .button("Check for updates…")
+                    .on_hover_text(
+                        "Ask GitHub whether a newer release is out. Nothing is downloaded.",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    let ctx = ui.ctx().clone();
+                    self.update = Some(UpdateCheck::Asking(crate::update::check(move || {
+                        ctx.request_repaint()
+                    })));
+                }
+                if ui.button("About").clicked() {
+                    ui.close();
+                    self.about = true;
+                }
+            });
             ui.separator();
 
             ui.add_enabled_ui(has_document, |ui| {
@@ -6323,6 +6414,7 @@ impl eframe::App for App {
         self.view_bar(ui.ctx());
         self.tool_strip(ui.ctx());
         self.export_ui(ui);
+        self.help_ui(ui);
         self.capture_window(ui);
     }
 }
@@ -6330,6 +6422,12 @@ impl eframe::App for App {
 /// The setting of patches that puts the points of the surface mesh on a
 /// smooth surface, as the window names it.
 const FIT_SURFACE: &str = "Fit to a smooth surface";
+
+/// Help › Check for updates: asking, or what it found.
+enum UpdateCheck {
+    Asking(std::sync::mpsc::Receiver<crate::update::Found>),
+    Found(crate::update::Found),
+}
 
 /// What File › Export writes.
 enum ExportTarget {

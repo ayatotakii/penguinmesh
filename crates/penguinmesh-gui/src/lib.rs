@@ -26,6 +26,7 @@ mod settings;
 mod stroke;
 mod tasks;
 mod tell;
+mod update;
 mod words;
 
 #[cfg(not(target_arch = "wasm32"))]
