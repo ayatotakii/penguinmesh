@@ -228,6 +228,51 @@ pub struct PatchBoundary {
     pub name: String,
 }
 
+/// Give the pieces of split patches the settings of the patches they
+/// were. `before` and `after` have the patch of every triangle of a part
+/// with its old and its new ridges; `settings` are kept by triangles of
+/// the part, sorted by triangle, the first in a patch being the one that
+/// counts. A patch of `after` with no setting in it gets that of the
+/// patch of `before` its first triangle lay in, by that triangle.
+fn keep_in_pieces<T: Clone>(
+    settings: &mut Vec<T>,
+    before: &[u32],
+    after: &[u32],
+    triangle: impl Fn(&mut T) -> &mut u32,
+) {
+    if settings.is_empty() || before.len() != after.len() {
+        return;
+    }
+    let patches = |of: &[u32]| of.iter().max().map_or(0, |&most| most as usize + 1);
+    // For every old patch, the setting that counts; whether a new patch
+    // has a setting in it.
+    let mut was: Vec<Option<usize>> = vec![None; patches(before)];
+    let mut has = vec![false; patches(after)];
+    for (at, setting) in settings.iter_mut().enumerate() {
+        let t = *triangle(setting) as usize;
+        if t < before.len() {
+            was[before[t] as usize].get_or_insert(at);
+            has[after[t] as usize] = true;
+        }
+    }
+    let mut added = Vec::new();
+    for (t, &patch) in after.iter().enumerate() {
+        // The first triangle of a patch without a setting.
+        if !std::mem::replace(&mut has[patch as usize], true)
+            && let Some(at) = was[before[t] as usize]
+        {
+            let mut setting = settings[at].clone();
+            *triangle(&mut setting) = t as u32;
+            added.push(setting);
+        }
+    }
+    settings.extend(added);
+    settings.sort_by_key(|setting| {
+        let mut setting = setting.clone();
+        *triangle(&mut setting)
+    });
+}
+
 /// What the boundary is named on a surface that has no parts.
 pub const SURFACE_NAME: &str = "surface";
 
@@ -942,6 +987,12 @@ impl Project {
 
     /// Replace the ridges of a part, whose surface is `mesh`. The ridges
     /// get numbers that no other ridge in the project has, in their order.
+    ///
+    /// Where the new ridges split a patch, every piece keeps what was set
+    /// for the patch (how its faces are made, its layers, whether it is
+    /// curved, the name of its boundary): which piece the setting was
+    /// meant for cannot be known, and a piece that lost it would not be
+    /// noticed.
     pub fn set_ridges(
         &mut self,
         part: usize,
@@ -949,6 +1000,27 @@ impl Project {
         ridges: RidgeSet,
     ) -> Result<(), Error> {
         ridges.check(mesh)?;
+        let entry = &mut self.parts[part];
+        if !(entry.patch_methods.is_empty()
+            && entry.patch_layers.is_empty()
+            && entry.patch_curved.is_empty()
+            && entry.patch_boundaries.is_empty())
+        {
+            let before = entry.ridges.graph(mesh).triangle_patch;
+            let after = ridges.graph(mesh).triangle_patch;
+            keep_in_pieces(&mut entry.patch_methods, &before, &after, |s| {
+                &mut s.triangle
+            });
+            keep_in_pieces(&mut entry.patch_layers, &before, &after, |s| {
+                &mut s.triangle
+            });
+            keep_in_pieces(&mut entry.patch_curved, &before, &after, |s| {
+                &mut s.triangle
+            });
+            keep_in_pieces(&mut entry.patch_boundaries, &before, &after, |s| {
+                &mut s.triangle
+            });
+        }
         self.parts[part].ridges = RidgeSet::default();
         let first = self.next_ridge_id();
         let lines = ridges
@@ -3240,6 +3312,89 @@ mod tests {
                 .unwrap();
         }
         assert!(!project.to_json().contains("patch_boundaries"));
+    }
+
+    // A new ridge splits a patch: both pieces keep what was set for it.
+    // Taken away again, the patch is as it was.
+    #[test]
+    fn the_pieces_of_a_split_patch_keep_its_settings() {
+        let (mut project, surfaces) = two_boxes();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        let layers = LayerSetting {
+            first_height: 0.01,
+            growth: 1.2,
+            layers: 3,
+        };
+        project
+            .set_patch_boundary(&assembly, &graph, 6, Some("inlet"))
+            .unwrap();
+        project
+            .set_patch_layers(&assembly, &graph, 6, Some(layers))
+            .unwrap();
+        project
+            .set_patch_method(&assembly, &graph, 6, PatchMethod::QuadDominant)
+            .unwrap();
+        project
+            .set_patch_curved(&assembly, &graph, 6, false)
+            .unwrap();
+        project
+            .set_patch_boundary(&assembly, &graph, 7, Some("outlet"))
+            .unwrap();
+        // The diagonal of the face that is patch 6: the edge its two
+        // triangles share.
+        let mesh = &surfaces[1].mesh;
+        let (_, first) = assembly.patch_key(&graph, 6).unwrap();
+        let own = project.parts[1].ridges.graph(mesh);
+        let face: Vec<usize> = (0..mesh.triangles.len())
+            .filter(|&t| own.triangle_patch[t] == own.triangle_patch[first as usize])
+            .collect();
+        assert_eq!(face.len(), 2);
+        let shared: Vec<u32> = (mesh.triangles[face[0]].iter().copied())
+            .filter(|v| mesh.triangles[face[1]].contains(v))
+            .collect();
+        assert_eq!(shared.len(), 2);
+        let old = project.parts[1].ridges.clone();
+        let mut ridges = old.clone();
+        assert!(ridges.add(mesh, &shared));
+        project.set_ridges(1, mesh, ridges).unwrap();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        assert_eq!(graph.patches.len(), 13);
+        let start = assembly.triangles[1].start;
+        let pieces: Vec<usize> = (face.iter())
+            .map(|&t| graph.triangle_patch[start + t] as usize)
+            .collect();
+        assert_ne!(pieces[0], pieces[1]);
+        let names = assembly.patch_boundaries(&graph);
+        let made = assembly.patch_layers(&graph);
+        let methods = assembly.patch_methods(&graph);
+        let curved = assembly.patch_curved(&graph);
+        for &piece in &pieces {
+            assert_eq!(names[piece].as_deref(), Some("inlet"));
+            assert_eq!(made[piece], Some(layers));
+            assert_eq!(methods[piece], PatchMethod::QuadDominant);
+            assert!(!curved[piece]);
+        }
+        // The other patches are as they were.
+        assert_eq!(names.iter().flatten().filter(|n| *n == "outlet").count(), 1);
+        assert_eq!(names.iter().flatten().count(), 3);
+        assert_eq!(made.iter().flatten().count(), 2);
+        // The ridge is taken away: one patch again, with the setting.
+        project.set_ridges(1, mesh, old).unwrap();
+        let assembly = project.assemble(&surfaces);
+        let graph = assembly.ridges.graph(&assembly.mesh);
+        assert_eq!(graph.patches.len(), 12);
+        assert_eq!(
+            assembly.patch_boundaries(&graph)[6].as_deref(),
+            Some("inlet")
+        );
+        assert_eq!(assembly.patch_layers(&graph)[6], Some(layers));
+        // Set anew, the patch has one setting, as before.
+        project
+            .set_patch_boundary(&assembly, &graph, 6, Some("wall"))
+            .unwrap();
+        assert_eq!(project.parts[1].patch_boundaries.len(), 2);
     }
 
     #[test]
