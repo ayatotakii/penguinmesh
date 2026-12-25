@@ -442,7 +442,7 @@ pub fn check_surface(
             .filter(|&v| !on_boundary[v] && in_quad[v] > 0 && in_triangle[v])
             .count();
         let faces = dominant_quads + dominant_triangles;
-        check.dominant = (faces > 0).then(|| DominantCheck {
+        check.dominant = (faces > 0).then_some(DominantCheck {
             quads: dominant_quads,
             triangles: dominant_triangles,
             quad_share: dominant_quads as f64 / faces as f64,
