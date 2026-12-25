@@ -92,6 +92,9 @@ impl LineInstance {
     /// `ridge` value of an edge of the line around selected patches, drawn
     /// over the grid points.
     pub const PATCH_BORDER: f32 = -14.0;
+    /// `ridge` value of an edge of the line around the patch whose row is
+    /// pointed at.
+    pub const POINTED_BORDER: f32 = -15.0;
 }
 
 pub struct Scene {

@@ -7,7 +7,8 @@ struct Globals {
     eye: vec4<f32>,            // xyz: camera position, w: 1; or, for an
                                // orthographic view, the direction
                                // towards the camera, w: 0
-    viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance
+    viewport: vec4<f32>,       // x, y: size in pixels; z: near plane distance;
+                               // w: the patch pointed at, plus one (0: none)
     style: vec4<f32>,          // x: draw triangle edges; y: color by patch;
                                // z: patches are selected (see `selected`);
                                // w: hovered ridge (-1: none)
@@ -117,12 +118,20 @@ fn surface_fs(in: SurfaceOut, @builtin(front_facing) front: bool) -> @location(0
     // While patches are selected, they keep their colors and the others
     // are faded toward gray, so that the selection stands out without
     // hiding the colors of the patches; a line goes round it (renderer.rs).
-    // With Color by patch off, the selected ones are tinted instead.
-    if (g.style.z > 0.5 && in.patch_id >= 0.0) {
-        if (is_selected(in.patch_id)) {
-            base = mix(base, g.selected_color.rgb, 0.35 * (1.0 - g.style.y));
-        } else {
-            base = mix(base, g.surface_color.rgb, 0.75);
+    // With Color by patch off, the selected ones are tinted too. The
+    // patch pointed at is tinted in the color of what is pointed at, and
+    // nothing else changes for it: the picture stays still while the
+    // pointer passes over patches.
+    if (in.patch_id >= 0.0) {
+        if (g.style.z > 0.5) {
+            if (is_selected(in.patch_id)) {
+                base = mix(base, g.selected_color.rgb, 0.35 * (1.0 - g.style.y));
+            } else {
+                base = mix(base, g.surface_color.rgb, 0.75);
+            }
+        }
+        if (g.viewport.w > 0.5 && abs(in.patch_id - (g.viewport.w - 1.0)) < 0.5) {
+            base = mix(base, g.hovered_color.rgb, 0.5);
         }
     }
     if (!front) {
@@ -258,11 +267,20 @@ fn line_vs(@builtin(vertex_index) index: u32, in: LineIn) -> LineOut {
         lift = 0.004;
         period = g.sizes.x * 3.0;
     }
-    // The line round selected patches: over the grid points, which are
-    // wider and show on both sides of it, and under the corners.
+    // The line round selected patches: wide, and over the grid points,
+    // which would hide it.
     if (in.ridge < -13.5) {
         lift = 0.0055;
         period = 0.0;
+        width = g.sizes.x * 1.8;
+        lift = 0.0075;
+    }
+    // The line round the patch whose row is pointed at: over that of the
+    // selected ones.
+    if (in.ridge < -14.5) {
+        color = g.hovered_color.rgb;
+        width = g.sizes.x * 1.2;
+        lift = 0.006;
     }
 
     var ca = g.view_proj * vec4<f32>(towards_eye(in.a, lift), 1.0);

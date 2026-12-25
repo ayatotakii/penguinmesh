@@ -196,6 +196,9 @@ pub struct Renderer {
     selected_bits: Vec<u32>,
     /// The line around the selected patches.
     selection_border: Option<Batch>,
+    /// The patch whose row is pointed at, and the line around it.
+    pointed: Option<usize>,
+    pointed_border: Option<Batch>,
 }
 
 impl Renderer {
@@ -380,6 +383,8 @@ impl Renderer {
             borders: Vec::new(),
             selected_bits: Vec::new(),
             selection_border: None,
+            pointed: None,
+            pointed_border: None,
         }
     }
 
@@ -406,6 +411,24 @@ impl Renderer {
             "selection border",
             &selection_border(&self.borders, &self.selected_bits),
         );
+        let pointed = self.pointed.take();
+        self.set_pointed_patch(device, pointed);
+    }
+
+    /// Draw a line around the patch whose row is pointed at, whatever is
+    /// selected; `None` takes it away.
+    pub fn set_pointed_patch(&mut self, device: &wgpu::Device, patch: Option<usize>) {
+        if patch == self.pointed && (patch.is_none() || self.pointed_border.is_some()) {
+            return;
+        }
+        self.pointed = patch;
+        self.pointed_border = patch.and_then(|patch| {
+            let mut lines = selection_border(&self.borders, &patch_bits([patch]));
+            for line in &mut lines {
+                line.ridge = LineInstance::POINTED_BORDER;
+            }
+            Batch::new(device, "pointed border", &lines)
+        });
     }
 
     /// Mark the selected patches: bit `i % 32` of word `i / 32` is set for
@@ -472,7 +495,12 @@ impl Renderer {
         let globals = Globals {
             view_proj: camera.view_proj(size).to_cols_array_2d(),
             eye: camera.eye_or_direction().to_array(),
-            viewport: [size.x, size.y, camera.near(), 0.0],
+            viewport: [
+                size.x,
+                size.y,
+                camera.near(),
+                self.pointed.map_or(0.0, |patch| patch as f32 + 1.0),
+            ],
             style: [
                 flag(style.triangle_edges),
                 flag(style.patch_colors),
@@ -553,6 +581,7 @@ impl Renderer {
                 &self.selection_border,
                 style.patch_selection && !style.ridges,
             );
+            instanced(&self.line_pipeline, &self.pointed_border, true);
             instanced(&self.point_pipeline, &self.grid_points, style.grid_points);
             instanced(&self.point_pipeline, &self.corners, style.corners);
             instanced(&self.line_pipeline, &self.overlay_lines, true);

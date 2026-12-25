@@ -261,6 +261,11 @@ pub struct App {
     /// on the right: it is drawn as if it alone were selected, to see
     /// which it is. Found again every frame.
     hover_patch: Option<usize>,
+    /// The patch under the pointer in the 3D view, where patches can be
+    /// picked, and where the pointer was and how the view looked when it
+    /// was found.
+    view_patch: Option<usize>,
+    view_patch_at: Option<[f32; 9]>,
     /// The places a Show button of Messages or of a Result marks in the
     /// view, while they are marked.
     marked: Option<Vec<[f64; 3]>>,
@@ -439,6 +444,8 @@ impl App {
             messages: Messages::default(),
             problem: None,
             hover_patch: None,
+            view_patch: None,
+            view_patch_at: None,
             marked: None,
             path_input: String::new(),
             camera: Camera::fit(1.0),
@@ -5140,6 +5147,35 @@ impl App {
                     .then_some(pointer.as_ref())
                     .flatten()
                     .and_then(|pointer| layers_under(document, pointer, on_surface, pickable));
+                    // The patch under the pointer, found again when the
+                    // pointer moves.
+                    let over = (matches!(self.mode, Mode::Surface | Mode::Volume) && pickable)
+                        .then_some(pointer.as_ref())
+                        .flatten()
+                        .map(|pointer| {
+                            // Where the pointer is, and how the view looks.
+                            let [x, y] = pointer.position.to_array();
+                            let [a, b, c] = self.camera.target.to_array();
+                            let camera = &self.camera;
+                            [
+                                x,
+                                y,
+                                a as f32,
+                                b as f32,
+                                c as f32,
+                                camera.distance,
+                                camera.yaw,
+                                camera.pitch,
+                                camera.roll,
+                            ]
+                        });
+                    if over != self.view_patch_at {
+                        self.view_patch_at = over;
+                        self.view_patch = (over.and(pointer.as_ref()))
+                            .and_then(|pointer| pick_triangle(document.mesh(), pointer))
+                            .and_then(|t| document.graph.triangle_patch.get(t).copied())
+                            .map(|patch| patch as usize);
+                    }
                     if matches!(self.mode, Mode::Surface | Mode::Volume) && pickable {
                         if response.clicked()
                             && !on_handle
@@ -5369,6 +5405,10 @@ impl App {
         let picture = self.picture();
         let picks_patches = self.picks_patches();
         let patches_pickable = self.patches_pickable();
+        // The patch pointed at, by its row or in the view, is drawn in
+        // the color of what is pointed at; nothing else changes.
+        let pointed =
+            (self.hover_patch.or(self.view_patch)).filter(|_| picture != Picture::VolumeMesh);
         let view = self.view.get_or_insert_with(|| View {
             renderer: Renderer::new(&render_state.device),
             target: None,
@@ -5486,10 +5526,6 @@ impl App {
                 self.face_patches
                     .as_ref()
                     .map_or(BTreeSet::new(), |(_, patches)| patches.clone())
-            } else if let Some(patch) = self.hover_patch.filter(|_| picture != Picture::VolumeMesh)
-            {
-                // The patch whose row is pointed at, alone.
-                BTreeSet::from([patch])
             } else if self.mode == Mode::Geometry {
                 self.part
                     .map_or(BTreeSet::new(), |part| document.patches_of_part(part))
@@ -5507,13 +5543,16 @@ impl App {
             }
         }
 
+        view.renderer
+            .set_pointed_patch(&render_state.device, pointed);
         let style = ViewStyle {
             dark: ui.visuals().dark_mode,
             mesh_points: (self.mode == Mode::Ridges && self.tool == Tool::Add)
                 || (self.mode == Mode::Geometry && self.knife.on),
             hovered: self.hovered,
-            patch_selection: (self.hover_patch.is_some() && picture != Picture::VolumeMesh)
-                || (picks_patches && !self.patch_triangles.is_empty() && patches_pickable)
+            patch_selection: (picks_patches
+                && !self.patch_triangles.is_empty()
+                && patches_pickable)
                 || (self.mode == Mode::Geometry
                     && if self.pick_faces {
                         !self.faces.is_empty()
