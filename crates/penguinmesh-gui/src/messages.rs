@@ -663,10 +663,23 @@ fn layer_defects(
         ));
     }
     if !defects.turned.is_empty() {
+        // The places are of both kinds, as the cells are numbered.
+        let (in_fans, over_faces) = (defects.turned_in_fans.len(), defects.turned_over_faces());
+        let fans = "the layers turn along the ridge by more than a part of the fan is wide \
+                    there: give the fan fewer parts";
+        let faces = format!(
+            "the curves the layers grow along cross or twist there. The layers are too thick \
+             for the shape there or for the edges of the surface, or a ridge beside that \
+             folds outwards has no fan; {THINNER}, or set a fan at the ridge"
+        );
+        let why = match (over_faces, in_fans) {
+            (_, 0) => faces,
+            (0, _) => format!("all in fans; {fans}"),
+            _ => format!("{in_fans} of them in fans, where {fans}. Over the faces, {faces}"),
+        };
         items.push(item(
             format!(
-                "{} turned inside out{}: the layers are too thick for the shape there, or \
-                 for the edges of the surface; {THINNER}.",
+                "{} turned inside out{}: {why}.",
                 count_is(defects.turned.len(), "cell"),
                 first(&turned)
             ),
@@ -1143,6 +1156,28 @@ mod tests {
             "Patch 5 of part 'box' (first height 0.0045, growth ratio 1.2, 5 layers) and \
              patch 9 (first height 0.002, growth ratio 1.2, 10 layers) meet at ridge 24"
         ));
+
+        // Cells turned inside out in fans are told apart from those over
+        // faces: what helps is not the same.
+        let told = |turned: Vec<u32>, turned_in_fans: Vec<u32>| {
+            let defects = LayerDefects {
+                turned,
+                turned_in_fans,
+                ..LayerDefects::default()
+            };
+            layer_defects(&defects, &points, Vec::new(), &[], &part)[0]
+                .text
+                .clone()
+        };
+        let over_faces = told(vec![3, 4], Vec::new());
+        assert!(over_faces.starts_with("2 cells are turned inside out: the curves"));
+        assert!(over_faces.contains("has no fan") && !over_faces.contains("fewer parts"));
+        let in_fans = told(vec![3, 4], vec![3, 4]);
+        assert!(in_fans.starts_with("2 cells are turned inside out: all in fans; "));
+        assert!(in_fans.contains("fewer parts") && !in_fans.contains("too thick"));
+        let both = told(vec![3, 4, 9], vec![9]);
+        assert!(both.starts_with("3 cells are turned inside out: 1 of them in fans, where "));
+        assert!(both.contains("fewer parts") && both.contains("too thick"));
         assert_eq!(items[1].places, points);
     }
 

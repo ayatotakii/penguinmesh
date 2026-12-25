@@ -396,8 +396,13 @@ pub struct LayerDefects {
     /// tetrahedra and pyramids, each by its place after the numbers of
     /// those before.
     pub turned: Vec<u32>,
+    /// Those of them that are cells of fans (layers 8.5), by the same
+    /// numbers: the others stand over faces of the surface.
+    pub turned_in_fans: Vec<u32>,
     /// The middle of the first of them, for looking at it.
     pub first_turned: Option<Vec3>,
+    /// The middle of the first of them in a fan.
+    pub first_turned_in_fan: Option<Vec3>,
     /// Sides of cells that neither another cell shares nor the surface
     /// has, by their corners.
     pub open_sides: Vec<Vec<u32>>,
@@ -410,6 +415,12 @@ pub struct LayerDefects {
 }
 
 impl LayerDefects {
+    /// How many of the cells turned inside out stand over faces of the
+    /// surface, not in fans.
+    pub fn turned_over_faces(&self) -> usize {
+        self.turned.len() - self.turned_in_fans.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.refused.is_empty()
             && self.differing.is_empty()
@@ -485,16 +496,35 @@ impl LayerDefects {
                 at(v)
             ));
         }
-        if !self.turned.is_empty() {
-            let first = match self.first_turned {
-                Some(at) => format!(" (first: at {at:?})"),
-                None => String::new(),
+        let first = |place: Option<Vec3>| match place {
+            Some(at) => format!(" (first: at {at:?})"),
+            None => String::new(),
+        };
+        let (in_fans, over_faces) = (self.turned_in_fans.len(), self.turned_over_faces());
+        if over_faces > 0 {
+            // The first of all is over a face unless all are in fans:
+            // the cells are numbered by their kind, not by where they are.
+            let place = match in_fans {
+                0 => self.first_turned,
+                _ => None,
             };
             lines.push(format!(
-                "{} {} turned inside out: the layers are too thick for the shape there, or for \
-                 the edges of the surface{first}",
-                count(self.turned.len(), "element"),
-                noun(self.turned.len(), "is")
+                "{} over faces of the surface {} turned inside out: the curves the layers \
+                 grow along cross or twist there. The layers are too thick for the shape \
+                 there or for the edges of the surface, or a ridge beside that folds outwards \
+                 has no fan{}",
+                count(over_faces, "element"),
+                noun(over_faces, "is"),
+                first(place)
+            ));
+        }
+        if in_fans > 0 {
+            lines.push(format!(
+                "{} of fans {} turned inside out: the layers turn along the ridge by more \
+                 than a part of the fan is wide there; a fan of fewer parts may do{}",
+                count(in_fans, "element"),
+                noun(in_fans, "is"),
+                first(self.first_turned_in_fan)
             ));
         }
         if let Some(side) = self.open_sides.first() {
@@ -1747,6 +1777,7 @@ struct Built {
     fan_candidates: Vec<FanCandidate>,
     no_curve: Vec<u32>,
     turned: Vec<u32>,
+    turned_in_fans: Vec<u32>,
 }
 
 /// A band (layers 8.2): the first `n` layers along a ridge on the patch
@@ -2649,6 +2680,7 @@ fn build(
         }
     }
     // On the faces added for the fans, after those of the surface.
+    let over_faces = cells.turned.len();
     for face in &added {
         let start = face.curves[0][0];
         let patch = b.faces[b.point_faces[start as usize][0] as usize].patch;
@@ -2657,17 +2689,16 @@ fn build(
     }
     let (prisms, hexahedra) = (cells.prisms.len() as u32, cells.hexahedra.len() as u32);
     let tets = cells.tets.len() as u32;
-    let mut turned: Vec<u32> = cells
-        .turned
-        .iter()
-        .map(|&(kind, k)| match kind {
-            CellKind::Prism => k,
-            CellKind::Hexahedron => prisms + k,
-            CellKind::Tet => prisms + hexahedra + k,
-            CellKind::Pyramid => prisms + hexahedra + tets + k,
-        })
-        .collect();
+    let number = |&(kind, k): &(CellKind, u32)| match kind {
+        CellKind::Prism => k,
+        CellKind::Hexahedron => prisms + k,
+        CellKind::Tet => prisms + hexahedra + k,
+        CellKind::Pyramid => prisms + hexahedra + tets + k,
+    };
+    let mut turned: Vec<u32> = cells.turned.iter().map(number).collect();
     turned.sort_unstable();
+    let mut turned_in_fans: Vec<u32> = cells.turned[over_faces..].iter().map(number).collect();
+    turned_in_fans.sort_unstable();
     let front = [
         cells.prism_front,
         cells.hexahedron_front,
@@ -2699,6 +2730,7 @@ fn build(
         fan_candidates,
         no_curve: no_curve.into_iter().collect(),
         turned,
+        turned_in_fans,
     })
 }
 
@@ -3316,16 +3348,18 @@ pub fn make_layers_in_watched(
         .iter()
         .cloned()
         .partition(|corners| built.left_open.contains(&face_key(corners)));
-    let first_turned = built.turned.first().map(|&cell| {
+    let middle = |cell: &u32| {
         cell_center(
             &built.points,
             &built.prisms,
             &built.hexahedra,
             &built.tets,
             &built.pyramids,
-            cell,
+            *cell,
         )
-    });
+    };
+    let first_turned = built.turned.first().map(middle);
+    let first_turned_in_fan = built.turned_in_fans.first().map(middle);
     Ok(Layers {
         points: built.points,
         prisms: built.prisms,
@@ -3343,7 +3377,9 @@ pub fn make_layers_in_watched(
             no_fans: built.no_fans,
             no_curve: built.no_curve,
             turned: built.turned,
+            turned_in_fans: built.turned_in_fans,
             first_turned,
+            first_turned_in_fan,
             open_sides,
             cuts,
             not_closed,
@@ -3477,6 +3513,7 @@ impl Layers {
                     .collect::<Vec<_>>(),
                 "points_without_curve": defects.no_curve.len(),
                 "turned": defects.turned.len(),
+                "turned_in_fans": defects.turned_in_fans.len(),
                 "open_sides": defects.open_sides.len(),
                 "cuts": defects.cuts.len(),
                 "not_closed": defects.not_closed,

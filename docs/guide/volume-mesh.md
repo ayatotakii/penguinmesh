@@ -80,7 +80,7 @@ pmesh project patch-layers case.pmesh.json 14 --remove
 pmesh volume case.pmesh.json -o volume.vtk
 ```
 
-The layers are made first, and the rest of the region is filled from their outer faces, with pyramids on the outer faces that are quadrilaterals. Every patch gets all its layers everywhere. Where they cannot be made as they are set (elements turned inside out, layers that cut each other or another face, a side with nothing to lie on), they are made all the same, and what is wrong is told with its place; the rest of the region is filled only once nothing is wrong. `pmesh layers` makes the layers alone:
+The layers are made first, and the rest of the region is filled from their outer faces, with pyramids on the outer faces that are quadrilaterals. Every patch gets all its layers everywhere. Where they cannot be made as they are set (elements turned inside out, layers that cut each other or another face, a side with nothing to lie on), they are made all the same, and what is wrong is told with its place; the rest of the region is filled only once nothing is wrong. Elements turned inside out are told apart by where they are. Over faces of the surface, the curves the layers grow along cross or twist: the layers are too thick for the shape or for the edges of the surface there, or a ridge beside them that folds outwards has no fan. Rows along a ridge that run askew to it (see `pmesh project layer-end`) make such places too. In a fan, the layers turn along the ridge by more than a part of the fan is wide, as where the ridge folds little: a fan of fewer parts may do. `pmesh layers` makes the layers alone:
 
 ```
 pmesh layers case.pmesh.json -o layers.vtk     # the prisms and hexahedra, and what is wrong with them
