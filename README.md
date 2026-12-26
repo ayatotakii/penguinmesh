@@ -31,7 +31,7 @@ The links below always give the latest release. Earlier releases are on the [Rel
 
 ## Build from source
 
-Install [Rust](https://www.rust-lang.org/tools/install) (tested with Rust 1.100), then:
+Install [Rust](https://www.rust-lang.org/tools/install), then:
 
 ```
 cargo build --release
