@@ -1047,8 +1047,8 @@ enum ProjectAction {
     /// the ridge beside them, where their side lies on it and two that
     /// meet make a block of quadrilaterals; not along it, where they go
     /// down to none at the corner, or around it if the ridge beside has
-    /// layers too; or as the angle of the patch at the corner decides (up
-    /// to 135 degrees along the ridge beside), which is so where nothing
+    /// layers too; or as the angle of the patch at the corner decides (from
+    /// 45 to 135 degrees along the ridge beside), which is so where nothing
     /// is set. `pmesh ridges` lists the corners where layers end, with
     /// their angles. Ending along the ridge beside where the patch has an
     /// angle of 180 degrees or more, and not along it on a structured

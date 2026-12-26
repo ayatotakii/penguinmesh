@@ -524,7 +524,7 @@ impl Ending {
     /// Layers 6.2 and 6.3: how the layers end at a corner of angle
     /// `angle`, with the settings and the numbers of the arriving and the
     /// leaving side. They end along the other side as `set` says (layers
-    /// 5.1, input 7), else up to `end_angle` (`θ_c`). In a structured grid
+    /// 5.1, input 7), else from `180 - end_angle` up to `end_angle` (`θ_c`). In a structured grid
     /// (`grid`) they end along it at every corner, whatever its angle
     /// (layers 6.6). Tells why where it is set so that it cannot be.
     fn at(
@@ -577,9 +577,11 @@ impl Ending {
 
 /// Layers 6.2: whether the layers end along the ridge beside them at a
 /// corner of angle `angle` (degrees): as `set` says, else in a structured
-/// grid (`grid`) always, else up to `end_angle` (`θ_c`).
+/// grid (`grid`) always, else from `180 - end_angle` up to `end_angle`
+/// (`θ_c`): where the slope of the end, `cot θ`, is no steeper than at
+/// `θ_c`.
 fn ends_along(angle: f64, end_angle: f64, grid: bool, set: Option<bool>) -> bool {
-    set.unwrap_or(grid || angle <= end_angle)
+    set.unwrap_or(grid || (180.0 - end_angle <= angle && angle <= end_angle))
 }
 
 /// A corner of a patch where layers along ridges end (layers 6.2), as
@@ -5004,6 +5006,67 @@ mod tilt_tests {
         let side = check.layers.unwrap().sides;
         let made = side.iter().find(|side| side.place == bottom).unwrap();
         assert_eq!(made.least, layers.layers, "{made:#?}");
+    }
+
+    /// A flat triangle with a corner of 30 degrees at (0, 0), a right
+    /// angle at (1, 0) and 60 degrees at the top. Every side is a ridge of
+    /// its own.
+    fn sharp_corner() -> Case {
+        let top = 30f64.to_radians().tan();
+        let mesh = TriMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, top, 0.0],
+                [0.7, 0.2, 0.0],
+            ],
+            triangles: vec![[0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        };
+        let mut case = Case::new(mesh, 0.1);
+        case.ridges = RidgeSet::default();
+        for k in 0..3u32 {
+            case.ridges.add(&case.mesh, &[k, (k + 1) % 3]);
+        }
+        case
+    }
+
+    // Layers 6.9 (required): at a corner of 30 degrees, sharper than
+    // 180° - θ_c, the layers go down to none, the ridge beside keeps its
+    // grid points, and with a right angle at the other end the layers
+    // stand upright on the ridge; set to end along the ridge beside, they
+    // end along it.
+    #[test]
+    fn layers_at_a_sharp_corner_end_as_set() {
+        let mut case = sharp_corner();
+        let bottom = case.ridge(|p| p[1] == 0.0);
+        let beside = case.ridge(|p| p[0] < 1.0 || p[1] > 0.0);
+        let layers = setting(0.01, 1.2, 4);
+        case.layer(bottom, layers);
+        let s = layers.distances();
+        // Along the side beside, the height over the bottom is
+        // sin 30 = 1/2 of the distance from the corner.
+        let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let on_beside = |h: f64| [2.0 * h * c, 2.0 * h * sn, 0.0];
+        let (result, check, grid) = case.run();
+        assert!(check.required_hold(), "{check:#?}");
+        assert!(check.layers.unwrap().max_step <= 1);
+        for &h in &s[1..] {
+            assert!(!grid_point_at(&grid, beside, on_beside(h)), "{h}");
+        }
+        let mut upright = 0;
+        for p in &grid[bottom].points {
+            if p[0] > 0.55 && p[0] < 0.95 {
+                assert!(near(&result.mesh, [p[0], s[1], 0.0]), "{p:?}");
+                upright += 1;
+            }
+        }
+        assert!(upright >= 3, "{upright}");
+        let corner = case.point([0.0, 0.0, 0.0]);
+        case.corners.insert((corner, 0), true);
+        let (_, _, grid) = case.run();
+        for &h in &s[1..] {
+            assert!(grid_point_at(&grid, beside, on_beside(h)), "{h}");
+        }
     }
 
     // Layers 6.9 (required): at a right angle set not to end along the

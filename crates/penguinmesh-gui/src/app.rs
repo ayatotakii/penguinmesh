@@ -9525,8 +9525,8 @@ fn corner_ends_ui(
                       their side lies on it, and with layers on it too they meet in a \
                       block. Not ticked, they go down to none at the corner, or around it \
                       if the ridge beside has layers too. Unless it is set here, the angle \
-                      of the patch at the corner decides: up to 135 degrees along the \
-                      ridge beside.";
+                      of the patch at the corner decides: from 45 to 135 degrees along \
+                      the ridge beside.";
     ui.indent(("corners where layers end", patch), |ui| {
         egui::CollapsingHeader::new(format!("Corners where the layers end ({})", corners.len()))
             .id_salt(("corners where layers end", patch))
