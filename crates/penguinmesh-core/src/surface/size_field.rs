@@ -4,15 +4,16 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use super::SurfaceOptions;
-use super::working_mesh::{EdgeKey, distance, key};
-use crate::math::Vec3;
+use super::working_mesh::{EdgeKey, add, distance, key, midpoint, scale};
+use crate::math::{Vec3, dot, sub};
 use crate::region::SizeRegion;
 
 /// The size field of a patch (guide 6.3): the target edge length at a
 /// point follows from the spacing of the fixed points on the border of the
 /// patch. Away from them it changes at the rate `gradation` towards
 /// `max_size`: it grows from a border that is finer, and it falls from a
-/// border that is coarser.
+/// border that is coarser. Next to the edges of the border themselves, which
+/// cannot be split, it is not below what follows from their length.
 pub(crate) struct SizeField {
     /// Position and spacing of the points on the border.
     pub(super) border: Vec<(Vec3, f64)>,
@@ -28,6 +29,54 @@ pub(crate) struct SizeField {
     /// All border points sorted into boxes, made when
     /// [`SizeField::least_within`] first needs them and `lookup` is a grid.
     sorted: OnceLock<Option<Tree>>,
+    /// The edges of the border that raise the size somewhere.
+    edges: Option<BorderEdges>,
+}
+
+/// The edges of the border of a patch, which raise the size next to them
+/// (guide 6.3, item 3).
+struct BorderEdges {
+    ends: Vec<(Vec3, Vec3)>,
+    /// Made of the middles, with twice the lengths: the size that an edge
+    /// gives at `x` is at most twice its length less twice the distance of
+    /// `x` from its middle, so that the tree finds the edges that matter.
+    tree: Tree,
+}
+
+impl BorderEdges {
+    fn new(ends: Vec<(Vec3, Vec3)>) -> Option<Self> {
+        let bounds: Vec<(Vec3, f64)> = (ends.iter())
+            .map(|&(a, b)| (midpoint(a, b), 2.0 * distance(a, b)))
+            .collect();
+        let tree = Tree::new(&bounds)?;
+        Some(BorderEdges { ends, tree })
+    }
+
+    /// The largest size that an edge gives at `x`, or `bound` if none gives
+    /// a larger one.
+    fn most(&self, x: Vec3, bound: f64) -> f64 {
+        let value = |i: u32| {
+            let (a, b) = self.ends[i as usize];
+            size_by_edge(x, a, b)
+        };
+        self.tree.most(2.0, x, bound, value)
+    }
+}
+
+/// The size that the edge from `a` to `b` of the border gives at `x`
+/// (guide 6.3, item 3): on the edge, twice the distance from its nearer
+/// end, which is its length at the middle; it falls away from the edge.
+fn size_by_edge(x: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let along = sub(b, a);
+    let square = dot(along, along);
+    let to_end = distance(x, a).min(distance(x, b));
+    let to_edge = if square > 0.0 {
+        let t = (dot(sub(x, a), along) / square).clamp(0.0, 1.0);
+        distance(x, add(a, scale(along, t)))
+    } else {
+        to_end
+    };
+    square.sqrt().min(2.0 * to_end) - 2.0 * to_edge
 }
 
 /// Two ways of finding the border points that matter, which give the same
@@ -220,9 +269,10 @@ impl Tree {
         best
     }
 
-    /// The largest of `h - g d` over the border points, or `bound` if none
-    /// is larger.
-    fn most(&self, border: &[(Vec3, f64)], g: f64, x: Vec3, bound: f64) -> f64 {
+    /// The largest `value` of the points the tree is made of, or `bound` if
+    /// none is larger. The value of a point must be at most `h - g d` (`h`
+    /// its spacing, `d` its distance from `x`).
+    fn most(&self, g: f64, x: Vec3, bound: f64, value: impl Fn(u32) -> f64) -> f64 {
         let mut best = bound;
         let mut stack = Stack::new();
         while let Some(at) = stack.pop() {
@@ -232,8 +282,7 @@ impl Tree {
             }
             if node.left == 0 {
                 for &i in &self.order[node.start as usize..node.end as usize] {
-                    let (p, h) = border[i as usize];
-                    best = best.max(h - g * distance(x, p));
+                    best = best.max(value(i));
                 }
             } else {
                 let (a, b) = (
@@ -371,7 +420,22 @@ impl SizeField {
             max_size,
             regions: Vec::new(),
             sorted: OnceLock::new(),
+            edges: None,
         }
+    }
+
+    /// The field with the edges of the border, given by their ends: not
+    /// below what follows from their length next to them. An edge of length
+    /// `l` gives at most `l` less √2 times the distance from its middle, so
+    /// that up to a gradation of √2 it changes nothing anywhere if the size
+    /// at its middle is no less than `l` already (guide 6.3); such edges are
+    /// left out.
+    fn with_edges(mut self, mut edges: Vec<(Vec3, Vec3)>) -> Self {
+        if self.gradation <= std::f64::consts::SQRT_2 {
+            edges.retain(|&(a, b)| self.by_border(midpoint(a, b)) < distance(a, b));
+        }
+        self.edges = BorderEdges::new(edges);
+        self
     }
 
     /// The field with size regions: nowhere above what they allow.
@@ -381,7 +445,9 @@ impl SizeField {
     }
 
     pub(crate) fn at(&self, x: Vec3) -> f64 {
-        (self.regions.iter()).fold(self.by_border(x), |size, region| {
+        let by_points = self.by_border(x);
+        let by_border = (self.edges.as_ref()).map_or(by_points, |edges| edges.most(x, by_points));
+        (self.regions.iter()).fold(by_border, |size, region| {
             size.min(region.size_at(x, self.gradation))
         })
     }
@@ -392,7 +458,8 @@ impl SizeField {
     /// times the distance: the level `H`, which is nowhere below
     /// `max_size`, and what grows from the border points and the size
     /// regions. So where nothing but the level bounds the size that near,
-    /// the value is that of the level, not less.
+    /// the value is that of the level, not less. The edges of the border only
+    /// raise the size, and are left out.
     pub(crate) fn least_within(&self, x: Vec3, radius: f64) -> f64 {
         let fall = self.gradation * radius;
         let by_regions = (self.regions.iter())
@@ -419,7 +486,7 @@ impl SizeField {
             return self.max_size.min(by_regions);
         };
         let level = if tree.nodes[0].coarsest > self.max_size {
-            tree.most(&self.border, self.gradation, x, self.max_size)
+            self.level(tree, x)
         } else {
             self.max_size
         };
@@ -464,6 +531,16 @@ impl SizeField {
         }
     }
 
+    /// The size next to border points coarser than the limit: it falls from
+    /// their spacing to the limit.
+    fn level(&self, tree: &Tree, x: Vec3) -> f64 {
+        let g = self.gradation;
+        tree.most(g, x, self.max_size, |i| {
+            let (p, h) = self.border[i as usize];
+            h - g * distance(x, p)
+        })
+    }
+
     /// The size that the border points give.
     fn by_border(&self, x: Vec3) -> f64 {
         if self.gradation == 0.0 {
@@ -495,7 +572,7 @@ impl SizeField {
         // around them.
         let root = tree.nodes[0];
         let level = if root.coarsest > self.max_size {
-            tree.most(&self.border, self.gradation, x, self.max_size)
+            self.level(tree, x)
         } else {
             self.max_size
         };
@@ -527,9 +604,10 @@ pub(super) fn boundary_edges(
     }
     edges
 }
-/// The size fields of all patches (guide 6.3, items 1 and 2): every point
-/// on a boundary edge gets the mean length of the boundary edges at it,
-/// and counts for the patches it touches.
+/// The size fields of all patches (guide 6.3): every point on a boundary
+/// edge gets the mean length of the boundary edges at it, and counts for the
+/// patches it touches; a boundary edge counts for the patches it is an edge
+/// of.
 pub(super) fn size_fields(
     points: &[Vec3],
     triangles: &[([u32; 3], u32)],
@@ -547,10 +625,19 @@ pub(super) fn size_fields(
         }
     }
     let mut touching: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut sides: BTreeSet<(u32, EdgeKey)> = BTreeSet::new();
     for &(triangle, patch) in triangles {
-        for v in triangle {
-            if count[v as usize] > 0 {
-                touching.insert((patch, v));
+        let on_boundary = triangle.map(|v| count[v as usize] > 0);
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if on_boundary[i] {
+                touching.insert((patch, triangle[i]));
+            }
+            if on_boundary[i] && on_boundary[j] {
+                let edge = key(triangle[i], triangle[j]);
+                if boundary.contains(&edge) {
+                    sides.insert((patch, edge));
+                }
             }
         }
     }
@@ -559,11 +646,14 @@ pub(super) fn size_fields(
         let spacing = total[v as usize] / f64::from(count[v as usize]);
         border[patch as usize].push((points[v as usize], spacing));
     }
-    border
-        .into_iter()
+    let mut edges: Vec<Vec<(Vec3, Vec3)>> = vec![Vec::new(); patches];
+    for (patch, (a, b)) in sides {
+        edges[patch as usize].push((points[a as usize], points[b as usize]));
+    }
+    (border.into_iter().zip(edges))
         .enumerate()
-        .map(|(patch, border)| {
-            SizeField::new(border, options.gradation, options.max_size_of(patch))
+        .map(|(patch, (border, edges))| {
+            SizeField::new(border, options.gradation, options.max_size_of(patch)).with_edges(edges)
         })
         .collect()
 }
@@ -706,6 +796,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Guide 6.3, item 3: the sizes that the edges give, found with the tree,
+    /// are those of the formula for every edge.
+    #[test]
+    fn border_edges_give_the_same_sizes_as_checking_every_edge() {
+        let at = |i: u32| {
+            let t = f64::from(i) * 0.05;
+            let radius = 1.0 + 0.2 * (3.0 * t).sin();
+            [radius * t.cos(), radius * t.sin(), 0.1 * (2.0 * t).cos()]
+        };
+        // Points on a closed line: many close together, then few.
+        let numbers: Vec<u32> = (0..60).chain((60..125).step_by(9)).chain([0]).collect();
+        let edges: Vec<(Vec3, Vec3)> = numbers.windows(2).map(|w| (at(w[0]), at(w[1]))).collect();
+        let border: Vec<(Vec3, f64)> = (0..edges.len())
+            .map(|i| {
+                let before = edges[(i + edges.len() - 1) % edges.len()];
+                let length = |(a, b): (Vec3, Vec3)| distance(a, b);
+                (edges[i].0, 0.5 * (length(before) + length(edges[i])))
+            })
+            .collect();
+        for (gradation, max_size) in [(0.25, 0.3), (0.0, 0.3), (0.5, 0.01), (1.4, 0.3), (2.0, 0.3)]
+        {
+            let points_only = SizeField::new(border.clone(), gradation, max_size);
+            let field =
+                SizeField::new(border.clone(), gradation, max_size).with_edges(edges.clone());
+            let mut raised = 0;
+            for i in 0..2000 {
+                let t = f64::from(i);
+                let r = 1.3 * (t * 0.17).cos();
+                let x = [r * (t * 0.31).cos(), r * (t * 0.31).sin(), 0.0];
+                let every = (edges.iter())
+                    .map(|&(a, b)| size_by_edge(x, a, b))
+                    .fold(points_only.at(x), f64::max);
+                assert!((field.at(x) - every).abs() < 1e-12);
+                raised += u32::from(every > points_only.at(x));
+            }
+            assert!(raised > 0);
+        }
+    }
+
+    /// Guide 6.3, item 3: on a long edge that meets fine points at its end,
+    /// the size grows to the length of the edge at the middle.
+    #[test]
+    fn the_size_on_a_long_border_edge_follows_from_its_length() {
+        let (a, b) = ([0.0; 3], [1.0, 0.0, 0.0]);
+        let fine = vec![(a, 0.001), (b, 1.0)];
+        let field = SizeField::new(fine, 0.25, 1.0).with_edges(vec![(a, b)]);
+        assert_eq!(field.at([0.5, 0.0, 0.0]), 1.0);
+        assert_eq!(field.at([0.25, 0.0, 0.0]), 0.5);
+        assert_eq!(field.at(a), 0.001);
+        // It falls away from the edge, and past its ends it gives nothing.
+        assert!((field.at([0.5, 0.25, 0.0]) - 0.5).abs() < 1e-12);
+        assert!((field.at([-0.1, 0.0, 0.0]) - 0.026).abs() < 1e-12);
     }
 
     #[test]

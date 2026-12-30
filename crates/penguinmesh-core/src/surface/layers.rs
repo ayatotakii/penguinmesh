@@ -2714,7 +2714,7 @@ impl Local {
                             return;
                         }
                         let score = dot(d, toward) / length;
-                        if score > 0.0 && best.is_none_or(|(most, _)| score > most) {
+                        if best.is_none_or(|(most, _)| score > most) {
                             best = Some((score, next));
                         }
                     };
@@ -2729,18 +2729,21 @@ impl Local {
                             }
                             continue;
                         }
+                        // The cut goes on where the side across from the
+                        // point runs from the right of the plane to its
+                        // left; where it runs from the left to the right,
+                        // the plane leaves backwards. The points may be a
+                        // little off the triangles of a curved surface, so
+                        // that lengths do not tell.
                         let (sx, sy) = (side(self.at(x)), side(self.at(y)));
-                        if sx == Ordering::Equal && !visited.contains(&x) {
+                        let (right, left) = (Ordering::Less, Ordering::Greater);
+                        if sx == Ordering::Equal && sy == left && !visited.contains(&x) {
                             consider(self.at(x), At::Point(x));
                         }
-                        if sy == Ordering::Equal && !visited.contains(&y) {
+                        if sy == Ordering::Equal && sx == right && !visited.contains(&y) {
                             consider(self.at(y), At::Point(y));
                         }
-                        if sx != Ordering::Equal
-                            && sy != Ordering::Equal
-                            && sx != sy
-                            && !crossed.contains(&key(x, y))
-                        {
+                        if sx == right && sy == left && !crossed.contains(&key(x, y)) {
                             consider(crossing(self.at(x), self.at(y)), At::Cross(x, y, t));
                         }
                     }

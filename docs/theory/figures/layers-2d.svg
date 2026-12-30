@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1130 300" width="1130" height="300" role="img" aria-label="2 次元の層: 層の端、2 本の層が出会う角、外縁を刻む" font-family="sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1130 300" width="1130" height="300" role="img" aria-label="Layers on a patch: ends, a corner where two meet, and the outer edge" font-family="sans-serif" font-size="13">
 <rect width="1130" height="300" fill="#ffffff"/>
 <polygon points="80.0,217.6 118.0,217.6 156.0,217.6 194.0,217.6 232.0,230.1 270.0,239.1 308.0,245.4 346.0,250.0 422.0,250.0 422.0,136.0 80.0,136.0" fill="#f3f5f8" fill-opacity="1.0" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="80.0,250.0 118.0,250.0 118.0,245.4 80.0,245.4" fill="#cfe0f3" fill-opacity="1.0" stroke="#1f2933" stroke-width="1.0" stroke-linejoin="round"/>
@@ -42,16 +42,16 @@
 <circle cx="80.0" cy="217.6" r="3.2" fill="#d6336c" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="80.0" cy="177.8" r="3.2" fill="#1f2933" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="80.0" cy="136.0" r="3.2" fill="#1f2933" stroke="#ffffff" stroke-width="1.2"/>
-<text x="213.0" y="270.9" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R(層あり)</text>
-<text x="384.0" y="270.9" text-anchor="middle" fill="#1f2933" font-weight="normal" font-size="13">Q′(層なし)</text>
+<text x="213.0" y="270.9" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R (with layers)</text>
+<text x="384.0" y="270.9" text-anchor="middle" fill="#1f2933" font-weight="normal" font-size="13">Q′ (no layers)</text>
 <text x="72.4" y="139.8" text-anchor="end" fill="#1f2933" font-weight="bold" font-size="13">Q</text>
-<text x="72.4" y="153.1" text-anchor="end" fill="#1f2933" font-weight="normal" font-size="12">(層なし)</text>
+<text x="72.4" y="153.1" text-anchor="end" fill="#1f2933" font-weight="normal" font-size="12">(no layers)</text>
 <text x="72.4" y="219.5" text-anchor="end" fill="#d6336c" font-weight="normal" font-size="12">s₄</text>
-<text x="91.4" y="191.1" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">Q の格子点を s₁ … s₄ に置き換える</text>
-<text x="300.4" y="191.1" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">平らに続く端では</text>
-<text x="300.4" y="204.4" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">1 段ずつ 0 まで減らす</text>
-<text x="213.0" y="156.9" text-anchor="middle" fill="#8a96a3" font-weight="normal" font-size="13">残りの部分</text>
-<text x="251.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(a) 層の端</text>
+<text x="91.4" y="191.1" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">grid points of Q at s₁ … s₄</text>
+<text x="300.4" y="191.1" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">border goes on straight:</text>
+<text x="300.4" y="204.4" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">down to 0, step by step</text>
+<text x="213.0" y="156.9" text-anchor="middle" fill="#8a96a3" font-weight="normal" font-size="13">rest of the patch</text>
+<text x="251.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(a) Ends of layers</text>
 <polygon points="500.0,250.0 704.0,250.0 704.0,46.0 500.0,46.0" fill="#f3f5f8" fill-opacity="1.0" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="500.0,250.0 680.0,250.0 680.0,198.9 551.1,198.9 551.1,70.0 500.0,70.0" fill="#cfe0f3" fill-opacity="1.0" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polyline points="507.2,250.0 507.2,198.9" fill="none" stroke="#1f2933" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round"/>
@@ -92,13 +92,13 @@
 <circle cx="500.0" cy="218.6" r="3.2" fill="#d6336c" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="551.1" cy="250.0" r="3.2" fill="#d6336c" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="500.0" cy="198.9" r="3.2" fill="#d6336c" stroke="#ffffff" stroke-width="1.2"/>
-<text x="614.0" y="277.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R(層あり)</text>
+<text x="614.0" y="277.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R (with layers)</text>
 <text x="491.0" y="70.0" text-anchor="end" fill="#1f2933" font-weight="bold" font-size="13">Q</text>
-<text x="491.0" y="86.8" text-anchor="end" fill="#1f2933" font-weight="normal" font-size="12">(層あり)</text>
-<text x="563.0" y="121.0" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">端の格子点を、互いの</text>
-<text x="563.0" y="139.0" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">層の高さに置き換える</text>
-<text x="563.0" y="166.0" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">角には四角形のブロック</text>
-<text x="602.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(b) 2 本の層が出会う、内側に折れた角</text>
+<text x="491.0" y="86.8" text-anchor="end" fill="#1f2933" font-weight="normal" font-size="12">(layers)</text>
+<text x="563.0" y="121.0" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">end grid points at the</text>
+<text x="563.0" y="139.0" text-anchor="start" fill="#d6336c" font-weight="normal" font-size="12">heights of the layers</text>
+<text x="563.0" y="166.0" text-anchor="start" fill="#1f2933" font-weight="normal" font-size="12">block of quadrilaterals</text>
+<text x="602.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(b) Layers that meet at a corner</text>
 <polygon points="870.0,189.1 928.0,184.5 986.0,190.3 1044.0,193.4 1102.0,186.8 1102.0,250.0 1044.0,250.0 986.0,250.0 928.0,250.0 870.0,250.0" fill="#cfe0f3" fill-opacity="1.0" stroke="none" stroke-width="1.0" stroke-linejoin="round"/>
 <polygon points="870.0,250.0 928.0,250.0 919.9,196.6" fill="none" fill-opacity="1.0" stroke="#8a96a3" stroke-width="0.9" stroke-linejoin="round"/>
 <polygon points="870.0,250.0 919.9,196.6 870.0,183.3" fill="none" fill-opacity="1.0" stroke="#8a96a3" stroke-width="0.9" stroke-linejoin="round"/>
@@ -146,8 +146,8 @@
 <circle cx="986.0" cy="250.0" r="3.2" fill="#1f2933" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="1044.0" cy="250.0" r="3.2" fill="#1f2933" stroke="#ffffff" stroke-width="1.2"/>
 <circle cx="1102.0" cy="250.0" r="3.2" fill="#1f2933" stroke="#ffffff" stroke-width="1.2"/>
-<text x="986.0" y="276.1" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R(層あり)</text>
-<text x="986.0" y="225.6" text-anchor="middle" fill="#1f2933" font-weight="normal" font-size="12">層の四角形に置き換える</text>
-<text x="986.0" y="107.9" text-anchor="middle" fill="#8a96a3" font-weight="normal" font-size="12">残りの部分を作り直す</text>
-<text x="986.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(c) 外縁を刻む</text>
+<text x="986.0" y="276.1" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">R (with layers)</text>
+<text x="986.0" y="225.6" text-anchor="middle" fill="#1f2933" font-weight="normal" font-size="12">replaced by the layers</text>
+<text x="986.0" y="107.9" text-anchor="middle" fill="#8a96a3" font-weight="normal" font-size="12">rest, made again</text>
+<text x="986.0" y="28.0" text-anchor="middle" fill="#1f2933" font-weight="bold" font-size="13">(c) Triangles split along the outer edge</text>
 </svg>

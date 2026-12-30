@@ -537,6 +537,86 @@
     }
   },
   {
+    "name": "layers_thin_on_one_edge",
+    "file": "cube.stl",
+    "size": 0.1,
+    "layers": {
+      "first_height": 0.0001,
+      "growth": 1.2,
+      "layers": 5,
+      "ridges": [0]
+    },
+    "checks": "layers a thousand times thinner than the segments of the ridges, along one edge of a cube: their heights become grid points of the edges at both ends, next to segments of full length, which cannot be split. The size field took the heights for the target length along those segments too, and the faces beside the layers folded and cut themselves (guide 6.3, item 3)",
+    "limits": {
+      "min_angle_deg": 0.3,
+      "size_ratio": [0.02, 7.0],
+      "why": "a triangle on a height of a layer whose tip is a grid point of the ridge across the corner, a segment away"
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.99,
+      "max_fewer": 0
+    }
+  },
+  {
+    "name": "layers_thin_around_a_face",
+    "file": "cube.stl",
+    "size": 0.1,
+    "layers": {
+      "first_height": 0.00001,
+      "growth": 1.2,
+      "layers": 5,
+      "ridges": [0, 1, 3, 5],
+      "patches": [2, 3, 4, 5]
+    },
+    "checks": "very thin layers around a face of a cube, on the four faces beside it: the triangles that the layers are cut into are made with the same size field, and had no area next to the corners, so that layers were left out there and the grid points of their heights lay open (guide 6.3, item 3)",
+    "limits": {
+      "min_angle_deg": 25.0,
+      "size_ratio": [0.5, 1.6]
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.99,
+      "max_fewer": 0
+    }
+  },
+  {
+    "name": "layers_naca_leading_edge",
+    "file": "naca_wing.stl",
+    "size": 0.04,
+    "add_ridges": [[80, 81]],
+    "layers": {
+      "first_height": 0.0039,
+      "growth": 1.1,
+      "layers": 3,
+      "ridges": [5]
+    },
+    "checks": "layers along the leading edge of a wing, where the points of the outer edge lie further off the triangles the layers are cut into than the cut goes on: the cut went by whether a crossing is nearer to its end, took the way ahead for the way back, and layers that fit were left out (layers 6.5)",
+    "limits": {
+      "min_angle_deg": 10.0,
+      "size_ratio": [0.25, 2.0],
+      "why": "as layers_naca_wing"
+    },
+    "layer_limits": {
+      "min_scaled_jacobian": 0.99,
+      "max_fewer": 0
+    }
+  },
+  {
+    "name": "ridge_much_finer_at_one_end",
+    "file": "cube.stl",
+    "size": 0.1,
+    "divisions": { "0": { "segments": 30, "ratio": 60.0 } },
+    "checks": "one edge of a cube divided into segments that grow from 0.002 to 0.12, next to edges in segments of 0.1: triangles without area were made at the corner, where the fine segments meet long ones that cannot be split (guide 6.3, item 3)",
+    "limits": {
+      "min_angle_deg": 2.0,
+      "size_ratio": [0.07, 4.5],
+      "why": "the fine segments end at a corner whose other edges have a grid point only 0.1 away"
+    },
+    "volume": {
+      "dihedral_deg": [12.0, 165.0],
+      "size_ratio": [0.05, 3.0]
+    }
+  },
+  {
     "name": "volume_layers_cube",
     "file": "cube.stl",
     "size": 0.1,

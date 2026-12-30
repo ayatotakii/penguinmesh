@@ -17,6 +17,10 @@
 //! A case may draw ridges after the detection, as the draw tool does:
 //! `"add_ridges"` lists them, each by the points of the mesh it passes.
 //!
+//! A case may divide ridges in a way of their own: `"divisions"` maps ridge
+//! numbers to the number of segments, and the length of the last segment
+//! over that of the first (`"ratio"`).
+//!
 //! A case may set layers along ridges (theory: layers 6): `"layers"` gives
 //! the first height, the growth and the number of layers, for both sides
 //! of every ridge, or of the ridges it lists by number under `"ridges"`,
@@ -50,7 +54,7 @@ use penguinmesh_core::io::read_surface;
 use penguinmesh_core::knife::Cut;
 use penguinmesh_core::project::{CutPart, PartSurface, Project, Source};
 use penguinmesh_core::ridge::{Edge, RidgeGraph, RidgeOptions, RidgeSet};
-use penguinmesh_core::spacing::distribute_points_keeping;
+use penguinmesh_core::spacing::{RidgeRule, distribute_points_keeping};
 use penguinmesh_core::surface::{
     LayerSetting, PatchMethod, RidgeLayers, RidgeSide, SurfaceOptions, check_surface,
     generate_surface, kept_ridges, ridge_sides, structured_grid_obstacles,
@@ -221,6 +225,16 @@ fn run_case(case: &Value) -> Report {
             ridges
                 .check(&mesh)
                 .unwrap_or_else(|e| panic!("{name}: the drawn ridges are not valid: {e}"));
+        }
+        if let Some(divisions) = case["divisions"].as_object() {
+            for (id, division) in divisions {
+                let rule = RidgeRule {
+                    segments: Some(division["segments"].as_u64().unwrap() as u32),
+                    ratio: division["ratio"].as_f64().unwrap(),
+                    ..RidgeRule::default()
+                };
+                ridges.set_rule(ridges.find(id).unwrap(), rule);
+            }
         }
         if let Some(layers) = case.get("layers") {
             let setting = LayerSetting {
