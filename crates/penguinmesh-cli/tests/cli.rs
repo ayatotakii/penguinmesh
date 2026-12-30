@@ -2588,3 +2588,22 @@ fn triangles_that_are_almost_flat_are_warned_of() {
     assert!(!text.contains("warning"), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `pmesh ... | head -1`: the program reading the output ends first. The
+/// work goes on to its end, without an error, and the file is written.
+#[test]
+fn an_output_that_nobody_reads_any_more_is_no_error() {
+    let dir = workdir("closed-output");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_pmesh"))
+        .args(["surface", "tetra.stl", "--size", "0.3", "-o", "out.vtk"])
+        .current_dir(&dir)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && error.is_empty(), "{error}");
+    assert!(dir.join("out.vtk").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}

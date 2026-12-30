@@ -1282,6 +1282,25 @@ enum ProjectAction {
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// Print a line, in place of the macro of the standard library, which
+/// panics when the program reading the output has ended, as `head` does
+/// after its first lines.
+macro_rules! println {
+    () => { print_line(format_args!("")) };
+    ($($arg:tt)*) => { print_line(format_args!($($arg)*)) };
+}
+
+/// Write a line to the output. If nobody reads it any more, the line is
+/// dropped and the work goes on, so that the files asked for are written.
+fn print_line(line: std::fmt::Arguments) {
+    if let Err(e) = writeln!(std::io::stdout(), "{line}")
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("error: the output cannot be written: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
