@@ -35,6 +35,10 @@ pub struct SurfaceCheck {
     /// R3: smallest of the smallest angles of the triangles, in degrees.
     pub min_angle_deg: f64,
     pub mean_min_angle_deg: f64,
+    /// Triangles that are almost flat: with an angle below
+    /// [`FLAT_ANGLE_DEG`]. None of the required properties is against them,
+    /// but few computations stand them, so that users are warned.
+    pub flat_triangles: usize,
     /// R3: smallest shape measure of the triangles.
     pub min_shape: f64,
     /// R3: share of the points off the boundaries that have six edges.
@@ -62,6 +66,10 @@ pub struct SurfaceCheck {
     pub places: SurfacePlaces,
 }
 
+/// A triangle with an angle below this many degrees is counted as almost
+/// flat: its height is less than about a sixtieth of its longest side.
+pub const FLAT_ANGLE_DEG: f64 = 1.0;
+
 /// The most places that a check tells of one kind of thing: the first so
 /// many in the order of the mesh. The counts tell how many there are.
 pub const MOST_PLACES: usize = 10;
@@ -73,6 +81,9 @@ pub struct SurfacePlaces {
     /// The middle of the triangle with the smallest angle, if triangles
     /// were measured.
     pub min_angle: Option<Vec3>,
+    /// The middles of the triangles that are almost flat, the flattest
+    /// first.
+    pub flat_triangles: Vec<Vec3>,
     /// The middles of the edges at which the mesh is folded back (R5).
     pub folds: Vec<Vec3>,
     /// The middles of triangles that cut another (R5), one of each pair.
@@ -380,6 +391,7 @@ pub fn check_surface(
     }
     let (mut min_angle, mut angle_sum, mut min_shape) = (f64::INFINITY, 0.0, f64::INFINITY);
     let mut worst_triangle = None;
+    let mut flat: Vec<(f64, u32)> = Vec::new();
     let mut in_quad = vec![0usize; out.points.len()];
     let mut in_triangle = vec![false; out.points.len()];
     let (mut triangle_faces, mut measured) = (0, 0);
@@ -404,6 +416,9 @@ pub fn check_surface(
                 let angle = triangle_min_angle_deg(&corners);
                 if angle < min_angle {
                     worst_triangle = Some(center(&corners));
+                }
+                if angle < FLAT_ANGLE_DEG {
+                    flat.push((angle, t));
                 }
                 min_angle = min_angle.min(angle);
                 angle_sum += angle;
@@ -461,8 +476,12 @@ pub fn check_surface(
         .collect();
     let cutting = cutting_pairs(out);
     let point = |v: u32| out.points[v as usize];
+    flat.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let places = SurfacePlaces {
         min_angle: worst_triangle,
+        flat_triangles: (flat.iter().take(MOST_PLACES))
+            .map(|&(_, t)| center(&out.corners(t as usize)))
+            .collect(),
         folds: (folds.iter().take(MOST_PLACES))
             .map(|&(a, b)| midpoint(point(a), point(b)))
             .collect(),
@@ -484,6 +503,7 @@ pub fn check_surface(
         deviation,
         min_angle_deg: min_angle,
         mean_min_angle_deg: angle_sum / f64::from(measured.max(1)),
+        flat_triangles: flat.len(),
         min_shape,
         regular_points: if inner.is_empty() {
             1.0

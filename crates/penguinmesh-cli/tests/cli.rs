@@ -2553,3 +2553,38 @@ fn a_volume_mesh_is_improved_again() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("role"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A box of side 1 with thin layers along one side of one edge, which meet
+/// segments of full length across the corners.
+fn box_with_thin_layers(dir: &PathBuf) {
+    let box_ = ["--min", "0,0,0", "--max", "1,1,1"];
+    ok(
+        &[&["project", "add-box", "p.pmesh.json"], &box_[..]].concat(),
+        dir,
+    );
+    ok(&["project", "set", "p.pmesh.json", "--size", "0.2"], dir);
+    let side = ["project", "layers", "p.pmesh.json", "0", "--side", "left"];
+    let setting = ["--first-height", "0.0005", "--layers", "3"];
+    ok(&[&side[..], &setting[..]].concat(), dir);
+}
+
+#[test]
+fn triangles_that_are_almost_flat_are_warned_of() {
+    let dir = workdir("flat-triangles");
+    box_with_thin_layers(&dir);
+    let json = ok(&["surface", "p.pmesh.json", "--json"], &dir);
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let flat = report["flat_triangles"].as_u64().unwrap();
+    assert!(flat > 0, "{report}");
+    assert!(report["min_angle_deg"].as_f64().unwrap() < 1.0);
+    let places = report["places"]["flat_triangles"].as_array().unwrap();
+    assert_eq!(places[0], report["places"]["min_angle"], "{report}");
+    let text = ok(&["surface", "p.pmesh.json"], &dir);
+    assert!(text.contains("warning: ") && text.contains("almost flat"));
+    // Without the layers there is nothing to warn of.
+    let remove = ["project", "layers", "p.pmesh.json", "0", "--remove"];
+    ok(&remove, &dir);
+    let text = ok(&["surface", "p.pmesh.json"], &dir);
+    assert!(!text.contains("warning"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

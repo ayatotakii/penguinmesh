@@ -8,7 +8,7 @@
 //! with Show where it is known where that is.
 
 use eframe::egui;
-use penguinmesh_core::surface::{MOST_PLACES, PatchMethod, SurfaceCheck};
+use penguinmesh_core::surface::{FLAT_ANGLE_DEG, MOST_PLACES, PatchMethod, SurfaceCheck};
 use penguinmesh_core::volume::{LayerDefects, VolumeCheck};
 
 use crate::document::Document;
@@ -369,6 +369,24 @@ pub fn warnings(document: &Document, meshing: bool) -> Vec<Entry> {
                     "Surface mesh",
                     "The surface mesh does not have these required properties. The Result \
                      of the Surface step has the numbers.",
+                )
+            });
+        }
+        if check.flat_triangles > 0 {
+            out.push(Entry {
+                items: vec![Item {
+                    text: format!(
+                        "{} with an angle below {FLAT_ANGLE_DEG}°",
+                        count(check.flat_triangles, "triangle")
+                    ),
+                    places: check.places.flat_triangles.clone(),
+                    seen: Seen::SurfaceMesh,
+                }],
+                ..Entry::new(
+                    "Flat triangles",
+                    "The surface mesh has triangles that are almost flat. They come up where \
+                     ridges meet whose grid points are spaced very differently, and where a \
+                     patch is very narrow. The volume mesh keeps them.",
                 )
             });
         }

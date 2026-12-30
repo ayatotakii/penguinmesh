@@ -34,8 +34,8 @@ use penguinmesh_core::spacing::{
     distribute_points_keeping,
 };
 use penguinmesh_core::surface::{
-    LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceMesh, SurfaceOptions,
-    check_surface, generate_surface, layer_grid, patch_corners, ridge_sides,
+    FLAT_ANGLE_DEG, LayerSetting, PatchMethod, Quads, RidgeSide, SurfaceCheck, SurfaceMesh,
+    SurfaceOptions, check_surface, generate_surface, layer_grid, patch_corners, ridge_sides,
     structured_grid_obstacles,
 };
 use penguinmesh_core::topology::connected_faces;
@@ -2126,6 +2126,20 @@ fn print_surface_check(file: &Path, c: &SurfaceCheck) {
                 );
             }
         }
+    }
+    if c.flat_triangles > 0 {
+        println!();
+        println!(
+            "warning: {} almost flat, with an angle below {FLAT_ANGLE_DEG} degree {}. They come up \
+             where ridges meet whose grid points are spaced very differently, and where a patch is \
+             very narrow",
+            if c.flat_triangles == 1 {
+                "1 triangle is".to_string()
+            } else {
+                format!("{} triangles are", c.flat_triangles)
+            },
+            first(&c.places.flat_triangles).trim_start()
+        );
     }
 }
 
