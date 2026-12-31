@@ -17,6 +17,7 @@
 html{scroll-behavior:smooth;scroll-padding-top:16px}
 body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.7 "Outfit","Zen Kaku Gothic New","Hiragino Sans",sans-serif;overflow-x:clip}
 html[lang=en] .ja,html[lang=ja] .en{display:none}
+html:not(.phone) .on-phone,html.phone .off-phone{display:none}
 .band{padding:clamp(36px,6vw,84px) max(5vw,18px)}
 .in{max-width:1180px;margin:0 auto}
 h1,h2,h3{font-family:"Outfit","Zen Kaku Gothic New",sans-serif;line-height:1.15;margin:0}
@@ -80,6 +81,21 @@ pre{margin:.7em 0 0;padding:12px 14px;border-radius:9px;background:#0d141a;color
 footer{font-size:15px;color:var(--mu)}
 footer .in{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between}
 footer a{margin-right:18px}
+
+@media(max-width:560px){
+.top{flex-wrap:wrap;gap:4px}
+.top nav{--side:clamp(5px,5.5vw - 12px,10px);gap:0;flex-wrap:nowrap;justify-content:space-between;margin:0 0 0 calc(-1*var(--side));width:calc(100% + var(--side))}
+.top nav a,.top nav button{font-size:14px;padding:10px var(--side);white-space:nowrap}
+h1,h2,.btn{word-break:auto-phrase}
+.btn{width:100%;align-items:center;text-align:center}
+.cta .more,.sub a,footer a{display:inline-flex;align-items:center;min-height:44px}
+.sample{width:100%;justify-content:center}
+}
+.phone .cta .app{order:-1;background:var(--acc);color:#1d2833;border:0}
+.phone .cta #main-dl{background:none;color:#fff;border:2px solid #ffffffaa}
+.touch{margin:1.2em 0 0;padding:16px 20px;border-radius:14px;background:var(--bg);font-size:16px}
+.touch dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;margin:.5em 0 0}
+.touch dt{font-weight:700}.touch dd{margin:0;color:var(--mu)}
 </style>
 </head>
 <body>
@@ -103,7 +119,7 @@ footer a{margin-right:18px}
 <p class="lede"><span class="en">PenguinMesh turns a geometry file into a surface mesh and a volume mesh. It is free and open source, and runs on Windows, macOS and Linux.</span><span class="ja">PenguinMesh は、形状ファイルから表面メッシュと体積メッシュを作るソフトウェアです。無料のオープンソースソフトウェアで、Windows、macOS、Linux で動きます。</span></p>
 <div class="cta">
 <a class="btn" id="main-dl" href="#download"><span class="en" id="dl-en">Download</span><span class="ja" id="dl-ja">ダウンロード</span><small id="dl-file"></small></a>
-<a class="btn alt" href="app/"><span class="en">Try it in your browser</span><span class="ja">ブラウザーで試す</span><small><span class="en">No installation</span><span class="ja">インストール不要</span></small></a>
+<a class="btn alt app" href="app/"><span class="en">Try it in your browser</span><span class="ja">ブラウザーで試す</span><small><span class="en">No installation</span><span class="ja">インストール不要</span></small></a>
 <a class="more" href="#download"><span class="en">Other platforms and formats</span><span class="ja">ほかの OS・ファイル形式</span></a>
 </div>
 </div>
@@ -140,8 +156,15 @@ footer a{margin-right:18px}
 <p><span class="en">The browser version runs without installation. It opens with a small sample: a box with a cylinder on it.</span><span class="ja">ブラウザー版は、インストールせずに使えます。開くと、小さなサンプル(箱の上に円柱が載った形状)が表示されます。</span></p>
 <p><a class="sample" href="app/"><span class="en">Open the browser version</span><span class="ja">ブラウザー版を開く</span></a></p>
 <p class="sub"><span class="en">The browser version is for small meshes. For large meshes, and to work with an AI client, download the desktop version.</span><span class="ja">ブラウザー版は、小さなメッシュ向けです。大きなメッシュを作るときや、AI クライアントから使うときは、デスクトップ版をダウンロードしてください。</span></p>
+<div class="touch on-phone"><h3><span class="en">On a phone or tablet</span><span class="ja">スマートフォン・タブレットでの操作</span></h3>
+<dl>
+<dt><span class="en">Drag with one finger</span><span class="ja">1 本指でドラッグ</span></dt><dd><span class="en">Turn the view</span><span class="ja">視点を回す</span></dd>
+<dt><span class="en">Two fingers</span><span class="ja">2 本指</span></dt><dd><span class="en">Zoom and move</span><span class="ja">拡大・縮小、移動</span></dd>
+<dt><span class="en">Tap</span><span class="ja">タップ</span></dt><dd><span class="en">Select</span><span class="ja">選択する</span></dd>
+<dt><span class="en">Touch and hold</span><span class="ja">長押し</span></dt><dd><span class="en">Show a menu or a hint</span><span class="ja">メニューや説明を出す</span></dd>
+</dl></div>
 <div class="steps" style="margin-top:1.6em">
-<div class="step"><img src="images/step-geometry.png" width="1280" height="800" alt="The sample surface in the 3D view" loading="lazy"><div><h3><span class="en">Open a geometry</span><span class="ja">形状を開く</span></h3><p><span class="en">The <b>Geometry</b> step shows the sample. To use your own geometry, open an STL file from the File menu.</span><span class="ja"><b>Geometry</b> のステップに、サンプルの形状が表示されます。自分の形状を使うときは、File メニューから STL ファイルを開きます。</span></p></div></div>
+<div class="step"><img src="images/step-geometry.png" width="1280" height="800" alt="The sample surface in the 3D view" loading="lazy"><div><h3><span class="en">Open a geometry</span><span class="ja">形状を開く</span></h3><p><span class="en">The <b>Geometry</b> step shows the sample. To use your own geometry, open an STL file from the File menu<span class="on-phone"> (on a small screen, under Menu)</span>.</span><span class="ja"><b>Geometry</b> のステップに、サンプルの形状が表示されます。自分の形状を使うときは、File メニュー<span class="on-phone">(小さな画面では Menu の中)</span>から STL ファイルを開きます。</span></p></div></div>
 <div class="step"><img src="images/step-surface.png" width="1280" height="800" alt="The surface mesh of the sample" loading="lazy"><div><h3><span class="en">Generate the surface mesh</span><span class="ja">表面メッシュを作る</span></h3><p><span class="en">In the <b>Ridges</b> step, detect the ridges. Then go to <b>Surface</b>, set the edge length and click <b>Generate</b>.</span><span class="ja"><b>Ridges</b> のステップで稜線を検出します。次に <b>Surface</b> に進み、辺の長さを指定して <b>Generate</b> を押します。</span></p></div></div>
 <div class="step"><img src="images/step-volume.png" width="1280" height="800" alt="The volume mesh of the sample, cut open" loading="lazy"><div><h3><span class="en">Generate the volume mesh</span><span class="ja">体積メッシュを作る</span></h3><p><span class="en">Go to <b>Volume</b> and click <b>Generate</b>. Cut the mesh open with <b>Clip</b>, and export it to a file.</span><span class="ja"><b>Volume</b> に進み、<b>Generate</b> を押します。<b>Clip</b> で断面を確かめ、メッシュをファイルに書き出します。</span></p></div></div>
 </div>
@@ -200,7 +223,17 @@ pmesh volume surface.vtk --cubes -o volume.vtk</pre></div>
   });
 
   // The main button gives the installer of the system of the visitor.
-  const ua = navigator.userAgent, phone = /Android|iPhone|iPad/.test(ua);
+  const ua = navigator.userAgent, phone = /Android|iPhone|iPad/.test(ua)
+    // An iPad calls itself a Mac.
+    || (/Mac/.test(ua) && navigator.maxTouchPoints > 1);
+  if (phone) {
+    // The programs do not run here: the browser version comes first.
+    root.classList.add("phone");
+    const download = document.getElementById("download");
+    download.before(document.getElementById("start"));
+    document.getElementById("dl-en").textContent = "Download the desktop version";
+    document.getElementById("dl-ja").textContent = "デスクトップ版をダウンロード";
+  }
   const os = phone ? null : /Windows/.test(ua) ? "windows" : /Mac/.test(ua) ? "mac" : /Linux/.test(ua) ? "linux" : null;
   const pick = { windows: ["Windows", "windows-x64.msi"], mac: ["macOS", "macos-arm64.dmg"], linux: ["Linux", "linux-x64.AppImage"] }[os];
   if (pick) {
