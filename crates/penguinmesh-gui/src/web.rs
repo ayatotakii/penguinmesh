@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use eframe::egui;
 use eframe::wasm_bindgen::{JsCast, JsValue};
 use penguinmesh_core::files;
+use penguinmesh_core::io::SURFACE_EXTENSIONS;
 
 use crate::app::App;
 use crate::document::Document;
@@ -125,15 +126,30 @@ fn has_touch_screen() -> bool {
         .is_some_and(|query| query.matches())
 }
 
+fn on_android() -> bool {
+    web_sys::window()
+        .and_then(|window| window.navigator().user_agent().ok())
+        .is_some_and(|agent| agent.contains("Android"))
+}
+
 /// Let the user pick files to open, or `many` to import. A project is
 /// two files, which are picked together: the project and its geometry
 /// file.
 pub fn pick(many: bool) {
     wasm_bindgen_futures::spawn_local(async move {
-        let chosen = rfd::AsyncFileDialog::new()
-            .pick_files()
-            .await
-            .unwrap_or_default();
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if on_android() {
+            // Where any file will do, Chrome on Android offers to take a
+            // picture or to record a sound, too, and asks to be allowed to.
+            // It does not where files are named that are neither. As it
+            // does not know all of these, it still lets any file be picked.
+            // Safari on an iPhone would leave out those that it does not
+            // know, so they are named on Android only.
+            let mut extensions = SURFACE_EXTENSIONS.to_vec();
+            extensions.extend(["json", "geom"]);
+            dialog = dialog.add_filter("PenguinMesh", &extensions);
+        }
+        let chosen = dialog.pick_files().await.unwrap_or_default();
         let mut paths = Vec::new();
         for file in chosen {
             let path = in_page(&file.file_name());
