@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 286" width="800" height="286" role="img" aria-label="Points on the curved surface, at the end or in every round" font-family="sans-serif" font-size="13">
+<rect width="800" height="286" fill="#ffffff"/>
+<defs>
+<marker id="ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker>
+<marker id="bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker>
+<marker id="new" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1463d8"/></marker>
+<marker id="old" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a96a3"/></marker>
+<marker id="good" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2b8a3e"/></marker>
+</defs>
+<text x="20.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(a) On <tspan font-style="italic">S</tspan>, during the rounds</text>
+<polygon points="33.3,226.0 33.3,101.6 236.7,101.6 236.7,226.0" fill="#f3f5f8" fill-opacity="1" stroke="none" stroke-width="0" stroke-linejoin="round"/>
+<polyline points="33.3,101.6 41.3,98.2 49.5,95.1 57.7,92.2 66.1,89.7 74.5,87.4 83.0,85.5 91.6,83.8 100.2,82.4 108.9,81.4 117.6,80.6 126.3,80.2 135.0,80.0 143.7,80.2 152.4,80.6 161.1,81.4 169.8,82.4 178.4,83.8 187.0,85.5 195.5,87.4 203.9,89.7 212.3,92.2 220.5,95.1 228.7,98.2 236.7,101.6" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<polygon points="33.3,101.6 236.7,101.6 149.0,110.6" fill="#e8eef7" fill-opacity="1" stroke="#1f2933" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="33.3,101.6 149.0,110.6 39.3,214.0" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polygon points="236.7,101.6 230.7,214.0 149.0,110.6" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polygon points="149.0,110.6 230.7,214.0 39.3,214.0" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polyline points="33.3,101.6 236.7,101.6" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="33.3" cy="101.6" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="236.7" cy="101.6" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="149.0" cy="110.6" r="5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="135.0" y="250.0" text-anchor="middle" fill="#52606d" font-size="12">the point is inside of the long edge</text>
+<text x="31.3" y="67.6" text-anchor="start" fill="#1463d8" font-size="12">curve of the ridge</text>
+<text x="275.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(b) Moved once, at the end</text>
+<polygon points="288.3,226.0 288.3,101.6 491.7,101.6 491.7,226.0" fill="#f3f5f8" fill-opacity="1" stroke="none" stroke-width="0" stroke-linejoin="round"/>
+<polyline points="288.3,101.6 296.3,98.2 304.5,95.1 312.7,92.2 321.1,89.7 329.5,87.4 338.0,85.5 346.6,83.8 355.2,82.4 363.9,81.4 372.6,80.6 381.3,80.2 390.0,80.0 398.7,80.2 407.4,80.6 416.1,81.4 424.8,82.4 433.4,83.8 442.0,85.5 450.5,87.4 458.9,89.7 467.3,92.2 475.5,95.1 483.7,98.2 491.7,101.6" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="1.6" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<polygon points="288.3,101.6 491.7,101.6 404.0,88.6" fill="#f3b3c8" fill-opacity="1" stroke="#d6336c" stroke-width="1.4" stroke-linejoin="round"/>
+<polygon points="288.3,101.6 404.0,88.6 294.3,214.0" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polygon points="491.7,101.6 485.7,214.0 404.0,88.6" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polygon points="404.0,88.6 485.7,214.0 294.3,214.0" fill="#e8eef7" fill-opacity="0.55" stroke="#1f2933" stroke-width="1.1" stroke-linejoin="round"/>
+<polygon points="288.3,101.6 491.7,101.6 404.0,88.6" fill="#f3b3c8" fill-opacity="1" stroke="#d6336c" stroke-width="1.6" stroke-linejoin="round"/>
+<polyline points="288.3,101.6 491.7,101.6" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="288.3" cy="101.6" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="491.7" cy="101.6" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<polyline points="404.0,110.6 404.0,93.6" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#new)"/>
+<circle cx="404.0" cy="88.6" r="5" fill="#d6336c" stroke="#ffffff" stroke-width="1"/>
+<text x="390.0" y="250.0" text-anchor="middle" fill="#d6336c" font-size="12">the point crosses the edge, which</text>
+<text x="390.0" y="266.0" text-anchor="middle" fill="#d6336c" font-size="12">stays straight: a triangle turns over</text>
+<text x="545.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(c) In every round (side view)</text>
+<polyline points="556.0,196.0 650.0,138.0 780.0,190.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="2.6" stroke-linejoin="round"/>
+<polyline points="556.0,196.0 558.1,188.9 560.5,182.2 563.1,176.0 566.1,170.2 569.3,164.9 572.7,160.0 576.5,155.6 580.5,151.6 584.8,148.0 589.3,144.9 594.2,142.2 599.3,140.0 604.7,138.2 610.3,136.8 616.3,135.9 622.5,135.4 628.9,135.4 635.7,135.8 642.7,136.7 650.0,138.0 650.0,138.0 658.6,135.3 667.0,133.2 675.2,131.6 683.1,130.6 690.9,130.1 698.4,130.2 705.6,130.9 712.7,132.1 719.5,133.8 726.1,136.1 732.5,139.0 738.7,142.5 744.6,146.5 750.4,151.0 755.9,156.1 761.1,161.8 766.2,168.0 771.0,174.8 775.6,182.1 780.0,190.0" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="2" stroke-linejoin="round"/>
+<text x="768.0" y="214.0" text-anchor="start" fill="#8a96a3" font-size="13"><tspan font-style="italic">S</tspan></text>
+<text x="762.0" y="138.0" text-anchor="start" fill="#1463d8" font-size="13"><tspan font-style="italic">S</tspan><tspan dx="-9" dy="-9">~</tspan><tspan dy="9">&#8203;</tspan></text>
+<polyline points="593.6,172.8 580.5,151.6" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#new)"/>
+<polyline points="696.8,156.7 707.1,131.0" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#new)"/>
+<polyline points="603.6,182.8 633.6,178.8 682.8,178.7 693.8,164.7" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="1.4" stroke-linejoin="round" stroke-dasharray="4 3" marker-end="url(#ink)"/>
+<circle cx="593.6" cy="172.8" r="4.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="696.8" cy="156.7" r="4.5" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="580.5" cy="151.6" r="4.5" fill="#1463d8" stroke="#ffffff" stroke-width="1"/>
+<circle cx="707.1" cy="131.0" r="4.5" fill="#1463d8" stroke="#ffffff" stroke-width="1"/>
+<text x="585.6" y="192.8" text-anchor="end" fill="#1f2933" font-size="13"><tspan font-weight="bold">b</tspan></text>
+<text x="572.5" y="143.6" text-anchor="end" fill="#1463d8" font-size="13"><tspan font-style="italic">L</tspan>(<tspan font-weight="bold">b</tspan>)</text>
+<text x="660.0" y="198.0" text-anchor="middle" fill="#1f2933" font-size="12">step</text>
+<text x="668.0" y="234.0" text-anchor="middle" fill="#52606d" font-size="12">the point moves on <tspan font-style="italic">S</tspan> and is then</text>
+<text x="668.0" y="250.0" text-anchor="middle" fill="#52606d" font-size="12">put on the curved surface; lengths</text>
+<text x="668.0" y="266.0" text-anchor="middle" fill="#52606d" font-size="12">and directions are taken there</text>
+</svg>

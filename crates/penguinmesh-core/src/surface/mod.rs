@@ -11,6 +11,7 @@
 
 mod check;
 mod curved;
+mod direction;
 mod dominant;
 mod layer_setting;
 mod layers;
@@ -31,6 +32,7 @@ pub use check::{
     SurfacePlaces, check_surface, intersecting_triangles, self_intersections,
 };
 use curved::CurvedSurface;
+use direction::{Ground, Original, facets};
 pub use layer_setting::{LayerSetting, RidgeLayers, RidgeSide};
 use layers::LayerCorner;
 pub use layers::{
@@ -437,6 +439,14 @@ pub fn generate_surface_watched(
         patch_ids[patch as usize].push(t as u32);
     }
     let surface: Vec<Bvh> = patch_triangles.into_iter().map(Bvh::new).collect();
+    let facets = facets(mesh, &graph.triangle_patch);
+    let original = |patch: usize| Original {
+        mesh,
+        facets: &facets,
+        surface: &surface[patch],
+        ids: &patch_ids[patch],
+        curved: None,
+    };
 
     // Step 1: replace the ridges by their grid points.
     let mut work = Work::new(mesh, &graph.triangle_patch);
@@ -502,7 +512,9 @@ pub fn generate_surface_watched(
                     let Some(slot) = parts.get(i) else { break };
                     let mut part = slot.lock().unwrap().take().expect("each patch once");
                     let patch = plan.patches[i] as usize;
-                    part.remesh(&plain[patch], &surface[patch], options, &stop, &count);
+                    // The outer edge is found on the original surface (guide
+                    // 6.4), so the points stay on it.
+                    part.remesh(&plain[patch], &original(patch), &[], options, &stop, &count);
                     *slot.lock().unwrap() = Some(part);
                 }
             },
@@ -514,7 +526,7 @@ pub fn generate_surface_watched(
         }
     }
     // Layers 6.3: the layers are grown on the curved surface that the
-    // points go onto in step 4 (guide 6.4).
+    // points go onto (guide 6.4).
     let ridge_curved = options.curved_ridges(graph);
     let curves = RidgeCurves::new(mesh, graph, |r| ridge_curved[r]);
     let curved = CurvedSurface::new(mesh, graph, &curves, |patch| options.is_curved(patch));
@@ -617,6 +629,37 @@ pub fn generate_surface_watched(
         graph.patches.len(),
         options,
     );
+    // The points of the patches made of triangles are on the curved surface
+    // from the first round on, those of the others go there in step 4
+    // (guide 6.4). `border` tells for every point where it goes if it is on
+    // a ridge or on the border of a patch, and for the others `None`.
+    let grid_places = if curves.any() {
+        curves.grid_points(mesh, graph, grid)
+    } else {
+        Vec::new()
+    };
+    let on_curved: Vec<bool> = (0..graph.patches.len())
+        .map(|patch| {
+            (curved.any() || curves.any())
+                && !options.is_kept(patch)
+                && options.method_of(patch) == PatchMethod::Triangles
+        })
+        .collect();
+    let mut border: Vec<Option<Vec3>> = border_points(
+        mesh,
+        &graph.triangle_patch,
+        &ridge_points,
+        work.points.len(),
+    )
+    .into_iter()
+    .zip(&work.points)
+    .map(|(border, &p)| border.then_some(p))
+    .collect();
+    for (points, places) in ridge_points.iter().zip(&grid_places) {
+        for (&v, &place) in points.iter().zip(places) {
+            border[v as usize] = Some(place);
+        }
+    }
     // Steps 2 and 3 work on every patch by itself: the borders of a patch
     // are fixed, so patches do not affect each other and can be done at the
     // same time. The result does not depend on how many threads do it.
@@ -679,7 +722,8 @@ pub fn generate_surface_watched(
                     // made of triangles first, and those are laid flat.
                     if job.remesh(
                         &sizes[patch],
-                        &surface[patch],
+                        &original(patch),
+                        &border,
                         options,
                         &stop,
                         &counts[patch],
@@ -696,11 +740,16 @@ pub fn generate_surface_watched(
                     done.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                let original = Original {
+                    curved: on_curved[patch].then_some(&curved),
+                    ..original(patch)
+                };
                 // A patch that is kept as it is needs no work.
                 let finished = options.is_kept(patch)
                     || job.remesh(
                         &sizes[patch],
-                        &surface[patch],
+                        &original,
+                        &border,
                         options,
                         &stop,
                         &counts[patch],
@@ -762,9 +811,11 @@ pub fn generate_surface_watched(
         .map(|job| job.into_inner().unwrap().expect("every patch finished"))
         .collect();
     // A point that is not fixed is in one patch only and may have moved
-    // there; fixed points are the same in every patch.
+    // there; fixed points are the same in every patch. `there` tells the
+    // points that are on the curved surface already.
     let mut used = vec![false; work.points.len()];
-    for (patch, grid) in patches.iter().zip(&grids) {
+    let mut there = vec![false; work.points.len()];
+    for ((patch, grid), &on_curved) in patches.iter().zip(&grids).zip(&on_curved) {
         if let Some(grid) = grid {
             // The points of a structured grid on its border are grid
             // points of ridges; the points the patch had are gone.
@@ -778,7 +829,10 @@ pub fn generate_surface_watched(
         for (local, &global) in patch.global.iter().enumerate() {
             if !patch.work.around[local].is_empty() {
                 used[global as usize] = true;
-                work.points[global as usize] = patch.work.points[local];
+                if !patch.work.fixed[local] {
+                    work.points[global as usize] = patch.work.points[local];
+                    there[global as usize] = on_curved;
+                }
             }
         }
     }
@@ -791,9 +845,13 @@ pub fn generate_surface_watched(
     }
     let mut new_index = vec![u32::MAX; work.points.len()];
     let mut out = TriMesh::default();
+    let mut placed: Vec<u32> = Vec::new();
     for v in 0..work.points.len() {
         if used[v] {
             new_index[v] = out.points.len() as u32;
+            if there[v] {
+                placed.push(new_index[v]);
+            }
             out.points.push(work.points[v]);
         }
     }
@@ -827,6 +885,9 @@ pub fn generate_surface_watched(
                 u32::MAX
             });
             if alive {
+                if on_curved[patch] {
+                    placed.push(out.points.len() as u32);
+                }
                 out.points.push(part.work.points[local]);
             }
         }
@@ -887,24 +948,19 @@ pub fn generate_surface_watched(
             *v = new_index[*v as usize];
         }
     }
-    // Step 4: the points go onto the curved surface, and the grid points
-    // of the curved ridges onto their curves (guide 6.4).
+    // Step 4: the points that are not there yet go onto the curved surface,
+    // and the grid points of the curved ridges onto their curves (guide 6.4).
     if curved.any() {
         let place = |patch: u32, p: Vec3| {
             let (q, _, local) = surface[patch as usize].nearest_triangle(p)?;
             let t = patch_ids[patch as usize][local as usize] as usize;
             curved.lift(mesh, t, q)
         };
-        lift_points(&mut out, &triangle_patch, &ridge_points, place);
+        lift_points(&mut out, &triangle_patch, &ridge_points, &placed, place);
     }
-    if curves.any() {
-        for (points, places) in ridge_points
-            .iter()
-            .zip(curves.grid_points(mesh, graph, grid))
-        {
-            for (&v, place) in points.iter().zip(places) {
-                out.points[v as usize] = place;
-            }
+    for (points, places) in ridge_points.iter().zip(&grid_places) {
+        for (&v, &place) in points.iter().zip(places) {
+            out.points[v as usize] = place;
         }
     }
     Ok(SurfaceMesh {
@@ -934,40 +990,57 @@ pub fn grid_points_on_curves(
 /// Move the points of `mesh`, a surface mesh whose triangles are in the
 /// patches `triangle_patch`, to where `place` puts them, given the patch of
 /// the point. The points on the border of a patch, on the border of the
-/// surface or on a ridge stay where they are (guide 6.4).
+/// surface or on a ridge stay where they are (guide 6.4), and so do those
+/// of `placed`, which have gone there before.
 fn lift_points(
     mesh: &mut TriMesh,
     triangle_patch: &[u32],
     ridge_points: &[Vec<u32>],
+    placed: &[u32],
     place: impl Fn(u32, Vec3) -> Option<Vec3>,
 ) {
-    let mut patch_of: Vec<Option<u32>> = vec![None; mesh.points.len()];
-    let mut fixed = vec![false; mesh.points.len()];
+    let mut stays = border_points(mesh, triangle_patch, ridge_points, mesh.points.len());
+    for &v in placed {
+        stays[v as usize] = true;
+    }
     for (corners, &patch) in mesh.triangles.iter().zip(triangle_patch) {
         for &v in corners {
-            match patch_of[v as usize] {
-                None => patch_of[v as usize] = Some(patch),
-                Some(other) if other != patch => fixed[v as usize] = true,
-                Some(_) => {}
+            // Each point once: one that stays is not looked at again.
+            if !std::mem::replace(&mut stays[v as usize], true)
+                && let Some(p) = place(patch, mesh.points[v as usize])
+            {
+                mesh.points[v as usize] = p;
             }
         }
     }
+}
+
+/// Which of `count` points, those of `mesh` first, are on the border of a
+/// patch, on the border of the surface or on a ridge.
+fn border_points(
+    mesh: &TriMesh,
+    triangle_patch: &[u32],
+    ridge_points: &[Vec<u32>],
+    count: usize,
+) -> Vec<bool> {
+    let mut patch_of: Vec<Option<u32>> = vec![None; count];
+    let mut border = vec![false; count];
+    for (corners, &patch) in mesh.triangles.iter().zip(triangle_patch) {
+        for &v in corners {
+            let first = *patch_of[v as usize].get_or_insert(patch);
+            border[v as usize] |= first != patch;
+        }
+    }
     for &v in ridge_points.iter().flatten() {
-        fixed[v as usize] = true;
+        border[v as usize] = true;
     }
     for edge in crate::topology::sorted_sides(mesh).chunk_by(crate::topology::same_edge) {
         if edge.len() != 2 {
-            fixed[edge[0].0 as usize] = true;
-            fixed[edge[0].1 as usize] = true;
+            border[edge[0].0 as usize] = true;
+            border[edge[0].1 as usize] = true;
         }
     }
-    for v in 0..mesh.points.len() {
-        if let (Some(patch), false) = (patch_of[v], fixed[v])
-            && let Some(p) = place(patch, mesh.points[v])
-        {
-            mesh.points[v] = p;
-        }
-    }
+    border
 }
 
 /// Put the structured grid of a patch into the surface mesh: its new
@@ -1294,18 +1367,22 @@ impl PatchWork {
         }
     }
 
-    /// Guide 6.2, steps 2 and 3, for this patch. Returns false if `stop`
-    /// was set before it finished.
+    /// Guide 6.2, steps 2 and 3, for this patch, on the surface `original`.
+    /// `border` tells by the numbers in the whole mesh where the points on
+    /// the border of the patch go, if the points go onto the curved surface.
+    /// Returns false if `stop` was set before it finished.
     fn remesh(
         &mut self,
         size: &SizeField,
-        surface: &Bvh,
+        original: &Original,
+        border: &[Option<Vec3>],
         options: &SurfaceOptions,
         stop: &AtomicBool,
         triangles: &AtomicUsize,
     ) -> bool {
         let work = &mut self.work;
-        let project = |p: Vec3| surface.nearest(p).map_or(p, |(q, _)| q);
+        let global = &self.global;
+        let ground = &mut Ground::new(original, work, |v| border[global[v] as usize]);
         let goes_on = |work: &Work| {
             let count = work.alive.iter().filter(|&&alive| alive).count();
             triangles.store(count, Ordering::Relaxed);
@@ -1318,20 +1395,20 @@ impl PatchWork {
             if !goes_on(work) {
                 return false;
             }
-            let mut changed = split_long_edges(work, size, &project);
+            let mut changed = split_long_edges(work, ground, size);
             if !goes_on(work) {
                 return false;
             }
-            changed += collapse_short_edges(work, size);
+            changed += collapse_short_edges(work, ground, size);
             if !goes_on(work) {
                 return false;
             }
             self.ideal.resize(work.points.len(), 6);
-            flip_for_valence(work, &self.ideal);
+            flip_for_valence(work, ground, &self.ideal);
             if !goes_on(work) {
                 return false;
             }
-            smooth(work, size, &project);
+            smooth(work, ground, size);
             // A round is quiet when it splits or collapses next to no edge:
             // a few edges keep going back and forth between the two.
             let edges = work.free_edges().len();
@@ -1343,7 +1420,7 @@ impl PatchWork {
         }
         // Step 3: finish with flips by the Delaunay criterion.
         for _ in 0..FINISH_ROUNDS {
-            if !flip_for_angles(work) {
+            if !flip_for_angles(work, ground) {
                 break;
             }
         }

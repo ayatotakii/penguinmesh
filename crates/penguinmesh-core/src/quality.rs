@@ -171,6 +171,32 @@ pub(crate) fn quad_faces(p: &[Vec3; 4], [a, b, c]: [Vec3; 3]) -> std::cmp::Order
     cross_dot_sign([p[2], p[0], p[3], p[1]], [b, a, c, a])
 }
 
+/// The sign of the dot product of the normal of a triangle and `n`, computed
+/// as in [`cross_dot_sign`]: without an error that could change it.
+pub(crate) fn normal_sign_along([a, b, c]: [Vec3; 3], n: Vec3) -> std::cmp::Ordering {
+    use crate::exact::Expansion;
+    let (u, v) = (sub(b, a), sub(c, a));
+    // The two products behind each part of the cross product.
+    let terms = [0, 1, 2].map(|k| {
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        (n[k] * (u[i] * v[j]), n[k] * (u[j] * v[i]))
+    });
+    let value: f64 = terms.iter().map(|(x, y)| x - y).sum();
+    let bound = terms.iter().map(|(x, y)| x.abs() + y.abs()).sum::<f64>() * 2f64.powi(-48);
+    if value.abs() > bound {
+        return value.partial_cmp(&0.0).expect("a number");
+    }
+    let vector = |p: Vec3, q: Vec3| [0, 1, 2].map(|i| Expansion::difference(p[i], q[i]));
+    let (u, v) = (vector(b, a), vector(c, a));
+    (0..3)
+        .fold(Expansion::default(), |sum, k| {
+            let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+            let part = u[i].multiply(&v[j]).add(&u[j].multiply(&v[i]).negate());
+            sum.add(&part.multiply(&Expansion::difference(n[k], 0.0)))
+        })
+        .sign()
+}
+
 /// The sign of `(u × v) · (w × x)` for `u = p[0] - p[1]`, `v = p[2] -
 /// p[3]`, `w = q[0] - q[1]` and `x = q[2] - q[3]`, which is
 /// `(u·w)(v·x) - (u·x)(v·w)`. It is computed in floating point numbers
@@ -290,6 +316,34 @@ pub fn surface_quality(quality: &TriangleQuality) -> Option<SurfaceQuality> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Surface meshing 6.2, "geometric decisions": the side a triangle faces
+    // is decided exactly. The triangles of p, (12, 12) and (24, 24), with p
+    // a few units of the last place from (0.5, 0.5), are nearly on one line
+    // (Kettner et al. 2008).
+    #[test]
+    fn the_side_a_triangle_faces_is_decided_exactly() {
+        let unit = 2f64.powi(-53);
+        let coord = |p: Vec3| robust::Coord { x: p[0], y: p[1] };
+        let mut wrong_in_floating_point = 0;
+        for i in 0..64 {
+            for j in 0..64 {
+                let p = [0.5 + f64::from(i) * unit, 0.5 + f64::from(j) * unit, 0.0];
+                let t = [p, [12.0, 12.0, 0.0], [24.0, 24.0, 0.0]];
+                let exact = robust::orient2d(coord(t[0]), coord(t[1]), coord(t[2]));
+                let sign = exact.partial_cmp(&0.0).unwrap();
+                assert_eq!(normal_sign_along(t, [0.3, -0.2, 0.7]), sign, "{i} {j}");
+                assert_eq!(normal_sign_along(t, [0.0, 0.0, -2.0]), sign.reverse());
+                assert_eq!(
+                    normal_sign_along(t, [1.0, 1.0, 0.0]),
+                    std::cmp::Ordering::Equal
+                );
+                let rounded = cross(sub(t[1], t[0]), sub(t[2], t[0]))[2];
+                wrong_in_floating_point += i32::from(rounded.partial_cmp(&0.0).unwrap() != sign);
+            }
+        }
+        assert!(wrong_in_floating_point > 0);
+    }
 
     /// The sign of `(u·e)(f·f) - (u·f)(e·f)` from points given as
     /// integers, computed in integers, so without any error.

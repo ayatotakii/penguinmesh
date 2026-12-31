@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 262" width="800" height="262" role="img" aria-label="The direction of triangles, told against the original surface" font-family="sans-serif" font-size="13">
+<rect width="800" height="262" fill="#ffffff"/>
+<defs>
+<marker id="ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2933"/></marker>
+<marker id="bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d6336c"/></marker>
+<marker id="new" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1463d8"/></marker>
+<marker id="old" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a96a3"/></marker>
+<marker id="good" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2b8a3e"/></marker>
+</defs>
+<text x="20.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(a) A triangle turned over (side view)</text>
+<polyline points="24.0,176.0 250.0,176.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="3" stroke-linejoin="round"/>
+<text x="30.0" y="196.0" text-anchor="start" fill="#8a96a3" font-size="13"><tspan font-style="italic">S</tspan></text>
+<polyline points="30.0,160.0 150.0,160.0" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2.6" stroke-linejoin="round"/>
+<polyline points="90.0,160.0 90.0,120.0" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#ink)"/>
+<polyline points="150.0,160.0 92.0,138.0" fill="none" fill-opacity="1" stroke="#d6336c" stroke-width="2.6" stroke-linejoin="round"/>
+<polyline points="121.0,149.0 104.7,192.0" fill="none" fill-opacity="1" stroke="#d6336c" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#bad)"/>
+<polyline points="92.0,138.0 240.0,138.0" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2.6" stroke-linejoin="round"/>
+<polyline points="166.0,138.0 166.0,98.0" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#ink)"/>
+<circle cx="30.0" cy="160.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="150.0" cy="160.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="92.0" cy="138.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="240.0" cy="138.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<text x="140.0" y="226.0" text-anchor="middle" fill="#d6336c" font-size="12">its normal points into the body</text>
+<text x="290.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(b) Within 45° of <tspan font-style="italic">S</tspan></text>
+<polygon points="400.0,176.0 326.5,102.5 333.2,96.3 340.3,90.8 348.0,85.9 356.0,81.7 364.4,78.3 373.1,75.5 381.9,73.6 390.9,72.4 400.0,72.0 409.1,72.4 418.1,73.6 426.9,75.5 435.6,78.3 444.0,81.7 452.0,85.9 459.7,90.8 466.8,96.3 473.5,102.5" fill="#d8f0dd" fill-opacity="1" stroke="#2b8a3e" stroke-width="1" stroke-linejoin="round"/>
+<polyline points="300.0,176.0 500.0,176.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="3" stroke-linejoin="round"/>
+<text x="306.0" y="196.0" text-anchor="start" fill="#8a96a3" font-size="13"><tspan font-style="italic">S</tspan></text>
+<polyline points="400.0,176.0 400.0,54.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="2" stroke-linejoin="round" marker-end="url(#old)"/>
+<text x="406.0" y="52.0" text-anchor="start" fill="#8a96a3" font-size="12">normal of <tspan font-style="italic">S</tspan></text>
+<polyline points="400.0,176.0 343.4,103.5" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2" stroke-linejoin="round" marker-end="url(#ink)"/>
+<polyline points="400.0,176.0 446.0,96.3" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2" stroke-linejoin="round" marker-end="url(#ink)"/>
+<text x="316.8" y="100.8" text-anchor="end" fill="#2b8a3e" font-size="12">45°</text>
+<text x="483.2" y="100.8" text-anchor="start" fill="#2b8a3e" font-size="12">45°</text>
+<text x="400.0" y="214.0" text-anchor="middle" fill="#52606d" font-size="12">normals of two triangles side by side:</text>
+<text x="400.0" y="231.0" text-anchor="middle" fill="#52606d" font-size="12">at most 90° apart</text>
+<text x="545.0" y="24.0" text-anchor="start" fill="#1f2933" font-size="13" font-weight="bold">(c) <tspan font-style="italic">S</tspan> turns sharply, without a ridge</text>
+<polyline points="570.0,104.0 690.0,104.0 690.0,200.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="3" stroke-linejoin="round"/>
+<text x="576.0" y="122.0" text-anchor="start" fill="#8a96a3" font-size="13"><tspan font-style="italic">S</tspan></text>
+<polyline points="620.0,104.0 620.0,66.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#old)"/>
+<polyline points="690.0,168.0 728.0,168.0" fill="none" fill-opacity="1" stroke="#8a96a3" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#old)"/>
+<polyline points="646.0,104.0 690.0,146.0" fill="none" fill-opacity="1" stroke="#1f2933" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="646.0" cy="104.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<circle cx="690.0" cy="146.0" r="4" fill="#1f2933" stroke="#ffffff" stroke-width="1"/>
+<polyline points="646.0,104.0 690.0,104.0" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="2" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<polyline points="690.0,104.0 690.0,146.0" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="2" stroke-linejoin="round" stroke-dasharray="5 3"/>
+<circle cx="690.0" cy="104.0" r="4" fill="#1463d8" stroke="#ffffff" stroke-width="1"/>
+<polyline points="668.0,125.0 721.9,68.6" fill="none" fill-opacity="1" stroke="#1463d8" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#new)"/>
+<text x="728.0" y="62.0" text-anchor="start" fill="#1463d8" font-size="12">direction</text>
+<text x="728.0" y="77.0" text-anchor="start" fill="#1463d8" font-size="12">of the</text>
+<text x="728.0" y="92.0" text-anchor="start" fill="#1463d8" font-size="12">region</text>
+<text x="668.0" y="226.0" text-anchor="middle" fill="#52606d" font-size="12">the triangles before (blue) and after</text>
+<text x="668.0" y="243.0" text-anchor="middle" fill="#52606d" font-size="12">(black) have the same border</text>
+</svg>

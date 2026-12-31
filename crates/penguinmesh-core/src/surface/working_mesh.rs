@@ -8,8 +8,9 @@ use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::quality::normals_sign;
 use std::cmp::Ordering;
 
-/// An edge flip must keep the new triangles within this angle of the old
-/// ones: cosine of 60 degrees (guide 6.2, "the two triangles turn a lot").
+/// The cosine of `θ_f`, 60 degrees: a flip or a collapse turns no triangle
+/// further than this (guide 6.2, step 1, "turns a lot", and step 2, "the
+/// condition on the direction of triangles").
 pub(super) const FLIP_MIN_COS: f64 = 0.5;
 pub(super) type EdgeKey = (u32, u32);
 pub(super) fn key(a: u32, b: u32) -> EdgeKey {
@@ -188,14 +189,10 @@ impl Work {
         m
     }
 
-    /// Whether collapsing the edge by moving `gone` onto `kept` keeps the
-    /// mesh valid (guide 6.2, the conditions of the collapse):
-    /// the points next to both ends are exactly the points opposite the
-    /// edge, and no triangle turns over.
-    /// Nor may a triangle turn by `θ_f` or more, as for a flip: a turn of
-    /// just under a right angle is not turning over, but later moves can
-    /// fold such a triangle back onto its neighbors.
-    pub(super) fn can_collapse(&self, gone: u32, kept: u32) -> bool {
+    /// Whether collapsing the edge between `gone` and `kept` keeps the
+    /// connectivity of the mesh (guide 4.4, operation 2): the points next to
+    /// both ends are exactly the points opposite the edge.
+    pub(super) fn stays_connected(&self, gone: u32, kept: u32) -> bool {
         let shared = self.edge_triangles(gone, kept);
         if shared.is_empty() {
             return false;
@@ -208,22 +205,30 @@ impl Work {
             .copied()
             .filter(|v| near_kept.binary_search(v).is_ok())
             .collect();
-        if common != opposite {
-            return false;
-        }
+        common == opposite
+    }
+
+    /// Whether step 1 may collapse the edge by moving `gone` onto `kept`
+    /// (guide 6.2, step 1, "the conditions of the collapses and the flips"):
+    /// the connectivity stays, no triangle turns over, and none turns by
+    /// `θ_f` or more: a turn of just under a right angle is not turning
+    /// over, but later moves can fold such a triangle back onto its
+    /// neighbors.
+    pub(super) fn can_collapse(&self, gone: u32, kept: u32) -> bool {
         let target = self.points[kept as usize];
-        self.around[gone as usize]
-            .iter()
-            .filter(|t| !shared.contains(t))
-            .all(|&t| {
-                let (before, after) = (self.corners(t), self.with_point(t, gone, target));
-                let (n, m) = (area_normal(before), area_normal(after));
-                same_side(before, after) && dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m)
-            })
+        self.stays_connected(gone, kept)
+            && self.around[gone as usize]
+                .iter()
+                .filter(|&&t| !self.triangles[t as usize].contains(&kept))
+                .all(|&t| {
+                    let (before, after) = (self.corners(t), self.with_point(t, gone, target));
+                    let (n, m) = (area_normal(before), area_normal(after));
+                    same_side(before, after) && dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m)
+                })
     }
 
     /// Collapse the edge by moving `gone` onto `kept` (guide 4.4,
-    /// operation 2). The caller checks `can_collapse` first.
+    /// operation 2). The caller checks first that the mesh stays valid.
     pub(super) fn collapse(&mut self, gone: u32, kept: u32) {
         for x in self.neighbors(gone) {
             if self.constrained.remove(&key(gone, x)) && x != kept {
@@ -259,26 +264,23 @@ impl Work {
     }
 
     /// Replace the edge between `a` and `b` by the edge between the two
-    /// points opposite it (guide 4.4, operation 3), if that keeps the
-    /// surface: the new edge does not exist yet and the new triangles face
-    /// the way the old ones did. Returns whether the edge was flipped.
-    pub(super) fn flip(&mut self, a: u32, b: u32) -> bool {
+    /// points opposite it (guide 4.4, operation 3), if the new edge does not
+    /// exist yet, the triangles are of one patch, and `allows`, given the
+    /// two triangles and the corners of the two that replace them, says so.
+    /// Returns whether the edge was flipped.
+    pub(super) fn flip_if(
+        &mut self,
+        a: u32,
+        b: u32,
+        allows: impl Fn(&Self, [u32; 2], [[u32; 3]; 2]) -> bool,
+    ) -> bool {
         let Some((t0, t1, c, d)) = self.wings(a, b) else {
             return false;
         };
-        if c == d || self.patch[t0 as usize] != self.patch[t1 as usize] {
-            return false;
-        }
-        if !self.edge_triangles(c, d).is_empty() {
-            return false;
-        }
-        let p = |v: u32| self.points[v as usize];
-        let old = [area_normal(self.corners(t0)), area_normal(self.corners(t1))];
-        let new_corners = [[p(a), p(d), p(c)], [p(d), p(b), p(c)]];
-        let new = new_corners.map(area_normal);
-        let faces = |n: Vec3, m: Vec3| dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m);
-        if new_corners.into_iter().any(flat)
-            || !new.iter().all(|&n| old.iter().all(|&m| faces(n, m)))
+        if c == d
+            || self.patch[t0 as usize] != self.patch[t1 as usize]
+            || !self.edge_triangles(c, d).is_empty()
+            || !allows(self, [t0, t1], [[a, d, c], [d, b, c]])
         {
             return false;
         }
@@ -286,6 +288,19 @@ impl Work {
         self.replace_point(t0, b, d);
         self.replace_point(t1, a, c);
         true
+    }
+
+    /// Flip an edge in step 1, if the new triangles have area and are within
+    /// `θ_f` of both old ones (guide 6.2, step 1, "the conditions of the
+    /// collapses and the flips"). Returns whether the edge was flipped.
+    pub(super) fn flip(&mut self, a: u32, b: u32) -> bool {
+        self.flip_if(a, b, |work, old, new| {
+            let old = old.map(|t| area_normal(work.corners(t)));
+            let new = new.map(|t| t.map(|v| work.points[v as usize]));
+            let faces = |n: Vec3, m: Vec3| dot(n, m) > FLIP_MIN_COS * norm(n) * norm(m);
+            new.into_iter()
+                .all(|c| !flat(c) && old.iter().all(|&m| faces(area_normal(c), m)))
+        })
     }
 
     /// Edges that may be changed, each once, in the order of the

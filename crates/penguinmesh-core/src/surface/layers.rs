@@ -4300,8 +4300,8 @@ mod more_tests {
     #[test]
     fn layers_on_a_curved_patch() {
         let mut case = Case::new(quarter_cylinder(12), 0.08);
-        // The layers are made on the input surface; the points go onto the
-        // curved surface only after (guide 6.4).
+        // On the input surface, which the checks below compare with, not on
+        // the curved surface made from it (guide 6.4).
         case.curved = false;
         let bottom = case.ridge(|p| p[2] == 0.0);
         case.layer(bottom, setting(0.01, 1.2, 5));

@@ -111,14 +111,26 @@ impl Bvh {
     /// tree was built from. Of triangles equally near, the one met first
     /// in the tree is taken, so the answer depends only on the triangles.
     pub fn nearest_triangle(&self, p: Vec3) -> Option<(Vec3, f64, u32)> {
-        let mut best: Option<(Vec3, f64, u32)> = None;
+        (self.search(p)).map(|(q, d2, id, _)| (q, d2.sqrt(), id))
+    }
+
+    /// The nearest point and its triangle, as [`Bvh::nearest_triangle`]
+    /// gives them, with the part of the triangle the point lies on.
+    pub fn nearest_part(&self, p: Vec3) -> Option<(Vec3, u32, Region)> {
+        self.search(p).map(|(q, _, id, region)| (q, id, region))
+    }
+
+    /// The nearest point, the square of its distance, its triangle, and the
+    /// part of that it lies on.
+    fn search(&self, p: Vec3) -> Option<(Vec3, f64, u32, Region)> {
+        let mut best: Option<(Vec3, f64, u32, Region)> = None;
         let mut stack = vec![0usize];
         if self.nodes.is_empty() {
             return None;
         }
         while let Some(i) = stack.pop() {
             let node = &self.nodes[i];
-            if best.is_some_and(|(_, d2, _)| box_distance2(p, node) >= d2) {
+            if best.is_some_and(|(_, d2, _, _)| box_distance2(p, node) >= d2) {
                 continue;
             }
             if node.count == 0 {
@@ -137,15 +149,15 @@ impl Bvh {
             }
             let range = node.start..node.start + node.count;
             for (triangle, &id) in self.triangles[range.clone()].iter().zip(&self.ids[range]) {
-                let q = nearest_on_triangle(p, triangle);
+                let (q, region) = nearest_with_region(p, triangle);
                 let d = sub(p, q);
                 let d2 = dot(d, d);
-                if best.is_none_or(|(_, best2, _)| d2 < best2) {
-                    best = Some((q, d2, id));
+                if best.is_none_or(|(_, best2, _, _)| d2 < best2) {
+                    best = Some((q, d2, id, region));
                 }
             }
         }
-        best.map(|(q, d2, id)| (q, d2.sqrt(), id))
+        best
     }
 }
 

@@ -1,8 +1,9 @@
 //! The four operations of a round on one patch (guide 6.2, step 2), and
 //! the final flips (step 3).
 
+use super::direction::{Ground, REGION_FLIP, REGION_NOT_OVER};
 use super::size_field::SizeField;
-use super::working_mesh::{Work, add, area_normal, distance, midpoint, same_side, scale};
+use super::working_mesh::{Work, add, area_normal, distance, midpoint, scale};
 use crate::math::{Vec3, cross, dot, norm, sub};
 use crate::quality::triangle_min_angle_deg;
 
@@ -34,19 +35,29 @@ pub(super) fn fixed_valence(work: &Work, v: u32) -> usize {
 }
 /// Guide 6.2, step 2, split: an edge longer than 4/3 of the target length
 /// at its middle is split there, and the new point is put on the surface.
-pub(super) fn split_long_edges(
-    work: &mut Work,
-    size: &SizeField,
-    project: &impl Fn(Vec3) -> Vec3,
-) -> usize {
+/// Where the direction of the triangles does not allow that, the edge is
+/// flipped if that makes the smallest angle of its two triangles larger
+/// ("long edges that cannot be split"). Returns how many edges changed.
+pub(super) fn split_long_edges(work: &mut Work, ground: &mut Ground, size: &SizeField) -> usize {
     let mut count = 0;
     for (a, b) in work.free_edges() {
         if work.edge_triangles(a, b).is_empty() {
             continue;
         }
         let middle = midpoint(work.points[a as usize], work.points[b as usize]);
-        if work.length(a, b) > SPLIT_ABOVE * size.at(middle) {
-            work.split(a, b, project(middle));
+        if work.length(a, b) <= SPLIT_ABOVE * size.at(middle) {
+            continue;
+        }
+        let place = ground.between(a, b);
+        let old = work.edge_triangles(a, b);
+        let m = work.points.len() as u32;
+        let new = (old.iter().map(|&t| work.triangles[t as usize]))
+            .flat_map(|tri| [a, b].map(|end| tri.map(|v| if v == end { m } else { v })));
+        if ground.allows(work, &old, new, Some((m, &place)), REGION_NOT_OVER) {
+            work.split(a, b, place.point);
+            ground.put(m, &place);
+            count += 1;
+        } else if flip_for_angle(work, ground, a, b) {
             count += 1;
         }
     }
@@ -55,10 +66,10 @@ pub(super) fn split_long_edges(
 /// Guide 6.2, step 2, collapse: an edge shorter than 4/5 of the target
 /// length at its middle is collapsed onto one of its ends: the fixed one if
 /// there is one, otherwise the one with the smaller number. Not done if it
-/// would move a fixed point, turn a triangle over, break the connectivity,
-/// or leave an edge that is too long by at least the factor by which the
-/// collapsed edge was too short.
-pub(super) fn collapse_short_edges(work: &mut Work, size: &SizeField) -> usize {
+/// would move a fixed point, break the condition on the direction of the
+/// triangles or the connectivity, or leave an edge that is too long by at
+/// least the factor by which the collapsed edge was too short.
+pub(super) fn collapse_short_edges(work: &mut Work, ground: &Ground, size: &SizeField) -> usize {
     let mut count = 0;
     for (a, b) in work.free_edges() {
         if work.edge_triangles(a, b).is_empty() {
@@ -88,7 +99,14 @@ pub(super) fn collapse_short_edges(work: &mut Work, size: &SizeField) -> usize {
                 let was_long = distance(from, other) > SPLIT_ABOVE * size.at(midpoint(from, other));
                 !was_long && distance(target, other) >= shortness * size.at(midpoint(target, other))
             });
-            if !too_long && work.can_collapse(gone, kept) {
+            if too_long || !work.stays_connected(gone, kept) {
+                continue;
+            }
+            let old = &work.around[gone as usize];
+            let new = (old.iter().map(|&t| work.triangles[t as usize]))
+                .filter(|tri| !tri.contains(&kept))
+                .map(|tri| tri.map(|v| if v == gone { kept } else { v }));
+            if ground.allows(work, old, new, None, REGION_FLIP) {
                 work.collapse(gone, kept);
                 count += 1;
                 break;
@@ -99,7 +117,7 @@ pub(super) fn collapse_short_edges(work: &mut Work, size: &SizeField) -> usize {
 }
 /// Guide 6.2, step 2, flip: an edge is flipped if that brings the numbers
 /// of edges at its four points closer to their ideal numbers.
-pub(super) fn flip_for_valence(work: &mut Work, ideal: &[usize]) {
+pub(super) fn flip_for_valence(work: &mut Work, ground: &Ground, ideal: &[usize]) {
     for (a, b) in work.free_edges() {
         let Some((_, _, c, d)) = work.wings(a, b) else {
             continue;
@@ -110,26 +128,36 @@ pub(super) fn flip_for_valence(work: &mut Work, ideal: &[usize]) {
         let before = off(a, 0) + off(b, 0) + off(c, 0) + off(d, 0);
         let after = off(a, -1) + off(b, -1) + off(c, 1) + off(d, 1);
         if after < before {
-            work.flip(a, b);
+            flip(work, ground, a, b);
         }
     }
 }
+/// Flip an edge if the condition on the direction of the triangles allows it
+/// (guide 6.2, step 2). Returns whether it was flipped.
+fn flip(work: &mut Work, ground: &Ground, a: u32, b: u32) -> bool {
+    work.flip_if(a, b, |work, old, new| {
+        ground.allows(work, &old, new.into_iter(), None, REGION_FLIP)
+    })
+}
+/// Flip an edge if that makes the smallest angle of its two triangles larger.
+/// Returns whether it was flipped.
+fn flip_for_angle(work: &mut Work, ground: &Ground, a: u32, b: u32) -> bool {
+    let Some((t0, t1, c, d)) = work.wings(a, b) else {
+        return false;
+    };
+    let p = |v: u32| work.points[v as usize];
+    let smallest =
+        |x: [Vec3; 3], y: [Vec3; 3]| triangle_min_angle_deg(&x).min(triangle_min_angle_deg(&y));
+    let before = smallest(work.corners(t0), work.corners(t1));
+    let after = smallest([p(a), p(d), p(c)], [p(d), p(b), p(c)]);
+    after > before && flip(work, ground, a, b)
+}
 /// Guide 6.2, step 3: an edge is flipped if that makes the smallest angle
 /// of its two triangles larger. Returns whether any edge was flipped.
-pub(super) fn flip_for_angles(work: &mut Work) -> bool {
+pub(super) fn flip_for_angles(work: &mut Work, ground: &Ground) -> bool {
     let mut any = false;
     for (a, b) in work.free_edges() {
-        let Some((t0, t1, c, d)) = work.wings(a, b) else {
-            continue;
-        };
-        let p = |v: u32| work.points[v as usize];
-        let smallest =
-            |x: [Vec3; 3], y: [Vec3; 3]| triangle_min_angle_deg(&x).min(triangle_min_angle_deg(&y));
-        let before = smallest(work.corners(t0), work.corners(t1));
-        let after = smallest([p(a), p(d), p(c)], [p(d), p(b), p(c)]);
-        if after > before && work.flip(a, b) {
-            any = true;
-        }
+        any |= flip_for_angle(work, ground, a, b);
     }
     any
 }
@@ -138,8 +166,8 @@ pub(super) fn flip_for_angles(work: &mut Work) -> bool {
 /// it, weighted by their area and the target length at their centers; then
 /// it is put back on the surface. Points are moved one after another in the
 /// order of their numbers, each seeing the moves made before it. A move
-/// that would turn a triangle over is not made.
-pub(super) fn smooth(work: &mut Work, size: &SizeField, project: &impl Fn(Vec3) -> Vec3) {
+/// that breaks the condition on the direction of the triangles is not made.
+pub(super) fn smooth(work: &mut Work, ground: &mut Ground, size: &SizeField) {
     let mut points: Vec<u32> = (0..work.triangles.len())
         .filter(|&t| work.alive[t])
         .flat_map(|t| work.triangles[t])
@@ -166,12 +194,12 @@ pub(super) fn smooth(work: &mut Work, size: &SizeField, project: &impl Fn(Vec3) 
         let normal = scale(normal, 1.0 / length);
         let step = sub(scale(center, 1.0 / weight), here);
         let in_plane = sub(step, scale(normal, dot(normal, step)));
-        let target = project(add(here, in_plane));
-        let keeps = work.around[v as usize]
-            .iter()
-            .all(|&t| same_side(work.corners(t), work.with_point(t, v, target)));
-        if keeps {
-            work.points[v as usize] = target;
+        let place = ground.moved(v, in_plane);
+        let around = &work.around[v as usize];
+        let same = around.iter().map(|&t| work.triangles[t as usize]);
+        if ground.allows(work, around, same, Some((v, &place)), REGION_NOT_OVER) {
+            work.points[v as usize] = place.point;
+            ground.put(v, &place);
         }
     }
 }
