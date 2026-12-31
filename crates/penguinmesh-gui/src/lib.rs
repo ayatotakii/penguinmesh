@@ -26,6 +26,7 @@ mod settings;
 mod stroke;
 mod tasks;
 mod tell;
+mod touch;
 mod update;
 mod words;
 

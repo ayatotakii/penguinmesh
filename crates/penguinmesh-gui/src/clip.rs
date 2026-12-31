@@ -318,8 +318,9 @@ impl Handle {
     }
 
     /// What of the handle is at this place of the screen.
-    pub fn grip_at(&self, pointer: Vec2) -> Option<Grip> {
-        if pointer.distance(self.knob_at) <= NEAR {
+    pub fn grip_at(&self, pointer: Vec2, finger: bool) -> Option<Grip> {
+        let near = if finger { 2.0 * NEAR } else { NEAR };
+        if pointer.distance(self.knob_at) <= near {
             return Some(Grip::Knob);
         }
         let along = self.knob_at - self.anchor_at;
@@ -328,7 +329,7 @@ impl Handle {
         } else {
             0.0
         };
-        if pointer.distance(self.anchor_at + share * along) <= 0.6 * NEAR {
+        if pointer.distance(self.anchor_at + share * along) <= 0.6 * near {
             return Some(Grip::Stem);
         }
         within(&self.outline, pointer).then_some(Grip::Sheet)
@@ -633,9 +634,9 @@ mod tests {
             let along = handle.knob_at - handle.anchor_at;
             assert!((along.length() - STEM).abs() < 1.0, "{along:?}");
             assert!(along.y.abs() < 1e-2);
-            assert_eq!(handle.grip_at(handle.knob_at), Some(Grip::Knob));
+            assert_eq!(handle.grip_at(handle.knob_at, false), Some(Grip::Knob));
             let on_stem = handle.anchor_at + 0.4 * along;
-            assert_eq!(handle.grip_at(on_stem), Some(Grip::Stem));
+            assert_eq!(handle.grip_at(on_stem, false), Some(Grip::Stem));
             // Dragged as far as the stem is long, the plane goes as far as
             // the stem is long in the scene.
             let drag = Drag::start(&handle, Grip::Stem, on_stem, &camera, size).unwrap();
@@ -661,7 +662,7 @@ mod tests {
             let handle = handle_of(clip, &camera, size);
             assert!(handle.knob_at.distance(handle.anchor_at) < 2.0);
             let at = handle.anchor_at + Vec2::new(60.0, 20.0);
-            assert_eq!(handle.grip_at(at), Some(Grip::Sheet));
+            assert_eq!(handle.grip_at(at, false), Some(Grip::Sheet));
             let drag = Drag::start(&handle, Grip::Sheet, at, &camera, size).unwrap();
             // Up pushes the plane away from the camera: to larger y.
             let (_, up) = drag.plane_at(at - Vec2::new(0.0, 50.0), &camera, size);

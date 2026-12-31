@@ -16,6 +16,8 @@ use crate::stroke::PointOrEdge;
 
 /// How close, in pixels, the pointer must be to a ridge or a point.
 pub const REACH: f32 = 9.0;
+/// The same for a finger on a touch screen.
+pub const FINGER_REACH: f32 = 18.0;
 /// Candidates checked for visibility before giving up.
 const MAX_CANDIDATES: usize = 8;
 
@@ -32,6 +34,9 @@ pub struct Pointer<'a> {
     /// shown, as the faces of a patch hidden in the surface mesh: they are
     /// not under the pointer, and hide nothing. Empty if there are none.
     pub hidden: &'a [bool],
+    /// How far from the pointer a line or a point is picked: [`REACH`], or
+    /// [`FINGER_REACH`] for a finger, which hides what it points at.
+    pub reach: f32,
 }
 
 impl Pointer<'_> {
@@ -109,7 +114,7 @@ pub fn pick_ridge_among(
                 continue;
             };
             let (t, distance) = nearest_on_segment(pointer.position, pa, pb);
-            if distance <= REACH {
+            if distance <= pointer.reach {
                 let nearest = DVec3::from(a).lerp(DVec3::from(b), f64::from(t));
                 candidates.push((distance, id, nearest));
             }
@@ -130,7 +135,7 @@ pub fn pick_point_or_edge(
 ) -> Option<PointOrEdge> {
     let point = nearest_point(mesh, pointer);
     if let Some((distance, point)) = point
-        && distance <= REACH / 2.0
+        && distance <= pointer.reach / 2.0
     {
         return Some(PointOrEdge::Point(point));
     }
@@ -155,7 +160,7 @@ pub fn pick_edge(
             continue;
         };
         let (t, distance) = nearest_on_segment(pointer.position, sa, sb);
-        if distance <= REACH {
+        if distance <= pointer.reach {
             let nearest = DVec3::from(pa).lerp(DVec3::from(pb), f64::from(t));
             candidates.push((distance, ends.len(), nearest));
             ends.push(if t <= 0.5 { (a, b) } else { (b, a) });
@@ -177,7 +182,7 @@ fn nearest_point(mesh: &TriMesh, pointer: &Pointer) -> Option<(f32, u32)> {
         }
         if let Some(pixel) = pointer.project(point) {
             let distance = pointer.position.distance(pixel);
-            if distance <= REACH {
+            if distance <= pointer.reach {
                 candidates.push((distance, id, DVec3::from(point)));
             }
         }
@@ -378,14 +383,14 @@ pub fn pick_place(
     let nearest = (0..3)
         .min_by(|&a, &b| away(pixels[a]).total_cmp(&away(pixels[b])))
         .expect("three corners");
-    if away(pixels[nearest]) <= REACH {
+    if away(pixels[nearest]) <= pointer.reach {
         return Some((t, Place::Point(ids[nearest]), corners[nearest]));
     }
     let mut on_edge: Option<(f32, usize)> = None;
     for k in 0..3 {
         if let (Some(a), Some(b)) = (pixels[k], pixels[(k + 1) % 3]) {
             let (_, off) = nearest_on_segment(pointer.position, a, b);
-            if off <= REACH / 2.0 && on_edge.is_none_or(|(least, _)| off < least) {
+            if off <= pointer.reach / 2.0 && on_edge.is_none_or(|(least, _)| off < least) {
                 on_edge = Some((off, k));
             }
         }
@@ -583,6 +588,7 @@ mod tests {
                 .project(self.scene.to_local(point), SIZE)
                 .unwrap();
             Pointer {
+                reach: REACH,
                 camera: &self.camera,
                 scene: &self.scene,
                 position,
@@ -712,6 +718,7 @@ mod tests {
             assert!(f.mesh.corners(seen).iter().all(|c| c[0] == 1.0));
             let hidden: Vec<bool> = f.graph.triangle_patch.iter().map(|&p| p == patch).collect();
             let pointer = Pointer {
+                reach: REACH,
                 hidden: &hidden,
                 ..f.pointer_at(middle)
             };
@@ -822,6 +829,7 @@ mod tests {
                 within: 0.0,
             }];
             let pointer = Pointer {
+                reach: REACH,
                 cuts: &cuts,
                 ..f.pointer_at([1.0, 0.5, 0.5])
             };

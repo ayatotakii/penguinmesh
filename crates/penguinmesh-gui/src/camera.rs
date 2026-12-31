@@ -335,8 +335,13 @@ impl Camera {
 
     /// Move towards the target (positive) or away from it (negative).
     pub fn zoom(&mut self, amount: f32) {
+        self.scale((amount * 0.0015).exp());
+    }
+
+    /// Show what is at the target this many times as large.
+    pub fn scale(&mut self, factor: f32) {
         let limits = (1e-3 * self.scene_radius, 1e3 * self.scene_radius);
-        self.distance = (self.distance * (-amount * 0.0015).exp()).clamp(limits.0, limits.1);
+        self.distance = (self.distance / factor).clamp(limits.0, limits.1);
     }
 
     /// The line of sight through a pixel of the view, in the coordinates

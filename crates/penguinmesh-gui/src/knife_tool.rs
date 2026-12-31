@@ -204,6 +204,7 @@ impl KnifeTool {
         // A look at a pixel: the direction of sight, and what is under it.
         let look = |document: &Document, position: Vec2, snap: bool| {
             let pointer = Pointer {
+                reach: crate::pick::REACH,
                 camera,
                 scene: &document.scene,
                 position,

@@ -644,6 +644,44 @@ pub fn turn_button(ui: &mut Ui, forward: bool, enabled: bool) -> Response {
     response
 }
 
+/// The button of a step in a small window: its name, `width` wide, with the
+/// dot of its mesh over the corner once there is something to tell.
+pub fn small_step(
+    ui: &mut Ui,
+    name: &str,
+    width: f32,
+    open: bool,
+    state: Option<MeshState>,
+) -> Response {
+    let size = Vec2::new(width, ui.spacing().interact_size.y.max(30.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let accent = ui.visuals().selection.bg_fill;
+    let (fill, text) = if open {
+        (accent, ui.visuals().selection.stroke.color)
+    } else {
+        let visuals = ui.visuals();
+        (visuals.widgets.inactive.weak_bg_fill, visuals.text_color())
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::proportional(14.0),
+        text,
+    );
+    let dot = match state {
+        Some(MeshState::UpToDate) => GREEN,
+        Some(MeshState::OutOfDate | MeshState::Generating) => AMBER,
+        Some(MeshState::Fails) => RED,
+        Some(MeshState::None) | None => return response,
+    };
+    let at = Pos2::new(rect.right() - 7.0, rect.top() + 7.0);
+    painter.circle(at, 4.5, dot, Stroke::new(1.0, Color32::WHITE));
+    response
+}
+
 /// One step of the work in the bar at the top: its number in a circle and
 /// its name, filled when it is the step that is open. A mesh that belongs
 /// to the step shows its state as a dot.

@@ -99,7 +99,7 @@ async fn start_window(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue>
                         None
                     }
                 };
-                Ok(Box::new(App::new(
+                let mut app = App::new(
                     opened,
                     surface,
                     volume,
@@ -107,10 +107,22 @@ async fn start_window(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue>
                     Journal::off(),
                     None,
                     Vec::new(),
-                )))
+                );
+                if has_touch_screen() {
+                    app.use_touch_screen(&creation.egui_ctx);
+                }
+                Ok(Box::new(app))
             }),
         )
         .await
+}
+
+/// Whether what points on this device is, first of all, a finger. Anywhere
+/// else it is found out when a finger comes.
+fn has_touch_screen() -> bool {
+    web_sys::window()
+        .and_then(|window| window.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|query| query.matches())
 }
 
 /// Let the user pick files to open, or `many` to import. A project is

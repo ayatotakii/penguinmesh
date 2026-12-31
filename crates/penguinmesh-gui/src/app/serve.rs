@@ -983,6 +983,7 @@ impl App {
                 });
             }
             let pointer = Pointer {
+                reach: crate::pick::REACH,
                 camera: &self.camera,
                 scene: &document.scene,
                 position: Vec2::new(in_window.x - view.min.x, in_window.y - view.min.y),
@@ -1407,6 +1408,7 @@ mod tests {
         let at = |point: [f64; 3]| {
             let (position, _) = (camera.project(document.scene.to_local(point), size)).unwrap();
             Pointer {
+                reach: crate::pick::REACH,
                 camera: &camera,
                 scene: &document.scene,
                 position,
@@ -1470,6 +1472,7 @@ mod tests {
 
         // Beside the cube.
         let beside = Pointer {
+            reach: crate::pick::REACH,
             position: Vec2::new(5.0, 5.0),
             ..at([1.0, 0.4, 0.3])
         };

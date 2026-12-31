@@ -37,19 +37,21 @@ use crate::document::{
 use crate::headless::write_png;
 use crate::icons::{
     Glyph, Icon, MeshState, clip_switch, eye, glyph_button, icon, link_mark, padlock,
-    primary_button, ridge_layers_mark, state_dot, step, swatch, turn_button, volume_layers_mark,
+    primary_button, ridge_layers_mark, small_step, state_dot, step, swatch, turn_button,
+    volume_layers_mark,
 };
 use crate::journal::Journal;
 use crate::knife_tool::{Input as KnifeInput, KnifeTool, key_alone};
-use crate::messages::{Asked, Fix, Messages};
+use crate::messages::{Asked, Entry, Fix, Messages};
 use crate::pick::{
-    Occluders, Pointer, pick_distance, pick_edge, pick_patches_in_rect, pick_point_or_edge,
-    pick_ridge, pick_ridge_among, pick_ridges_in_rect, pick_triangle,
+    FINGER_REACH, Occluders, Pointer, REACH, pick_distance, pick_edge, pick_patches_in_rect,
+    pick_point_or_edge, pick_ridge, pick_ridge_among, pick_ridges_in_rect, pick_triangle,
 };
 use crate::renderer::{Renderer, Target, ViewStyle, patch_bits};
 use crate::scene::{LineInstance, PointInstance};
 use crate::settings::Settings;
 use crate::stroke::{PointOrEdge, Stroke, addition};
+use crate::touch::Fingers;
 use crate::words::{count, number, numbered};
 
 /// What a click in the 3D view does.
@@ -430,6 +432,74 @@ pub struct App {
     /// window is taken, one event for every frame, the next one first at
     /// the end.
     pointer_script: Vec<Vec<egui::Event>>,
+    /// The fingers on a touch screen.
+    fingers: Fingers,
+    /// Whether the window is used on a touch screen: what a mouse needs
+    /// keys for has buttons then, and everything is large enough for a
+    /// finger.
+    touch_screen: bool,
+    /// Touch screen: one finger draws a selection rectangle, and does not
+    /// turn the view.
+    touch_box: bool,
+    /// Touch screen: a tap adds to the selection, as a click with Shift.
+    touch_add: bool,
+    /// Whether the window has room for one panel only, and which is open.
+    small: bool,
+    sheet: Option<Sheet>,
+    /// How high the panel under the 3D view was dragged, how wide the one
+    /// beside it, and the size that a drag going on now began with.
+    sheet_height: Option<f32>,
+    sheet_width: Option<f32>,
+    sheet_dragged: Option<f32>,
+    /// The size of the window without the keyboard of the screen.
+    full_size: egui::Vec2,
+    /// Where a finger scrolls, as the window was drawn last.
+    scrolls: Vec<egui::Rect>,
+}
+
+/// The panels, one of which is open at a time in a small window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sheet {
+    Outliner,
+    Step,
+    Messages,
+}
+
+/// How the panels are arranged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrangement {
+    /// All at the sides of the 3D view.
+    Wide,
+    /// One at a time under the 3D view, as on a phone held upright.
+    Tall,
+    /// One at a time beside the 3D view, as on a phone held sideways.
+    Flat,
+}
+
+impl Arrangement {
+    /// For a window of this size, in points. Only a page has the narrow
+    /// ones: the window on a computer is made as large as it is needed.
+    fn of(size: egui::Vec2, page: bool) -> Self {
+        if !page || (size.x >= 900.0 && size.y >= 440.0) {
+            Arrangement::Wide
+        } else if size.x >= 560.0 && size.x > size.y {
+            Arrangement::Flat
+        } else {
+            // Also a phone whose keyboard leaves less height than width.
+            Arrangement::Tall
+        }
+    }
+
+    /// The size of the panel that is open in a small window, its height or
+    /// beside the 3D view its width: as it is `wanted`, as far as the 3D
+    /// view and the panel both stay in sight in the `room` they share.
+    fn sheet_size(self, wanted: f32, room: f32) -> f32 {
+        let (panel, view) = match self {
+            Arrangement::Flat => (280.0, 160.0),
+            _ => (80.0, 60.0),
+        };
+        wanted.min(room - view).max(panel)
+    }
 }
 
 impl App {
@@ -525,6 +595,17 @@ impl App {
             axis_clicked: None,
             turning: None,
             pointer_script: Vec::new(),
+            fingers: Fingers::default(),
+            touch_screen: false,
+            touch_box: false,
+            touch_add: false,
+            small: false,
+            sheet: Some(Sheet::Step),
+            sheet_height: None,
+            sheet_width: None,
+            sheet_dragged: None,
+            full_size: egui::Vec2::ZERO,
+            scrolls: Vec::new(),
         };
         if opened.is_none() {
             app.new_project();
@@ -701,7 +782,7 @@ impl App {
         let mut write = false;
         let mut close = false;
         let shown = egui::Modal::new(egui::Id::unique("export")).show(ui.ctx(), |ui| {
-            ui.set_max_width(360.0);
+            ui.set_max_width((ui.ctx().content_rect().width() - 40.0).min(360.0));
             ui.label(
                 egui::RichText::new(format!("Export {}", target.name()))
                     .strong()
@@ -747,7 +828,7 @@ impl App {
         if self.about {
             let mut close = false;
             let shown = egui::Modal::new(egui::Id::unique("about")).show(ui.ctx(), |ui| {
-                ui.set_max_width(360.0);
+                ui.set_max_width((ui.ctx().content_rect().width() - 40.0).min(360.0));
                 title(ui, "PenguinMesh");
                 ui.label(format!("Version {VERSION}"));
                 ui.label("A mesh generator for numerical simulation.");
@@ -772,7 +853,7 @@ impl App {
         };
         let mut close = false;
         let shown = egui::Modal::new(egui::Id::unique("update")).show(ui.ctx(), |ui| {
-            ui.set_max_width(360.0);
+            ui.set_max_width((ui.ctx().content_rect().width() - 40.0).min(360.0));
             title(ui, "Check for updates");
             match update {
                 UpdateCheck::Asking(_) => {
@@ -1481,141 +1562,9 @@ impl App {
         let middle = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_ui_with_layout(size, middle, |ui| {
             let has_document = self.document.is_some();
-            ui.menu_button("File", |ui| {
-                if ui
-                    .button("New")
-                    .on_hover_text("Start a project without parts, in place of what is open.")
-                    .clicked()
-                {
-                    ui.close();
-                    self.new_project();
-                }
-                if ui
-                    .button("Open…")
-                    .on_hover_text(format!(
-                        "Open a project (.pmesh.json), or a surface ({}) as a new project of \
-                         one part.",
-                        names(&SURFACE_EXTENSIONS)
-                    ))
-                    .clicked()
-                {
-                    ui.close();
-                    self.open_dialog();
-                }
-                if ui
-                    .button("Import…")
-                    .on_hover_text(format!(
-                        "Add surfaces ({}) as parts. You can also drop the files on the \
-                         window.",
-                        names(&SURFACE_EXTENSIONS)
-                    ))
-                    .clicked()
-                {
-                    ui.close();
-                    self.import_dialog();
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(has_document, egui::Button::new("Save"))
-                    .on_hover_text(
-                        "Save the project: the parts, their ridges and the settings (Ctrl+S).",
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    self.save(false);
-                }
-                if ui
-                    .add_enabled(has_document, egui::Button::new("Save as…"))
-                    .on_hover_text("Save the project under another name.")
-                    .clicked()
-                {
-                    ui.close();
-                    self.save(true);
-                }
-                ui.separator();
-                // What is worked on is what is written: the mesh of the
-                // step, or the part selected in the outliner.
-                let target = self.export_target();
-                let label = match &target {
-                    Some(target) => format!("Export {}…", target.name()),
-                    None => "Export…".to_string(),
-                };
-                if ui
-                    .add_enabled(target.is_some(), egui::Button::new(label))
-                    .on_hover_text(
-                        "Write what is worked on to a file: the surface mesh in the Surface \
-                         step, the volume mesh in the Volume step, and the part selected in \
-                         the outliner in the Geometry and Ridges steps. The format is asked \
-                         for next.",
-                    )
-                    .on_disabled_hover_text(
-                        "There is nothing to write here. In the Surface and Volume steps \
-                         the mesh of the step is written, once it is generated; in the \
-                         Geometry and Ridges steps, the part selected in the outliner.",
-                    )
-                    .clicked()
-                    && let Some(target) = target
-                {
-                    ui.close();
-                    self.exporting = Some(target);
-                }
-                if let Some(log) = self.journal.path() {
-                    ui.separator();
-                    if ui
-                        .button("Copy the path of the log")
-                        .on_hover_text(format!(
-                            "What is done in this window is written to\n{}\n\
-                             `pmesh-gui --replay` with that file does the same again. \
-                             Start with --no-log, or set PENGUINMESH_LOG=off, to write no log.",
-                            log.display()
-                        ))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(log.display().to_string());
-                        ui.close();
-                        self.message = format!("Copied {}", log.display());
-                    }
-                }
-                // A page has no paths to type.
-                if cfg!(target_arch = "wasm32") {
-                    return;
-                }
-                ui.separator();
-                // The path can also be typed or pasted; Enter opens it.
-                ui.label("Open by path");
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("path to a .pmesh.json file, or a file to import")
-                        .desired_width(320.0),
-                );
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let path = PathBuf::from(self.path_input.trim());
-                    ui.close();
-                    self.open(&path);
-                }
-            });
+            ui.menu_button("File", |ui| self.file_menu(ui));
             ui.menu_button("View", |ui| self.view_menu(ui));
-            ui.menu_button("Help", |ui| {
-                #[cfg(not(target_arch = "wasm32"))]
-                if ui
-                    .button("Check for updates…")
-                    .on_hover_text(
-                        "Ask GitHub whether a newer release is out. Nothing is downloaded.",
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                    let ctx = ui.ctx().clone();
-                    self.update = Some(UpdateCheck::Asking(crate::update::check(move || {
-                        ctx.request_repaint()
-                    })));
-                }
-                if ui.button("About").clicked() {
-                    ui.close();
-                    self.about = true;
-                }
-            });
+            ui.menu_button("Help", |ui| self.help_menu(ui));
             ui.separator();
 
             ui.add_enabled_ui(has_document, |ui| {
@@ -1645,39 +1594,7 @@ impl App {
                 }
                 ui.separator();
 
-                // What Undo and Redo would do, in words.
-                let (can_undo, can_redo) = self
-                    .document
-                    .as_ref()
-                    .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
-                let (undo_name, redo_name) = self.document.as_ref().map_or((None, None), |d| {
-                    (
-                        d.undo_name().map(str::to_string),
-                        d.redo_name().map(str::to_string),
-                    )
-                });
-                let undo_hint = match &undo_name {
-                    Some(name) => {
-                        format!("Undo: {name} (Ctrl+Z). Right-click for the steps before it.")
-                    }
-                    None => "Nothing to undo (Ctrl+Z)".to_string(),
-                };
-                let undo_button = turn_button(ui, false, can_undo).on_hover_text(undo_hint);
-                if undo_button.clicked() {
-                    self.undo(false);
-                }
-                self.steps_menu(&undo_button, false);
-                let redo_hint = match &redo_name {
-                    Some(name) => format!(
-                        "Redo: {name} (Ctrl+Shift+Z or Ctrl+Y). Right-click for the steps after it."
-                    ),
-                    None => "Nothing to redo (Ctrl+Shift+Z or Ctrl+Y)".to_string(),
-                };
-                let redo_button = turn_button(ui, true, can_redo).on_hover_text(redo_hint);
-                if redo_button.clicked() {
-                    self.undo(true);
-                }
-                self.steps_menu(&redo_button, true);
+                self.undo_buttons(ui);
                 ui.separator();
 
                 if glyph_button(ui, Glyph::Fit, "Fit view", false)
@@ -1721,6 +1638,395 @@ impl App {
                         .on_hover_text(hint);
                 }
             });
+        });
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        let has_document = self.document.is_some();
+        if ui
+            .button("New")
+            .on_hover_text("Start a project without parts, in place of what is open.")
+            .clicked()
+        {
+            ui.close();
+            self.new_project();
+        }
+        if ui
+            .button("Open…")
+            .on_hover_text(format!(
+                "Open a project (.pmesh.json), or a surface ({}) as a new project of \
+                 one part.",
+                names(&SURFACE_EXTENSIONS)
+            ))
+            .clicked()
+        {
+            ui.close();
+            self.open_dialog();
+        }
+        if ui
+            .button("Import…")
+            .on_hover_text(format!(
+                "Add surfaces ({}) as parts. You can also drop the files on the \
+                 window.",
+                names(&SURFACE_EXTENSIONS)
+            ))
+            .clicked()
+        {
+            ui.close();
+            self.import_dialog();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_document, egui::Button::new("Save"))
+            .on_hover_text("Save the project: the parts, their ridges and the settings (Ctrl+S).")
+            .clicked()
+        {
+            ui.close();
+            self.save(false);
+        }
+        if ui
+            .add_enabled(has_document, egui::Button::new("Save as…"))
+            .on_hover_text("Save the project under another name.")
+            .clicked()
+        {
+            ui.close();
+            self.save(true);
+        }
+        ui.separator();
+        // What is worked on is what is written: the mesh of the
+        // step, or the part selected in the outliner.
+        let target = self.export_target();
+        let label = match &target {
+            Some(target) => format!("Export {}…", target.name()),
+            None => "Export…".to_string(),
+        };
+        if ui
+            .add_enabled(target.is_some(), egui::Button::new(label))
+            .on_hover_text(
+                "Write what is worked on to a file: the surface mesh in the Surface \
+                 step, the volume mesh in the Volume step, and the part selected in \
+                 the outliner in the Geometry and Ridges steps. The format is asked \
+                 for next.",
+            )
+            .on_disabled_hover_text(
+                "There is nothing to write here. In the Surface and Volume steps \
+                 the mesh of the step is written, once it is generated; in the \
+                 Geometry and Ridges steps, the part selected in the outliner.",
+            )
+            .clicked()
+            && let Some(target) = target
+        {
+            ui.close();
+            self.exporting = Some(target);
+        }
+        if let Some(log) = self.journal.path() {
+            ui.separator();
+            if ui
+                .button("Copy the path of the log")
+                .on_hover_text(format!(
+                    "What is done in this window is written to\n{}\n\
+                     `pmesh-gui --replay` with that file does the same again. \
+                     Start with --no-log, or set PENGUINMESH_LOG=off, to write no log.",
+                    log.display()
+                ))
+                .clicked()
+            {
+                ui.ctx().copy_text(log.display().to_string());
+                ui.close();
+                self.message = format!("Copied {}", log.display());
+            }
+        }
+        // A page has no paths to type.
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        ui.separator();
+        // The path can also be typed or pasted; Enter opens it.
+        ui.label("Open by path");
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut self.path_input)
+                .hint_text("path to a .pmesh.json file, or a file to import")
+                .desired_width(320.0),
+        );
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let path = PathBuf::from(self.path_input.trim());
+            ui.close();
+            self.open(&path);
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui
+            .button("Check for updates…")
+            .on_hover_text("Ask GitHub whether a newer release is out. Nothing is downloaded.")
+            .clicked()
+        {
+            ui.close();
+            let ctx = ui.ctx().clone();
+            self.update = Some(UpdateCheck::Asking(crate::update::check(move || {
+                ctx.request_repaint()
+            })));
+        }
+        if ui.button("About").clicked() {
+            ui.close();
+            self.about = true;
+        }
+    }
+
+    fn undo_buttons(&mut self, ui: &mut egui::Ui) {
+        // What Undo and Redo would do, in words.
+        let (can_undo, can_redo) = self
+            .document
+            .as_ref()
+            .map_or((false, false), |d| (d.can_undo(), d.can_redo()));
+        let (undo_name, redo_name) = self.document.as_ref().map_or((None, None), |d| {
+            (
+                d.undo_name().map(str::to_string),
+                d.redo_name().map(str::to_string),
+            )
+        });
+        let undo_hint = match &undo_name {
+            Some(name) => {
+                format!("Undo: {name} (Ctrl+Z). Right-click for the steps before it.")
+            }
+            None => "Nothing to undo (Ctrl+Z)".to_string(),
+        };
+        let undo_button = turn_button(ui, false, can_undo).on_hover_text(undo_hint);
+        if undo_button.clicked() {
+            self.undo(false);
+        }
+        self.steps_menu(&undo_button, false);
+        let redo_hint = match &redo_name {
+            Some(name) => format!(
+                "Redo: {name} (Ctrl+Shift+Z or Ctrl+Y). Right-click for the steps after it."
+            ),
+            None => "Nothing to redo (Ctrl+Shift+Z or Ctrl+Y)".to_string(),
+        };
+        let redo_button = turn_button(ui, true, can_redo).on_hover_text(redo_hint);
+        if redo_button.clicked() {
+            self.undo(true);
+        }
+        self.steps_menu(&redo_button, true);
+    }
+
+    /// The bar at the top of a small window: the menus in one, Undo, Redo
+    /// and Fit view, and the steps, in a line of their own where the window
+    /// is `narrow`.
+    fn small_toolbar(&mut self, ui: &mut egui::Ui, narrow: bool) {
+        let has_document = self.document.is_some();
+        ui.horizontal(|ui| {
+            ui.menu_button("Menu", |ui| {
+                ui.menu_button("File", |ui| self.file_menu(ui));
+                ui.menu_button("View", |ui| self.view_menu(ui));
+                ui.menu_button("Help", |ui| self.help_menu(ui));
+            });
+            ui.add_enabled_ui(has_document, |ui| {
+                self.undo_buttons(ui);
+                if glyph_button(ui, Glyph::Fit, "", false)
+                    .on_hover_text("Fit view: show the whole of what is selected, else everything.")
+                    .clicked()
+                {
+                    self.fit_view();
+                }
+            });
+            if !narrow {
+                self.small_steps(ui);
+            } else if let Some(document) = &self.document {
+                let name = (document.path.as_deref()).map_or("Untitled".to_string(), file_name);
+                let changed = if document.unsaved_changes() {
+                    "• "
+                } else {
+                    ""
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = egui::RichText::new(format!("{changed}{name}")).weak();
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            }
+        });
+        if narrow {
+            ui.horizontal(|ui| self.small_steps(ui));
+        }
+    }
+
+    /// The steps of the work, sharing the width that is left.
+    fn small_steps(&mut self, ui: &mut egui::Ui) {
+        let states = (self.document.as_ref())
+            .map(|document| (surface_state(document), volume_state(document)));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let each = ((ui.available_width() - 3.0 * 4.0) / 4.0).floor();
+        ui.add_enabled_ui(self.document.is_some(), |ui| {
+            for mode in Mode::ALL {
+                let state = match mode {
+                    Mode::Surface => states.map(|s| s.0),
+                    Mode::Volume => states.map(|s| s.1),
+                    Mode::Geometry | Mode::Ridges => None,
+                };
+                let open = self.mode == mode;
+                if small_step(ui, mode.name(), each, open, state).clicked() {
+                    self.set_mode(mode);
+                }
+            }
+        });
+    }
+
+    /// The bar at the bottom of a small window: what was done last, or
+    /// that a mesh is being generated, and the panels to open.
+    fn small_bottom(&mut self, ui: &mut egui::Ui, warnings: usize, narrow: bool) {
+        let told = warnings + self.messages.kept().count();
+        let messages = match told {
+            0 => "Messages".to_string(),
+            n => format!("Messages ({n})"),
+        };
+        let tabs = [
+            (Sheet::Outliner, "Outliner"),
+            (Sheet::Step, "Settings"),
+            (Sheet::Messages, messages.as_str()),
+        ];
+        let tab = |ui: &mut egui::Ui, open: &mut Option<Sheet>, at: usize, size: egui::Vec2| {
+            let (sheet, name) = tabs[at];
+            let button = egui::Button::new(name).selected(*open == Some(sheet));
+            if ui.add_sized(size, button).clicked() {
+                *open = (*open != Some(sheet)).then_some(sheet);
+            }
+        };
+        if narrow {
+            ui.horizontal(|ui| self.done_or_doing(ui));
+            ui.columns(3, |columns| {
+                for (at, ui) in columns.iter_mut().enumerate() {
+                    let size = egui::vec2(ui.available_width(), 40.0);
+                    tab(ui, &mut self.sheet, at, size);
+                }
+            });
+            return;
+        }
+        // Held sideways, a phone has no height to spare: all in one line.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for at in (0..tabs.len()).rev() {
+                tab(ui, &mut self.sheet, at, egui::vec2(110.0, 34.0));
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                self.done_or_doing(ui);
+            });
+        });
+    }
+
+    fn done_or_doing(&self, ui: &mut egui::Ui) {
+        if (self.document.as_ref()).is_some_and(|d| d.is_generating() || d.is_filling()) {
+            ui.spinner();
+            ui.label("Generating…");
+        } else {
+            ui.add(egui::Label::new(&self.message).truncate());
+        }
+    }
+
+    /// The panel that is open in a small window.
+    fn sheet_ui(&mut self, ui: &mut egui::Ui, sheet: Sheet, warnings: &[Entry]) -> Option<Asked> {
+        let mut asked = None;
+        let height = ui.available_height();
+        within_width(ui, |ui| {
+            if sheet == Sheet::Messages {
+                asked = crate::messages::section(
+                    ui,
+                    &mut self.messages,
+                    warnings,
+                    height,
+                    self.show_fewer,
+                    self.marked.as_ref(),
+                );
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("sheet", sheet as u8, self.mode as u8))
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    match sheet {
+                        Sheet::Outliner => self.outliner(ui),
+                        _ => self.mode_panel(ui),
+                    }
+                    // The keyboard of the screen came: what is typed in
+                    // stays in sight.
+                    let shrunk = ui.ctx().content_rect().height() < self.full_size.y - 100.0;
+                    let field = ui.ctx().memory(|memory| memory.focused());
+                    if shrunk
+                        && ui.ctx().egui_wants_keyboard_input()
+                        && let Some(field) = field.and_then(|id| ui.ctx().read_response(id))
+                    {
+                        ui.scroll_to_rect(field.rect, None);
+                    }
+                });
+        });
+        asked
+    }
+
+    /// The panels at the sides of the 3D view, and the line at the bottom.
+    fn side_panels(&mut self, ui: &mut egui::Ui, warnings: &[Entry]) -> Option<Asked> {
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        let mut asked = None;
+        // The panels are as wide as the user drags them, whatever they hold:
+        // the 3D view does not change its size as notes come and go.
+        let left = egui::Panel::left("outliner")
+            .default_size(OUTLINER_WIDTH)
+            .size_range(OUTLINER_WIDTH..=3.0 * OUTLINER_WIDTH)
+            .show(ui, |ui| {
+                within_width(ui, |ui| {
+                    // The errors and warnings in full, under the outliner, up to
+                    // almost half its height.
+                    let most = 0.45 * ui.available_height();
+                    egui::Panel::bottom("messages")
+                        .resizable(false)
+                        .show(ui, |ui| {
+                            asked = crate::messages::section(
+                                ui,
+                                &mut self.messages,
+                                warnings,
+                                most,
+                                self.show_fewer,
+                                self.marked.as_ref(),
+                            );
+                        });
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if self.document.is_none() {
+                            ui.label("Nothing is open.");
+                            if ui.button("Open…").clicked() {
+                                self.open_dialog();
+                            }
+                        } else {
+                            self.outliner(ui);
+                        }
+                    });
+                });
+            });
+        // The settings scroll when they are longer than the window.
+        let right = egui::Panel::right("step")
+            .default_size(STEP_WIDTH)
+            .size_range(STEP_WIDTH..=3.0 * STEP_WIDTH)
+            .show(ui, |ui| {
+                within_width(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| self.mode_panel(ui));
+                });
+            });
+        self.scrolls = vec![left.response.rect, right.response.rect];
+        asked
+    }
+
+    /// Make everything large enough for fingers, and give what a mouse
+    /// needs keys for its buttons.
+    pub fn use_touch_screen(&mut self, ctx: &egui::Context) {
+        if self.touch_screen {
+            return;
+        }
+        self.touch_screen = true;
+        ctx.all_styles_mut(|style| {
+            let spacing = &mut style.spacing;
+            spacing.interact_size.y = 34.0;
+            spacing.button_padding = egui::vec2(10.0, 8.0);
+            spacing.item_spacing.y = 8.0;
+            spacing.icon_width = 20.0;
+            spacing.icon_width_inner = 12.0;
         });
     }
 
@@ -1811,6 +2117,7 @@ impl App {
     /// The eye of a row shows it in the 3D view.
     fn outliner(&mut self, ui: &mut egui::Ui) {
         let layers_chosen = self.layers_chosen();
+        let add_by_touch = self.fingers.pointing() && self.touch_add;
         let Some(document) = &mut self.document else {
             return;
         };
@@ -1951,7 +2258,8 @@ impl App {
                                              Right-click to link it.",
                                         );
                                     if row.clicked() {
-                                        let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                                        let add = add_by_touch
+                                            || ui.input(|i| i.modifiers.shift || i.modifiers.command);
                                         pick_ridge = Some((at, add));
                                     }
                                     // A right-click on a ridge that is not
@@ -2417,7 +2725,8 @@ impl App {
                 .patch_anchor
                 .and_then(|t| document.graph.triangle_patch.get(t as usize))
                 .map(|&p| p as usize);
-            let (picked, anchor) = click_select(&order, &chosen, anchor, patch, shift, ctrl);
+            let (picked, anchor) =
+                click_select(&order, &chosen, anchor, patch, shift, ctrl || add_by_touch);
             self.patch_triangles = picked
                 .iter()
                 .filter_map(|&p| triangle_of(&document.graph, p))
@@ -4595,7 +4904,27 @@ impl App {
                 egui::Frame::popup(ui.style())
                     .shadow(egui::Shadow::NONE)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        // In a small window the bar has the tools too, and
+                        // more lines where one is not enough.
+                        if self.small {
+                            ui.set_max_width(rect.width() - 30.0);
+                        }
+                        let line = match self.small {
+                            true => egui::Layout::left_to_right(egui::Align::Center)
+                                .with_main_wrap(true),
+                            false => egui::Layout::left_to_right(egui::Align::Center),
+                        };
+                        let size = egui::vec2(
+                            ui.available_size_before_wrap().x,
+                            ui.spacing().interact_size.y,
+                        );
+                        ui.allocate_ui_with_layout(size, line, |ui| {
+                            if self.small {
+                                self.pick_icons(ui);
+                                if matches!(mode, Mode::Geometry | Mode::Ridges) {
+                                    ui.separator();
+                                }
+                            }
                             if glyph_button(ui, Glyph::Show, "", self.view_show)
                                 .on_hover_text("Show: what the 3D view draws.")
                                 .clicked()
@@ -4611,6 +4940,9 @@ impl App {
                                     .clicked()
                             {
                                 self.view_clip = !self.view_clip;
+                            }
+                            if self.touch_screen {
+                                self.touch_buttons(ui);
                             }
                             // The settings of the tool at hand.
                             if mode == Mode::Geometry && self.knife.on {
@@ -4675,18 +5007,55 @@ impl App {
         }
     }
 
+    /// Whether a drag with the left button draws a selection rectangle.
+    fn box_selects(&self) -> bool {
+        (self.mode == Mode::Ridges && self.tool == Tool::Select)
+            || (matches!(self.mode, Mode::Surface | Mode::Volume) && self.patches_pickable())
+    }
+
+    /// Touch screen: buttons for what a mouse needs keys for, in the bar
+    /// over the 3D view.
+    fn touch_buttons(&mut self, ui: &mut egui::Ui) {
+        if self.mode == Mode::Ridges && self.tool == Tool::Add {
+            if !self.stroke.is_empty() {
+                ui.separator();
+                if ui.button("Done").clicked() {
+                    self.finish_stroke();
+                }
+                if ui.button("Back").clicked() {
+                    self.step_back_stroke();
+                }
+                if ui.button("Cancel").clicked() {
+                    self.cancel_stroke();
+                }
+            }
+            return;
+        }
+        let boxes = self.box_selects();
+        if boxes || (self.mode == Mode::Geometry && self.pick_faces) {
+            ui.separator();
+            if boxes {
+                ui.toggle_value(&mut self.touch_box, "Box").on_hover_text(
+                    "On: one finger draws a selection rectangle. Off: it turns the view.",
+                );
+            }
+            ui.toggle_value(&mut self.touch_add, "Add")
+                .on_hover_text("A tap adds an item to the selection, or removes it.");
+        }
+    }
+
     /// The strip of the tools of the step, down the left side of the 3D
     /// view under the bar.
     fn tool_strip(&mut self, ctx: &egui::Context) {
         let Some(rect) = self.view_rect.filter(|_| self.document.is_some()) else {
             return;
         };
-        if !matches!(self.mode, Mode::Geometry | Mode::Ridges) {
+        if self.small || !matches!(self.mode, Mode::Geometry | Mode::Ridges) {
             return;
         }
         egui::Area::new(egui::Id::unique("tool strip"))
             .order(egui::Order::Middle)
-            .fixed_pos(rect.min + egui::vec2(8.0, 52.0))
+            .fixed_pos(rect.min + egui::vec2(8.0, if self.touch_screen { 68.0 } else { 52.0 }))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .shadow(egui::Shadow::NONE)
@@ -4968,8 +5337,13 @@ impl App {
         // does dragging with the left button while Ctrl is held. Dragging
         // with the wheel pressed moves the view. A plain left drag in the
         // select tool draws a selection rectangle.
-        let (shift, ctrl, alt) =
+        let (straight, ctrl, alt) =
             ui.input(|i| (i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
+        // On a touch screen a finger turns the view, unless it draws: the
+        // line of the knife, or a selection rectangle where that was asked
+        // for. A tap adds to the selection where that was asked for.
+        let finger = self.fingers.pointing();
+        let shift = straight || (finger && self.touch_add);
         // Patches can be picked where they are drawn.
         let pickable = self.patches_pickable();
         // Parts can be picked where they are drawn.
@@ -4979,8 +5353,7 @@ impl App {
         let on_surface = self.show_surface;
         // In the Surface and Volume steps, and with the Select tool of the
         // Ridges step, a left drag draws a selection rectangle.
-        let selecting = (self.mode == Mode::Ridges && self.tool == Tool::Select)
-            || (matches!(self.mode, Mode::Surface | Mode::Volume) && pickable);
+        let selecting = self.box_selects() && (!finger || self.touch_box);
         // The plane something is cut open at is moved and tilted by its
         // handle; a drag that starts on it is no selection rectangle.
         let in_view = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
@@ -4995,7 +5368,10 @@ impl App {
             && !ctrl
             && let (Some(handle), Some(target)) = (&handle, &clip_of)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-            && let Some(grip) = handle.grip_at(in_view(origin))
+            && let Some(grip) = handle.grip_at(in_view(origin), finger)
+            // The plane may lie over all of the view: a finger on it turns
+            // the view, and moves the plane by its stem.
+            && !(finger && grip == Grip::Sheet)
         {
             self.clip_drag = Drag::start(handle, grip, in_view(origin), &self.camera, view_size)
                 .map(|drag| (target.clone(), grip, drag));
@@ -5014,7 +5390,7 @@ impl App {
             Some((_, grip, _)) => Some(*grip),
             None => handle.as_ref().and_then(|handle| {
                 let at = response.hover_pos().filter(|_| !response.dragged())?;
-                handle.grip_at(in_view(at))
+                handle.grip_at(in_view(at), finger)
             }),
         };
         // The knob and the stem take the clicks on them: a double click
@@ -5034,8 +5410,21 @@ impl App {
         {
             self.box_start = response.interact_pointer_pos();
         }
-        let left_turns =
-            response.dragged_by(egui::PointerButton::Primary) && ctrl && self.box_start.is_none();
+        // Two fingers move the view, and zoom it by how far they are apart.
+        let two = (ui.input(|i| i.multi_touch()))
+            .filter(|two| rect.contains(two.start_pos) && !egui::Popup::is_any_open(ui.ctx()));
+        if let Some(two) = two {
+            self.turning = None;
+            self.box_start = None;
+            self.knife.cancel();
+            let [x, y] = two.translation_delta.into();
+            self.camera.pan(Vec2::new(x, y), view_size.y);
+            self.camera.scale(two.zoom_delta);
+        }
+        let drawing = self.mode == Mode::Geometry && self.knife.on && parts_shown;
+        let left_turns = response.dragged_by(egui::PointerButton::Primary)
+            && (ctrl || (finger && !drawing && self.clip_drag.is_none()))
+            && self.box_start.is_none();
         if response.dragged_by(egui::PointerButton::Secondary) || left_turns {
             self.turning = None;
             match response.interact_pointer_pos() {
@@ -5092,7 +5481,7 @@ impl App {
                     .filter(|_| dragging)
                     .map(in_view),
                 released: response.drag_stopped() && self.knife.is_drawing(),
-                straight: shift,
+                straight,
             };
             if let Some(document) = &mut self.document
                 && let Some(done) =
@@ -5117,10 +5506,15 @@ impl App {
             } else {
                 document.hidden_surface_triangles()
             };
-            let pointer = response
-                .hover_pos()
-                .filter(|_| !response.dragged())
+            // A finger that is lifted points at nothing any more, but what
+            // it tapped is where it was.
+            let tapped = response
+                .interact_pointer_pos()
+                .filter(|_| finger && response.clicked());
+            let pointer = (response.hover_pos().filter(|_| !response.dragged()))
+                .or(tapped)
                 .map(|position| Pointer {
+                    reach: if finger { FINGER_REACH } else { REACH },
                     camera: &self.camera,
                     scene: &document.scene,
                     position: Vec2::new(position.x - rect.min.x, position.y - rect.min.y),
@@ -5295,6 +5689,7 @@ impl App {
                                 let local =
                                     |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
                                 let view = Pointer {
+                                    reach: REACH,
                                     camera: &self.camera,
                                     scene: &document.scene,
                                     position: local(end),
@@ -5386,6 +5781,7 @@ impl App {
                             let local =
                                 |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
                             let view = Pointer {
+                                reach: REACH,
                                 camera: &self.camera,
                                 scene: &document.scene,
                                 position: local(end),
@@ -5732,6 +6128,11 @@ impl App {
             let mut shown = BTreeSet::new();
             for ridge in existing(&self.selected, document.info.ridges.len()) {
                 shown.extend(document.linked_ridges(ridge));
+            }
+            // In a small window many tags would hide the view: the panel has
+            // the same numbers.
+            if self.small && shown.len() > 3 {
+                shown.clear();
             }
             let occluders = Sight::of(&mut self.sight, document, parts_shown);
             let on_screen = |point: glam::DVec3| {
@@ -6192,7 +6593,16 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let time = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        let events = std::mem::take(&mut raw_input.events);
+        raw_input.events = self.fingers.follow(events, time, &self.scrolls);
+        if self.fingers.pointing() {
+            self.use_touch_screen(ctx);
+        }
+        if self.fingers.waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         // Debug: the pointer does what it was told, once what is being
         // made is there and the window has drawn a few frames.
         let busy = |d: &Document| d.is_generating() || d.is_filling() || d.is_layering();
@@ -6316,9 +6726,19 @@ impl eframe::App for App {
         if self.tool == Tool::Select {
             self.hovered = None;
         }
+        let size = ui.ctx().content_rect().size();
+        let arrangement = Arrangement::of(size, cfg!(target_arch = "wasm32"));
+        self.small = arrangement != Arrangement::Wide;
+        if size.x != self.full_size.x || size.y > self.full_size.y {
+            self.full_size = size;
+        }
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
-            self.toolbar(ui);
+            match arrangement {
+                Arrangement::Wide => self.toolbar(ui),
+                Arrangement::Tall => self.small_toolbar(ui, true),
+                Arrangement::Flat => self.small_toolbar(ui, false),
+            }
             ui.add_space(2.0);
         });
         // The warnings are found again every frame, so that each goes when
@@ -6327,55 +6747,79 @@ impl eframe::App for App {
         let warnings = self.document.as_ref().map_or_else(Vec::new, |document| {
             crate::messages::warnings(document, meshing)
         });
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let mut asked = None;
         // The rows that point at a patch say so again while they are drawn.
         self.hover_patch = None;
-        // The panels are as wide as the user drags them, whatever they hold:
-        // the 3D view does not change its size as notes come and go.
-        egui::Panel::left("outliner")
-            .default_size(OUTLINER_WIDTH)
-            .size_range(OUTLINER_WIDTH..=3.0 * OUTLINER_WIDTH)
-            .show(ui, |ui| {
-                within_width(ui, |ui| {
-                    // The errors and warnings in full, under the outliner, up to
-                    // almost half its height.
-                    let most = 0.45 * ui.available_height();
-                    egui::Panel::bottom("messages")
-                        .resizable(false)
-                        .show(ui, |ui| {
-                            asked = crate::messages::section(
-                                ui,
-                                &mut self.messages,
-                                &warnings,
-                                most,
-                                self.show_fewer,
-                                self.marked.as_ref(),
-                            );
-                        });
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if self.document.is_none() {
-                            ui.label("Nothing is open.");
-                            if ui.button("Open…").clicked() {
-                                self.open_dialog();
-                            }
-                        } else {
-                            self.outliner(ui);
-                        }
-                    });
+        self.scrolls.clear();
+        if arrangement == Arrangement::Wide {
+            asked = self.side_panels(ui, &warnings);
+        } else {
+            // While something is typed, its panel needs the room.
+            let typing = ui.ctx().egui_wants_keyboard_input() && size.y < self.full_size.y - 100.0;
+            if !typing {
+                egui::Panel::bottom("small bottom").show(ui, |ui| {
+                    ui.add_space(2.0);
+                    if arrangement == Arrangement::Flat {
+                        let line = egui::vec2(ui.available_width(), 34.0);
+                        ui.allocate_ui(line, |ui| self.small_bottom(ui, warnings.len(), false));
+                    } else {
+                        self.small_bottom(ui, warnings.len(), true);
+                    }
+                    ui.add_space(4.0);
                 });
-            });
-        // The settings scroll when they are longer than the window.
-        egui::Panel::right("step")
-            .default_size(STEP_WIDTH)
-            .size_range(STEP_WIDTH..=3.0 * STEP_WIDTH)
-            .show(ui, |ui| {
-                within_width(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| self.mode_panel(ui));
-                });
-            });
+            }
+            if let Some(sheet) = self.sheet {
+                // The same height with and without the keyboard of the
+                // screen, as far as there is room.
+                let flat = arrangement == Arrangement::Flat;
+                let (wanted, room) = if flat {
+                    let usual = (0.45 * size.x).clamp(280.0, 360.0);
+                    (self.sheet_width.unwrap_or(usual), ui.available_width())
+                } else {
+                    let usual = 0.38 * self.full_size.y;
+                    (self.sheet_height.unwrap_or(usual), ui.available_height())
+                };
+                let room = room - GRIP;
+                let now = arrangement.sheet_size(wanted, room);
+                let (panel, grip) = if flat {
+                    (
+                        egui::Panel::right("sheet beside"),
+                        egui::Panel::right("sheet grip beside"),
+                    )
+                } else {
+                    (
+                        egui::Panel::bottom("sheet under"),
+                        egui::Panel::bottom("sheet grip under"),
+                    )
+                };
+                let shown = panel
+                    .exact_size(now)
+                    .resizable(false)
+                    .show(ui, |ui| self.sheet_ui(ui, sheet, &warnings));
+                // The grip is no place that scrolls: a finger on it drags
+                // at once, up and down too.
+                self.scrolls.push(shown.response.rect);
+                asked = shown.inner;
+                let pulled = grip
+                    .exact_size(GRIP)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+                    .show(ui, |ui| sheet_grip(ui, flat))
+                    .inner;
+                if let Some(pulled) = pulled {
+                    let from = *self.sheet_dragged.get_or_insert(now);
+                    let size = Some(arrangement.sheet_size(from + pulled, room));
+                    if flat {
+                        self.sheet_width = size;
+                    } else {
+                        self.sheet_height = size;
+                    }
+                } else {
+                    self.sheet_dragged = None;
+                }
+            }
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
@@ -6394,7 +6838,7 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_max_width(560.0);
+                        ui.set_max_width((size.x - 40.0).min(560.0));
                         ui.label(egui::RichText::new(title).strong().size(16.0));
                         ui.add_space(4.0);
                         ui.colored_label(
@@ -7389,6 +7833,38 @@ const OUTLINER_WIDTH: f32 = 250.0;
 
 /// The same for the panel of the step, on the right.
 const STEP_WIDTH: f32 = 320.0;
+
+/// How thick the grip between the 3D view and the panel of a small window
+/// is: enough for a finger.
+const GRIP: f32 = 24.0;
+
+/// The grip between the 3D view and the panel of a small window, which is
+/// `beside` the view or under it. While it is dragged: how much larger the
+/// panel is to be than when the drag began.
+fn sheet_grip(ui: &mut egui::Ui, beside: bool) -> Option<f32> {
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
+    let (bar, cursor) = if beside {
+        (egui::vec2(5.0, 44.0), egui::CursorIcon::ResizeHorizontal)
+    } else {
+        (egui::vec2(44.0, 5.0), egui::CursorIcon::ResizeVertical)
+    };
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let color = color.gamma_multiply(if response.dragged() { 1.0 } else { 0.6 });
+    let bar = egui::Rect::from_center_size(rect.center(), bar);
+    ui.painter().rect_filled(bar, 2.5, color);
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke;
+    if beside {
+        ui.painter().vline(rect.left(), rect.y_range(), edge);
+    } else {
+        ui.painter().hline(rect.x_range(), rect.top(), edge);
+    }
+    let response = response.on_hover_and_drag_cursor(cursor);
+    if !response.dragged() {
+        return None;
+    }
+    let way = response.total_drag_delta()?;
+    Some(if beside { -way.x } else { -way.y })
+}
 
 /// Lays out what a side panel holds within the width the panel has now,
 /// so that nothing in it makes the panel wider: the panel is as wide as
@@ -9848,6 +10324,75 @@ fn two_digits(x: f64) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_small_page_shows_one_panel_at_a_time() {
+        let of = |x, y| Arrangement::of(egui::vec2(x, y), true);
+        assert_eq!(of(390.0, 664.0), Arrangement::Tall);
+        assert_eq!(of(844.0, 340.0), Arrangement::Flat);
+        assert_eq!(of(820.0, 1180.0), Arrangement::Tall);
+        assert_eq!(of(1280.0, 800.0), Arrangement::Wide);
+        // The keyboard of the screen does not turn a phone on its side.
+        assert_eq!(of(390.0, 330.0), Arrangement::Tall);
+        // The window on a computer keeps its panels.
+        let small = egui::vec2(390.0, 664.0);
+        assert_eq!(Arrangement::of(small, false), Arrangement::Wide);
+    }
+
+    #[test]
+    fn the_panel_and_the_view_of_a_small_page_both_stay_in_sight() {
+        let tall = |wanted| Arrangement::Tall.sheet_size(wanted, 500.0);
+        assert_eq!(tall(200.0), 200.0);
+        assert_eq!(tall(-50.0), 80.0);
+        assert_eq!(tall(900.0), 440.0);
+        let flat = |wanted| Arrangement::Flat.sheet_size(wanted, 700.0);
+        assert_eq!(flat(300.0), 300.0);
+        assert_eq!(flat(10.0), 280.0);
+        assert_eq!(flat(900.0), 540.0);
+        // With the keyboard of the screen there may be no room for both.
+        assert_eq!(Arrangement::Tall.sheet_size(250.0, 100.0), 80.0);
+    }
+
+    // A finger on the grip changes the size at once, from what it was; on
+    // the panel beneath, the same way scrolls.
+    #[test]
+    fn dragging_the_grip_tells_how_much_larger_the_panel_is_to_be() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0));
+        let mut fingers = Fingers::default();
+        let mut frame = |time: f64, phase: Option<(egui::TouchPhase, f32, f32)>, beside: bool| {
+            let events = (phase.into_iter())
+                .map(|(phase, x, y)| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos: egui::pos2(x, y),
+                    force: None,
+                })
+                .collect();
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events: fingers.follow(events, time, &[]),
+                ..Default::default()
+            };
+            let mut pulled = None;
+            let mut output = ctx.run_ui(input, |ui| pulled = sheet_grip(ui, beside));
+            output.textures_delta.clear();
+            pulled
+        };
+        use egui::TouchPhase::{End, Move, Start};
+        for (beside, larger) in [(false, 40.0), (true, 25.0)] {
+            assert_eq!(frame(0.0, None, beside), None);
+            frame(0.1, Some((Start, 200.0, 300.0)), beside);
+            assert_eq!(
+                frame(0.2, Some((Move, 175.0, 260.0)), beside),
+                Some(larger),
+                "beside: {beside}"
+            );
+            assert_eq!(frame(0.3, Some((End, 175.0, 260.0)), beside), None);
+        }
+    }
+
     // Pressing Remove all ridges with ridges selected used to index ridges
     // that were gone.
     #[test]
@@ -9969,6 +10514,7 @@ mod tests {
             camera.yaw = d.y.atan2(d.x);
             camera.pitch = d.z.asin().clamp(-1.5, 1.5);
             let pointer = Pointer {
+                reach: REACH,
                 camera: &camera,
                 scene: &doc.scene,
                 position: 0.5 * size,
@@ -10031,6 +10577,7 @@ mod tests {
         camera.pitch = d.z.asin().clamp(-1.5, 1.5);
         let size = Vec2::new(800.0, 600.0);
         let pointer = Pointer {
+            reach: REACH,
             camera: &camera,
             scene: &doc.scene,
             position: 0.5 * size,
@@ -10042,6 +10589,7 @@ mod tests {
         assert!(fan_about(row).contains("would fit"), "{}", fan_about(row));
         // Away from the ridges, nothing of them is picked.
         let away = Pointer {
+            reach: REACH,
             position: Vec2::new(5.0, 5.0),
             ..pointer
         };
@@ -10057,6 +10605,7 @@ mod tests {
             FanLook::Selected
         );
         let pointer = Pointer {
+            reach: REACH,
             camera: &camera,
             scene: &doc.scene,
             position: 0.5 * size,
